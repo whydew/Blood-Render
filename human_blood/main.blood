@@ -720,7 +720,8 @@ pub fn main() -> u8 {
                 let cfg = human_blood.hair_preset(style)
                 let grown = human_blood.generate_hair_strands(m, cfg)
                 let abc_out = std.path.join(out_dir, "hair_${style}.abc")
-                std.sys.Fs.write(abc_out, human_blood.groom_abc(grown.hair, 48))?
+                let uvs = human_blood.root_uvs(grown.hair, m, [human_blood.MAT_SKIN])
+                std.sys.Fs.write(abc_out, provide { std.tasks.PoolTasks } { human_blood.groom_abc(grown.hair, 48, uvs) })?
                 human_blood.add_cards(mut m, grown.hair, grown.locks, grown.centre, cfg.rows, 2.2, 1, human_blood.MAT_HAIR)
                 let c = human_blood.make_preset("default", "hair_${style}")
                 c.base_mesh = pack_path.clone()
