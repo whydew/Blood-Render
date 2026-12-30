@@ -19,17 +19,32 @@ priv fn mat_slot_spec(c: Character, id: u32) -> Material {
 }
 
 priv fn push_f32_le(mut out: std.bytes.Bytes, x: f32) {
-    let bits = x.to_bits()
-    out.push_u32_le(bits)
+    out.push_u32_le(x.to_bits())
 }
 
-/// Export a self-contained glTF 2.0 pair (`<stem>.gltf` + `<stem>.bin`) with PBR materials
-/// and mannequin skeleton hierarchy nodes. Compatible with UE5 Interchange, Blender, Godot, Bevy.
-pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m: Mesh, rig: Rig) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bin = std.bytes.Bytes.with_capacity(m.pos.len() * 24 + m.tris.len() * 12 + 64)
-    let b = mesh_bounds(m)
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
 
-    // 0: POSITION (float3, Z-up -> Y-up for glTF standard: (x, z, -y))
+priv fn read_u16_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn read_f32_le(b: [u8], at: u64) -> f32 {
+    f32.from_bits(read_u32_le(b, at))
+}
+
+/// Export a rigged glTF 2.0 pair (`<stem>.gltf` + `<stem>.bin`) with:
+/// POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0, inverseBindMatrices, PBR materials, and skeleton skin.
+/// Imports directly as a rigged SkeletalMesh in UE5 Interchange, Blender, Godot, and Bevy.
+pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m: Mesh, rig: Rig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nv = m.pos.len()
+    let bin = std.bytes.Bytes.with_capacity(nv * 56 + m.tris.len() * 12 + NUM_BONES * 64 + 128)
+
+    // 0: POSITION (float3, Z-up -> glTF Y-up: (x, z, -y))
     let pos_off = bin.len()
     let min_x: f32 = 1e9
     let min_y: f32 = 1e9
@@ -53,7 +68,7 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     }
     let pos_len = bin.len() - pos_off
 
-    // 1: NORMAL (float3, Z-up -> Y-up)
+    // 1: NORMAL (float3, Z-up -> glTF Y-up)
     let nrm_off = bin.len()
     for n in m.nrm {
         push_f32_le(mut bin, n.x)
@@ -70,7 +85,45 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     }
     let uv_len = bin.len() - uv_off
 
-    // 2..7: index buffers grouped by material slot
+    // 3: JOINTS_0 (UNSIGNED_BYTE VEC4)
+    let jnt_off = bin.len()
+    for i in 0..nv {
+        bin.push_byte(rig.b0[i].to_u8())
+        bin.push_byte(rig.b1[i].to_u8())
+        bin.push_byte(0)
+        bin.push_byte(0)
+    }
+    let jnt_len = bin.len() - jnt_off
+
+    // 4: WEIGHTS_0 (FLOAT VEC4)
+    let wgt_off = bin.len()
+    for i in 0..nv {
+        push_f32_le(mut bin, rig.w0[i])
+        push_f32_le(mut bin, rig.w1[i])
+        push_f32_le(mut bin, 0.0)
+        push_f32_le(mut bin, 0.0)
+    }
+    let wgt_len = bin.len() - wgt_off
+
+    // 5: inverseBindMatrices (MAT4 column-major per bone, Z-up -> Y-up)
+    let ibm_off = bin.len()
+    for i in 0..NUM_BONES {
+        let r = rig.bones[i].rest
+        let tx = -r.x
+        let ty = -r.z
+        let tz = r.y
+        // Column 0
+        push_f32_le(mut bin, 1.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0)
+        // Column 1
+        push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 1.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0)
+        // Column 2
+        push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 1.0); push_f32_le(mut bin, 0.0)
+        // Column 3 (inverse translation)
+        push_f32_le(mut bin, tx); push_f32_le(mut bin, ty); push_f32_le(mut bin, tz); push_f32_le(mut bin, 1.0)
+    }
+    let ibm_len = bin.len() - ibm_off
+
+    // 6..11: index buffers grouped by material slot
     let prim_offs: Vec<u64> = []
     let prim_lens: Vec<u64> = []
     let prim_cnts: Vec<u64> = []
@@ -96,29 +149,46 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     let total_bin = bin.len()
     let bin_vec = std.bytes.Bytes.into_vec(move bin)
     std.sys.Fs.write(bin_path, bin_vec)?
-    let _ = b
 
-    // Build glTF JSON
+    // Build glTF 2.0 JSON with full skin hierarchy
     let sb = "{\n"
     sb.push("  \"asset\": { \"version\": \"2.0\", \"generator\": \"human_blood\" },\n")
     sb.push("  \"scene\": 0,\n")
     sb.push("  \"scenes\": [{ \"nodes\": [0, 1] }],\n")
 
-    // Nodes: 0 = mesh, 1..17 = skeleton joints
+    // Nodes: 0 = skinned mesh, 1..NUM_BONES = skeleton joints
     sb.push("  \"nodes\": [\n")
-    sb.push("    { \"name\": \"${c.name}\", \"mesh\": 0 },\n")
+    sb.push("    { \"name\": \"${c.name}\", \"mesh\": 0, \"skin\": 0 },\n")
     for i in 0..NUM_BONES {
         let bp = rig.bones[i].parent
         let r = rig.bones[i].rest
         let rel = if bp < 0 { r } else { v_sub(r, rig.bones[bp.to_u64()].rest) }
-        // Convert Z-up to glTF Y-up
         let tx = rel.x
         let ty = rel.z
         let tz = -rel.y
+        // Collect direct child node indices (node index = bone index + 1)
+        let children = ""
+        let first_c = true
+        for ci in 0..NUM_BONES {
+            if rig.bones[ci].parent == i.to_i32() {
+                let cnode = ci + 1
+                if first_c { children = "$cnode"; first_c = false }
+                else { children.push(", $cnode") }
+            }
+        }
+        let ch_part = if children.len() > 0 { ", \"children\": [$children]" } else { "" }
         let comma = if i + 1 < NUM_BONES { "," } else { "" }
-        sb.push("    { \"name\": \"${rig.names[i]}\", \"translation\": [$tx, $ty, $tz] }$comma\n")
+        sb.push("    { \"name\": \"${rig.names[i]}\", \"translation\": [$tx, $ty, $tz]$ch_part }$comma\n")
     }
     sb.push("  ],\n")
+
+    // Skin referencing joints 1..NUM_BONES and accessor 5 (inverseBindMatrices)
+    let jlist = ""
+    for i in 0..NUM_BONES {
+        let nidx = i + 1
+        if i == 0 { jlist = "$nidx" } else { jlist.push(", $nidx") }
+    }
+    sb.push("  \"skins\": [{ \"name\": \"${c.name}_Skeleton\", \"skeleton\": 1, \"inverseBindMatrices\": 5, \"joints\": [$jlist] }],\n")
 
     // Materials (PBR Metallic/Roughness)
     sb.push("  \"materials\": [\n")
@@ -132,9 +202,9 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     // Mesh primitives (one per non-empty material slot)
     sb.push("  \"meshes\": [{ \"name\": \"${c.name}\", \"primitives\": [\n")
     for pi in 0..prim_mats.len() {
-        let acc_idx = 3 + pi
+        let acc_idx = 6 + pi
         let comma = if pi + 1 < prim_mats.len() { "," } else { "" }
-        sb.push("    { \"attributes\": { \"POSITION\": 0, \"NORMAL\": 1, \"TEXCOORD_0\": 2 }, \"indices\": $acc_idx, \"material\": ${prim_mats[pi]} }$comma\n")
+        sb.push("    { \"attributes\": { \"POSITION\": 0, \"NORMAL\": 1, \"TEXCOORD_0\": 2, \"JOINTS_0\": 3, \"WEIGHTS_0\": 4 }, \"indices\": $acc_idx, \"material\": ${prim_mats[pi]} }$comma\n")
     }
     sb.push("  ] }],\n")
 
@@ -143,7 +213,10 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     sb.push("  \"bufferViews\": [\n")
     sb.push("    { \"buffer\": 0, \"byteOffset\": $pos_off, \"byteLength\": $pos_len, \"target\": 34962 },\n")
     sb.push("    { \"buffer\": 0, \"byteOffset\": $nrm_off, \"byteLength\": $nrm_len, \"target\": 34962 },\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $uv_off, \"byteLength\": $uv_len, \"target\": 34962 }")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $uv_off, \"byteLength\": $uv_len, \"target\": 34962 },\n")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $jnt_off, \"byteLength\": $jnt_len, \"target\": 34962 },\n")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $wgt_off, \"byteLength\": $wgt_len, \"target\": 34962 },\n")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $ibm_off, \"byteLength\": $ibm_len }")
     for pi in 0..prim_mats.len() {
         sb.push(",\n    { \"buffer\": 0, \"byteOffset\": ${prim_offs[pi]}, \"byteLength\": ${prim_lens[pi]}, \"target\": 34963 }")
     }
@@ -151,15 +224,132 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
 
     // Accessors
     sb.push("  \"accessors\": [\n")
-    sb.push("    { \"bufferView\": 0, \"componentType\": 5126, \"count\": ${m.pos.len()}, \"type\": \"VEC3\", \"min\": [$min_x, $min_y, $min_z], \"max\": [$max_x, $max_y, $max_z] },\n")
-    sb.push("    { \"bufferView\": 1, \"componentType\": 5126, \"count\": ${m.nrm.len()}, \"type\": \"VEC3\" },\n")
-    sb.push("    { \"bufferView\": 2, \"componentType\": 5126, \"count\": ${m.uv.len()}, \"type\": \"VEC2\" }")
+    sb.push("    { \"bufferView\": 0, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC3\", \"min\": [$min_x, $min_y, $min_z], \"max\": [$max_x, $max_y, $max_z] },\n")
+    sb.push("    { \"bufferView\": 1, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC3\" },\n")
+    sb.push("    { \"bufferView\": 2, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC2\" },\n")
+    sb.push("    { \"bufferView\": 3, \"componentType\": 5121, \"count\": $nv, \"type\": \"VEC4\" },\n")
+    sb.push("    { \"bufferView\": 4, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC4\" },\n")
+    sb.push("    { \"bufferView\": 5, \"componentType\": 5126, \"count\": $NUM_BONES, \"type\": \"MAT4\" }")
     for pi in 0..prim_mats.len() {
-        let bv_idx = 3 + pi
+        let bv_idx = 6 + pi
         sb.push(",\n    { \"bufferView\": $bv_idx, \"componentType\": 5125, \"count\": ${prim_cnts[pi]}, \"type\": \"SCALAR\" }")
     }
     sb.push("\n  ]\n")
     sb.push("}\n")
 
     std.sys.write_text(gltf_path, sb)?
+}
+
+/// Pure-Blood glTF 2.0 importer (replaces Blender's `bpy.ops.import_scene.gltf` in `sources.py`).
+/// Loads `.gltf` + external `.bin`, extracts POSITION/NORMAL/TEXCOORD_0/indices, converts Y-up -> Z-up.
+pub fn load_gltf(gltf_path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw_text = std.sys.Fs.read_text(gltf_path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in glTF: $gltf_path" }
+    }
+    let text = strip_bom(raw_text)
+    let doc = std.json.Value.parse(text) catch { _ => fail Err { msg: "invalid JSON in glTF: $gltf_path" } }
+    let buffers = doc.get_view("buffers") ?? fail Err { msg: "glTF missing buffers" }
+    let b0 = buffers.at_view(0) ?? fail Err { msg: "glTF missing buffer[0]" }
+    let uri = (b0.get_view("uri") ?? fail Err { msg: "glTF buffer[0] missing uri" }).as_str() ?? fail Err { msg: "glTF uri not string" }
+    let parent = std.path.parent_in(.Windows, gltf_path) catch {
+        std.NotFound => std.path.parent(gltf_path) catch { std.NotFound => "." }
+    }
+    let bin_path = std.path.join(parent, uri)
+    let bin = std.sys.Fs.read(bin_path)?
+    let bv_arr = doc.get_view("bufferViews") ?? fail Err { msg: "glTF missing bufferViews" }
+    let acc_arr = doc.get_view("accessors") ?? fail Err { msg: "glTF missing accessors" }
+    let meshes = doc.get_view("meshes") ?? fail Err { msg: "glTF missing meshes" }
+    let mesh0 = meshes.at_view(0) ?? fail Err { msg: "glTF missing mesh[0]" }
+    let prims = mesh0.get_view("primitives") ?? fail Err { msg: "glTF missing primitives" }
+
+    let m = empty_mesh()
+    for pi in 0..prims.len() {
+        let prim = prims.at_view(pi) ?? continue
+        let attrs = prim.get_view("attributes") ?? continue
+        let pos_ai = ((attrs.get_view("POSITION") ?? continue).as_f64() ?? continue).to_i64().to_u64()
+        let pos_acc = acc_arr.at_view(pos_ai) ?? continue
+        let pos_bvi = ((pos_acc.get_view("bufferView") ?? continue).as_f64() ?? continue).to_i64().to_u64()
+        let pos_bv = bv_arr.at_view(pos_bvi) ?? continue
+        let pos_off = ((pos_bv.get_view("byteOffset") ?? continue).as_f64() ?? 0.0).to_i64().to_u64()
+        let pos_cnt = ((pos_acc.get_view("count") ?? continue).as_f64() ?? continue).to_i64().to_u64()
+
+        let uv_off: u64 = 0
+        let has_uv = false
+        let uv_field = attrs.get_view("TEXCOORD_0")
+        if uv_field is .Some(uf) {
+            let ui = (uf.as_f64() ?? -1.0).to_i64()
+            if ui >= 0 {
+                let u_acc = acc_arr.at_view(ui.to_u64())
+                if u_acc is .Some(ua) {
+                    let ubvi = ((ua.get_view("bufferView") ?? pos_bv).as_f64() ?? -1.0).to_i64()
+                    if ubvi >= 0 {
+                        let ubv = bv_arr.at_view(ubvi.to_u64())
+                        if ubv is .Some(u_bv) {
+                            uv_off = ((u_bv.get_view("byteOffset") ?? continue).as_f64() ?? 0.0).to_i64().to_u64()
+                            has_uv = true
+                        }
+                    }
+                }
+            }
+        }
+
+        let base = m.pos.len().to_u32()
+        for vi in 0..pos_cnt {
+            let o = pos_off + vi * 12
+            let gx = read_f32_le(bin.view_of(), o)
+            let gy = read_f32_le(bin.view_of(), o + 4)
+            let gz = read_f32_le(bin.view_of(), o + 8)
+            // glTF Y-up -> internal Z-up: (x, -z, y)
+            m.pos.push(v3(gx, -gz, gy))
+            m.nrm.push(v3(0.0, 0.0, 1.0))
+            if has_uv {
+                let uo = uv_off + vi * 8
+                let u = read_f32_le(bin.view_of(), uo)
+                let v = 1.0 - read_f32_le(bin.view_of(), uo + 4)
+                m.uv.push((u, v))
+            } else {
+                m.uv.push((0.5, 0.5))
+            }
+        }
+
+        let mat_id = default_mat
+        let mf = prim.get_view("material")
+        if mf is .Some(mv) {
+            let mi = (mv.as_f64() ?? default_mat.to_f64()).to_i64()
+            if mi >= 0 && mi < 6 { mat_id = mi.to_u32() }
+        }
+
+        let idx_field = prim.get_view("indices") ?? continue
+        let idx_ai = (idx_field.as_f64() ?? continue).to_i64().to_u64()
+        let idx_acc = acc_arr.at_view(idx_ai) ?? continue
+        let idx_bvi = ((idx_acc.get_view("bufferView") ?? continue).as_f64() ?? continue).to_i64().to_u64()
+        let idx_bv = bv_arr.at_view(idx_bvi) ?? continue
+        let idx_off = ((idx_bv.get_view("byteOffset") ?? continue).as_f64() ?? 0.0).to_i64().to_u64()
+        let idx_cnt = ((idx_acc.get_view("count") ?? continue).as_f64() ?? continue).to_i64().to_u64()
+        let comp = ((idx_acc.get_view("componentType") ?? continue).as_f64() ?? 5125.0).to_i64()
+        let n_tris = idx_cnt / 3
+        for ti in 0..n_tris {
+            let a: u32 = 0
+            let b: u32 = 0
+            let c: u32 = 0
+            if comp == 5123 {
+                let o = idx_off + ti * 6
+                a = base + read_u16_le(bin.view_of(), o)
+                b = base + read_u16_le(bin.view_of(), o + 2)
+                c = base + read_u16_le(bin.view_of(), o + 4)
+            } else {
+                let o = idx_off + ti * 12
+                a = base + read_u32_le(bin.view_of(), o)
+                b = base + read_u32_le(bin.view_of(), o + 4)
+                c = base + read_u32_le(bin.view_of(), o + 8)
+            }
+            m.tris.push(Tri { a, b, c, mat: mat_id })
+        }
+    }
+    if m.pos.len() == 0 || m.tris.len() == 0 {
+        fail Err { msg: "glTF has no geometry: $gltf_path" }
+    }
+    recompute_normals(mut m)
+    m
 }

@@ -24,9 +24,19 @@ priv fn powf(base: f32, exp_v: f32) -> f32 {
     if base <= 0.0 { 0.0 } else { (exp_v * base.ln()).exp() }
 }
 
+/// ACES Filmic tone mapping curve (Narkowicz 2015 fit).
+priv fn aces_tonemap(x: f32) -> f32 {
+    let a: f32 = 2.51
+    let b: f32 = 0.03
+    let c: f32 = 2.43
+    let d: f32 = 0.59
+    let e: f32 = 0.14
+    clamp01((x * (a * x + b)) / (x * (c * x + d) + e))
+}
+
 priv fn to_srgb_u8(lin: f32) -> u8 {
-    let mapped = lin / (1.0 + lin * 0.45)
-    let g = powf(clamp01(mapped), 1.0 / 2.2)
+    let mapped = aces_tonemap(lin * 0.72)
+    let g = powf(mapped, 1.0 / 2.2)
     (g * 255.0 + 0.5).to_i32().to_u8()
 }
 
@@ -54,35 +64,46 @@ pub fn empty_textures() -> TextureSet {
     TextureSet { skin: .None, hair: .None, clothes: .None }
 }
 
+/// Physically-based GGX microfacet + Schlick Fresnel + dual-lobe skin SSS shader.
 priv fn shade(mat: Material, n: Vec3, view_dir: Vec3) -> Vec3 {
     let sun_dir = v_norm(v3(-0.48, 0.72, 0.50))
+    let fill_dir = v_norm(v3(0.65, 0.55, 0.15))
     let rim_dir = v_norm(v3(0.55, -0.70, 0.45))
 
     let ndl = v_dot(n, sun_dir)
     let wrap = mat.sss
     let diff = clamp01((ndl + wrap) / (1.0 + wrap))
+    let fill = clamp01(v_dot(n, fill_dir) * 0.5 + 0.5) * 0.24
     let scatter = if mat.sss > 0.0 {
-        clamp01(1.0 - (ndl * 2.5).abs()) * mat.sss * 0.35
+        clamp01(1.0 - (ndl * 2.3).abs()) * mat.sss * 0.42
     } else {
         0.0
     }
 
     let sky_t = clamp01(n.z * 0.5 + 0.5)
-    let amb_r = 0.14 * (1.0 - sky_t) + 0.28 * sky_t
-    let amb_g = 0.13 * (1.0 - sky_t) + 0.31 * sky_t
-    let amb_b = 0.12 * (1.0 - sky_t) + 0.38 * sky_t
+    let amb_r = 0.11 * (1.0 - sky_t) + 0.24 * sky_t
+    let amb_g = 0.11 * (1.0 - sky_t) + 0.27 * sky_t
+    let amb_b = 0.12 * (1.0 - sky_t) + 0.34 * sky_t
 
+    // GGX Normal Distribution Function + Schlick Fresnel
     let half_v = v_norm(v_add(sun_dir, view_dir))
-    let shininess = 4.0 + (1.0 - mat.rough) * (1.0 - mat.rough) * 96.0
-    let spec_p = powf(clamp01(v_dot(n, half_v)), shininess) * mat.spec
-
+    let ndh = clamp01(v_dot(n, half_v))
     let ndv = clamp01(v_dot(n, view_dir))
-    let fresnel = powf(1.0 - ndv, 3.0)
-    let rim = fresnel * clamp01(v_dot(n, rim_dir) * 0.6 + 0.4) * 0.36
+    let alpha = std.f32.max(0.04, mat.rough * mat.rough)
+    let a2 = alpha * alpha
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0
+    let ggx_d = a2 / (3.14159265 * denom * denom + 1e-6)
+    let f0 = 0.04 + mat.spec * 0.06
+    let fres = f0 + (1.0 - f0) * powf(1.0 - clamp01(v_dot(view_dir, half_v)), 5.0)
+    let spec_p = std.f32.min(2.5, ggx_d * fres * clamp01(ndl) * 1.15)
 
-    let r = mat.r * (amb_r + diff * 1.35 + scatter * 0.90) + spec_p * 1.00 + rim * 0.85
-    let g = mat.g * (amb_g + diff * 1.28 + scatter * 0.22) + spec_p * 0.95 + rim * 0.92
-    let b = mat.b * (amb_b + diff * 1.18 + scatter * 0.12) + spec_p * 0.88 + rim * 1.00
+    // Rim backlight
+    let rim_f = powf(1.0 - ndv, 3.2)
+    let rim = rim_f * clamp01(v_dot(n, rim_dir) * 0.6 + 0.4) * 0.40
+
+    let r = mat.r * (amb_r + fill * 0.90 + diff * 1.55 + scatter * 0.95) + spec_p * 1.00 + rim * 0.85
+    let g = mat.g * (amb_g + fill * 0.96 + diff * 1.46 + scatter * 0.24) + spec_p * 0.96 + rim * 0.92
+    let b = mat.b * (amb_b + fill * 1.08 + diff * 1.34 + scatter * 0.12) + spec_p * 0.90 + rim * 1.00
     v3(r, g, b)
 }
 

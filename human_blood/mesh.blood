@@ -273,7 +273,11 @@ pub fn recompute_normals(mut m: Mesh) {
 /// Applies all built-in face offsets and custom named RBF landmarks.
 pub fn build_character(c: Character) -> Mesh needs { std.sys.Fs } fails { std.sys.IoError, Err } {
     if c.base_mesh.len() > 0 {
-        let m = load_obj(c.base_mesh, MAT_SKIN)?
+        let m = if c.base_mesh.ends_with(".gltf") {
+            load_gltf(c.base_mesh, MAT_SKIN)?
+        } else {
+            load_obj(c.base_mesh, MAT_SKIN)?
+        }
         let lo = mesh_bounds(m).0
         apply_landmarks(mut m, c.landmarks.view_of(), lo.z - 1.0)
         recompute_normals(mut m)
