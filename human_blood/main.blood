@@ -617,7 +617,13 @@ pub fn main() -> u8 {
                     std.NotFound => std.path.parent(out_path) catch { std.NotFound => "." }
                 }
                 std.sys.Fs.make_dir_all(tex_dir)?
-                human_blood.bake_face_maps(tex_dir, c.name, c.skin, c.hair, 512)?
+                let b = human_blood.mesh_bounds(m)
+                let mesh_h = b.1.z - b.0.z
+                if mesh_h < 0.8 {
+                    human_blood.bake_face_maps(tex_dir, c.name, c.skin, c.hair, 512)?
+                } else {
+                    human_blood.bake_skin_maps(tex_dir, c.name, c.skin, 512)?
+                }
                 human_blood.bake_hair_maps(tex_dir, c.name, c.hair, 256)?
                 human_blood.bake_eye_map(tex_dir, c.name, c.eye, 256)?
                 let tex = human_blood.load_textures_from_dir(tex_dir, c.name)
