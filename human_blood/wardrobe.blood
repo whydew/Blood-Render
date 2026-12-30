@@ -104,6 +104,92 @@ pub fn add_hair_style(mut m: Mesh, style: str, c: Character) {
     }
 }
 
+/// Append a layered scalp cap + directional hanging hair strands fitted directly to a GNM head mesh.
+/// Queries the real skull surface bounds so hair hugs the cranium cleanly without covering the face.
+pub fn add_gnm_hair(mut m: Mesh, style: str) {
+    if style == "none" || style == "bald" { return }
+    let min_x: f32 = 1e9
+    let max_x: f32 = -1e9
+    let min_y: f32 = 1e9
+    let max_y: f32 = -1e9
+    let max_z: f32 = -1e9
+    for p in m.pos {
+        if p.z < 0.30 { continue }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z > max_z { max_z = p.z }
+    }
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5 - 0.006
+    let rx = (max_x - min_x) * 0.515
+    let ry = (max_y - min_y) * 0.515
+    let cz = max_z - 0.094
+
+    // Tight scalp cap shell sitting 6-8 mm off the cranium, raised above the forehead hairline.
+    let base = m.pos.len().to_u32()
+    let rings: u64 = 12
+    let segs: u64 = 36
+    for r in 0..=rings {
+        let v = r.to_f32() / rings.to_f32()
+        let phi = v * (W_PI * 0.62) // crown down to upper temples/nape
+        let sp = phi.sin()
+        let cp = phi.cos()
+        for s in 0..segs {
+            let u = s.to_f32() / segs.to_f32()
+            let th = u * 2.0 * W_PI
+            let px = cx + (rx + 0.009) * sp * th.cos()
+            let py = cy + (ry + 0.009) * sp * th.sin()
+            let pz = cz + (0.104 + 0.007) * cp
+            // Sweep front hairline upward (+Y side) so brows and forehead stay open.
+            let front = std.f32.max(0.0, th.sin())
+            pz = pz + front * 0.068 * v
+            // Lower nape slightly on back (-Y side).
+            let back = std.f32.max(0.0, -th.sin())
+            pz = pz - back * 0.028 * v
+            m.pos.push(v3(px, py, pz))
+            m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.uv.push((u * 3.0, v))
+        }
+    }
+    let su = segs.to_u32()
+    for r in 0..rings {
+        let row0 = base + r.to_u32() * su
+        let row1 = row0 + su
+        for s in 0..segs {
+            let sn = (s + 1) % segs
+            let a = row0 + s.to_u32()
+            let b = row0 + sn.to_u32()
+            let c = row1 + sn.to_u32()
+            let d = row1 + s.to_u32()
+            if r > 0 { m.tris.push(Tri { a, b: c, c: b, mat: MAT_HAIR }) }
+            m.tris.push(Tri { a, b: d, c, mat: MAT_HAIR })
+        }
+    }
+
+    if style == "short" || style == "buzz" {
+        recompute_normals(mut m)
+        return
+    }
+
+    // Layered hanging hair strands curving smoothly around sides & back (-Y arc centered at 1.5*PI).
+    let drop = if style == "long" { 0.21 } else { 0.11 }
+    let strands: u64 = 32
+    for i in 0..strands {
+        let t = i.to_f32() / (strands - 1).to_f32()
+        let ang = 1.5 * W_PI + (t - 0.5) * 3.00
+        let sx = ang.cos()
+        let sy = ang.sin()
+        let top = v3(cx + rx * 0.90 * sx, cy + ry * 0.90 * sy, cz + 0.022)
+        let mid = v3(cx + (rx + 0.004) * sx, cy + (ry + 0.004) * sy, cz - drop * 0.45)
+        let tip = v3(cx + (rx + 0.008) * sx, cy + (ry + 0.008) * sy, cz - drop)
+        add_tube(mut m, top, mid, 0.013, 0.007, 0.011, 0.006, 2, 6, MAT_HAIR)
+        add_tube(mut m, mid, tip, 0.011, 0.006, 0.004, 0.002, 2, 6, MAT_HAIR)
+    }
+    recompute_normals(mut m)
+}
+
 /// Append a simple accessory (`glasses` or `hat`) replacing key primitives of `accessories.py`.
 pub fn add_accessory(mut m: Mesh, kind: str, c: Character) {
     let s = c.height_m / 1.76

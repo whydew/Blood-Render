@@ -572,12 +572,14 @@ pub fn main() -> u8 {
                 let pack_path = args[1]
                 let id_spec = ""
                 let ex_spec = ""
+                let hair_opt = "none"
                 let out_path = "sculpt.png"
                 let size: u64 = 480
                 let i: u64 = 2
                 while i + 1 < args.len() {
                     if args[i] == "--id" { id_spec = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--expr" { ex_spec = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--hair" { hair_opt = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 480); i += 2; continue }
                     i += 1
@@ -604,6 +606,9 @@ pub fn main() -> u8 {
                     }
                 }
                 let m = human_blood.eval_gnm_mesh(pack, id_w.view_of(), ex_w.view_of())
+                if hair_opt != "none" && hair_opt.len() > 0 {
+                    human_blood.add_gnm_hair(mut m, hair_opt)
+                }
                 let c = human_blood.make_preset("default", "sculpt")
                 c.base_mesh = pack_path.clone()
                 c.hair.r = 0.22; c.hair.g = 0.14; c.hair.b = 0.09
@@ -613,6 +618,7 @@ pub fn main() -> u8 {
                 }
                 std.sys.Fs.make_dir_all(tex_dir)?
                 human_blood.bake_face_maps(tex_dir, c.name, c.skin, c.hair, 512)?
+                human_blood.bake_hair_maps(tex_dir, c.name, c.hair, 256)?
                 human_blood.bake_eye_map(tex_dir, c.name, c.eye, 256)?
                 let tex = human_blood.load_textures_from_dir(tex_dir, c.name)
                 let img = human_blood.render_turnaround_tex(m, c, tex, size, true)
