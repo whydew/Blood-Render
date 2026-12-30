@@ -24,9 +24,9 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--hair short|bob|long|wavy|curly] [--out sculpt.png] [--size 480]\n")?
     std.sys.Stdio.write_out("  pack-gnm <gnm_body.npz|gnm_head.npz> <pack.bin>\n")?
     std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
-    std.sys.Stdio.write_out("  studio <parts-dir> [--who NAME] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]\n")?
+    std.sys.Stdio.write_out("  studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]\n")?
     std.sys.Stdio.write_out("  pack-faces <FaceXModel-dir> <faces.bin>\n")?
-    std.sys.Stdio.write_out("  carry <parts-dir> [--who NAME] [--out dir] [--size 2048] [--faces faces.bin]\n")?
+    std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -752,8 +752,9 @@ pub fn main() -> u8 {
             }
 
             if cmd == "studio" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: studio <parts-dir> [--who NAME] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]" } }
-                let who = "maya"
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]" } }
+                let who = ""
+                let given = ""
                 let sheet = "bust"
                 let out_path = "studio.png"
                 let only = ""
@@ -767,6 +768,7 @@ pub fn main() -> u8 {
                     if i + 1 >= args.len() { fail human_blood.Err { msg: "studio: ${args[i]} needs a value" } }
                     let val = args[i + 1]
                     if args[i] == "--who" { who = val.clone() }
+                    else if args[i] == "--look" { given = val.clone() }
                     else if args[i] == "--sheet" { sheet = val.clone() }
                     else if args[i] == "--out" { out_path = val.clone() }
                     else if args[i] == "--only" { only = val.clone() }
@@ -776,18 +778,23 @@ pub fn main() -> u8 {
                     else { fail human_blood.Err { msg: "studio: unknown option ${args[i]}" } }
                     i += 2
                 }
+                if who == "" { fail human_blood.Err { msg: "studio: --who is needed, the name the fitted parts start with" } }
                 if sheet != "bust" && sheet != "body" { fail human_blood.Err { msg: "studio: --sheet is bust or body" } }
                 if ss == 0 || lights == 0 || scale <= 0.0 { fail human_blood.Err { msg: "studio: --scale, --ss and --lights must be above zero" } }
+                let at = human_blood.find_look(args[1], who, given)?
+                let look = human_blood.load_look(at, sheet == "body")?
+                std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")?
                 open_review(out_path)
-                let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, sheet == "body", scale, ss, lights, only, hair)? }
+                let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, look, sheet == "body", scale, ss, lights, only, hair)? }
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("photographed $who ($sheet) -> $out_path (${img.w}x${img.h})\n")?
                 return 0
             }
 
             if cmd == "carry" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: carry <parts-dir> [--who NAME] [--out dir] [--size 2048] [--faces faces.bin]" } }
-                let who = "maya"
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]" } }
+                let who = ""
+                let given = ""
                 let out = "out"
                 let size: u64 = 2048
                 let faces = ""
@@ -795,14 +802,19 @@ pub fn main() -> u8 {
                 while i < args.len() {
                     if i + 1 >= args.len() { fail human_blood.Err { msg: "carry: ${args[i]} needs a value" } }
                     if args[i] == "--who" { who = args[i + 1].clone() }
+                    else if args[i] == "--look" { given = args[i + 1].clone() }
                     else if args[i] == "--out" { out = args[i + 1].clone() }
                     else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 2048) }
                     else if args[i] == "--faces" { faces = args[i + 1].clone() }
                     else { fail human_blood.Err { msg: "carry: unknown option ${args[i]}" } }
                     i += 2
                 }
+                if who == "" { fail human_blood.Err { msg: "carry: --who is needed, the name the fitted parts start with" } }
                 if size == 0 { fail human_blood.Err { msg: "carry: --size must be above zero" } }
-                let checks = provide { std.tasks.PoolTasks } { human_blood.export_character(args[1], who, out, size, faces)? }
+                let at = human_blood.find_look(args[1], who, given)?
+                let look = human_blood.load_look(at, true)?
+                std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")?
+                let checks = provide { std.tasks.PoolTasks } { human_blood.export_character(args[1], who, look, out, size, faces)? }
                 let failed: u8 = 0
                 for r in checks {
                     std.sys.Stdio.write_out("  ${if r.ok { "PASS" } else { "FAIL" }}  ${r.what}: ${r.says}\n")?

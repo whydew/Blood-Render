@@ -120,15 +120,36 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 
 ## Fitted characters
 
-Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`), their painted maps and the approved body drawing (`<who>_body_sheet.png`). The folder can be anywhere and is not in this repository.
+Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their painted maps. The folder can be anywhere and is not in this repository.
 
 ```powershell
-.\human_blood.exe studio fit --who maya --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
-.\human_blood.exe studio fit --who maya --sheet bust --out bust.png --scale 2 --ss 3 --lights 80   # three heads
-.\human_blood.exe carry fit --who maya --out export --size 2048                                    # rigged glTF, maps and checks
+.\human_blood.exe studio fit --who <who> --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
+.\human_blood.exe studio fit --who <who> --sheet bust --out bust.png --scale 2 --ss 3 --lights 80   # three heads
+.\human_blood.exe carry fit --who <who> --out export --size 2048                                    # rigged glTF, maps and checks
 ```
 
-For a quick look use `--scale 0.5 --ss 2 --lights 24`. Many corrections in `sheet.blood` and the half-up hair in `groom.blood` were made for Maya, so another person needs their own.
+For a quick look use `--scale 0.5 --ss 2 --lights 24`. `carry` and `studio` print which look file they used.
+
+### The look file: what is particular to one person
+
+`studio` and `carry` read `<who>_look.json` from the folder of fitted parts, or the file given with `--look`. Without one, the parts and pictures are used as they come, with brown eyes and brown hair. Every field is optional, and a misspelled field stops the command. Start small:
+
+```json
+{"iris": [96, 118, 138], "brows_linear": [0.09, 0.055, 0.032], "hair": {"linear": [0.34, 0.23, 0.12]}}
+```
+
+[`looks/maya.json`](looks/maya.json) is a full example. Copy it next to her parts as `maya_look.json`, or pass `--look looks/maya.json`. Its shape corrections fit her body only, so do not reuse them for someone else.
+
+| Field | What it sets |
+|---|---|
+| `iris`, `skin` | Colours, sRGB 0 to 255. `skin` replaces the body picture's colour with one tone and hides tattoos |
+| `brows_linear` | Eyebrow colour, linear 0 to 1 |
+| `hair` | `linear` colour, `fringe_linear`, `hairline`, `tie`, `puff`, `ends`, `tail`, `taper`, `forward`, `gain` |
+| `bust_hair`, `body_hair` | The same fields, for one sheet only. `carry` uses `body_hair` |
+| `head` | Paint to take out of the face picture: `cap_linear` (a grey painted hair cap), `lid_linear` (painted lashes), `band` (a dark band under the jaw). `grain` is the corner of a clean 300 px square of skin. Shape: `nostrils`, `bridge`, `jaw`, `jaw_out`, `jaw_in` |
+| `body` | Shape: `arms_back`, `smooth`, `shorts`, `legs`, `thighs`, `knees`, `feet`, `hips`, `seat`. Paint: `drawing` lays the creases of `<who>_body_sheet.png` over the skin, `tips` places nails and hand detail, `top_gain`, `legs_gain`, `mirror_legs` |
+
+The only hairstyle for fitted characters is half-up. Another style needs code in `groom.blood`.
 
 `carry` writes into `--out`:
 
@@ -143,10 +164,10 @@ For expressions, make a pack once from the `FaceXModel` folder of [ICT-FaceKit](
 
 ```powershell
 .\human_blood.exe pack-faces ICT-FaceKit\FaceXModel faces.bin
-.\human_blood.exe carry fit --who maya --out export --faces faces.bin
+.\human_blood.exe carry fit --who <who> --out export --faces faces.bin
 ```
 
-The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, `mouthSmileRight`, ...), in LOD 1 too. It needs a face with open eyes and a closed mouth, and has only been tried on Maya.
+The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, `mouthSmileRight`, ...), in LOD 1 too. It needs a face with open eyes and a closed mouth.
 
 ## Limits
 
@@ -184,8 +205,9 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `likeness.blood` | Face proportions, similarity score, fitting step |
 | `surf.blood` | Fitted parts: loading, normals, and shaping of body and clothes |
 | `groom.blood` | Half-up hair in locks and single hairs, wisps, eyelashes |
+| `look.blood` | The look file: what is particular to one fitted person |
 | `studio.blood` | Renderer for `studio`: area lights, shadows, skin, eyes, hair, cloth, nails |
-| `sheet.blood` | The body and portrait sheets: parts, corrections, cameras |
+| `sheet.blood` | The body and portrait sheets: parts, the look applied to them, cameras |
 | `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
 | `transfer.blood` | Clothes take their weights from the skin under them |
 | `expression.blood` | Face shapes carried over from another face |

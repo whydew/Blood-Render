@@ -278,9 +278,9 @@ priv fn slot(name: str, r: f32, g: f32, b: f32, rough: f32, stem: str, color: bo
 
 /// Write `<who>.gltf`, `.bin` and pictures into `out`, then read the file back and check it.
 /// `<who>_lod1` and `_lod2` are lighter copies for further away, with the same pictures and bones.
-/// `faces` is a pack made by `pack-faces`; "" leaves her without expressions.
-pub fn export_character(dir: str, who: str, out: str, size: u64, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
-    let got = load_studio(dir, who, true, true)?
+/// `faces` is a pack made by `pack-faces`; "" leaves the face without expressions.
+pub fn export_character(dir: str, who: str, look: PersonLook, out: str, size: u64, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let got = load_studio(dir, who, look, true, true)?
     let s = got.0
     let m = whole_mesh(s, got.1.o)
     let arm = arm_points(s.surf)
@@ -313,7 +313,7 @@ pub fn export_character(dir: str, who: str, out: str, size: u64, faces: str) -> 
     }
     write_png(std.path.join(out, "${who}_eye_l_c.png"), bake_eye(s, 0, 1024))?
     write_png(std.path.join(out, "${who}_eye_r_c.png"), bake_eye(s, 1, 1024))?
-    write_png_rgba(std.path.join(out, "${who}_hair_c.png"), 1024, 1024, paint_hair_card(half_up_style().base, 1024, 1024))?
+    write_png_rgba(std.path.join(out, "${who}_hair_c.png"), 1024, 1024, paint_hair_card(look.card, 1024, 1024))?
 
     let face: (Vec<Morph>, str) = if faces == "" { ([], "") } else { face_shapes(load_faces(faces)?, mut m) }
     let path = std.path.join(out, "$who.gltf")
@@ -370,5 +370,5 @@ priv fn clothes_check(m: Mesh, rig: Rig, how: str) -> MeasureResult needs { std.
     let still = sunk_points(m, [SLOT_FACE, SLOT_BODY], [SLOT_TOP, SLOT_LEGS], 0.003)
     let most: u64 = 0
     for f in 0..4 { most = std.num.max(most, sunk_points(apply_pose(m, rig, "walk", f.to_f32() * 0.25), [SLOT_FACE, SLOT_BODY], [SLOT_TOP, SLOT_LEGS], 0.003)) }
-    MeasureResult { what: "clothes bend with the body", ok: most <= still + 40, says: "$how$most points of cloth sink over 3 mm into her while she walks, $still while she stands" }
+    MeasureResult { what: "clothes bend with the body", ok: most <= still + 40, says: "$how$most points of cloth sink over 3 mm into the skin on a walk, $still standing" }
 }

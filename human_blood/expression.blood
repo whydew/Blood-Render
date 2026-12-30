@@ -495,7 +495,7 @@ pub fn face_shapes(lib: FaceLib, mut m: Mesh) -> (Vec<Morph>, str) needs { std.t
         }
         out
     })
-    (shapes, "${lib.names.len()} shapes; the published face lies ${off * 10.0} mm off hers on average, $lost points between")
+    (shapes, "${lib.names.len()} shapes; the published face lies ${off * 10.0} mm off this one on average, $lost points between")
 }
 
 /// For every one of `ids` the first of them at the same place.
@@ -695,7 +695,7 @@ pub fn face_check(m: Mesh, shapes: [Morph], how: str) -> MeasureResult {
     }
     let was = eyes_open(m.pos, front)
     let now = eyes_open(shut, front)
-    MeasureResult { what: "moves her face", ok: shapes.len() > 0 && now * 20 <= was && jaw > 0.008 && far < 0.05, says: "$how; a blink leaves $now of $was cells of eye in sight, the jaw drops ${jaw * 100.0} cm, the longest move is ${far * 100.0} cm in $wild" }
+    MeasureResult { what: "moves the face", ok: shapes.len() > 0 && now * 20 <= was && jaw > 0.008 && far < 0.05, says: "$how; a blink leaves $now of $was cells of eye in sight, the jaw drops ${jaw * 100.0} cm, the longest move is ${far * 100.0} cm in $wild" }
 }
 
 test "a warp takes its marks where they belong and shifts evenly between" {
