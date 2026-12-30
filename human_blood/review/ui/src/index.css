@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+/* The built page would otherwise feed its old styles into the next build. */
+@source not "../dist";
 
 /* StreamBridge's greys, type and buttons, from src/styles/globals.css at 0ccd97e, with
    Blood Review's own violet as the accent. */
