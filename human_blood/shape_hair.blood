@@ -210,7 +210,7 @@ pub fn trace_hair_shape(s: HairShape, hair: Mesh, count: u64, base: Vec3) -> Str
         }
         out
     })
-    let s2 = Strands { k, pts: [], tone: [], wide: [], taper: 0.3 }
+    let s2 = Strands { k, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     for i in 0..lines.len() {
         if lines[i].len() == 0 { continue }
         s2.pts.append_cloned(lines[i])

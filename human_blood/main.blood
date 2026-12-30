@@ -651,6 +651,35 @@ pub fn main() -> u8 {
                 return 0
             }
 
+            if cmd == "felix" {
+                if args.len() < 4 { fail human_blood.Err { msg: "usage: felix look|mould <work> <face-model-dir>" } }
+                let p = human_blood.felix_sits()?
+                let model = human_blood.load_face_model(args[3])?
+                let cmd = args[1]
+                let of = human_blood.parse_u64_or(cmd[(cmd.len() - 1)..], 1)
+                if cmd.starts_with("export") {
+                    let checks = provide { std.tasks.PoolTasks } { human_blood.felix_export(mut p, model, args[2], of, if args.len() > 4 { args[4].clone() } else { std.path.join(args[2], "export") }, if args.len() > 5 { args[5].clone() } else { "" })? }
+                    let bad: u64 = 0
+                    for c in checks { if !c.ok { bad += 1 }; std.sys.Stdio.write_out("${if c.ok { "PASS" } else { "FAIL" }} ${c.what}: ${c.says}\n")? }
+                    return if bad > 0 { 1 } else { 0 }
+                }
+                let says = provide { std.tasks.PoolTasks } {
+                    if cmd == "look" { human_blood.felix_look(mut p, model, args[2])? }
+                    else if cmd == "grid" { human_blood.felix_grid(mut p, model, args[2])? }
+                    else if cmd == "paint" { human_blood.felix_paint(mut p, model, args[2])? }
+                    else if cmd == "paintbody" { human_blood.felix_paint_body(mut p, model, args[2])?; "painted" }
+                    else if cmd == "hair" || cmd == "bowl" { human_blood.felix_hair(mut p, model, args[2], cmd)? }
+                    else if cmd == "body" { human_blood.felix_body(mut p, model, args[2])? }
+                    else if cmd.starts_with("outfit") { human_blood.felix_dressed(mut p, model, args[2], of)? }
+                    else if cmd.starts_with("walk") || cmd.starts_with("run") { human_blood.felix_clip(mut p, model, args[2], of, cmd.starts_with("run"))? }
+                    else if cmd.starts_with("poses") { human_blood.felix_poses(mut p, model, args[2], of)? }
+                    else if cmd == "mould" { human_blood.felix_mould(mut p, model, args[2], if args.len() > 4 { human_blood.parse_f32_or(args[4], 0.1) } else { 0.1 }, if args.len() > 5 { human_blood.parse_f32_or(args[5], 0.5) } else { 0.5 })? }
+                    else { fail human_blood.Err { msg: "felix look|grid|mould|paint|paintbody|hair|bowl|body|outfit1..4|walk1..4|run1..4|poses1..4|export1..4" } }
+                }
+                std.sys.Stdio.write_out("$says\n")?
+                return 0
+            }
+
             if cmd == "pose" {
                 if args.len() < 2 { fail human_blood.Err { msg: "usage: pose <who|file> [--pose idle|tpose|walk|run] [--phase 0.25] [--out pose.png] [--size PX]" } }
                 let target = resolve_person(args[1])

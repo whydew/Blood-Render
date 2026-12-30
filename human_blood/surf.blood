@@ -12,6 +12,8 @@ pub const SURF_EYE: u32 = 1
 pub const SURF_CLOTH: u32 = 2
 pub const SURF_MOUTH: u32 = 3
 pub const SURF_CARUNCLE: u32 = 4
+pub const SURF_METAL: u32 = 5
+pub const SURF_RUBBER: u32 = 6     // leather, rubber, plastic
 
 @derive(Copy)
 pub struct SurfVert {
@@ -1096,6 +1098,26 @@ pub struct NailCorner {
     pub back: f32
     pub side: f32
     pub facing: f32
+}
+
+/// The same for a body with a skeleton: every finger's last two bones say where its end is and which way is up.
+pub fn nails_of(p: Part, held: [Held], rig: Rig) -> Vec<NailCorner> fails { Err } {
+    let tips: Vec<Tip> = []
+    let size: [(f32, f32); 5] = [(1.35, 1.45), (1.10, 1.25), (1.15, 1.30), (1.08, 1.25), (0.92, 1.05)]
+    let names: [str; 5] = ["thumb", "index", "middle", "ring", "pinky"]
+    for f in 0..5 {
+        let a = rig.bones[joint_of(rig, "${names[f]}_01_r")?].rest
+        let b = rig.bones[joint_of(rig, "${names[f]}_02_r")?].rest
+        let end = joint_of(rig, "${names[f]}_03_r")?
+        let c = rig.bones[end].rest
+        let was = v_norm(v_sub(b, a))
+        let way = v_norm(v_sub(c, b))
+        let far: f32 = 0.0
+        let at = c
+        for i in 0..p.pos.len() { if held[i].b[0].to_u64() == end { let d = v_dot(v_sub(p.pos[i], c), way); if d > far { far = d; at = p.pos[i] } } }
+        tips.push(Tip { at, way, up: v_sub(v_scale(was, v_dot(way, was)), way), side: 0.0, wide: size[f].0, long: size[f].1 })
+    }
+    nail_spots(p, tips)
 }
 
 /// The fitted body has no nails: find the skin they belong on, three corners a triangle. `tips` are the ends of the

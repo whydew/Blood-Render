@@ -10,7 +10,8 @@
 
 - `shoot` in `studio.blood` lit every point of every hair, though 0 to 4 in 100 show. It now finds what shows first and lights only that. Pictures are the same byte for byte: 16 of Felix, 3 of Maya. `--trace` gains nothing.
 - Measured and not adopted: `--opt 3` (no gain), `--lto full` (slower), `BLOOD_CPU=native` (about 6% quicker). A GPU has little left to do in hair light.
-- Open: shadow maps, 0.5 s for each picture of an outfit, are made again for cameras that share a direction; loading and dressing take 5 to 8 s a run.
+- `light_up` and `shoot_under` let shots from one direction share their shadows. An outfit makes 4 sets instead of 10: about 3 s and 48 CPU-seconds less, the same pictures.
+- Open: loading and dressing take 5 to 8 s a run.
 
 ## 2026-12-30: trial poses
 

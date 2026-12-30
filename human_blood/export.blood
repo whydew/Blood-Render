@@ -273,7 +273,7 @@ priv fn paint_hair_card(base: Vec3, w: u64, h: u64) -> Vec<u8> {
 }
 
 priv fn slot(name: str, r: f32, g: f32, b: f32, rough: f32, stem: str, color: bool, normal: bool) -> GltfMaterial {
-    GltfMaterial { name: name.clone(), r, g, b, rough, color: if color { "${stem}_c.png" } else { "" }, normal: if normal { "${stem}_n.png" } else { "" }, cut: false }
+    GltfMaterial { name: name.clone(), r, g, b, rough, color: if color { "${stem}_c.png" } else { "" }, normal: if normal { "${stem}_n.png" } else { "" }, metal: false, cut: false }
 }
 
 /// Write `<who>.gltf`, `.bin` and pictures into `out`, then read the file back and check it.

@@ -334,7 +334,7 @@ pub fn hit_thread(w: Threads, o: Vec3, d: Vec3, least: f32, most: f32) -> RayHit
 test "rays find the same first triangle and hair as looking at every one" {
     provide { std.tasks.PoolTasks } {
         let tris: Vec<[Vec3; 3]> = []
-        let hair = Strands { k: 5, pts: [], tone: [], wide: [], taper: 0.0 }
+        let hair = Strands { k: 5, pts: [], tone: [], wide: [], taper: 0.0, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
         for i in 0..3000 {
             let p = v3(rnd(i, 1) * 10.0, rnd(i, 2) * 10.0, rnd(i, 3) * 10.0)
             tris.push([p, v_add(p, v3(rnd(i, 4), rnd(i, 5), rnd(i, 6) - 0.5)), v_add(p, v3(rnd(i, 7) - 1.0, rnd(i, 8), rnd(i, 9)))])
