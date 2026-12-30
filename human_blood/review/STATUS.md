@@ -9,7 +9,6 @@
 - Blood CLI opens one Windows viewer per thread. Added continuous yaw and pitch through both poles, with orientation in the feedback JSON.
 - The same 1.2 s offscreen drag delivered 19 updates before streaming and 148–190 after. Four 640 px streamed frames matched CLI PNGs pixel for pixel, including both poles and a view past vertical.
 - Verified first-run compilation in a path with spaces, two tabs in one automatic window and idle renderer shutdown. Kept the two sample projects and existing feedback under `review/live/`.
-- UI refresh in progress. Keeping the native streaming viewport and moving feedback into a dedicated side panel.
 - Refreshed the WinForms header, viewport, priority controls and feedback sidebar. Checked two window sizes, confirmed Windows accepted dark caption colors, and verified an Urgent draft survived tab switching and saved locally.
 - Rebased onto the latest default branch. Blood check, 11 tests and the executable build passed. Captured sample orbit and feedback views for the PR.
 
@@ -18,3 +17,11 @@
 - No existing reference format was present. Adding per-object image folders, a side-by-side viewer and nearest camera-direction matching in the desktop host.
 - Verified 17 Windows interaction checks including all six named views, wrapped yaw, pitch past vertical, JPEG and PNG, tab changes, live replacement and feedback metadata. Local Sample Nora uses seven ignored Sample Omar renders for demonstration.
 - Replaced the sample references with model-driven loading. Blood projects and kit files now send their pictures map once per worker. All 12 Blood tests passed and 13 Windows checks verified input changes, face/body selection and missing-file recovery.
+
+## shadcn/ui page
+
+- Replaced the hand-drawn WinForms controls with a React and shadcn/ui page in WebView2. Blood still renders every view. The inbox files and the T3 message have the same format.
+- Checked in the real window on copied projects: five streamed views match CLI PNGs pixel for pixel, including both poles; about 90 frames in a 1.2 s drag; idle renderer shutdown; sending, a failing T3 and no T3; drafts across a changed, half-written and deleted file; strips and stills; first launch from a path with spaces.
+- Blood check, lint and all 15 tests passed.
+- **Add reference** opened the test machine's own file picker (RustyFiles replaces the Windows one there). Adding a picture end to end was checked with the older Windows dialog in a throwaway build.
+- Open: picking a file through RustyFiles itself needs one try by hand.

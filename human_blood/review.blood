@@ -15,12 +15,8 @@ pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env }
     let built = std.sys.Fs.stat(app) catch { std.sys.IoError { .. } => src }
     if built.modified.ns <= src.modified.ns {
         let compiler = std.sys.command(std.path.join_in(.Windows, root, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"))
-        std.sys.arg(mut compiler, "/nologo")
-        std.sys.arg(mut compiler, "/target:winexe")
-        std.sys.arg(mut compiler, "/optimize+")
-        std.sys.arg(mut compiler, "/reference:System.Web.Extensions.dll")
-        std.sys.arg(mut compiler, "/out:$app")
-        std.sys.arg(mut compiler, source)
+        std.sys.arg(mut compiler, "@BloodReview.rsp")
+        std.sys.in_dir(mut compiler, review)
         let _ = std.sys.Process.run(compiler) catch {
             std.sys.IoError { .. } => return
             std.sys.Nonzero { .. } => return

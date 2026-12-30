@@ -27,7 +27,7 @@ blood build human_blood.cli.main -o human_blood.exe
 
 ## Live review on Windows
 
-Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the desktop host with the Windows .NET Framework compiler. Set `BLOOD_REVIEW=0` for unattended builds.
+Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the small desktop host with the Windows .NET Framework compiler. It shows its page in Microsoft Edge WebView2, which Windows 11 includes. The window follows the Windows light or dark setting. Set `BLOOD_REVIEW=0` for unattended builds.
 
 ```powershell
 New-Item -ItemType Directory -Force review/live
@@ -37,15 +37,27 @@ New-Item -ItemType Directory -Force review/live
 
 For manual folder monitoring, run `.\review\Review.cmd .\review\live` with the directory you want to watch. Each saved Blood project gets a named tab. The viewer invokes Blood for the current angle on project or base mesh changes. Relative mesh paths resolve from `human_blood`. Use `--no-render` on edits to skip redundant preview sheets. Other pipelines can overwrite a PNG in the same folder. A `*_turntable_strip.png` from `frames --anim turntable` rotates through its panels. A single PNG supports pan, zoom and markup.
 
-Drag horizontally and vertically to orbit a project through 360° on both axes. **Front** resets orientation. Right-drag to pan, scroll to zoom, and use **Fit** to reset framing. Blood streams 384 px frames while dragging and restores 640 px on release. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch. Choose **Draw** to trace freehand and **Undo** to remove the last stroke. If a render changes mid-review, the old view appears as a draft inset. Send it or drop the snapshot before drawing on the new view.
+Drag horizontally and vertically to orbit a project through 360° on both axes, or drag the turntable ruler under the render. Click **Front**, **Right**, **Back** or **Left** on the ruler to face that side at level pitch. The small frames above the ruler are angles with a reference picture; click one to go there. Right-drag to pan, scroll to zoom, and press **F** to fit. **R**, **P** and **D** pick Rotate, Pan and Draw. Blood streams 384 px frames while dragging and restores 640 px on release. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch. Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, the old view appears as a draft inset. Send it or choose **Discard view** before drawing on the new view.
 
-Select Low, Normal, High or Urgent and send. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
+Select Low, Normal, High or Urgent and send with the button or **Ctrl+Enter**. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
 
 Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`.
 
+### Change how it looks
+
+The page in `review/ui` is React with [shadcn/ui](https://ui.shadcn.com) components. `review/Review.cs` only watches files, runs Blood, saves feedback and notifies T3. Grey chrome has no tint, so it cannot shift how skin and cloth look, and red is kept for what the reviewer added.
+
+```powershell
+cd review/ui
+npm install
+npm run build      # writes dist/index.html. Commit it, so nobody needs Node to open the viewer
+```
+
+`review/webview2` holds three files from Microsoft's `Microsoft.Web.WebView2` package, version 1.0.4402.50, with its license.
+
 ### Compare against pictures or drawings
 
-The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. **Hide reference** gives the render the full width again. Feedback records the visible picture's local path.
+The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. The **×** on the picture hides it and gives the render the full width again. Feedback records the visible picture's local path.
 
 ```powershell
 .\human_blood.exe new hero.json --picture front pictures/portrait.png --picture three pictures/angle.jpg --picture side pictures/profile.png
@@ -59,7 +71,7 @@ For an existing project, update its `pictures` object or pass a patch like this 
 
 Kit person files with literal `pictures = dict(front="...", three="...", side="...", body="...", body_side="...")` paths work directly. `three` means 45° and `side` means 90°. Use `left` or a numeric angle for the other side. When face and body views share a direction, use **Body** or **Face** to switch.
 
-For extra local images, rotate to the matching angle and choose **+ Reference**. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
+For extra local images, rotate to the matching angle and choose **Add reference**. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
 
 | Filename stem | View |
 |---|---|
