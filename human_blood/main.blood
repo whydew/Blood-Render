@@ -21,6 +21,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  measure <who|file> [--json]\n")?
     std.sys.Stdio.write_out("  bake <who|file> --out DIR [--size 256]\n")?
+    std.sys.Stdio.write_out("  sculpt <gnm_pack.bin> [--id 0:1.2,2:-0.8] [--expr 0:0.6] [--out sculpt.png] [--size 480]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -563,6 +564,51 @@ pub fn main() -> u8 {
                 let c = human_blood.load_any_character(resolve_person(args[1]))?
                 human_blood.bake_all_maps(out_dir, c, size)?
                 std.sys.Stdio.write_out("baked PBR maps (${size}x${size}) for ${c.name} -> $out_dir\n")?
+                return 0
+            }
+
+            if cmd == "sculpt" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--out sculpt.png] [--size 480]" } }
+                let pack_path = args[1]
+                let id_spec = ""
+                let ex_spec = ""
+                let out_path = "sculpt.png"
+                let size: u64 = 480
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--id" { id_spec = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--expr" { ex_spec = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 480); i += 2; continue }
+                    i += 1
+                }
+                let pack = human_blood.load_gnm_pack(pack_path)?
+                let id_w: Vec<f32> = Vec.filled(pack.n_id, 0.0)
+                let ex_w: Vec<f32> = Vec.filled(pack.n_expr, 0.0)
+                if id_spec.len() > 0 {
+                    for pair in id_spec.split(",") {
+                        let kv = pair.split(":")
+                        if kv.len() == 2 {
+                            let idx = human_blood.parse_u64_or(kv[0], 9999)
+                            if idx < pack.n_id { id_w[idx] = human_blood.parse_f32_or(kv[1], 0.0) }
+                        }
+                    }
+                }
+                if ex_spec.len() > 0 {
+                    for pair in ex_spec.split(",") {
+                        let kv = pair.split(":")
+                        if kv.len() == 2 {
+                            let idx = human_blood.parse_u64_or(kv[0], 9999)
+                            if idx < pack.n_expr { ex_w[idx] = human_blood.parse_f32_or(kv[1], 0.0) }
+                        }
+                    }
+                }
+                let m = human_blood.eval_gnm_mesh(pack, id_w.view_of(), ex_w.view_of())
+                let c = human_blood.make_preset("default", "sculpt")
+                c.base_mesh = pack_path.clone()
+                let img = human_blood.render_turnaround_tex(m, c, human_blood.empty_textures(), size, true)
+                human_blood.write_png(out_path, img)?
+                std.sys.Stdio.write_out("sculpted GNM1 (${pack.n_verts} verts, ${pack.n_tris} tris) -> $out_path (${img.w}x${img.h})\n")?
                 return 0
             }
 
