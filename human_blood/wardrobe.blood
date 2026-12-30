@@ -31,6 +31,7 @@ pub fn add_skirt(mut m: Mesh, style: str, c: Character) {
             let py = (ry + ruffle) * th.sin()
             m.pos.push(v3(px, py, z))
             m.nrm.push(v3(th.cos(), th.sin(), 0.0))
+            m.uv.push((sg.to_f32() / segs.to_f32(), t))
         }
     }
     // Settle the skirt mesh under gravity using the Blood cloth spring solver.

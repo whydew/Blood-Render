@@ -62,6 +62,14 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     }
     let nrm_len = bin.len() - nrm_off
 
+    // 2: TEXCOORD_0 (float2, flip V for glTF standard)
+    let uv_off = bin.len()
+    for u in m.uv {
+        push_f32_le(mut bin, u.0)
+        push_f32_le(mut bin, 1.0 - u.1)
+    }
+    let uv_len = bin.len() - uv_off
+
     // 2..7: index buffers grouped by material slot
     let prim_offs: Vec<u64> = []
     let prim_lens: Vec<u64> = []
@@ -124,9 +132,9 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     // Mesh primitives (one per non-empty material slot)
     sb.push("  \"meshes\": [{ \"name\": \"${c.name}\", \"primitives\": [\n")
     for pi in 0..prim_mats.len() {
-        let acc_idx = 2 + pi
+        let acc_idx = 3 + pi
         let comma = if pi + 1 < prim_mats.len() { "," } else { "" }
-        sb.push("    { \"attributes\": { \"POSITION\": 0, \"NORMAL\": 1 }, \"indices\": $acc_idx, \"material\": ${prim_mats[pi]} }$comma\n")
+        sb.push("    { \"attributes\": { \"POSITION\": 0, \"NORMAL\": 1, \"TEXCOORD_0\": 2 }, \"indices\": $acc_idx, \"material\": ${prim_mats[pi]} }$comma\n")
     }
     sb.push("  ] }],\n")
 
@@ -134,7 +142,8 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     sb.push("  \"buffers\": [{ \"uri\": \"$bin_name\", \"byteLength\": $total_bin }],\n")
     sb.push("  \"bufferViews\": [\n")
     sb.push("    { \"buffer\": 0, \"byteOffset\": $pos_off, \"byteLength\": $pos_len, \"target\": 34962 },\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $nrm_off, \"byteLength\": $nrm_len, \"target\": 34962 }")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $nrm_off, \"byteLength\": $nrm_len, \"target\": 34962 },\n")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $uv_off, \"byteLength\": $uv_len, \"target\": 34962 }")
     for pi in 0..prim_mats.len() {
         sb.push(",\n    { \"buffer\": 0, \"byteOffset\": ${prim_offs[pi]}, \"byteLength\": ${prim_lens[pi]}, \"target\": 34963 }")
     }
@@ -143,9 +152,10 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     // Accessors
     sb.push("  \"accessors\": [\n")
     sb.push("    { \"bufferView\": 0, \"componentType\": 5126, \"count\": ${m.pos.len()}, \"type\": \"VEC3\", \"min\": [$min_x, $min_y, $min_z], \"max\": [$max_x, $max_y, $max_z] },\n")
-    sb.push("    { \"bufferView\": 1, \"componentType\": 5126, \"count\": ${m.nrm.len()}, \"type\": \"VEC3\" }")
+    sb.push("    { \"bufferView\": 1, \"componentType\": 5126, \"count\": ${m.nrm.len()}, \"type\": \"VEC3\" },\n")
+    sb.push("    { \"bufferView\": 2, \"componentType\": 5126, \"count\": ${m.uv.len()}, \"type\": \"VEC2\" }")
     for pi in 0..prim_mats.len() {
-        let bv_idx = 2 + pi
+        let bv_idx = 3 + pi
         sb.push(",\n    { \"bufferView\": $bv_idx, \"componentType\": 5125, \"count\": ${prim_cnts[pi]}, \"type\": \"SCALAR\" }")
     }
     sb.push("\n  ]\n")

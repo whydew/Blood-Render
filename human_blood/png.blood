@@ -69,3 +69,122 @@ pub fn write_png(path: str, img: Image) needs { std.sys.Fs } fails { std.sys.IoE
     let bytes = encode_png(img)?
     std.sys.Fs.write(path, bytes)?
 }
+
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = (p - ai).abs()
+    let pb = (p - bi).abs()
+    let pc = (p - ci).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Decode an 8-bit non-interlaced PNG (grey, RGB, or RGBA) into an RGB `Image`.
+pub fn decode_png(bytes: [u8]) -> Image fails { Err } {
+    if bytes.len() < 8
+        || bytes[0] != 0x89 || bytes[1] != 0x50 || bytes[2] != 0x4e || bytes[3] != 0x47
+        || bytes[4] != 0x0d || bytes[5] != 0x0a || bytes[6] != 0x1a || bytes[7] != 0x0a {
+        fail Err { msg: "not a PNG file" }
+    }
+    let pos: u64 = 8
+    let w: u64 = 0
+    let h: u64 = 0
+    let ch: u64 = 0
+    let saw_ihdr = false
+    let idat: Vec<u8> = []
+    while pos + 12 <= bytes.len() {
+        let len = read_u32_be(bytes, pos).to_u64()
+        let t0 = bytes[pos + 4]
+        let t1 = bytes[pos + 5]
+        let t2 = bytes[pos + 6]
+        let t3 = bytes[pos + 7]
+        let ds = pos + 8
+        let de = ds + len
+        if de + 4 > bytes.len() { fail Err { msg: "truncated PNG chunk" } }
+        let want_crc = read_u32_be(bytes, de)
+        let got_crc = std.hash.crc32(bytes[(pos + 4)..de])
+        if want_crc != got_crc { fail Err { msg: "PNG chunk CRC mismatch" } }
+        if t0 == 'I' && t1 == 'H' && t2 == 'D' && t3 == 'R' {
+            if len != 13 { fail Err { msg: "invalid IHDR length" } }
+            w = read_u32_be(bytes, ds).to_u64()
+            h = read_u32_be(bytes, ds + 4).to_u64()
+            let bd = bytes[ds + 8]
+            let ct = bytes[ds + 9]
+            if bd != 8 || bytes[ds + 10] != 0 || bytes[ds + 11] != 0 || bytes[ds + 12] != 0 {
+                fail Err { msg: "unsupported PNG format (8-bit non-interlaced only)" }
+            }
+            if ct == 0 { ch = 1 }
+            else if ct == 2 { ch = 3 }
+            else if ct == 6 { ch = 4 }
+            else { fail Err { msg: "unsupported PNG color type $ct" } }
+            saw_ihdr = true
+        } else if t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T' {
+            for i in ds..de { idat.push(bytes[i]) }
+        } else if t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D' {
+            break
+        }
+        pos = de + 4
+    }
+    if !saw_ihdr || w == 0 || h == 0 { fail Err { msg: "PNG missing valid IHDR" } }
+    let stride = w * ch
+    let expected = h * (1 + stride)
+    let opts = std.compress.deflate.Options { max_out: expected + 1024, max_blocks: 1_000_000, size_hint: expected }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), opts) catch {
+        _ => fail Err { msg: "PNG zlib inflate failed" }
+    }
+    if raw.len() != expected { fail Err { msg: "PNG inflated size mismatch" } }
+    let buf: Vec<u8> = Vec.filled(h * stride, 0)
+    let rv = raw.view_of()
+    for y in 0..h {
+        let ri = y * (1 + stride)
+        let ftype = rv[ri]
+        let ro = y * stride
+        let po = if y > 0 { (y - 1) * stride } else { 0 }
+        for x in 0..stride {
+            let fb = rv[ri + 1 + x]
+            let a: u8 = if x >= ch { buf[ro + x - ch] } else { 0 }
+            let b: u8 = if y > 0 { buf[po + x] } else { 0 }
+            let c: u8 = if y > 0 && x >= ch { buf[po + x - ch] } else { 0 }
+            let val: u32 = if ftype == 0 { fb.to_u32() }
+                else if ftype == 1 { fb.to_u32() + a.to_u32() }
+                else if ftype == 2 { fb.to_u32() + b.to_u32() }
+                else if ftype == 3 { fb.to_u32() + ((a.to_u32() + b.to_u32()) >> 1) }
+                else if ftype == 4 { fb.to_u32() + paeth(a, b, c).to_u32() }
+                else { fail Err { msg: "invalid PNG row filter $ftype" } }
+            buf[ro + x] = (val & 0xff).to_u8()
+        }
+    }
+    if ch == 3 {
+        return Image { w, h, data: buf }
+    }
+    let rgb: Vec<u8> = Vec.filled(w * h * 3, 0)
+    let n = w * h
+    for i in 0..n {
+        let p = i * 3
+        let sp = i * ch
+        if ch == 1 {
+            rgb[p] = buf[sp]
+            rgb[p + 1] = buf[sp]
+            rgb[p + 2] = buf[sp]
+        } else {
+            rgb[p] = buf[sp]
+            rgb[p + 1] = buf[sp + 1]
+            rgb[p + 2] = buf[sp + 2]
+        }
+    }
+    Image { w, h, data: rgb }
+}
+
+pub fn read_png(path: str) -> Image needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read(path)?
+    decode_png(raw.view_of())?
+}

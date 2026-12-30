@@ -30,6 +30,30 @@ priv fn to_srgb_u8(lin: f32) -> u8 {
     (g * 255.0 + 0.5).to_i32().to_u8()
 }
 
+/// Sample an RGB texture at wrapped UV `(u, v)` and convert sRGB-ish 0..255 to linear 0..1.
+pub fn sample_image(tex: Image, u: f32, v: f32) -> Vec3 {
+    let uf = u - u.floor()
+    let vf = v - v.floor()
+    let ix = (uf * (tex.w - 1).to_f32()).to_i32().to_u64()
+    let iy = ((1.0 - vf) * (tex.h - 1).to_f32()).to_i32().to_u64()
+    let p = (iy * tex.w + ix) * 3
+    let r = tex.data[p].to_f32() / 255.0
+    let g = tex.data[p + 1].to_f32() / 255.0
+    let b = tex.data[p + 2].to_f32() / 255.0
+    v3(r, g, b)
+}
+
+/// Optional albedo texture overrides per material slot (`MAT_SKIN`, `MAT_HAIR`, `MAT_SHIRT`/`MAT_TROUSERS`).
+pub struct TextureSet {
+    pub skin: Option<Image>
+    pub hair: Option<Image>
+    pub clothes: Option<Image>
+}
+
+pub fn empty_textures() -> TextureSet {
+    TextureSet { skin: .None, hair: .None, clothes: .None }
+}
+
 priv fn shade(mat: Material, n: Vec3, view_dir: Vec3) -> Vec3 {
     let sun_dir = v_norm(v3(-0.48, 0.72, 0.50))
     let rim_dir = v_norm(v3(0.55, -0.70, 0.45))

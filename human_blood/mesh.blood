@@ -19,11 +19,12 @@ pub struct Tri {
 pub struct Mesh {
     pub pos: Vec<Vec3>
     pub nrm: Vec<Vec3>
+    pub uv: Vec<(f32, f32)>
     pub tris: Vec<Tri>
 }
 
 pub fn empty_mesh() -> Mesh {
-    Mesh { pos: [], nrm: [], tris: [] }
+    Mesh { pos: [], nrm: [], uv: [], tris: [] }
 }
 
 priv const PI: f32 = 3.14159265359
@@ -81,6 +82,7 @@ pub fn load_obj(path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } fails 
         std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in OBJ: $path" }
     }
     let m = empty_mesh()
+    let raw_uv: Vec<(f32, f32)> = []
     let cur_mat = default_mat
     let lines = text.split("\n")
     for raw_line in lines {
@@ -94,6 +96,12 @@ pub fn load_obj(path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } fails 
                 let z = parse_f32_or(parts[3], 0.0)
                 m.pos.push(v3(x, y, z))
                 m.nrm.push(v3(0.0, 0.0, 1.0))
+                m.uv.push((0.5, 0.5))
+            }
+        } else if line.starts_with("vt ") {
+            let parts = split_ws(line)
+            if parts.len() >= 3 {
+                raw_uv.push((parse_f32_or(parts[1], 0.0), parse_f32_or(parts[2], 0.0)))
             }
         } else if line.starts_with("usemtl ") {
             let parts = split_ws(line)
@@ -109,6 +117,13 @@ pub fn load_obj(path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } fails 
                     let idx = parse_obj_index(parts[k], nv)
                     if idx >= 0 && idx < nv {
                         idxs.push(idx.to_u32())
+                        let sl = parts[k].split("/")
+                        if sl.len() >= 2 && sl[1].len() > 0 && raw_uv.len() > 0 {
+                            let ti = parse_obj_index(sl[1], raw_uv.len().to_i64())
+                            if ti >= 0 && ti < raw_uv.len().to_i64() {
+                                m.uv[idx.to_u64()] = raw_uv[ti.to_u64()]
+                            }
+                        }
                     }
                 }
                 if idxs.len() >= 3 {
@@ -152,6 +167,7 @@ pub fn add_ellipsoid(mut m: Mesh, center: Vec3, rx: f32, ry: f32, rz: f32, rings
             }
             m.pos.push(v3(center.x + lx, center.y + ly, center.z + lz))
             m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.uv.push((u, v))
         }
     }
     let su = segs.to_u32()
@@ -192,6 +208,7 @@ pub fn add_tube(mut m: Mesh, p0: Vec3, p1: Vec3, r0x: f32, r0y: f32, r1x: f32, r
             let off = v_add(v_scale(side, rx * theta.cos()), v_scale(fwd, ry * theta.sin()))
             m.pos.push(v_add(c, off))
             m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.uv.push((s.to_f32() / segs.to_f32(), t))
         }
     }
     let su = segs.to_u32()
@@ -376,6 +393,9 @@ pub fn write_obj(path: str, m: Mesh) needs { std.sys.Fs } fails { std.sys.IoErro
     for n in m.nrm {
         out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
     }
+    for u in m.uv {
+        out.push_str("vt ${u.0} ${u.1}\n")
+    }
     let last_mat: u32 = 999
     for t in m.tris {
         if t.mat != last_mat {
@@ -385,7 +405,7 @@ pub fn write_obj(path: str, m: Mesh) needs { std.sys.Fs } fails { std.sys.IoErro
         let a = t.a + 1
         let b = t.b + 1
         let c = t.c + 1
-        out.push_str("f $a//$a $b//$b $c//$c\n")
+        out.push_str("f $a/$a/$a $b/$b/$b $c/$c/$c\n")
     }
     let bytes = std.bytes.Bytes.into_vec(move out)
     std.sys.Fs.write(path, bytes)?

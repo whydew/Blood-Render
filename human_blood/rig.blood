@@ -253,11 +253,13 @@ pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
     if pose_name == "rest" || pose_name == "turntable" {
         let pos: Vec<Vec3> = []
         let nrm: Vec<Vec3> = []
+        let uv: Vec<(f32, f32)> = []
         let tris: Vec<Tri> = []
         for p in m.pos { pos.push(p) }
         for n in m.nrm { nrm.push(n) }
+        for u in m.uv { uv.push(u) }
         for t in m.tris { tris.push(t) }
-        return Mesh { pos, nrm, tris }
+        return Mesh { pos, nrm, uv, tris }
     }
 
     let pr = pose_local_rots(pose_name, phase)
@@ -282,6 +284,8 @@ pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
 
     let pos: Vec<Vec3> = Vec.filled(m.pos.len(), v3(0.0, 0.0, 0.0))
     let nrm: Vec<Vec3> = Vec.filled(m.nrm.len(), v3(0.0, 0.0, 1.0))
+    let uv: Vec<(f32, f32)> = []
+    for u in m.uv { uv.push(u) }
     let tris: Vec<Tri> = []
     for t in m.tris { tris.push(t) }
 
@@ -296,7 +300,7 @@ pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
         pos[vi] = v_add(v_scale(p0, wa), v_scale(p1, wb))
     }
 
-    let out = Mesh { pos, nrm, tris }
+    let out = Mesh { pos, nrm, uv, tris }
     recompute_normals(mut out)
     out
 }
