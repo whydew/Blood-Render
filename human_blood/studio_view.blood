@@ -10,6 +10,10 @@ pub fn studio_project(path: str) -> Option<StudioView> needs { std.sys.Fs, std.t
     if !path.ends_with(".json") { return .None }
     let t = std.sys.Fs.read_text(path) catch { _ => return .None }
     let v = std.json.Value.parse(t) catch { _ => return .None }
+    if felix_project(path) is .Some(f) {
+        let p = felix_sits()?
+        return .Some(felix_view(mut p, load_face_model(f.1)?, f.0, f.2, f.3)?)
+    }
     let s = v.get("studio") ?? return .None
     let dir = j_str(s, "parts", "")
     let who = j_str(s, "who", "")

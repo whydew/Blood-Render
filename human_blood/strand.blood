@@ -22,6 +22,22 @@ pub fn width_along(s: Strands, i: u64, t: f32) -> f32 {
     s.wide[i] * (0.2 + 0.8 * std.f32.min(1.0, (1.0 - t) / s.taper))
 }
 
+/// Colour of a hair at a share of its length: its own, darker where it has grown out since it was dyed.
+pub fn tone_along(s: Strands, i: u64, t: f32) -> Vec3 {
+    if s.tint.len() > 0 {
+        let x = std.f32.min(1.0, t) * (s.k - 1).to_f32()
+        let j = std.num.min(x.to_u64(), s.k - 2)
+        return v_mix(s.tint[i * s.k + j], s.tint[i * s.k + j + 1], x - j.to_f32())
+    }
+    let c = s.tone[i]
+    if s.grown.len() == 0 { return c }
+    let long: f32 = 0.0
+    for j in 1..s.k { long += v_len(v_sub(s.pts[i * s.k + j], s.pts[i * s.k + j - 1])) }
+    let far = s.grown[i]
+    let f = v_mix(s.root, v3(1.0, 1.0, 1.0), sstep(far * 0.35, far * 1.5, t * long))
+    v3(c.x * f.x, c.y * f.y, c.z * f.z)
+}
+
 /// Sort the hairs into clumps of at most `most` that lie together from root to tip. The hair nearest to the
 /// clump's middle comes first.
 pub fn clumps(s: Strands, most: u64) -> Vec<Vec<u32>> {
@@ -335,7 +351,7 @@ priv fn hair_length(s: Strands, i: u64) -> f32 {
 }
 
 priv fn hanging(n: u64, k: u64) -> Strands {
-    let s = Strands { k, pts: [], tone: [], wide: [], taper: 0.3 }
+    let s = Strands { k, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     for i in 0..n {
         for j in 0..k { s.pts.push(v3(i.to_f32() * 0.1, 0.0, -(j.to_f32()) * 0.1)) }
         s.tone.push(v3(0.1, 0.1, 0.1))

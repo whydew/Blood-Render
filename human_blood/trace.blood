@@ -211,9 +211,10 @@ priv fn through_hair(x: Vec3, v: Vec3, h: f32, dark: Vec3, rough: f32, rough_rou
     // off the front, through, off the back, and the rest
     let f = mirrored(co * go.cos(), HAIR_IOR)
     let a1 = v_scale(pass, (1.0 - f) * (1.0 - f))
+    let kept = f * (1.0 - HAIR_SHINE)       // the shine the studio takes away goes on through: fair hair lives on light passed on many times
     let a2 = v_scale(v_mul(a1, pass), f)
     let rest = v3(a2.x * pass.x * f / (1.0 - pass.x * f), a2.y * pass.y * f / (1.0 - pass.y * f), a2.z * pass.z * f / (1.0 - pass.z * f))
-    let part: [Vec3; 4] = [v3(f * HAIR_SHINE, f * HAIR_SHINE, f * HAIR_SHINE), a1, a2, rest]
+    let part: [Vec3; 4] = [v3(f * HAIR_SHINE, f * HAIR_SHINE, f * HAIR_SHINE), v_add(a1, v3(kept, kept, kept)), a2, rest]
     let odds: [f32; 4] = [0.0; 4]
     let all: f32 = 0.0
     for p in 0..4 { odds[p] = 0.2126 * part[p].x + 0.7152 * part[p].y + 0.0722 * part[p].z; all += odds[p] }
@@ -253,9 +254,10 @@ priv fn through_hair(x: Vec3, v: Vec3, h: f32, dark: Vec3, rough: f32, rough_rou
 }
 
 /// What reaches the eye from a place the camera sees: `hit` on the figure (`id` is a triangle), or on a hair (`strand` is its point).
+/// `known` is the light of every point of the hair where the studio has worked it out already; then paths end there.
 /// `turn` (0..1) shares the paths of one place out between shine and colour.
 @overflow(wrap)
-pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool)>, seed: u64, turn: f32) -> Vec3 {
+pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool)>, seed: u64, turn: f32, known: [Vec3]) -> Vec3 {
     let dice = Dice { at: seed.to_u32() * 0x9E3779B1 + 0x1234567 }
     for _ in 0..3 { roll(mut dice) }
     let got = v3(0.0, 0.0, 0.0)
@@ -275,7 +277,7 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
         let e = v_sub(if h.1 { s.lashes.pts[h.0 + 1] } else { s.hair.pts[h.0 + 1] }, a)
         hair_a = v_add(a, v_scale(e, b))
         hair_t = v_norm(e)
-        tone = if h.1 { s.lashes.tone[h.0 / k] } else { s.hair.tone[h.0 / k] }
+        tone = if h.1 { s.lashes.tone[h.0 / k] } else { tone_along(s.hair, h.0 / k, ((h.0 % k).to_f32() + b) / (k - 1).to_f32()) }
         c = 1.9 * roll(mut dice) - 0.95
         on_hair = true
     }
@@ -373,10 +375,11 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
             let k = s.hair.k - 1
             let i = h.id.to_u64() / k
             let j = i * s.hair.k + h.id.to_u64() % k
+            if known.len() > 0 { got = v_add(got, v_mul(left, v_mix(known[j], known[j + 1], h.b))); break }
             let e = v_sub(s.hair.pts[j + 1], s.hair.pts[j])
             hair_a = v_add(s.hair.pts[j], v_scale(e, h.b))
             hair_t = v_norm(e)
-            tone = s.hair.tone[i]
+            tone = tone_along(s.hair, i, ((h.id.to_u64() % k).to_f32() + h.b) / k.to_f32())
             c = h.c
             on_hair = true
         } else {
@@ -401,7 +404,7 @@ test "light in skin comes back in the colour asked for, and a hair keeps none" {
         // a wide slab of skin
         let slab: Vec<[Vec3; 3]> = [[v3(-90.0, -90.0, 0.0), v3(90.0, -90.0, 0.0), v3(0.0, 180.0, 0.0)]]
         let w = build_walls(slab)
-        let t = Tracer { all: build_walls(slab), skin: w, all_id: [0], skin_id: [0], skin_at: [0], hair: build_threads(Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.0 }), sky: 1.0 }
+        let t = Tracer { all: build_walls(slab), skin: w, all_id: [0], skin_id: [0], skin_at: [0], hair: build_threads(Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.0, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }), sky: 1.0 }
         let dice = Dice { at: 7 }
         let want = v3(0.6, 0.35, 0.2)
         let sum = v3(0.0, 0.0, 0.0)

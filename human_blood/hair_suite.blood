@@ -84,7 +84,7 @@ pub fn generate_hair_strands(head: Mesh, cfg: HairConfig) -> Grown {
     let pi: f32 = 3.14159265359
 
     let k: u64 = 64
-    let s = Strands { k, pts: [], tone: [], wide: [], taper: 0.3 }
+    let s = Strands { k, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     let c = v3(cx * 100.0, cy * 100.0, cz * 100.0)
     let r = v3(rx * 100.0, ry * 100.0, rz * 100.0)
     for i in 0..(cfg.locks * PER_LOCK) {

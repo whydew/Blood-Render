@@ -1,0 +1,209 @@
+namespace human_blood
+
+// Loose hair that is not tied: every hair is let fall from its root, away from the parting, over the skull, and cut
+// where the style says. Hairs of one lock share their fall, their waves and the way their ends flick out.
+// Centimetres from the head's origin (see `Head`): x to the right, y ahead, z up from the eyes.
+
+pub struct Cut {
+    pub strands: u64
+    pub locks: u64
+    pub waves: u64                  // broad locks that lie, wave and turn out as one, each of several of the former
+    pub line: Vec<(f32, f32)>       // hairline, as in `HalfUp`
+    pub soft: f32
+    pub part: f32                   // x of the parting
+    pub fringe: bool                // hair falls from the crown all round and over the forehead; no parting
+    pub lift: f32                   // how far the outermost hair stands off the skull
+    pub wave: f32                   // sideways swing of the locks
+    pub flick: f32                  // how far the ends turn out
+    pub ends: Vec<(f32, f32)>       // where hair from low roots ends: degrees round from the forehead, height
+    pub layer: f32                  // how much higher the hair from the crown ends
+    pub ragged: f32                 // spread of the ends, lock by lock
+    pub cap: Vec<(f32, f32)>        // a cap presses the hair flat above this line (empty: none)
+    pub base: Vec3
+    pub root: Vec3                  // colour at the root as a share of `base`
+    pub grown: f32
+}
+
+priv fn around(p: Vec3) -> f32 { std.f32.atan2(p.x.abs(), p.y - 1.0) * 57.29578 }
+
+/// 1 for hair from the parting, which lies over all the rest, down to 0 for hair from the sides and the nape.
+priv fn on_top(p: Vec3, part: f32) -> f32 {
+    let back = std.f32.max(0.0, -p.y - 3.5)
+    let x = p.x - part
+    sstep(6.5, 0.0, (x * x + back * back).sqrt()) * sstep(0.0, 6.0, p.z)
+}
+
+/// Skull, and the neck below it, as one smooth thing to lie on: how far a point is off it plus the way out.
+priv fn off_head(h: Head, p: Vec3) -> (f32, Vec3) {
+    let q = v_sub(p, CORE)
+    let r = std.f32.max(0.1, v_len(q))
+    let e = v_scale(q, 1.0 / r)
+    // straight down lie the shoulders, which are not the skull
+    let on = r - std.f32.min(skull_at(h, e), if e.z < -0.25 { (5.6 + 1.7 * e.x * e.x / (1.0 - e.z * e.z)) / (1.0 - e.z * e.z).sqrt() + 6.0 * sstep(-0.75, -0.30, e.z) } else { 99.0 })
+    let low = sstep(-4.0, -8.5, p.z)
+    if low <= 0.0 { return (on, e) }
+    // the neck is an upright pillar
+    let c = v_sub(p, v3(0.0, 0.9, p.z))
+    let rr = std.f32.max(0.1, v_len(c))
+    (std.f32.max(on, -0.5) * (1.0 - low) + (rr - 5.9) * low, v_norm(v_mix(e, v_scale(c, 1.0 / rr), low)))
+}
+
+pub fn grow_layered(face: Part, h: Head, st: Cut) -> Strands needs { std.tasks.Tasks } {
+    let k: u64 = 44
+    let how = half_up_style()
+    how.strands = st.strands
+    how.line = st.line.clone()
+    how.soft = st.soft
+    let roots = grow_roots(face, h, how)
+    let n = roots.len()
+    // locks: each root goes with the nearest of a few seeds on its own side
+    let side: Vec<f32> = []
+    for i in 0..n { side.push(if st.fringe || roots[i].p.x + rnd_n(i, 6) * (0.05 + 1.6 * sstep(0.5, -4.0, roots[i].p.y)) >= st.part + 0.25 * wander(9, 3, roots[i].p.y * 1.2) { 1.0 } else { -1.0 }) }
+    let ids: Vec<u32> = []
+    for i in 0..n { ids.push(i.to_u32()) }
+    let lock = std.tasks.par_map(ids, { i =>
+        let best: f32 = 1e9
+        let hit: u32 = 0
+        for j in 0..st.locks {
+            if side[j] != side[i.to_u64()] { continue }
+            let d = v_sub(roots[j].p, roots[i.to_u64()].p)
+            // locks are longer than wide along the parting
+            let q = v_dot(d, d)
+            if q < best { best = q; hit = j.to_u32() }
+        }
+        hit
+    })
+    let broad: Vec<u32> = []
+    for i in 0..st.locks {
+        let best: f32 = 1e9
+        let hit: u32 = i.to_u32()
+        for j in 0..std.num.min(st.waves, st.locks) {
+            if side[j] != side[i] { continue }
+            let d = v_sub(roots[j].p, roots[i].p)
+            if v_dot(d, d) < best { best = v_dot(d, d); hit = j.to_u32() }
+        }
+        broad.push(hit)
+    }
+    let pts: Vec<Vec3> = Vec.filled(n * k, v3(0.0, 0.0, 0.0))
+    std.tasks.par_for_chunks_mut(mut pts, k * 64, { c, mut run =>
+        for j in 0..(run.len() / k) {
+            let id = c * 64 + j
+            fall(mut run[(j * k)..(j * k + k)], k, roots[id].p, side[id], h, st, id, lock[id].to_u64(), broad[lock[id].to_u64()].to_u64(), roots[broad[lock[id].to_u64()].to_u64()].p)
+        }
+    })
+    let s = Strands { k, pts, tone: [], wide: [], taper: 0.7, root: st.root, grown: [], tint: [] }
+    // draw the hairs of a lock together towards their ends, some leave it
+    for i in 0..n {
+        let g = lock[i].to_u64()
+        let free = rnd(i, 61)
+        let pull = if free > 0.94 { 0.1 } else { 0.93 * (1.0 - 0.35 * free) }
+        if i != g {
+            // no two hairs of a lock end together, so that it runs out in a point
+            let u = rnd(i, 81)
+            let reach = 1.0 - 0.42 * u * u
+            let own = s.pts[(i * k)..(i * k + k)].to_vec()
+            for j in 1..k {
+                let t = j.to_f32() / (k - 1).to_f32() * reach
+                let x = t * (k - 1).to_f32()
+                let a = std.num.min(x.to_u64(), k - 2)
+                let f = x - a.to_f32()
+                s.pts[i * k + j] = v_mix(v_mix(own[a], own[a + 1], f), v_mix(s.pts[g * k + a], s.pts[g * k + a + 1], f), pull * sstep(0.0, 0.65, t))
+            }
+        }
+        // where the sun does not reach, dyed hair stays darker
+        let w = broad[g].to_u64()
+        let deep = if st.grown > 0.0 { (0.45 + 0.55 * sstep(-3.0, 3.0, roots[i].p.z)) * 0.85 * sstep(0.50, 0.0, rnd(w, 63)) + (if rnd(g, 79) < 0.30 { 0.75 } else { 0.0 }) } else { 0.0 }
+        s.tone.push(v_scale(st.base, (0.08 * rnd_n(w, 75) + 0.13 * rnd_n(g, 75) + 0.33 * rnd_n(i, 76) - deep).exp()))
+        // the dark of the roots shows on the crown; lower down it would show as spots
+        if st.grown > 0.0 { s.grown.push(st.grown * (0.10 + 0.40 * sstep(3.0, 7.0, roots[i].p.z) + 0.50 * on_top(roots[i].p, st.part)) * (0.55 + 0.35 * rnd(g, 77) + 0.30 * rnd(w, 78) + 0.35 * rnd(i, 77))) }
+        s.wide.push(0.0105 + 0.004 * rnd(i, 62))
+    }
+    for i in 0..s.pts.len() { s.pts[i] = v_add(h.o, s.pts[i]) }
+    s
+}
+
+priv fn fall(mut row: [Vec3], k: u64, p0: Vec3, side: f32, h: Head, st: Cut, id: u64, g: u64, w: u64, seed: Vec3) {
+    let step: f32 = 0.35
+    let most: u64 = 100
+    let path: Vec<Vec3> = Vec.with_capacity(most)
+    let high = sstep(-3.0, 9.0, p0.z)
+    let front = sstep(3.0, 6.0, p0.y)
+    // outer hair comes from high up; each lock lies a little higher or lower than its neighbours
+    let lay = std.f32.min(1.0, (if st.fringe { 0.06 + 0.40 * high } else { 0.04 + 0.12 * front + 0.10 * high + 0.48 * on_top(p0, st.part) }) + 0.30 * rnd(w, 63) + 0.08 * rnd(g, 63) + 0.06 * rnd(id, 64))
+    let up = off_head(h, p0).1
+    // away from the parting, back over the crown
+    let away = if st.fringe {
+        let c = v3(p0.x, p0.y + 2.5, 0.0)
+        v_norm(v_add(c, v3(0.0, 0.01, 0.0)))
+    } else { v_norm(v3(side * (1.0 - 0.25 * front), -0.50 - 0.45 * front + 0.45 * (rnd(w, 65) - 0.5) - 2.2 * sstep(-0.5, -6.0, p0.y) + 0.10 * rnd_n(id, 78), 0.0)) }
+    // from the nape it falls at once
+    let fly = sstep(-1.0, 6.0, p0.z)
+    let d = v_norm(v_add(v_scale(up, 1.15 - 0.9 * sstep(8.0, 2.0, p0.z)), v_mix(v3(0.0, 0.0, -1.0), away, fly)))
+    let p = p0
+    let gone: f32 = 0.0
+    let short = rnd(id, 68)
+    // lengths run into each other from lock to lock: one layer would end in a shelf
+    let end = st.layer * high * rnd(g, 80) * sstep(6.5, 3.0, p0.y) + st.ragged * (rnd_n(g, 66) * 0.55 + rnd_n(id, 67) * 0.35 + 2.4 * short * short * short)
+    let open: f32 = if side > 0.0 { 5.0 } else { 6.1 }
+    path.push(p)
+    while path.len() < most {
+        let o = off_head(h, p)
+        let flat = unit01(o.1.z)
+        // from the forehead it rises back, then falls forward beside the face
+        let go = if st.fringe { away } else { v3(away.x, away.y + 0.95 * front * sstep(2.5, 8.0, gone) * 0.55, 0.0) }
+        let want = v_add(v_scale(go, 1.15 * flat), v3(0.0, 0.0, -1.0 + 0.55 * flat))
+        if p.z < -2.0 && !st.fringe { want = v3(want.x - 0.22 * p.x / 7.0, want.y - 0.03 * (p.y + 2.0), want.z) }
+        // the sides sweep back, only the first locks hang beside the face
+        if !st.fringe { want = v3(want.x, want.y - 0.55 * sstep(6.5, 4.0, p0.y) * sstep(-3.0, 1.0, p.z) * sstep(-6.5, -3.0, p.y), want.z) }
+        // along the surface, never into it
+        let into = v_dot(want, o.1)
+        if o.0 < 1.5 && into < 0.0 { want = v_sub(want, v_scale(o.1, into * 0.9)) }
+        let turn = 0.26 * sstep(0.0, 3.5, gone) + 0.03
+        d = v_norm(v_add(v_scale(d, 1.0 - turn), v_scale(v_norm(want), turn)))
+        p = v_add(p, v_scale(d, step))
+        gone += step
+        o = off_head(h, p)
+        // pressed under a cap, else lying at its own height
+        let sides = sstep(5.0, -1.0, p.z)
+        let puff = st.lift * (if st.fringe { (1.3 + 1.2 * sstep(9.0, 2.0, p.z)) * (0.12 + 0.88 * sstep(-8.5, -2.5, p.z)) * (1.0 - 0.35 * sstep(3.0, 6.5, p.y)) } else { 0.30 + 1.25 * sides }) * lay
+        if st.cap.len() > 0 { puff = puff * (1.0 - 0.93 * sstep(-2.6, -0.4, p.z - table_at(st.cap, around(p)))) }
+        let rest = 0.08 + (0.06 + puff) * sstep(0.0, if st.fringe { 3.5 } else { 1.7 - 0.9 * front }, gone)
+        if o.0 < rest { p = v_add(p, v_scale(o.1, rest - o.0)) } else if p.z > -2.0 || st.fringe { p = v_add(p, v_scale(o.1, (rest - o.0) * 0.25)) }
+        // the forehead stays free; hair from the front falls beside the face
+        if !st.fringe && p.y > 1.5 && p.z < 7.6 {
+            let least = open * sstep(8.2, 5.4, p.z) + 0.5 * sstep(3.0, -2.0, p.z)
+            let x = p.x * side
+            if x < least { p = v3((x + (least - x) * 0.35) * side, p.y, p.z) }
+        }
+        path.push(p)
+        if p.z < table_at(st.ends, around(p)) + end && gone > 3.0 { break }
+    }
+    // even steps, then the lock's waves and the turn of its end
+    let last = (path.len() - 1).to_f32()
+    let long = last * step
+    // neighbours wave together
+    let ph = 6.283 * (0.45 * rnd(w, 69) + 0.05 * rnd(g, 69) + 0.11 * seed.x + 0.07 * seed.y)
+    let len = 8.0 + 3.0 * rnd(w, 70) + 2.0 * front
+    let out1 = st.flick * (0.25 + 0.8 * rnd(w, 71) + 0.3 * rnd(g, 71)) * (0.35 + 0.65 * high) * (1.0 - 0.55 * front)
+    let turn1 = st.flick * (0.75 * rnd(w, 72) + 0.25 * rnd(g, 72) - 0.5) * 1.6
+    for j in 0..k {
+        let t = j.to_f32() / (k - 1).to_f32()
+        let x = t * last
+        let i = std.num.min(x.to_u64(), path.len() - 2)
+        let q = v_mix(path[i], path[i + 1], x - i.to_f32())
+        let s = t * long
+        let o = off_head(h, q).1
+        let dir = v_norm(v_sub(path[i + 1], path[i]))
+        let across = v_norm(v_cross(dir, o))
+        let grow = sstep(0.5, 5.0, s)
+        let a = st.wave * (1.0 - 0.45 * front) * grow * (6.283 * s / len + ph).sin()
+        let b = st.wave * 0.45 * grow * (6.283 * s / len + ph + 1.6).sin()
+        // under a cap nothing waves
+        let free = if st.cap.len() > 0 { sstep(0.2, -2.6, q.z - table_at(st.cap, around(q))) } else { 1.0 }
+        let e = sstep(4.0, 0.0, long - s) * sstep(5.0, 9.0, long)
+        let e2 = e * e
+        q = v_add(q, v_add(v_scale(across, free * a + turn1 * e2), v_scale(o, free * (b + st.wave * 0.45 * grow + out1 * e2))))
+        q = v3(q.x + 0.10 * wander(id, 73, s * 0.5) * t, q.y + 0.10 * wander(id, 74, s * 0.5) * t, q.z + 0.35 * out1 * e2 * e)
+        row[j] = q
+    }
+}

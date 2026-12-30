@@ -1,0 +1,271 @@
+namespace human_blood
+
+// Layered hair laid out lock by lock: tiers of tapered locks fall from the parting, the crown and the sides over a thin
+// dark coat that hides the skin between them. Each lock swings in an S and turns its point out.
+// Same frame as layered.blood: centimetres from the head's origin, x to the right, y ahead, z up from the eyes.
+
+/// One lock: where it leaves the head, where it ends (degrees round from the forehead, height), how far off the skull.
+priv struct Lock {
+    root: Vec3
+    side: f32
+    round: f32
+    end: f32
+    lift: f32
+    half: f32       // half its width, centimetres
+    hairs: u64
+    flick: f32      // how far its point turns out
+    curl: f32       // and to the back (+) or towards the face (-)
+    dark: f32       // centimetres of dark root
+    tone: f32
+    rise: f32       // how far it goes up and back from the forehead before it turns aside
+}
+
+pub struct Shag {
+    pub part: f32
+    pub line: Vec<(f32, f32)>
+    pub cap: Vec<(f32, f32)>
+    pub base: Vec3
+    pub root: Vec3
+}
+
+/// On the skull in the direction of the point `q`.
+priv fn onto_skull(h: Head, q: Vec3, off: f32) -> Vec3 {
+    let e = v_norm(v_sub(q, CORE))
+    v_add(CORE, v_scale(e, skull_at(h, e) + off))
+}
+
+/// A place `round` degrees about the head at the height `z`, on `side`.
+priv fn round_at(h: Head, side: f32, round: f32, z: f32, off: f32) -> Vec3 {
+    let a = round / 57.29578
+    let q = onto_skull(h, v3(side * a.sin() * 8.0, 1.0 + a.cos() * 8.0, z), off)
+    q
+}
+
+/// The place on the front of the skull that far to the side and that high.
+priv fn front_at(h: Head, x: f32, z: f32) -> Vec3 {
+    let q = v3(x, 8.0, z)
+    for _ in 0..12 { let p = onto_skull(h, q, 0.0); q = v3(q.x + x - p.x, 8.0, q.z + z - p.z) }
+    onto_skull(h, q, 0.0)
+}
+
+const BROW_Z: f32 = 6.85       // the hairline's middle
+const BROW_DOWN: f32 = 4.4    // how far down its round arch reaches
+
+/// How far aside the arch of the hairline stands at a height, and the other way round.
+priv fn arch_x(z: f32, open: f32) -> f32 { let t = unit01((BROW_Z - z) / BROW_DOWN); open * (1.0 - std.f32.pow(1.0 - t, 3.2)).sqrt().sqrt() }
+priv fn arch_z(x: f32, open: f32) -> f32 { let t = std.f32.min(1.0, x / open); BROW_Z + 0.45 * sstep(0.05, 0.4, t) - BROW_DOWN * (1.0 - std.f32.pow(1.0 - t * t * t * t, 0.3125)) }
+
+priv fn lay_out(h: Head, st: Shag) -> Vec<Lock> {
+    let out: Vec<Lock> = []
+    let id: u64 = 0
+    // pressed under a cap it hangs longer and turns out less
+    let low: f32 = if st.cap.len() > 0 { 1.5 } else { 0.0 }
+    let turn: f32 = if st.cap.len() > 0 { 0.6 } else { 1.0 }
+    for side in [1.0f32, -1.0] {
+        // tier by tier: how many, first and last end round the head, their heights there, lift, dark root
+        for t in [(1u64, 34u64, 107.0f32, 179.0f32, -10.8f32, -13.5f32, 0.50f32), (2, 38, 101.0, 180.0, -7.9, -11.5, 1.05), (3, 40, 78.0, 179.0, -4.6, -10.8, 1.30), (4, 24, 86.0, 177.0, -3.4, -9.4, 1.90)] {
+            for i in 0..t.1 {
+                id += 1
+                let s = (i.to_f32() + 0.5 + 0.5 * rnd_n(id, 701) * 0.8) / t.1.to_f32()
+                let round = std.f32.lerp(t.2, t.3, s)
+                let end = std.f32.lerp(t.4, t.5, sstep(0.0, 0.7, s)) + (if t.0 == 1 { 0.9 } else if t.0 == 2 { 1.3 } else { 2.0 }) * std.num.clamp(rnd_n(id, 702), -1.3, 1.3) - low
+                let root = if t.0 == 1 { round_at(h, side, round - 10.0, 2.0 + 1.5 * rnd(id, 703), 0.0) } else if t.0 == 2 { round_at(h, side, std.f32.max(48.0, round - 22.0), 6.0 + 1.6 * rnd(id, 703), 0.0) } else {
+                    // along the parting from the forehead to the crown, those of the crown fanning out
+                    let y = std.f32.lerp(6.4, -5.2, std.f32.pow(s, 2.2))
+                    onto_skull(h, v3(st.part + side * (0.02 + 0.2 * rnd(id, 731)), y, 9.0), 0.0)
+                }
+                out.push(Lock { root, side, round, end, lift: t.6 + 0.35 * rnd_n(id, 704), half: (if t.0 < 3 { 0.60 } else { 0.40 }) + 0.55 * rnd(id, 705), hairs: (if t.0 < 3 { 620 } else { 520 }) + (300.0 * rnd(id, 706)).to_u64(),
+                    flick: turn * (if t.0 == 1 { 2.2 } else if t.0 == 2 { 2.7 } else { 2.6 }) * (0.5 + 1.0 * rnd(id, 707)), curl: -1.7 - 1.9 * (round * 0.085 + 0.8 * t.0.to_f32()).sin() + 0.45 * rnd_n(id, 708),
+                    dark: (if t.0 == 4 { 4.6 } else if t.0 == 3 { 11.0 } else if t.0 == 2 { 7.0 } else { 4.0 }) + 6.0 * rnd(id, 709), tone: (-0.45 * rnd(id, 710)).exp() * 1.08 * (if t.0 == 1 { 1.15f32 } else if t.0 == 2 { 1.0f32 } else if t.0 == 3 { 0.80f32 } else { 1.12f32 }) * (if rnd(id, 713) < 0.10 { 0.50f32 } else { 1.0f32 }), rise: 0.0 })
+            }
+        }
+        // the locks of the forehead: on his right they hang beside the face, on his left they sweep off it
+        let open: f32 = if side > 0.0 { 5.2 } else { 5.9 }
+        for i in 0..34 {
+            // short dark-rooted ones make the soft edge itself
+            id += 1
+            let s = (i.to_f32() + 0.5 + 0.4 * rnd_n(id, 732)) / 34.0
+            let x = open * (1.45 * s).sin()
+            out.push(Lock { root: front_at(h, side * x, arch_z(x, open) + 0.10 + 0.60 * rnd(id, 703)), side, round: 62.0 + 26.0 * s, end: -2.5 - 3.0 * rnd(id, 702), lift: 0.30 + 0.35 * rnd(id, 704),
+                half: 0.26 + 0.22 * rnd(id, 705), hairs: 130, flick: 0.8, curl: 0.5, dark: 6.0 + 4.0 * rnd(id, 709), tone: 0.85 - 0.5 * sstep(0.3, 0.7, s), rise: 1.6 * (1.0 - s) })
+        }
+        for i in 0..24 {
+            // small ones close the parting from the forehead to the crown
+            id += 1
+            let s = (i.to_f32() + 0.3 + 0.5 * rnd(id, 732)) / 24.0
+            let x = st.part * sstep(0.1, 0.6, s) + side * 0.03
+            let root = if s < 0.25 { front_at(h, x - side * 0.25 * rnd(id, 733), BROW_Z - 0.10 + 8.0 * s) } else { onto_skull(h, v3(x, std.f32.lerp(6.8, -5.5, (s - 0.25) / 0.75), 9.0), 0.0) }
+            out.push(Lock { root, side, round: std.f32.lerp(66.0, 165.0, s), end: -2.5, lift: 0.35 + 0.3 * rnd(id, 704), half: 0.30 + 0.15 * rnd(id, 705), hairs: 190, flick: 0.8, curl: 0.5, dark: 9.0 + 5.0 * rnd(id, 709), tone: 0.8, rise: 1.4 * sstep(0.35, 0.1, s) })
+        }
+        for i in 0..13 {
+            id += 1
+            let s = (i.to_f32() + 0.5) / 13.0
+            let right = side > 0.0
+            let x = 0.1 + 3.2 * s * s + 0.3 * rnd(id, 703)
+            out.push(Lock { root: front_at(h, side * x + 0.5 * st.part * (1.0 - s), arch_z(x, open) + 0.2 + 0.9 * rnd(id, 733)), side,
+                round: if right { 41.0 + 22.0 * s } else { 55.0 + 22.0 * s }, end: (if right { -3.7 } else { -4.8 }) + 1.0 * std.num.clamp(rnd_n(id, 702), -1.3, 1.3), lift: (if right { 0.55 } else { 1.35 }) + 0.9 * s + 0.45 * rnd_n(id, 704),
+                half: 0.30 + 0.26 * rnd(id, 705), hairs: 330, flick: if right { 0.35 } else { 1.9 }, curl: if right { -1.1 } else { 0.7 * rnd_n(id, 708) }, dark: (if right { 4.4 } else { 6.5 }) + 6.0 * rnd(id, 709), tone: (-0.30 * rnd(id, 710)).exp() * 1.08, rise: 3.0 - 1.2 * s })
+        }
+    }
+    out
+}
+
+const LOCK_K: u64 = 44
+
+/// The middle line of a lock.
+priv fn lock_line(h: Head, st: Shag, l: Lock, id: u64) -> Vec<Vec3> {
+    let e0 = v_norm(v_sub(l.root, CORE))
+    // it leaves the skull where the head is widest, or as low as its root
+    let brim = std.f32.min(1.8, l.root.z - 0.8)
+    let e1 = v_norm(v_sub(round_at(h, l.side, l.round, brim, 0.0), CORE))
+    let turn = if l.rise > 0.0 { v_norm(v_sub(v_add(l.root, v3(l.side * (0.8 + 0.5 * l.rise), -1.1 * l.rise, 0.9 * l.rise)), CORE)) } else { v_scale(v_add(e0, e1), 0.5) }
+    let line: Vec<Vec3> = []
+    let far = v_len(v_sub(l.root, round_at(h, l.side, l.round, brim, 0.0)))
+    for i in 0..24 {
+        let s = i.to_f32() / 24.0
+        let e = v_norm(v_mix(v_mix(e0, turn, s), v_mix(turn, e1, s), s))
+        let up = std.f32.lerp(0.75, 1.0, s) * l.lift * sstep(-0.2, 3.4, s * far * (if l.rise > 0.0 { 2.0f32 } else { 1.1f32 })) + 0.50 * std.f32.min(1.0, l.rise) * sstep(0.0, 0.18, s) * sstep(0.9, 0.3, s)
+        line.push(v_add(CORE, v_scale(e, skull_at(h, e) + 0.12 + up)))
+    }
+    let a = v_add(CORE, v_scale(e1, skull_at(h, e1) + 0.12 + l.lift))
+    let low = std.f32.min(l.end - 1.0, brim - 1.5)
+    for i in 0..=24 {
+        let s = i.to_f32() / 24.0
+        let z = std.f32.lerp(brim, low, s)
+        // in towards the neck
+        let k = 1.0 - 0.02 * sstep(-1.0, -6.0, z) - 0.13 * sstep(-6.0, -12.0, z)
+        line.push(v3(a.x * k, 1.0 + (a.y - 1.0) * k, z))
+    }
+    // off the forehead: it rises from the parting and comes down beside the brow
+    let open: f32 = if l.side > 0.0 { 5.2 } else { 5.9 }
+    for i in 0..line.len() {
+        let q = line[i]
+        if q.y < 1.0 { continue }
+        let least = arch_x(q.z, open) * sstep(1.0, 3.0, q.y)
+        if q.x * l.side < least { line[i] = v3(least * l.side, q.y, q.z) }
+    }
+    for _ in 0..10 {
+        let was = line.clone()
+        for i in 1..(line.len() - 1) { line[i] = v_mix(was[i], v_scale(v_add(was[i - 1], was[i + 1]), 0.5), 0.8) }
+    }
+    for i in 0..line.len() {
+        let q = line[i]
+        let o = off_head(h, q)
+        // the outer locks go over the ear, not behind it
+        let ear = if l.lift > 0.8 { sstep(60.0, 74.0, around(q)) * sstep(122.0, 104.0, around(q)) * sstep(2.6, 0.6, q.z) * sstep(-9.0, -6.0, q.z) } else { 0.0 }
+        let least = std.f32.max(0.10 + 0.25 * l.lift * sstep(0.0, 8.0, i.to_f32()), ear * (1.5 + 0.35 * l.lift))
+        if o.0 < least { q = v_add(q, v_scale(o.1, least - o.0)) }
+        if st.cap.len() > 0 {
+            // a cap holds it down
+            let k = sstep(-2.4, -0.3, q.z - table_at(st.cap, around(q)))
+            let off = off_head(h, q)
+            q = v_add(q, v_scale(off.1, -k * std.f32.max(0.0, off.0 - 0.12)))
+        }
+        line[i] = q
+    }
+    // even steps, swing and point
+    let at: Vec<f32> = [0.0]
+    for i in 1..line.len() { at.push(at[i - 1] + v_len(v_sub(line[i], line[i - 1]))) }
+    let long = at[at.len() - 1]
+    // neighbours swing together, each a little out of step
+    let ph = l.side * 2.4 + 2.6 * (l.round * 0.055).sin() + 0.5 * l.lift + 0.9 * rnd(id, 711)
+    let wave = 12.5 + 3.0 * rnd(id, 712)
+    let out: Vec<Vec3> = []
+    let j: u64 = 0
+    for i in 0..LOCK_K {
+        let s = long * i.to_f32() / (LOCK_K - 1).to_f32()
+        while j + 2 < line.len() && at[j + 1] < s { j += 1 }
+        let q = v_mix(line[j], line[j + 1], unit01((s - at[j]) / std.f32.max(1e-4, at[j + 1] - at[j])))
+        let dir = v_norm(v_sub(line[j + 1], line[j]))
+        let o = off_head(h, q).1
+        let across = v_norm(v_cross(dir, o))
+        // `across` towards the back of the head on either side
+        if across.y > 0.0 { across = v_scale(across, -1.0) }
+        let free = if st.cap.len() > 0 { sstep(-0.3, -2.8, q.z - table_at(st.cap, around(q))) } else { 1.0 }
+        let g = 1.25 * sstep(4.0, 15.0, s) * free * std.f32.lerp(1.0, 0.55, sstep(150.0, 172.0, l.round))
+        let tip = unit01(1.0 - (long - s) / 9.5)
+        let t2 = tip * tip
+        q = v_add(q, v_scale(across, g * 1.05 * (6.283 * s / wave + ph).sin() + free * l.curl * t2))
+        q = v_add(q, v_scale(v_norm(v3(o.x, o.y, 0.0)), g * 0.34 * (6.283 * s / wave + ph + 1.3).sin() + l.flick * t2))
+        out.push(v3(q.x, q.y, q.z + (0.60 * l.flick + 0.50 * l.curl.abs()) * t2 * tip * free))
+    }
+    out
+}
+
+pub fn grow_shag(face: Part, h: Head, st: Shag, coat: Cut) -> Strands needs { std.tasks.Tasks } {
+    // the coat: hair of its own roots, short of the locks, lying close
+    let s = grow_layered(face, h, coat)
+    let k = LOCK_K
+    let n0 = s.tone.len()
+    for i in 0..n0 { s.tone[i] = v_scale(v3(st.base.x * st.root.x, st.base.y * st.root.y, st.base.z * st.root.z), 2.2 * (0.35 * rnd_n(i, 76)).exp()) }
+    for i in 0..n0 {
+        s.grown.push(0.0)
+        // the locks alone make the edge of the forehead
+        let r = v_sub(s.pts[i * k], h.o)
+        // low down and in the gap of a cap it shows: fairer there
+        let fair = std.f32.max(sstep(1.0, -3.0, r.z), if st.cap.len() > 0 { sstep(-2.0, -5.0, r.y) } else { 0.0f32 })
+        s.tone[i] = v_mix(s.tone[i], v_scale(v3(st.base.x, st.base.y * 0.95, st.base.z * 0.90), 0.30 * (0.4 * rnd_n(i, 77)).exp()), fair)
+        let edge: f32 = if r.x > 0.0 { 5.2 } else { 5.9 }
+        if r.y > 5.4 && r.z < arch_z(r.x.abs(), edge) + 0.7 { for j in 0..k { s.pts[i * k + j] = v_add(h.o, CORE) } }
+    }
+    let locks = lay_out(h, st)
+    for w in 0..locks.len() {
+        let l = locks[w]
+        let mid = lock_line(h, st, l, w)
+        let frame: Vec<(Vec3, Vec3)> = []
+        for j in 0..k {
+            let dir = v_norm(v_sub(mid[std.num.min(j + 1, k - 1)], mid[if j > 0 { j - 1 } else { 0 }]))
+            let o = off_head(h, mid[j]).1
+            let a = v_norm(v_cross(dir, o))
+            frame.push((a, v_norm(v_cross(a, dir))))
+        }
+        for i in 0..l.hairs {
+            let id = w * 1000 + i
+            // place in the lock's section, a lens
+            let u = 2.0 * rnd(id, 721) - 1.0
+            let v = (2.0 * rnd(id, 722) - 1.0) * (1.0 - u * u).sqrt()
+            // the lock parts into wisps, each drawn to a point of its own
+            let many = 2 + (2.6 * rnd(w, 739)).to_u64()
+            let own = std.num.min(many - 1, ((u + 1.0) * 0.5 * many.to_f32()).to_u64())
+            let wisp = w * 10 + own
+            let mid_u = (own.to_f32() + 0.5) / many.to_f32() * 2.0 - 1.0
+            let mid_v = 0.6 * rnd_n(wisp, 740)
+            let loose = rnd(id, 723) > 0.86
+            let r = rnd(id, 724)
+            let reach = (1.0 - 0.20 * rnd(wisp, 741)) * (1.0 - 0.32 * std.f32.pow(r, 0.72))
+            let fan = 0.80 * mid_u + 0.55 * std.num.clamp(rnd_n(wisp, 737), -2.0, 2.0) + 0.06 * rnd_n(id, 737)
+            let part = 0.40 * std.num.clamp(rnd_n(wisp, 738), -2.0, 2.0) + 0.05 * rnd_n(id, 738)
+            // the edge of the forehead is no straight cut
+            let late = if l.rise > 0.0 { 0.16 * rnd(id, 735) * rnd(id, 735) } else { 0.0 }
+            let wild = if rnd(id, 734) > 0.988 && st.cap.len() == 0 { 5.0 } else if loose { 0.45 + 1.1 * rnd(id, 725) * rnd(id, 725) } else { 0.26 }
+            for j in 0..k {
+                let t = std.f32.lerp(late, reach, j.to_f32() / (k - 1).to_f32())
+                let x = t * (k - 1).to_f32()
+                let a = std.num.min(x.to_u64(), k - 2)
+                let f = x - a.to_f32()
+                let q = v_mix(mid[a], mid[a + 1], f)
+                // wide where it leaves the parting, a point at its end
+                let broad = l.half * std.f32.lerp(1.25, 1.0, sstep(0.0, 0.35, t)) * (1.0 - 0.45 * t * t)
+                let e = frame[a]
+                let end = std.f32.pow(sstep(0.45, 1.05, t), 1.5)
+                // drawn together from the middle on
+                let to = 0.92 * sstep(0.25, 1.0, t) * sstep(-0.6, 0.6, j.to_f32() / (k - 1).to_f32()) * (if loose { 0.6 } else { 1.0 })
+                let u = std.f32.lerp(u, mid_u, to)
+                let v = std.f32.lerp(v, mid_v, to)
+                q = v_add(q, v_scale(e.0, broad * u + fan * end + wild * 0.35 * t * wander(id, 726, t * 5.0)))
+                q = v_add(q, v_scale(e.1, broad * 0.30 * v + part * end + wild * 0.30 * t * wander(id, 727, t * 5.0)))
+                s.pts.push(v_add(h.o, q))
+            }
+            // darker hair is warmer, as gold is
+            let tone = 0.86 * l.tone * (0.42 * std.num.clamp(rnd_n(id, 728), -1.5, 1.5) + 0.32 * (u * 8.0 + 6.283 * rnd(w, 736)).sin() - 0.35 * sstep(0.3, -1.0, v) - 0.40 * u * u).exp()
+            // no hair is lighter than bleached
+            tone = std.f32.min(tone, 1.04)
+            let deep = std.f32.min(1.0, tone)
+            s.tone.push(v3(st.base.x * tone, st.base.y * tone * std.f32.pow(deep, 0.05), st.base.z * tone * std.f32.pow(deep, 0.10)))
+            // between the locks the dark reaches further down
+            s.grown.push(l.dark * (0.45 + 0.85 * rnd(id, 729)) * (1.0 + 0.6 * u * u * u * u + 0.4 * sstep(0.2, -0.8, v)))
+            s.wide.push(0.0095 + 0.004 * rnd(id, 730))
+        }
+    }
+    s
+}
