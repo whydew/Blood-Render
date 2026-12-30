@@ -81,7 +81,7 @@ sealed class Source {
 }
 
 // One submission from the inbox. The agent moves handled pairs into inbox/addressed.
-sealed class Note { public string Image; public Dictionary<string,object> Data; public double[] Around; }
+sealed class Note { public string Image; public Dictionary<string,object> Data; public double[] Around; public string[] Files; public string Folder; }
 
 // Only the active mesh stays resident. A changed project or mesh starts a fresh worker.
 sealed class OrbitRenderer {
@@ -151,6 +151,8 @@ sealed class Review : Form {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 50 };
     // Feedback on disk by id. A sent file never changes, so each one is read once.
     readonly Dictionary<string,Note> notes = new Dictionary<string,Note>();
+    // Notes being saved. Their files arrive first, so the JSON never lists one that is missing.
+    readonly HashSet<string> saving = new HashSet<string>();
     HashSet<string> pictures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     volatile bool dirty = true;
     // Unsent feedback lives in the page, so the page decides whether the window may close.
@@ -216,7 +218,6 @@ sealed class Review : Form {
         core.Settings.AreBrowserAcceleratorKeysEnabled = false;
         core.Settings.IsZoomControlEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
-        web.AllowExternalDrop = false;
         core.AddWebResourceRequestedFilter(Origin + "*", CoreWebView2WebResourceContext.All);
         core.WebResourceRequested += Serve;
         core.NavigationStarting += (s, e) => { if (!e.Uri.StartsWith(Origin)) e.Cancel = true; };
@@ -241,7 +242,8 @@ sealed class Review : Form {
                 var uri = new Uri(e.Request.Uri);
                 var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
                 Dictionary<string,object> input = null;
-                if (e.Request.Method == "POST")
+                byte[] upload = uri.AbsolutePath == "/attach" ? Bytes(e.Request.Content) : null;
+                if (e.Request.Method == "POST" && upload == null)
                     using (var reader = new StreamReader(e.Request.Content, Encoding.UTF8))
                         input = json.Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
                 object reply = null;
@@ -294,6 +296,30 @@ sealed class Review : Form {
                             web.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = "reference", path = target.Path, result, error }));
                         }));
                         break;
+                    case "/begin":
+                        string begun = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N");
+                        saving.Add(begun);
+                        reply = new { id = begun };
+                        break;
+                    case "/attach": {
+                        if (!saving.Contains(query["id"])) throw new ArgumentException("Not a note being saved");
+                        string files = Path.Combine(inbox, query["id"] + ".files"), wanted = query["name"];
+                        reply = new { name = await Task.Run(() => Attach(files, wanted, upload)) };
+                        break;
+                    }
+                    case "/discard": {
+                        // Only a folder this window just made for a note that was never saved.
+                        string files = Path.Combine(inbox, (string)input["id"] + ".files");
+                        if (saving.Remove((string)input["id"]) && Directory.Exists(files)) Directory.Delete(files, true);
+                        break;
+                    }
+                    case "/attachment": {
+                        var sent = notes[query["id"]];
+                        string file = Path.Combine(sent.Folder, sent.Files.First(f => f == query["name"]));
+                        type = Picture(file) ?? "application/octet-stream";
+                        body = await Task.Run(() => File.ReadAllBytes(file));
+                        break;
+                    }
                     case "/submit":
                         reply = new { id = Save(input) };
                         dirty = true;
@@ -398,11 +424,18 @@ sealed class Review : Form {
                     notes[id] = note;
                 }
                 note.Image = Path.ChangeExtension(file.FullName, ".png");
+                // The folder moves separately from the JSON, so it can lag behind.
+                note.Folder = Path.ChangeExtension(file.FullName, ".files");
+                if (!Directory.Exists(note.Folder)) note.Folder = Path.Combine(inbox, id + ".files");
+                object attached;
+                if (note.Files == null) note.Files = !note.Data.TryGetValue("attachments", out attached) || attached == null ? new string[0]
+                    : ((System.Collections.IEnumerable)attached).Cast<object>().Select(a => Path.GetFileName(Convert.ToString(a))).ToArray();
                 Func<string,object> get = key => { object value; note.Data.TryGetValue(key, out value); return value; };
                 var strokes = get("strokes") as System.Collections.ICollection;
                 found[id] = new { id, done, source = get("source"), priority = get("priority"), text = get("note"),
                     createdUtc = get("createdUtc"), degrees = get("degrees"), pitch = get("pitch"),
-                    marks = strokes == null ? 0 : strokes.Count, around = note.Around };
+                    marks = strokes == null ? 0 : strokes.Count, around = note.Around,
+                    files = note.Files.Select(name => new { name, picture = Picture(name) != null }) };
             }
         }
         return found.Values.ToArray();
@@ -429,17 +462,54 @@ sealed class Review : Form {
         return "added";
     }
 
+    static byte[] Bytes(Stream content) {
+        var copy = new MemoryStream();
+        if (content != null) content.CopyTo(copy); // An empty file has no content at all.
+        return copy.ToArray();
+    }
+    // Returns the name it was saved under. Dropped names can repeat, or be unusable on disk.
+    static string Attach(string folder, string wanted, byte[] content) {
+        string name = String.Concat((wanted ?? "").Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim(' ', '.');
+        string stem = Path.GetFileNameWithoutExtension(name), extension = Path.GetExtension(name);
+        if (extension.Length > 20) { stem = name; extension = ""; }
+        if (stem.Length > 80) stem = stem.Substring(0, 80);
+        // Windows reserves CON, NUL, COM1 and the like, whatever the extension.
+        if (stem.Length == 0 || System.Text.RegularExpressions.Regex.IsMatch(stem, @"^(con|prn|aux|nul|com\d|lpt\d)(\.|$)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase)) stem = "file " + stem;
+        Directory.CreateDirectory(folder);
+        name = stem.TrimEnd() + extension;
+        for (int n = 2; File.Exists(Path.Combine(folder, name)); n++) name = stem.TrimEnd() + " (" + n + ")" + extension;
+        File.WriteAllBytes(Path.Combine(folder, name), content);
+        return name;
+    }
+    // The type of a picture the page can show, or null.
+    static string Picture(string name) {
+        switch (Path.GetExtension(name).ToLowerInvariant()) {
+            case ".png": return "image/png";
+            case ".jpg": case ".jpeg": return "image/jpeg";
+            case ".gif": return "image/gif";
+            case ".webp": return "image/webp";
+            case ".bmp": return "image/bmp";
+            case ".avif": return "image/avif";
+            case ".svg": return "image/svg+xml";
+            default: return null;
+        }
+    }
+
     // The page has already drawn the marks into the PNG.
     string Save(Dictionary<string,object> f) {
         Directory.CreateDirectory(inbox);
-        string id = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N");
+        string id = (string)f["id"];
+        if (!saving.Contains(id)) throw new ArgumentException("Not a note being saved");
         string root = Path.Combine(inbox, id);
         File.WriteAllBytes(root + ".png", Convert.FromBase64String((string)f["png"]));
         File.WriteAllText(root + ".tmp", json.Serialize(new { name = f["name"], source = f["source"], revisionUtc = f["revisionUtc"],
             createdUtc = DateTime.UtcNow.ToString("o"), priority = f["priority"], thread, note = f["note"],
             frame = f["frame"], frames = f["frames"], degrees = f["degrees"], pitch = f["pitch"], reference = f["reference"],
-            strokes = f["strokes"], image = id + ".png" }));
+            strokes = f["strokes"], image = id + ".png",
+            attachments = ((System.Collections.IEnumerable)f["attachments"]).Cast<string>().Select(name => id + ".files/" + Path.GetFileName(name)) }));
         File.Move(root + ".tmp", root + ".json");
+        saving.Remove(id);
         return id;
     }
     void Notify(string path, string level) {
@@ -450,9 +520,9 @@ sealed class Review : Form {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
         };
         using (var p = Process.Start(start)) {
-            string message = "[" + level + " priority] Open this Blood review JSON and its adjacent marked PNG. " +
+            string message = "[" + level + " priority] Open this Blood review JSON, its adjacent marked PNG and every file under its attachments. " +
                 "Check the same inbox for pending notes for this thread and address Urgent, High, Normal, then Low. " +
-                "Move handled pairs into an addressed subfolder. Review file: " + path;
+                "Move handled pairs, with their .files folder, into an addressed subfolder. Review file: " + path;
             var bytes = Encoding.UTF8.GetBytes(message);
             p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
             p.StandardInput.Close();

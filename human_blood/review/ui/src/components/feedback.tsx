@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from "react"
-import { Check, Clock, RotateCcw, Send, X } from "lucide-react"
+import {
+  Check,
+  Clock,
+  FileIcon,
+  Paperclip,
+  RotateCcw,
+  Send,
+  X,
+} from "lucide-react"
 import { cn } from "cn"
 
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
@@ -15,6 +23,11 @@ import {
   type Priority,
   type Shown,
 } from "@/lib/store"
+import { AttachmentTile, FileDropOverlay } from "@/t3code/attachments"
+import {
+  makeWorkspaceFileDropHandlers,
+  splitTransferredFiles,
+} from "@/t3code/workspaceFileDrop"
 import { Ring } from "./ring"
 import { PanelHeader, Small } from "./workspace"
 
@@ -23,6 +36,9 @@ const tone: Record<string, string> = {
   High: "text-warning",
   Low: "text-muted",
 }
+
+const count = (n: number, of: string) =>
+  n > 0 && `${n} ${of}${n === 1 ? "" : "s"}`
 
 function ago(utc: string, now: number) {
   const minutes = Math.floor((now - Date.parse(utc)) / 60_000)
@@ -101,6 +117,7 @@ function Attached({ item }: { item: Shown }) {
 
 function Compose({ item }: { item: Item }) {
   const { linked, notice, sending } = useStore()
+  const picker = useRef<HTMLInputElement>(null)
   return (
     <form
       className="grid shrink-0 gap-3 px-3 pb-4"
@@ -121,15 +138,57 @@ function Compose({ item }: { item: Item }) {
             e.preventDefault()
             void store.send(item)
           }}
+          onPaste={(e) => {
+            // Copied cells and web text bring a picture of themselves along. Keep those as text.
+            const { files } = splitTransferredFiles(e.clipboardData)
+            if (!files.length || e.clipboardData.types.includes("text/plain"))
+              return
+            e.preventDefault()
+            store.attach(item, files)
+          }}
           placeholder="What should change?"
           value={item.note}
         />
-        <div className="border-t border-line p-2">
-          {item.image ? (
-            <Attached item={item as Shown} />
-          ) : (
-            <div className="h-11" />
-          )}
+        {item.files.length > 0 && (
+          <ul
+            aria-label="Attached files"
+            className="flex max-h-37 flex-wrap gap-2 overflow-y-auto px-2 pb-2"
+          >
+            {item.files.map((f) => (
+              <AttachmentTile
+                key={`${f.file.name} ${f.file.size} ${f.file.lastModified}`}
+                name={f.file.name}
+                onRemove={() => store.detach(item, [f])}
+                size={f.file.size}
+                url={f.url}
+              />
+            ))}
+          </ul>
+        )}
+        <div className="flex items-center gap-1 border-t border-line p-2">
+          <div className="min-w-0 flex-1">
+            {item.image ? (
+              <Attached item={item as Shown} />
+            ) : (
+              <div className="h-11" />
+            )}
+          </div>
+          <input
+            aria-label="Files to attach"
+            hidden
+            multiple
+            onChange={(e) => {
+              store.attach(item, Array.from(e.target.files ?? []))
+              e.target.value = ""
+            }}
+            ref={picker}
+            type="file"
+          />
+          <Small
+            icon={Paperclip}
+            label="Attach files, or drop them here"
+            onClick={() => picker.current?.click()}
+          />
         </div>
       </div>
       {notice && (
@@ -213,12 +272,44 @@ function Sent({ note, item, now }: { note: Note; item: Item; now: number }) {
         <p className="text-[13px] leading-snug wrap-anywhere whitespace-pre-wrap select-text">
           {note.text || (
             <span className="text-muted">
-              {note.marks === 1
-                ? "1 mark, no words"
-                : `${note.marks} marks, no words`}
+              {[count(note.marks, "mark"), count(note.files.length, "file")]
+                .filter(Boolean)
+                .join(" and ") || "The view"}
+              , no words
             </span>
           )}
         </p>
+        {note.files.length > 0 && (
+          <ul
+            aria-label="Attached files"
+            className="mt-1.5 flex flex-wrap gap-1"
+          >
+            {note.files.map((f) =>
+              f.picture ? (
+                <li key={f.name} title={f.name}>
+                  <img
+                    alt={f.name}
+                    className="size-8 rounded border border-line object-cover"
+                    draggable={false}
+                    src={host.attachment(note.id, f.name)}
+                  />
+                </li>
+              ) : (
+                <li
+                  className="flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded border border-line px-2 text-[12px]"
+                  key={f.name}
+                  title={f.name}
+                >
+                  <FileIcon
+                    aria-hidden
+                    className="size-3.5 shrink-0 text-muted"
+                  />
+                  <span className="truncate">{f.name}</span>
+                </li>
+              )
+            )}
+          </ul>
+        )}
         <p className="mt-1 flex flex-wrap items-center gap-x-2.5 text-[12px] text-muted">
           {undelivered.has(note.id) && !note.done ? (
             <button
@@ -255,13 +346,28 @@ export function Feedback({ item }: { item: Item }) {
     const timer = setInterval(() => setNow(Date.now()), 20_000)
     return () => clearInterval(timer)
   }, [])
+  const [dragging, setDragging] = useState(false)
+  // The pointer only moves again once a drag is over, however it ended.
+  useEffect(() => {
+    if (!dragging) return
+    const clear = () => setDragging(false)
+    window.addEventListener("pointermove", clear)
+    return () => window.removeEventListener("pointermove", clear)
+  }, [dragging])
+  const drop = makeWorkspaceFileDropHandlers({
+    setDragActive: setDragging,
+    addFiles: (files) => store.attach(item, files),
+    addFolders: () => store.refuseFolders(),
+  })
   const mine = notes.filter((n) => n.source === item.source.path).reverse()
   const waiting = mine.filter((n) => !n.done).length
   return (
     <aside
       aria-label="Feedback"
-      className="flex h-full flex-col overflow-hidden rounded-lg bg-panel"
+      className="relative flex h-full flex-col overflow-hidden rounded-lg bg-panel"
+      {...drop}
     >
+      {dragging && <FileDropOverlay />}
       <PanelHeader title="Feedback">
         <Small
           icon={X}

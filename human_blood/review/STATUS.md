@@ -31,3 +31,9 @@
 - Brought back the first viewer's arrangement (tabs, tools, render beside reference, compass, feedback on the right) as docked panels that resize and close. Took greys, type and the seek bar from StreamBridge.
 - Added a timeline with angle previews, a clickable compass, a reference wipe, a list of sent notes with Waiting and Handled, and 1280 px frames at rest.
 - Checked in the real window on copied projects: five 1280 px views match CLI PNGs pixel for pixel, about 95 frames in a 1.2 s drag, about 40 a second while spinning, retry after a failed T3 call, and notes turning Handled when their files move.
+
+## Attach files to feedback
+
+- Added drag and drop, paste and a file button to the Feedback panel. The drop handler is T3 Code's, unchanged. Files go into `<note id>.files/` and the note lists them under `attachments`.
+- Checked in the real window with drag events sent to the page: pictures, text, an empty file and 30 MB arrive byte for byte; repeated names, a folder, a file over 50 MB, a file deleted before sending, and a drop outside the panel are handled.
+- Open: a drag from a real file manager and the paperclip's file picker need one try by hand.

@@ -33,6 +33,10 @@ type Snapshot = Shot & {
   reference: string | null
 }
 
+export type Attachment = { file: File; url: string | null }
+/** The same limit as a T3 message. */
+const maxFileBytes = 50 * 1024 * 1024
+
 export type Item = {
   source: Source
   views: View[]
@@ -50,6 +54,8 @@ export type Item = {
   y: number
   marks: Point[][]
   note: string
+  /** Files that go with the note. `url` shows a picture. */
+  files: Attachment[]
   priority: Priority
   snapshot: Snapshot | null
   compare: Compare
@@ -70,7 +76,10 @@ const wrap = (n: number, by: number) => ((n % by) + by) % by
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 export const isDraft = (i: Item) =>
-  i.note !== "" || i.marks.length > 0 || i.snapshot !== null
+  i.note !== "" ||
+  i.files.length > 0 ||
+  i.marks.length > 0 ||
+  i.snapshot !== null
 export const yawOf = (i: Item) => (i.frame * 360) / i.count
 export const shotOf = (i: Shown): Shot => ({
   image: i.image,
@@ -166,6 +175,7 @@ class Store {
         y: 0,
         marks: [],
         note: "",
+        files: [],
         priority: "Normal",
         snapshot: null,
         compare: "beside",
@@ -424,9 +434,42 @@ class Store {
   write(i: Item, note: string) {
     i.note = note
     this.notice = null
-    // An unmarked snapshot existed only for the note.
-    if (note === "" && i.snapshot?.marks.length === 0) this.discardSnapshot(i)
+    this.keepSnapshot(i)
+  }
+  /** An unmarked snapshot exists only for the note and its files. */
+  private keepSnapshot(i: Item) {
+    if (i.note === "" && !i.files.length && i.snapshot?.marks.length === 0)
+      this.discardSnapshot(i)
     else this.changed()
+  }
+  attach(i: Item, files: File[]) {
+    const same = (a: File, b: File) =>
+      a.name === b.name &&
+      a.size === b.size &&
+      a.lastModified === b.lastModified
+    const large = files.filter((f) => f.size > maxFileBytes)
+    for (const file of files) {
+      if (large.includes(file) || i.files.some((f) => same(f.file, file)))
+        continue
+      i.files.push({
+        file,
+        url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+      })
+    }
+    this.notice = large.length
+      ? `Files can be up to 50 MB. Left out ${large.map((f) => f.name).join(", ")}.`
+      : null
+    this.changed()
+  }
+  refuseFolders() {
+    this.notice =
+      "Folders can't be attached. Open the folder and drop the files inside it."
+    this.changed()
+  }
+  detach(i: Item, files: Attachment[]) {
+    i.files = i.files.filter((f) => !files.includes(f))
+    for (const { url } of files) if (url) URL.revokeObjectURL(url)
+    this.keepSnapshot(i)
   }
 
   addReference(i: Item) {
@@ -448,23 +491,28 @@ class Store {
   canSend = (i: Item) =>
     !this.sending &&
     !!i.image &&
-    (i.snapshot !== null || i.marks.length > 0 || i.note.trim() !== "")
+    (i.snapshot !== null ||
+      i.files.length > 0 ||
+      i.marks.length > 0 ||
+      i.note.trim() !== "")
 
   async send(i: Item) {
     if (!this.canSend(i)) return
     this.sending = true
     this.notice = null
     this.changed()
-    const { priority } = i
-    let id: string
+    // Large files take a moment, so everything sent is taken now and only that is cleared.
+    const { priority, note, files } = i
+    const shot = i.snapshot ?? this.capture(i as Shown)
+    const marks = [...shot.marks]
+    let id = ""
     try {
-      const shot = i.snapshot ?? this.capture(i as Shown)
-      id = await host.submit({
+      const feedback = {
         name: i.source.name,
         source: i.source.path,
         revisionUtc: shot.revisionUtc,
         priority,
-        note: i.note.trim(),
+        note: note.trim(),
         frame: shot.frame,
         frames: i.count,
         degrees: (shot.frame * 360) / i.count,
@@ -473,21 +521,28 @@ class Store {
           shot.reference && !this.broken.has(shot.reference)
             ? shot.reference
             : null,
-        strokes: shot.marks,
+        strokes: marks,
         png: toPng(shot),
-      })
+      }
+      id = await host.begin()
+      const attachments: string[] = []
+      for (const { file } of files)
+        attachments.push(await host.attach(id, file))
+      await host.submit({ ...feedback, id, attachments })
     } catch (e) {
+      if (id) void host.discard(id).catch(() => {})
       this.sending = false
       this.notice = `Couldn't save your note, so it's still here. ${message(e)}`
       return this.changed()
     }
-    i.snapshot?.image.close()
-    Object.assign(i, {
-      snapshot: null,
-      marks: [],
-      note: "",
-      priority: "Normal",
-    })
+    if (i.snapshot?.marks === shot.marks) {
+      i.snapshot.image.close()
+      i.snapshot = null
+    }
+    i.marks = i.marks.filter((m) => !marks.includes(m))
+    if (i.note === note) i.note = ""
+    i.priority = "Normal"
+    this.detach(i, files)
     if (this.mode === "draw") this.mode = "rotate"
     this.changed()
     await this.deliver(id, priority)

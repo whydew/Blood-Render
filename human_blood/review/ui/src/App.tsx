@@ -38,12 +38,25 @@ function shortcut(e: KeyboardEvent) {
   else if (key === "home") store.face(item, 0)
 }
 
+/** A file dropped outside Feedback would open in place of the page. */
+function refuseDrop(e: DragEvent) {
+  if (e.defaultPrevented) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "none"
+}
+
 export function App() {
   const { items, current, closing, folder, problem } = useStore()
   useEffect(() => {
     void store.start()
     window.addEventListener("keydown", shortcut)
-    return () => window.removeEventListener("keydown", shortcut)
+    window.addEventListener("dragover", refuseDrop)
+    window.addEventListener("drop", refuseDrop)
+    return () => {
+      window.removeEventListener("keydown", shortcut)
+      window.removeEventListener("dragover", refuseDrop)
+      window.removeEventListener("drop", refuseDrop)
+    }
   }, [])
   const title = current
     ? `${current.source.name} - Blood Review`

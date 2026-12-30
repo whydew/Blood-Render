@@ -22,6 +22,7 @@ export type Note = {
   marks: number
   /** Left, top, right and bottom of the marks, in picture pixels. */
   around: [number, number, number, number] | null
+  files: { name: string; picture: boolean }[]
 }
 export type HostState = {
   type: "state"
@@ -115,6 +116,28 @@ export const host = {
   /** Opens the Windows file dialog. The answer arrives as a "reference" message. */
   addReference: (source: string, yaw: number, pitch: number, taken: boolean) =>
     ask("/reference", { source, yaw, pitch, taken }),
+  /** Starts a note and returns its id. Files go up next, then submit writes the note itself. */
+  begin: async () => (await (await ask("/begin", {})).json()).id as string,
+  /** Returns the name the file was saved under. */
+  async attach(id: string, file: File): Promise<string> {
+    const body = await file.arrayBuffer().catch(() => {
+      throw new Error(
+        `${file.name} can't be read any more. Remove it, or drop it again.`
+      )
+    })
+    const reply = await fetch(
+      `/attach?${new URLSearchParams({ id, name: file.name })}`,
+      {
+        method: "POST",
+        body,
+      }
+    )
+    if (!reply.ok) throw new Error(await reply.text())
+    return (await reply.json()).name
+  },
+  discard: (id: string) => ask("/discard", { id }),
+  attachment: (id: string, name: string) =>
+    `/attachment?${new URLSearchParams({ id, name })}`,
   submit: async (feedback: object) =>
     (await (await ask("/submit", feedback)).json()).id as string,
   notify: (id: string, priority: string) => ask("/notify", { id, priority }),

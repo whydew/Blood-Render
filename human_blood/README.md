@@ -41,13 +41,17 @@ Drag to orbit a project through 360° on both axes, or drag the timeline under t
 
 Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, your note keeps the earlier picture, shown under the note field. Send it, or press **×** there to use the new render.
 
+Drop files anywhere on the Feedback panel to send them with a note, paste a picture into the note, or use the paperclip. Any type works, up to 50 MB each. Folders do not.
+
 Select Low, Normal, High or Urgent and send with the button or **Ctrl+Enter**. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
 
-Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`. The viewer lists sent notes under the note field and marks a note **Handled** once its pair is moved.
+Attached files are saved beside the note in `<note id>.files/`, and the JSON lists them under `attachments` as paths relative to itself.
+
+Agents should read the note, matching image and attachments, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs, with their `.files` folder, to `inbox/addressed/`. The viewer lists sent notes under the note field and marks a note **Handled** once its pair is moved.
 
 ### Change how it looks
 
-The page in `review/ui` is React with [shadcn/ui](https://ui.shadcn.com) components. Its greys, type and seek bar come from StreamBridge. `review/Review.cs` only watches files, runs Blood, saves feedback and notifies T3. Keep the greys untinted, so they cannot shift how skin and cloth look, and keep red for what the reviewer drew.
+The page in `review/ui` is React with [shadcn/ui](https://ui.shadcn.com) components. Its greys, type and seek bar come from StreamBridge. `review/Review.cs` only watches files, runs Blood, saves feedback and notifies T3. Attachments are adapted from [T3 Code](https://github.com/pingdotgg/t3code), with its MIT license in `review/ui/src/t3code`. Keep the greys untinted, so they cannot shift how skin and cloth look, and keep red for what the reviewer drew.
 
 ```powershell
 cd review/ui
