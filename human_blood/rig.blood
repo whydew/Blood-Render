@@ -1,0 +1,302 @@
+namespace human_blood
+
+/// Humanoid skeleton bone indices matching the UE mannequin naming convention.
+pub const BONE_PELVIS: u64 = 0
+pub const BONE_SPINE: u64 = 1
+pub const BONE_CHEST: u64 = 2
+pub const BONE_NECK: u64 = 3
+pub const BONE_HEAD: u64 = 4
+pub const BONE_UPPERARM_L: u64 = 5
+pub const BONE_LOWERARM_L: u64 = 6
+pub const BONE_HAND_L: u64 = 7
+pub const BONE_UPPERARM_R: u64 = 8
+pub const BONE_LOWERARM_R: u64 = 9
+pub const BONE_HAND_R: u64 = 10
+pub const BONE_THIGH_L: u64 = 11
+pub const BONE_CALF_L: u64 = 12
+pub const BONE_FOOT_L: u64 = 13
+pub const BONE_THIGH_R: u64 = 14
+pub const BONE_CALF_R: u64 = 15
+pub const BONE_FOOT_R: u64 = 16
+pub const NUM_BONES: u64 = 17
+
+@derive(Copy)
+pub struct Bone {
+    pub parent: i32
+    pub rest: Vec3
+}
+
+pub struct Rig {
+    pub names: Vec<str>
+    pub bones: Vec<Bone>
+    // Top-2 bone influences per vertex for lightweight LBS skinning.
+    pub b0: Vec<u32>
+    pub b1: Vec<u32>
+    pub w0: Vec<f32>
+    pub w1: Vec<f32>
+}
+
+pub fn bone_name(idx: u64) -> str {
+    if idx == BONE_PELVIS { "pelvis" }
+    else if idx == BONE_SPINE { "spine_01" }
+    else if idx == BONE_CHEST { "spine_03" }
+    else if idx == BONE_NECK { "neck_01" }
+    else if idx == BONE_HEAD { "head" }
+    else if idx == BONE_UPPERARM_L { "upperarm_l" }
+    else if idx == BONE_LOWERARM_L { "lowerarm_l" }
+    else if idx == BONE_HAND_L { "hand_l" }
+    else if idx == BONE_UPPERARM_R { "upperarm_r" }
+    else if idx == BONE_LOWERARM_R { "lowerarm_r" }
+    else if idx == BONE_HAND_R { "hand_r" }
+    else if idx == BONE_THIGH_L { "thigh_l" }
+    else if idx == BONE_CALF_L { "calf_l" }
+    else if idx == BONE_FOOT_L { "foot_l" }
+    else if idx == BONE_THIGH_R { "thigh_r" }
+    else if idx == BONE_CALF_R { "calf_r" }
+    else if idx == BONE_FOOT_R { "foot_r" }
+    else { "root" }
+}
+
+/// Rotate point `v` around X, Y, Z Euler axes (radians).
+priv fn rot_x(v: Vec3, a: f32) -> Vec3 {
+    let ca = a.cos()
+    let sa = a.sin()
+    v3(v.x, v.y * ca - v.z * sa, v.y * sa + v.z * ca)
+}
+
+priv fn rot_y(v: Vec3, a: f32) -> Vec3 {
+    let ca = a.cos()
+    let sa = a.sin()
+    v3(v.x * ca + v.z * sa, v.y, -v.x * sa + v.z * ca)
+}
+
+priv fn rot_z(v: Vec3, a: f32) -> Vec3 {
+    let ca = a.cos()
+    let sa = a.sin()
+    v3(v.x * ca - v.y * sa, v.x * sa + v.y * ca, v.z)
+}
+
+priv fn rot_xyz(v: Vec3, e: Vec3) -> Vec3 {
+    rot_z(rot_y(rot_x(v, e.x), e.y), e.z)
+}
+
+/// Distance from point `p` to line segment `a..b`.
+priv fn seg_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = v_sub(b, a)
+    let len2 = v_dot(ab, ab)
+    if len2 < 1e-8 { return v_len(v_sub(p, a)) }
+    let t = std.f32.max(0.0, std.f32.min(1.0, v_dot(v_sub(p, a), ab) / len2))
+    let proj = v_add(a, v_scale(ab, t))
+    v_len(v_sub(p, proj))
+}
+
+/// Build the 17-bone mannequin rig scaled to the character's height/build and auto-weight `m`.
+pub fn build_rig(c: Character, m: Mesh) -> Rig {
+    let s = c.height_m / 1.76
+    let sh = c.shoulder_scale
+    let hi = c.hip_scale
+    let bounds = mesh_bounds(m)
+    let _ = bounds
+
+    let bones: Vec<Bone> = [
+        Bone { parent: -1, rest: v3(0.0, 0.0, 0.92 * s) },                     // pelvis
+        Bone { parent: 0, rest: v3(0.0, 0.0, 1.08 * s) },                      // spine
+        Bone { parent: 1, rest: v3(0.0, 0.0, 1.28 * s) },                      // chest
+        Bone { parent: 2, rest: v3(0.0, 0.0, 1.44 * s) },                      // neck
+        Bone { parent: 3, rest: v3(0.0, 0.0, 1.56 * s) },                      // head
+        Bone { parent: 2, rest: v3(-0.198 * sh * s, 0.0, 1.36 * s) },          // upperarm_l
+        Bone { parent: 5, rest: v3(-0.242 * sh * s, -0.014 * s, 1.09 * s) },   // lowerarm_l
+        Bone { parent: 6, rest: v3(-0.268 * sh * s, 0.018 * s, 0.84 * s) },    // hand_l
+        Bone { parent: 2, rest: v3(0.198 * sh * s, 0.0, 1.36 * s) },           // upperarm_r
+        Bone { parent: 8, rest: v3(0.242 * sh * s, -0.014 * s, 1.09 * s) },    // lowerarm_r
+        Bone { parent: 9, rest: v3(0.268 * sh * s, 0.018 * s, 0.84 * s) },     // hand_r
+        Bone { parent: 0, rest: v3(-0.094 * hi * s, 0.0, 0.90 * s) },          // thigh_l
+        Bone { parent: 11, rest: v3(-0.090 * hi * s, 0.008 * s, 0.49 * s) },   // calf_l
+        Bone { parent: 12, rest: v3(-0.086 * hi * s, -0.006 * s, 0.05 * s) },  // foot_l
+        Bone { parent: 0, rest: v3(0.094 * hi * s, 0.0, 0.90 * s) },           // thigh_r
+        Bone { parent: 14, rest: v3(0.090 * hi * s, 0.008 * s, 0.49 * s) },    // calf_r
+        Bone { parent: 15, rest: v3(0.086 * hi * s, -0.006 * s, 0.05 * s) },   // foot_r
+    ]
+
+    let names: Vec<str> = []
+    for i in 0..NUM_BONES { names.push(bone_name(i)) }
+
+    // Segment endpoints for smooth capsule weighting.
+    let seg_end: Vec<Vec3> = [
+        v3(0.0, 0.0, 1.04 * s),
+        v3(0.0, 0.0, 1.24 * s),
+        v3(0.0, 0.0, 1.43 * s),
+        v3(0.0, 0.0, 1.54 * s),
+        v3(0.0, 0.0, 1.72 * s),
+        bones[BONE_LOWERARM_L].rest,
+        bones[BONE_HAND_L].rest,
+        v3(-0.275 * sh * s, 0.025 * s, 0.74 * s),
+        bones[BONE_LOWERARM_R].rest,
+        bones[BONE_HAND_R].rest,
+        v3(0.275 * sh * s, 0.025 * s, 0.74 * s),
+        bones[BONE_CALF_L].rest,
+        bones[BONE_FOOT_L].rest,
+        v3(-0.086 * hi * s, 0.14 * s, 0.03 * s),
+        bones[BONE_CALF_R].rest,
+        bones[BONE_FOOT_R].rest,
+        v3(0.086 * hi * s, 0.14 * s, 0.03 * s),
+    ]
+
+    let b0: Vec<u32> = Vec.filled(m.pos.len(), 0)
+    let b1: Vec<u32> = Vec.filled(m.pos.len(), 0)
+    let w0: Vec<f32> = Vec.filled(m.pos.len(), 1.0)
+    let w1: Vec<f32> = Vec.filled(m.pos.len(), 0.0)
+
+    for vi in 0..m.pos.len() {
+        let p = m.pos[vi]
+        let best_i: u32 = 0
+        let best_d: f32 = 1e9
+        let sec_i: u32 = 0
+        let sec_d: f32 = 1e9
+        for bi in 0..NUM_BONES {
+            let d = seg_dist(p, bones[bi].rest, seg_end[bi])
+            // Region guards prevent arms/thighs from pulling torso/pelvis vertices.
+            let is_arm = bi >= BONE_UPPERARM_L && bi <= BONE_HAND_R
+            let is_leg = bi >= BONE_THIGH_L && bi <= BONE_FOOT_R
+            let is_torso = bi <= BONE_CHEST
+            let bx = bones[bi].rest.x
+            if (bx < -0.04 && p.x > 0.01) || (bx > 0.04 && p.x < -0.01) {
+                d = d + 1.0
+            }
+            if is_arm && p.x.abs() < 0.152 * sh * s {
+                d = d + 1.0
+            }
+            if is_torso && p.x.abs() > 0.168 * sh * s {
+                d = d + 1.0
+            }
+            if is_leg && p.z > 0.92 * s {
+                d = d + 1.0
+            }
+            if (is_torso || bi == BONE_PELVIS) && p.z < 0.87 * s {
+                d = d + 1.0
+            }
+            if d < best_d {
+                sec_i = best_i
+                sec_d = best_d
+                best_i = bi.to_u32()
+                best_d = d
+            } else if d < sec_d {
+                sec_i = bi.to_u32()
+                sec_d = d
+            }
+        }
+        // Only blend second bone when it is close; keeps rigid limbs/torso clean.
+        let wa = 1.0 / ((best_d + 0.012) * (best_d + 0.012))
+        let wb = if sec_d < best_d + 0.08 { 1.0 / ((sec_d + 0.012) * (sec_d + 0.012)) } else { 0.0 }
+        let sum = wa + wb
+        b0[vi] = best_i
+        b1[vi] = sec_i
+        w0[vi] = wa / sum
+        w1[vi] = wb / sum
+    }
+
+    Rig { names, bones, b0, b1, w0, w1 }
+}
+
+priv const TWO_PI: f32 = 6.28318530718
+
+/// Compute local Euler rotations (radians) for a named pose at cycle `phase` (0..1).
+priv fn pose_local_rots(pose_name: str, phase: f32) -> (Vec<Vec3>, Vec3) {
+    let rots: Vec<Vec3> = Vec.filled(NUM_BONES, v3(0.0, 0.0, 0.0))
+    let root_off = v3(0.0, 0.0, 0.0)
+    let ph = phase * TWO_PI
+    let sw = ph.sin()
+    let cw = ph.cos()
+
+    if pose_name == "tpose" {
+        rots[BONE_UPPERARM_L] = v3(0.0, -1.42, 0.0)
+        rots[BONE_UPPERARM_R] = v3(0.0, 1.42, 0.0)
+    } else if pose_name == "walk" {
+        // Natural bipedal walk cycle
+        root_off = v3(0.0, 0.0, cw.abs() * 0.025)
+        rots[BONE_PELVIS] = v3(0.04, 0.0, sw * 0.07)
+        rots[BONE_CHEST] = v3(0.03, 0.0, -sw * 0.09)
+        rots[BONE_HEAD] = v3(-0.04, 0.0, sw * 0.03)
+        rots[BONE_THIGH_L] = v3(sw * 0.42, 0.0, 0.0)
+        rots[BONE_CALF_L] = v3(-std.f32.max(0.0, -cw) * 0.55 - 0.06, 0.0, 0.0)
+        rots[BONE_THIGH_R] = v3(-sw * 0.42, 0.0, 0.0)
+        rots[BONE_CALF_R] = v3(-std.f32.max(0.0, cw) * 0.55 - 0.06, 0.0, 0.0)
+        rots[BONE_UPPERARM_L] = v3(-sw * 0.36, 0.0, 0.0)
+        rots[BONE_LOWERARM_L] = v3(0.18 + std.f32.max(0.0, -sw) * 0.25, 0.0, 0.0)
+        rots[BONE_UPPERARM_R] = v3(sw * 0.36, 0.0, 0.0)
+        rots[BONE_LOWERARM_R] = v3(0.18 + std.f32.max(0.0, sw) * 0.25, 0.0, 0.0)
+    } else if pose_name == "run" {
+        root_off = v3(0.0, 0.0, (ph * 2.0).sin() * 0.055)
+        rots[BONE_PELVIS] = v3(-0.18, 0.0, sw * 0.12)
+        rots[BONE_CHEST] = v3(-0.10, 0.0, -sw * 0.16)
+        rots[BONE_HEAD] = v3(0.20, 0.0, sw * 0.05)
+        rots[BONE_THIGH_L] = v3(sw * 0.72, 0.0, 0.0)
+        rots[BONE_CALF_L] = v3(-std.f32.max(0.0, -cw) * 1.05 - 0.16, 0.0, 0.0)
+        rots[BONE_THIGH_R] = v3(-sw * 0.72, 0.0, 0.0)
+        rots[BONE_CALF_R] = v3(-std.f32.max(0.0, cw) * 1.05 - 0.16, 0.0, 0.0)
+        rots[BONE_UPPERARM_L] = v3(-sw * 0.68, 0.0, 0.0)
+        rots[BONE_LOWERARM_L] = v3(1.10, 0.0, 0.0)
+        rots[BONE_UPPERARM_R] = v3(sw * 0.68, 0.0, 0.0)
+        rots[BONE_LOWERARM_R] = v3(1.10, 0.0, 0.0)
+    } else if pose_name == "idle" {
+        let br = ph.sin()
+        rots[BONE_CHEST] = v3(br * 0.025, 0.0, 0.0)
+        rots[BONE_HEAD] = v3(-br * 0.015, 0.0, 0.0)
+        rots[BONE_UPPERARM_L] = v3(0.0, -0.05 - br * 0.015, 0.0)
+        rots[BONE_UPPERARM_R] = v3(0.0, 0.05 + br * 0.015, 0.0)
+    }
+    (rots, root_off)
+}
+
+/// Apply linear-blend skinning (LBS) for a named pose at `phase` (0..1) and return a posed Mesh copy.
+pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
+    if pose_name == "rest" || pose_name == "turntable" {
+        let pos: Vec<Vec3> = []
+        let nrm: Vec<Vec3> = []
+        let tris: Vec<Tri> = []
+        for p in m.pos { pos.push(p) }
+        for n in m.nrm { nrm.push(n) }
+        for t in m.tris { tris.push(t) }
+        return Mesh { pos, nrm, tris }
+    }
+
+    let pr = pose_local_rots(pose_name, phase)
+    let local_rot = pr.0
+    let root_off = pr.1
+
+    let world_rot: Vec<Vec3> = Vec.filled(NUM_BONES, v3(0.0, 0.0, 0.0))
+    let world_pos: Vec<Vec3> = Vec.filled(NUM_BONES, v3(0.0, 0.0, 0.0))
+
+    for i in 0..NUM_BONES {
+        let p = rig.bones[i].parent
+        if p < 0 {
+            world_rot[i] = local_rot[i]
+            world_pos[i] = v_add(rig.bones[i].rest, root_off)
+        } else {
+            let pi = p.to_u64()
+            world_rot[i] = v_add(world_rot[pi], local_rot[i])
+            let rel = v_sub(rig.bones[i].rest, rig.bones[pi].rest)
+            world_pos[i] = v_add(world_pos[pi], rot_xyz(rel, world_rot[pi]))
+        }
+    }
+
+    let pos: Vec<Vec3> = Vec.filled(m.pos.len(), v3(0.0, 0.0, 0.0))
+    let nrm: Vec<Vec3> = Vec.filled(m.nrm.len(), v3(0.0, 0.0, 1.0))
+    let tris: Vec<Tri> = []
+    for t in m.tris { tris.push(t) }
+
+    for vi in 0..m.pos.len() {
+        let vp = m.pos[vi]
+        let i0 = rig.b0[vi].to_u64()
+        let i1 = rig.b1[vi].to_u64()
+        let wa = rig.w0[vi]
+        let wb = rig.w1[vi]
+        let p0 = v_add(world_pos[i0], rot_xyz(v_sub(vp, rig.bones[i0].rest), world_rot[i0]))
+        let p1 = v_add(world_pos[i1], rot_xyz(v_sub(vp, rig.bones[i1].rest), world_rot[i1]))
+        pos[vi] = v_add(v_scale(p0, wa), v_scale(p1, wb))
+    }
+
+    let out = Mesh { pos, nrm, tris }
+    recompute_normals(mut out)
+    out
+}

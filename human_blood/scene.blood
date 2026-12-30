@@ -413,11 +413,22 @@ pub fn save_character(path: str, c: Character) needs { std.sys.Fs } fails { std.
     std.sys.write_text(path, to_project_json(c))?
 }
 
+pub fn strip_bom(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        let out = std.bytes.Bytes.with_capacity(b.len() - 3)
+        out.push_bytes(b.view_of()[3..b.len()])
+        return out.to_str() catch { std.Malformed { .. } => s.clone() }
+    }
+    s.clone()
+}
+
 pub fn load_character(path: str) -> Character needs { std.sys.Fs } fails { std.sys.IoError, Err } {
-    let text = std.sys.Fs.read_text(path) catch {
+    let raw_text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
         std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in $path" }
     }
+    let text = strip_bom(raw_text)
     let doc = std.json.Value.parse(text) catch { _ => fail Err { msg: "invalid JSON in $path" } }
     let preset = j_str(doc, "preset", "default")
     let name = j_str(doc, "name", "hero")
@@ -470,7 +481,8 @@ pub fn to_manifest_json(c: Character, num_verts: u64, num_tris: u64) -> str {
     sb.push("  \"base_mesh\": \"${json_esc(c.base_mesh)}\",\n")
     sb.push("  \"unreal_blueprint\": \"/Game/Humans/${json_esc(c.name)}/BP_${json_esc(c.name)}\",\n")
     sb.push("  \"skeleton\": \"/MetaHumanCharacter/Skeleton/SKM_Manny_Simple\",\n")
-    sb.push("  \"geometry\": { \"verts\": $num_verts, \"tris\": $num_tris, \"obj\": \"${json_esc(c.name)}.obj\" },\n")
+    sb.push("  \"geometry\": { \"verts\": $num_verts, \"tris\": $num_tris, \"obj\": \"${json_esc(c.name)}.obj\", \"gltf\": \"${json_esc(c.name)}.gltf\", \"walk_strip\": \"${json_esc(c.name)}_walk_strip.png\" },\n")
+    sb.push("  \"rig\": { \"bones\": 17, \"root\": \"pelvis\", \"compatible\": \"UE5_Mannequin\" },\n")
     sb.push("  \"body\": { \"height_m\": ${c.height_m}, \"shoulder_scale\": ${c.shoulder_scale}, \"waist_scale\": ${c.waist_scale}, \"hip_scale\": ${c.hip_scale} },\n")
     sb.push("  \"face_landmarks_mm\": { \"nose_proj\": ${c.nose_proj_mm}, \"chin_proj\": ${c.chin_proj_mm}, \"brow_proj\": ${c.brow_proj_mm}, \"jaw_width\": ${c.jaw_width} },\n")
     sb.push("  \"custom_landmark_count\": ${c.landmarks.len()},\n")

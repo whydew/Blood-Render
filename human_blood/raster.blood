@@ -238,3 +238,25 @@ pub fn render_compare(ma: Mesh, ca: Character, mb: Mesh, cb: Character, panel_h:
     draw_dividers(mut img, pw, ph, 4)
     img
 }
+
+/// Render an N-frame horizontal filmstrip contact sheet for an animation (`idle`, `walk`, `run`, `turntable`, `tpose`).
+pub fn render_anim_strip(m: Mesh, rig: Rig, c: Character, anim: str, count: u64, panel_h: u64) -> Image {
+    let n = if count == 0 { 1 } else { count }
+    let pw = (panel_h * 5) / 8
+    let ph = panel_h
+    let img = make_image(pw * n, ph, 24, 26, 30)
+    let frame = auto_frame(m)
+    let center = frame.0
+    let half_h = frame.1 * 1.06
+    let dist = half_h * 3.2
+    let two_pi: f32 = 6.28318530718
+    for i in 0..n {
+        let phase = i.to_f32() / n.to_f32()
+        let posed = apply_pose(m, rig, anim, phase)
+        let angle = if anim == "turntable" { phase * two_pi } else { 0.85 } // 3/4 view shows stride & arms
+        let eye = v_add(center, v3(dist * angle.sin(), dist * angle.cos(), 0.0))
+        render_panel(mut img, pw * i, 0, pw, ph, posed, c, Camera { eye, target: center, half_h })
+    }
+    draw_dividers(mut img, pw, ph, n)
+    img
+}

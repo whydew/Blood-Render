@@ -1,0 +1,155 @@
+namespace human_blood
+
+priv fn mat_slot_name(id: u32) -> str {
+    if id == MAT_HAIR { "M_Hair" }
+    else if id == MAT_EYE { "M_Eye" }
+    else if id == MAT_SHIRT { "M_Shirt" }
+    else if id == MAT_TROUSERS { "M_Trousers" }
+    else if id == MAT_SHOES { "M_Shoes" }
+    else { "M_Skin" }
+}
+
+priv fn mat_slot_spec(c: Character, id: u32) -> Material {
+    if id == MAT_HAIR { c.hair }
+    else if id == MAT_EYE { c.eye }
+    else if id == MAT_SHIRT { c.shirt }
+    else if id == MAT_TROUSERS { c.trousers }
+    else if id == MAT_SHOES { c.shoes }
+    else { c.skin }
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, x: f32) {
+    let bits = x.to_bits()
+    out.push_u32_le(bits)
+}
+
+/// Export a self-contained glTF 2.0 pair (`<stem>.gltf` + `<stem>.bin`) with PBR materials
+/// and mannequin skeleton hierarchy nodes. Compatible with UE5 Interchange, Blender, Godot, Bevy.
+pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m: Mesh, rig: Rig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.bytes.Bytes.with_capacity(m.pos.len() * 24 + m.tris.len() * 12 + 64)
+    let b = mesh_bounds(m)
+
+    // 0: POSITION (float3, Z-up -> Y-up for glTF standard: (x, z, -y))
+    let pos_off = bin.len()
+    let min_x: f32 = 1e9
+    let min_y: f32 = 1e9
+    let min_z: f32 = 1e9
+    let max_x: f32 = -1e9
+    let max_y: f32 = -1e9
+    let max_z: f32 = -1e9
+    for p in m.pos {
+        let gx = p.x
+        let gy = p.z
+        let gz = -p.y
+        if gx < min_x { min_x = gx }
+        if gy < min_y { min_y = gy }
+        if gz < min_z { min_z = gz }
+        if gx > max_x { max_x = gx }
+        if gy > max_y { max_y = gy }
+        if gz > max_z { max_z = gz }
+        push_f32_le(mut bin, gx)
+        push_f32_le(mut bin, gy)
+        push_f32_le(mut bin, gz)
+    }
+    let pos_len = bin.len() - pos_off
+
+    // 1: NORMAL (float3, Z-up -> Y-up)
+    let nrm_off = bin.len()
+    for n in m.nrm {
+        push_f32_le(mut bin, n.x)
+        push_f32_le(mut bin, n.z)
+        push_f32_le(mut bin, -n.y)
+    }
+    let nrm_len = bin.len() - nrm_off
+
+    // 2..7: index buffers grouped by material slot
+    let prim_offs: Vec<u64> = []
+    let prim_lens: Vec<u64> = []
+    let prim_cnts: Vec<u64> = []
+    let prim_mats: Vec<u32> = []
+    for mid in 0..6 {
+        let off = bin.len()
+        let cnt: u64 = 0
+        for t in m.tris {
+            if t.mat == mid.to_u32() {
+                bin.push_u32_le(t.a)
+                bin.push_u32_le(t.b)
+                bin.push_u32_le(t.c)
+                cnt += 3
+            }
+        }
+        if cnt > 0 {
+            prim_offs.push(off)
+            prim_lens.push(bin.len() - off)
+            prim_cnts.push(cnt)
+            prim_mats.push(mid.to_u32())
+        }
+    }
+    let total_bin = bin.len()
+    let bin_vec = std.bytes.Bytes.into_vec(move bin)
+    std.sys.Fs.write(bin_path, bin_vec)?
+    let _ = b
+
+    // Build glTF JSON
+    let sb = "{\n"
+    sb.push("  \"asset\": { \"version\": \"2.0\", \"generator\": \"human_blood\" },\n")
+    sb.push("  \"scene\": 0,\n")
+    sb.push("  \"scenes\": [{ \"nodes\": [0, 1] }],\n")
+
+    // Nodes: 0 = mesh, 1..17 = skeleton joints
+    sb.push("  \"nodes\": [\n")
+    sb.push("    { \"name\": \"${c.name}\", \"mesh\": 0 },\n")
+    for i in 0..NUM_BONES {
+        let bp = rig.bones[i].parent
+        let r = rig.bones[i].rest
+        let rel = if bp < 0 { r } else { v_sub(r, rig.bones[bp.to_u64()].rest) }
+        // Convert Z-up to glTF Y-up
+        let tx = rel.x
+        let ty = rel.z
+        let tz = -rel.y
+        let comma = if i + 1 < NUM_BONES { "," } else { "" }
+        sb.push("    { \"name\": \"${rig.names[i]}\", \"translation\": [$tx, $ty, $tz] }$comma\n")
+    }
+    sb.push("  ],\n")
+
+    // Materials (PBR Metallic/Roughness)
+    sb.push("  \"materials\": [\n")
+    for mid in 0..6 {
+        let ms = mat_slot_spec(c, mid.to_u32())
+        let comma = if mid < 5 { "," } else { "" }
+        sb.push("    { \"name\": \"${mat_slot_name(mid.to_u32())}\", \"pbrMetallicRoughness\": { \"baseColorFactor\": [${ms.r}, ${ms.g}, ${ms.b}, 1.0], \"metallicFactor\": 0.0, \"roughnessFactor\": ${ms.rough} } }$comma\n")
+    }
+    sb.push("  ],\n")
+
+    // Mesh primitives (one per non-empty material slot)
+    sb.push("  \"meshes\": [{ \"name\": \"${c.name}\", \"primitives\": [\n")
+    for pi in 0..prim_mats.len() {
+        let acc_idx = 2 + pi
+        let comma = if pi + 1 < prim_mats.len() { "," } else { "" }
+        sb.push("    { \"attributes\": { \"POSITION\": 0, \"NORMAL\": 1 }, \"indices\": $acc_idx, \"material\": ${prim_mats[pi]} }$comma\n")
+    }
+    sb.push("  ] }],\n")
+
+    // Buffers & BufferViews
+    sb.push("  \"buffers\": [{ \"uri\": \"$bin_name\", \"byteLength\": $total_bin }],\n")
+    sb.push("  \"bufferViews\": [\n")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $pos_off, \"byteLength\": $pos_len, \"target\": 34962 },\n")
+    sb.push("    { \"buffer\": 0, \"byteOffset\": $nrm_off, \"byteLength\": $nrm_len, \"target\": 34962 }")
+    for pi in 0..prim_mats.len() {
+        sb.push(",\n    { \"buffer\": 0, \"byteOffset\": ${prim_offs[pi]}, \"byteLength\": ${prim_lens[pi]}, \"target\": 34963 }")
+    }
+    sb.push("\n  ],\n")
+
+    // Accessors
+    sb.push("  \"accessors\": [\n")
+    sb.push("    { \"bufferView\": 0, \"componentType\": 5126, \"count\": ${m.pos.len()}, \"type\": \"VEC3\", \"min\": [$min_x, $min_y, $min_z], \"max\": [$max_x, $max_y, $max_z] },\n")
+    sb.push("    { \"bufferView\": 1, \"componentType\": 5126, \"count\": ${m.nrm.len()}, \"type\": \"VEC3\" }")
+    for pi in 0..prim_mats.len() {
+        let bv_idx = 2 + pi
+        sb.push(",\n    { \"bufferView\": $bv_idx, \"componentType\": 5125, \"count\": ${prim_cnts[pi]}, \"type\": \"SCALAR\" }")
+    }
+    sb.push("\n  ]\n")
+    sb.push("}\n")
+
+    std.sys.write_text(gltf_path, sb)?
+}

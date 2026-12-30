@@ -17,6 +17,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q]\n")?
     std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
+    std.sys.Stdio.write_out("  pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\n")?
+    std.sys.Stdio.write_out("  frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -68,17 +70,27 @@ priv fn do_render(c: human_blood.Character, out_path: str, view_name: str, size:
 priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
     std.sys.Fs.make_dir_all(out_dir)?
     let m = human_blood.build_character(c)?
+    let rig = human_blood.build_rig(c, m)
     let obj_path = std.path.join(out_dir, "${c.name}.obj")
+    let gltf_path = std.path.join(out_dir, "${c.name}.gltf")
+    let bin_name = "${c.name}.bin"
+    let bin_path = std.path.join(out_dir, bin_name)
     let png_path = std.path.join(out_dir, "${c.name}_turnaround.png")
+    let strip_path = std.path.join(out_dir, "${c.name}_walk_strip.png")
     let json_path = std.path.join(out_dir, "${c.name}_manifest.json")
     human_blood.write_obj(obj_path, m)?
+    human_blood.write_gltf(gltf_path, bin_name, bin_path, c, m, rig)?
     let img = human_blood.render_turnaround(m, c, size)
     human_blood.write_png(png_path, img)?
+    let strip = human_blood.render_anim_strip(m, rig, c, "walk", 6, (size * 3) / 4)
+    human_blood.write_png(strip_path, strip)?
     std.sys.write_text(json_path, human_blood.to_manifest_json(c, m.pos.len(), m.tris.len()))?
-    std.sys.Stdio.write_out("exported ${c.name}: ${m.pos.len()} verts, ${m.tris.len()} tris\n")?
-    std.sys.Stdio.write_out("  obj:      $obj_path\n")?
-    std.sys.Stdio.write_out("  preview:  $png_path (${img.w}x${img.h})\n")?
-    std.sys.Stdio.write_out("  manifest: $json_path\n")?
+    std.sys.Stdio.write_out("exported ${c.name}: ${m.pos.len()} verts, ${m.tris.len()} tris, 17 bones\n")?
+    std.sys.Stdio.write_out("  obj:        $obj_path\n")?
+    std.sys.Stdio.write_out("  gltf:       $gltf_path (+ $bin_name)\n")?
+    std.sys.Stdio.write_out("  preview:    $png_path (${img.w}x${img.h})\n")?
+    std.sys.Stdio.write_out("  walk_strip: $strip_path (${strip.w}x${strip.h})\n")?
+    std.sys.Stdio.write_out("  manifest:   $json_path\n")?
 }
 
 priv fn resolve_person(who_or_path: str) -> str needs { std.sys.Fs } {
@@ -452,6 +464,57 @@ pub fn main() -> u8 {
                 let img = human_blood.render_compare(ma, ca, mb, cb, size)
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("compared ${ca.name} vs ${cb.name} -> $out_path (${img.w}x${img.h})\n")?
+                return 0
+            }
+
+            if cmd == "pose" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: pose <who|file> [--pose idle|tpose|walk|run] [--phase 0.25] [--out pose.png] [--size PX]" } }
+                let target = resolve_person(args[1])
+                let pose_name = "walk"
+                let phase: f32 = 0.25
+                let out_path = "pose.png"
+                let size: u64 = 512
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--pose" { pose_name = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--phase" { phase = human_blood.parse_f32_or(args[i + 1], 0.25); i += 2; continue }
+                    if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
+                    i += 1
+                }
+                let c = human_blood.load_any_character(target)?
+                let m = human_blood.build_character(c)?
+                let rig = human_blood.build_rig(c, m)
+                let posed = human_blood.apply_pose(m, rig, pose_name, phase)
+                let img = human_blood.render_turnaround(posed, c, size)
+                human_blood.write_png(out_path, img)?
+                std.sys.Stdio.write_out("rendered pose $pose_name (phase=$phase) -> $out_path (${img.w}x${img.h})\n")?
+                return 0
+            }
+
+            if cmd == "frames" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: frames <who|file> [--anim walk|run|idle|turntable] [--count 6] [--out DIR] [--size PX]" } }
+                let target = resolve_person(args[1])
+                let anim = "walk"
+                let count: u64 = 6
+                let out_dir = "frames_out"
+                let size: u64 = 384
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--anim" { anim = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--count" { count = human_blood.parse_u64_or(args[i + 1], 6); i += 2; continue }
+                    if args[i] == "--out" { out_dir = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 384); i += 2; continue }
+                    i += 1
+                }
+                std.sys.Fs.make_dir_all(out_dir)?
+                let c = human_blood.load_any_character(target)?
+                let m = human_blood.build_character(c)?
+                let rig = human_blood.build_rig(c, m)
+                let strip = human_blood.render_anim_strip(m, rig, c, anim, count, size)
+                let strip_path = std.path.join(out_dir, "${c.name}_${anim}_strip.png")
+                human_blood.write_png(strip_path, strip)?
+                std.sys.Stdio.write_out("rendered $count-frame $anim strip -> $strip_path (${strip.w}x${strip.h})\n")?
                 return 0
             }
 

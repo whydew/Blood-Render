@@ -9,6 +9,8 @@ pub fn schema_json() -> str {
     sb.push("  \"manifest_schema\": \"human_blood.manifest/v1\",\n")
     sb.push("  \"presets\": [\"default\", \"walter\", \"nora\", \"omar\"],\n")
     sb.push("  \"views\": [\"turnaround\", \"head\", \"front\", \"side\", \"back\", \"3q\"],\n")
+    sb.push("  \"animations\": [\"idle\", \"tpose\", \"walk\", \"run\", \"turntable\"],\n")
+    sb.push("  \"exports\": [\"obj\", \"gltf\", \"manifest_json\", \"turnaround_png\", \"walk_strip_png\"],\n")
     sb.push("  \"unreal\": {\n")
     sb.push("    \"blueprint_pattern\": \"/Game/Humans/<name>/BP_<name>\",\n")
     sb.push("    \"skeleton\": \"/MetaHumanCharacter/Skeleton/SKM_Manny_Simple\",\n")
@@ -54,10 +56,11 @@ pub fn schema_json() -> str {
 /// Apply an atomic JSON patch file (`set`, `landmarks_add`, `landmarks_rm`) to a Character.
 /// Returns the number of operations applied.
 pub fn apply_patch_file(mut c: Character, patch_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Err } {
-    let text = std.sys.Fs.read_text(patch_path) catch {
+    let raw_text = std.sys.Fs.read_text(patch_path) catch {
         std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
         std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in patch: $patch_path" }
     }
+    let text = strip_bom(raw_text)
     let doc = std.json.Value.parse(text) catch { _ => fail Err { msg: "invalid JSON in patch: $patch_path" } }
     let count: u64 = 0
 
