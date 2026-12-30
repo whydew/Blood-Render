@@ -1,11 +1,15 @@
 // The first Blood Review's arrangement: tabs, tools, render beside reference, angle
 // readout underneath, feedback on the right. Panels dock and resize like a 3D app's.
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
+import { Popover } from "@base-ui/react/popover"
 import {
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Hand,
   ImagePlus,
   Images,
+  LayoutGrid,
   Maximize,
   MessageSquareText,
   Minus,
@@ -30,6 +34,7 @@ import {
 } from "@/components/ui/resizable"
 import { cell, sheet } from "@/lib/draw"
 import {
+  canPose,
   canTurn,
   isDraft,
   store,
@@ -92,8 +97,106 @@ export function Small({
   )
 }
 
+/** Every character and picture at once, for when the tabs do not fit. */
+function Overview() {
+  const { items, current } = useStore()
+  const [open, setOpen] = useState(false)
+  return (
+    <Popover.Root onOpenChange={setOpen} open={open}>
+      <Popover.Trigger
+        className="flex h-9 shrink-0 items-center gap-2 rounded-lg bg-panel px-3 text-[13px] hover:bg-hover data-[popup-open]:bg-accent-surface data-[popup-open]:text-focus"
+        title="Show everything at once"
+      >
+        <LayoutGrid className="size-4" /> All {items.length}
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner align="end" className="z-50" sideOffset={6}>
+          <Popover.Popup
+            aria-label="All characters and pictures"
+            className="grid max-h-[min(640px,var(--available-height))] w-[min(760px,calc(100vw-24px))] grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-1 overflow-y-auto rounded-lg border border-line bg-panel p-2 shadow-xl"
+          >
+            {items.map((i) => (
+              <button
+                aria-current={i === current}
+                className="min-w-0 rounded-lg p-1.5 text-left text-xs text-muted hover:bg-hover hover:text-text aria-[current=true]:bg-accent-surface aria-[current=true]:text-focus"
+                key={i.source.path}
+                onClick={() => {
+                  store.select(i.source.path)
+                  setOpen(false)
+                }}
+                title={i.source.path}
+                type="button"
+              >
+                <span className="grid h-32 place-items-center overflow-hidden rounded-md bg-video">
+                  {i.thumb && (
+                    <img
+                      alt=""
+                      className={cn(
+                        "size-full",
+                        i.source.project ? "object-cover" : "object-contain"
+                      )}
+                      draggable={false}
+                      src={i.thumb}
+                    />
+                  )}
+                </span>
+                <span className="mt-1.5 flex items-center gap-1.5">
+                  <span className="line-clamp-2 min-w-0 flex-1 wrap-anywhere">
+                    {i.source.name}
+                  </span>
+                  {isDraft(i) && (
+                    <>
+                      <Ring className="size-3 shrink-0 text-mark" />
+                      <span className="sr-only">, has unsent feedback</span>
+                    </>
+                  )}
+                </span>
+              </button>
+            ))}
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
+  )
+}
+
 function Header() {
   const { items, current, problem } = useStore()
+  const row = useRef<HTMLDivElement>(null)
+  const [hidden, setHidden] = useState({ left: false, right: false })
+  const path = current?.source.path
+  useEffect(() => {
+    const el = row.current!
+    const measure = () => {
+      const left = el.scrollLeft > 1
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+      setHidden((was) =>
+        was.left === left && was.right === right ? was : { left, right }
+      )
+    }
+    // React attaches wheel listeners as passive, and a mouse wheel only scrolls down.
+    const wheel = (e: WheelEvent) => {
+      if (!e.deltaY || e.ctrlKey) return
+      e.preventDefault()
+      el.scrollLeft += e.deltaY
+    }
+    const watch = new ResizeObserver(measure)
+    watch.observe(el)
+    for (const tab of el.children) watch.observe(tab)
+    el.addEventListener("scroll", measure)
+    el.addEventListener("wheel", wheel, { passive: false })
+    return () => {
+      watch.disconnect()
+      el.removeEventListener("scroll", measure)
+      el.removeEventListener("wheel", wheel)
+    }
+  }, [items])
+  const crowded = hidden.left || hidden.right
+  useEffect(() => {
+    row.current
+      ?.querySelector("[aria-selected=true]")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [path, crowded])
   return (
     <header className="flex h-13 shrink-0 items-center gap-5 pr-4 pl-3">
       <span className="flex shrink-0 items-center gap-2.5 text-[15px] font-semibold">
@@ -102,7 +205,12 @@ function Header() {
       <div
         aria-label="Characters"
         className="flex min-w-0 flex-1 [scrollbar-width:none] gap-1 overflow-x-auto"
+        ref={row}
         role="tablist"
+        style={{
+          // Tabs fade out on the side where there are more.
+          maskImage: `linear-gradient(to right, transparent, #000 ${hidden.left ? 32 : 0}px, #000 calc(100% - ${hidden.right ? 32 : 0}px), transparent)`,
+        }}
       >
         {items.map((i) => (
           <button
@@ -136,6 +244,7 @@ function Header() {
           </button>
         ))}
       </div>
+      {crowded && <Overview />}
       <span
         className={cn(
           "flex shrink-0 items-center gap-2 text-xs",
@@ -449,8 +558,68 @@ function Timeline({ item }: { item: Item }) {
   )
 }
 
+/** What stretches in the pose. The places are for agents, so they stay in the tooltip. */
+function Strain({ item }: { item: Item }) {
+  const pose = item.source.poses[item.pose]
+  if (!pose || !item.says) return null
+  return (
+    <span title={item.says}>
+      {pose.name}:{" "}
+      <span className="text-text">{item.says.replace(/ \([^)]*\)/g, "")}</span>
+    </span>
+  )
+}
+
+/** Trial poses, which show where skin or cloth gives. */
+function Poses({ item }: { item: Item }) {
+  const free = canPose(item)
+  const row = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    row.current
+      ?.querySelector("[aria-pressed=true]")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [item.wantedPose])
+  return (
+    <div
+      aria-label="Pose"
+      className="mt-1.5 flex h-10 shrink-0 items-center gap-0.5 rounded-lg bg-panel px-1.5"
+      role="group"
+    >
+      <Small
+        disabled={!free}
+        icon={ChevronLeft}
+        label="Previous pose ([)"
+        onClick={() => store.strike(item, item.wantedPose - 1)}
+      />
+      <Small
+        disabled={!free}
+        icon={ChevronRight}
+        label="Next pose (])"
+        onClick={() => store.strike(item, item.wantedPose + 1)}
+      />
+      <div
+        className="ml-1 flex min-w-0 flex-1 [scrollbar-width:none] gap-0.5 overflow-x-auto"
+        ref={row}
+      >
+        {item.source.poses.map((p, n) => (
+          <button
+            aria-pressed={n === item.wantedPose}
+            className="h-7 shrink-0 rounded-md px-2.5 text-xs whitespace-nowrap text-muted first-letter:uppercase hover:bg-hover hover:text-text disabled:hover:bg-transparent aria-pressed:bg-accent-surface aria-pressed:text-focus"
+            disabled={!free}
+            key={p.name}
+            onClick={() => store.strike(item, n)}
+            type="button"
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function Status({ item }: { item: Item }) {
-  const { linked, problem } = useStore()
+  const { items, linked, problem } = useStore()
   const turns = canTurn(item)
   return (
     <footer className="flex h-8 shrink-0 items-center gap-5 px-4 text-[12px] text-muted">
@@ -469,9 +638,14 @@ function Status({ item }: { item: Item }) {
           {turns && <span>Drag to orbit</span>}
           <span>Right-drag to pan</span>
           <span>Scroll to zoom</span>
-          {!turns && item.count > 1 && (
-            <span>Send or undo your marks to turn again</span>
-          )}
+          {items.length > 1 && <span>← → for the next picture</span>}
+          {item.marks.length > 0 &&
+            (item.count > 1 || item.source.poses.length > 1) && (
+              <span>
+                Send or undo your marks to{" "}
+                {item.count > 1 ? "turn" : "change pose"} again
+              </span>
+            )}
         </>
       )}
       <span className="ml-auto shrink-0">
@@ -506,9 +680,12 @@ export function Workspace({ item }: { item: Item }) {
                 <section aria-label="Render" className={panel}>
                   <PanelHeader
                     detail={
-                      view && item.compare === "wipe"
-                        ? `with reference, ${name}`
-                        : undefined
+                      <>
+                        {view && item.compare === "wipe" && (
+                          <>with reference, {name} </>
+                        )}
+                        <Strain item={item} />
+                      </>
                     }
                     title="Render"
                   >
@@ -516,6 +693,16 @@ export function Workspace({ item }: { item: Item }) {
                   </PanelHeader>
                   <div className="viewport studio relative min-h-0 flex-1 overflow-hidden">
                     {item.image && <Stage item={item as Shown} />}
+                    {item.liveAsked && item.liveRevision !== null && (
+                      <p className="absolute bottom-3 left-3 rounded-md bg-raised px-2 py-1 text-[12px] text-muted">
+                        Updating to the newest version…
+                      </p>
+                    )}
+                    {!item.image && item.liveAsked && (
+                      <p className="absolute inset-0 grid place-items-center text-[13px] text-muted">
+                        Preparing the 3D model. This is saved for next time.
+                      </p>
+                    )}
                     {view && item.compare === "wipe" && (
                       <Wipe item={item as Shown} view={view} />
                     )}
@@ -539,6 +726,7 @@ export function Workspace({ item }: { item: Item }) {
                 </>
               )}
             </ResizablePanelGroup>
+            {item.source.poses.length > 1 && <Poses item={item} />}
             {item.count > 1 && <Timeline item={item} />}
           </div>
         </ResizablePanel>

@@ -8,7 +8,7 @@ pub struct Camera {
     pub orbit_yaw: Option<f32> = .None
 }
 
-priv fn mat_for(c: Character, id: u32) -> Material {
+pub fn mat_for(c: Character, id: u32) -> Material {
     if id == MAT_HAIR { c.hair }
     else if id == MAT_EYE { c.eye }
     else if id == MAT_SHIRT { c.shirt }
@@ -313,7 +313,7 @@ pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh,
     render_panel_tex(mut img, ox, oy, pw, ph, m, c, empty_textures(), cam)
 }
 
-priv fn auto_frame(m: Mesh) -> (Vec3, f32) {
+pub fn auto_frame(m: Mesh) -> (Vec3, f32) {
     let bounds = mesh_bounds(m)
     let lo = bounds.0
     let hi = bounds.1

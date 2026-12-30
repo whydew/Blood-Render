@@ -23,6 +23,8 @@ sealed class Source {
     public bool Project, Strip;
     public DateTime Stamp, MeshStamp;
     public Dictionary<string,string> Pictures;
+    // The poses the character can be shown in, as Blood lists them: { name, says }. The first is the one it rests in.
+    public object Poses = new object[0];
     public string Revision { get { return Stamp.Ticks + "-" + MeshStamp.Ticks; } }
     DateTime MeshNow { get { return Mesh == null ? DateTime.MinValue : File.GetLastWriteTimeUtc(Mesh); } }
     public bool Stale { get { return File.GetLastWriteTimeUtc(Path) != Stamp || MeshNow != MeshStamp; } }
@@ -35,6 +37,7 @@ sealed class Source {
             const string suffix = "_turntable_strip";
             source.Strip = source.Name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
             if (source.Strip) source.Name = source.Name.Substring(0, source.Name.Length - suffix.Length);
+            source.ReadPoses(System.IO.Path.ChangeExtension(file.FullName, ".json"));
             return source;
         }
         source.Project = true;
@@ -45,8 +48,23 @@ sealed class Source {
         if (data.TryGetValue("name", out value) && !String.IsNullOrWhiteSpace(value as string)) source.Name = (string)value;
         if (data.TryGetValue("base_mesh", out value) && !String.IsNullOrEmpty(value as string))
             source.Mesh = System.IO.Path.Combine(work, (string)value);
+        object parts, who;
+        var studio = data.TryGetValue("studio", out value) ? value as Dictionary<string,object> : null;
+        if (studio != null && studio.TryGetValue("parts", out parts) && studio.TryGetValue("who", out who))
+            source.Mesh = System.IO.Path.Combine(work, Convert.ToString(parts), who + "_face_v.bin");
         source.MeshStamp = source.MeshNow;
         return source;
+    }
+    // A picture with one panel per pose has its notes beside it. They count as part of its revision, like a mesh.
+    void ReadPoses(string notes) {
+        if (!File.Exists(notes)) return;
+        var data = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(notes)) as Dictionary<string,object>;
+        object value;
+        if (data == null || !data.TryGetValue("schema", out value) || value as string != "human_blood.poses/v1") return;
+        Poses = data["poses"];
+        Name = (string)data["name"];
+        Mesh = notes;
+        MeshStamp = MeshNow;
     }
     // Left, top, right and bottom of everything drawn, in picture pixels, or null.
     public static double[] Around(System.Collections.IEnumerable strokes) {
@@ -88,13 +106,17 @@ sealed class OrbitRenderer {
     readonly string renderer;
     readonly Stopwatch idle = new Stopwatch();
     Process worker;
-    string project, revision;
+    long patience = 5000;               // a mesh that takes long to load stays longer
+    string project, revision, says = "";
+    Stopwatch loading;
+    int posed;
     Dictionary<string,string> pictures;
+    object poses;
     public OrbitRenderer(string renderer) { this.renderer = renderer; }
 
     public void ReleaseIdle() {
         if (!Monitor.TryEnter(this)) return;
-        try { if (worker != null && idle.ElapsedMilliseconds > 5000) Stop(); }
+        try { if (worker != null && idle.ElapsedMilliseconds > patience) Stop(); }
         finally { Monitor.Exit(this); }
     }
     void Stop() {
@@ -103,33 +125,45 @@ sealed class OrbitRenderer {
         worker.Dispose();
         worker = null;
     }
-    // Returns size * size BGR24 pixels, exactly as Blood streams them.
-    public byte[] Frame(Source source, int yaw, int pitch, string pace) {
+    // Returns size * size BGR24 pixels, exactly as Blood streams them, and what stretches in the pose.
+    public Tuple<byte[],string> Frame(Source source, int yaw, int pitch, string pace, int pose) {
         lock (this) {
             if (worker == null || worker.HasExited || project != source.Path || revision != source.Revision) {
                 Stop();
-                worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures") {
+                loading = Stopwatch.StartNew();
+                worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures --poses") {
                     WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardInput = true, RedirectStandardOutput = true
                 });
                 project = source.Path; revision = source.Revision;
-                // Blood sends the model's picture list once, before any binary frames.
-                string header = worker.StandardOutput.ReadLine();
-                if (header == null) { Stop(); throw new IOException("Blood could not load this project"); }
+                // Blood sends the model's picture list and its poses once, before any binary frames.
+                string header = worker.StandardOutput.ReadLine(), list = worker.StandardOutput.ReadLine();
+                if (list == null) { Stop(); throw new IOException("Blood could not load this project"); }
                 pictures = new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(header);
+                poses = new JavaScriptSerializer().DeserializeObject(list);
+                posed = 0; says = "";
             }
             source.Pictures = pictures;
+            source.Poses = poses;
+            if (pose != posed) {
+                worker.StandardInput.WriteLine("says pose:" + pose);
+                worker.StandardInput.Flush();
+                says = worker.StandardOutput.ReadLine();
+                if (says == null) { Stop(); throw new IOException("Blood stopped before finishing the pose"); }
+                posed = pose;
+            }
             int size = pace == "drag" ? 384 : pace == "play" ? 640 : 1280;
             var pixels = new byte[size * size * 3];
-            worker.StandardInput.WriteLine("yaw:" + yaw + ":" + pitch + (size == 1280 ? "" : ":" + pace));
+            worker.StandardInput.WriteLine("yaw:" + yaw + ":" + pitch + (size == 1280 ? "" : ":" + pace) + " pose:" + pose);
             worker.StandardInput.Flush();
             for (int offset = 0; offset < pixels.Length;) {
                 int n = worker.StandardOutput.BaseStream.Read(pixels, offset, pixels.Length - offset);
                 if (n == 0) { Stop(); throw new IOException("Blood stopped before returning a frame"); }
                 offset += n;
             }
+            if (loading != null) { patience = loading.ElapsedMilliseconds > 4000 ? 600000 : 5000; loading = null; }
             idle.Restart();
-            return pixels;
+            return Tuple.Create(pixels, says);
         }
     }
 }
@@ -151,12 +185,19 @@ sealed class Review : Form {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 50 };
     // Feedback on disk by id. A sent file never changes, so each one is read once.
     readonly Dictionary<string,Note> notes = new Dictionary<string,Note>();
+    // One maker at a time for each model.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string,object> living = new System.Collections.Concurrent.ConcurrentDictionary<string,object>();
     // Notes being saved. Their files arrive first, so the JSON never lists one that is missing.
     readonly HashSet<string> saving = new HashSet<string>();
     HashSet<string> pictures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     volatile bool dirty = true;
     // Unsent feedback lives in the page, so the page decides whether the window may close.
     bool guard;
+    // Saved notes the thread has not been told about, and how the last try went: sending, busy, asking or failed.
+    readonly HashSet<string> untold = new HashSet<string>();
+    string delivery = "sending";
+    Task<string> telling;
+    DateTime nextTell;
     int ticks;
     string state = "{}";
 
@@ -169,6 +210,7 @@ sealed class Review : Form {
         Guid id;
         thread = Guid.TryParse(target, out id) ? id.ToString() : null;
         Directory.CreateDirectory(folder);
+        if (File.Exists(Path.Combine(inbox, "untold.txt"))) untold.UnionWith(File.ReadAllLines(Path.Combine(inbox, "untold.txt")));
         dark = (Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             "AppsUseLightTheme", 1) ?? 1).Equals(0);
         Text = "Blood Review";
@@ -190,6 +232,7 @@ sealed class Review : Form {
             // Reference pictures and followed projects can sit outside the watched folder.
             if (++ticks % 20 == 0) { orbit.ReleaseIdle(); dirty = true; }
             if (dirty || sources.Values.Any(s => s.Stale)) Scan();
+            Tell();
         };
         Load += delegate { Start(); };
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
@@ -197,7 +240,7 @@ sealed class Review : Form {
             e.Cancel = true;
             web.CoreWebView2.PostWebMessageAsJson("{\"type\":\"close\"}");
         };
-        FormClosed += delegate { timer.Dispose(); watcher.Dispose(); };
+        FormClosed += delegate { timer.Dispose(); watcher.Dispose(); TellBeforeClosing(); };
     }
 
     async void Start() {
@@ -259,11 +302,23 @@ sealed class Review : Form {
                     case "/frame": {
                         var source = sources[query["source"]];
                         int yaw = Int32.Parse(query["yaw"]), pitch = Int32.Parse(query["pitch"]);
+                        int pose = Int32.Parse(query["pose"]);
                         string pace = query["pace"];
                         type = "application/octet-stream";
                         headers = Stamp(source);
-                        body = await Task.Run(() => orbit.Frame(source, yaw, pitch, pace));
+                        var frame = await Task.Run(() => orbit.Frame(source, yaw, pitch, pace, pose));
+                        body = frame.Item1;
+                        headers += "\nX-Says: " + Uri.EscapeDataString(frame.Item2);
                         dirty = true;
+                        break;
+                    }
+                    case "/live": {
+                        var source = sources[query["source"]];
+                        string made = source.Revision;
+                        type = "application/octet-stream";
+                        var live = await Task.Run(() => Live(source, made, query["kept"] == "1"));
+                        body = live.Item1;
+                        headers = "\nX-Revision: " + live.Item2;
                         break;
                     }
                     case "/still": {
@@ -325,10 +380,9 @@ sealed class Review : Form {
                         dirty = true;
                         break;
                     case "/notify":
-                        string id = (string)input["id"], level = (string)input["priority"];
-                        if (Path.GetFileName(id) != id) throw new ArgumentException("Not a note");
-                        string note = Path.Combine(inbox, id + ".json");
-                        await Task.Run(() => Notify(note, level));
+                        nextTell = DateTime.MinValue; // Try again now.
+                        if (telling == null) delivery = "sending";
+                        dirty = true;
                         break;
                     case "/guard":
                         guard = (bool)input["on"];
@@ -349,6 +403,32 @@ sealed class Review : Form {
             if (IsDisposed) return;
             e.Response = web.CoreWebView2.Environment.CreateWebResourceResponse(new MemoryStream(body), status,
                 status == 200 ? "OK" : "Failed", "Content-Type: " + type + "\nCache-Control: no-store" + headers);
+        }
+    }
+    // The model for the graphics card, kept on disk so it opens at once next time. A note beside it names the revision and the build it came from.
+    Tuple<byte[],string> Live(Source source, string revision, bool kept) {
+        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BloodReview", "live"), name;
+        using (var hash = System.Security.Cryptography.SHA256.Create())
+            name = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(source.Path.ToLowerInvariant())), 0, 12).Replace("-", "");
+        string file = Path.Combine(folder, name + ".live"), notes = Path.Combine(folder, name + ".txt"), renderer = Path.Combine(work, "human_blood.exe");
+        string tag = revision + " " + File.GetLastWriteTimeUtc(renderer).Ticks;
+        lock (living.GetOrAdd(name, _ => new object())) {
+            string had = File.Exists(notes) && File.Exists(file) ? File.ReadAllText(notes) : "";
+            if (had == tag) return Tuple.Create(File.ReadAllBytes(file), revision);
+            if (kept) return Tuple.Create(had == "" ? new byte[0] : File.ReadAllBytes(file), "older");
+            Directory.CreateDirectory(folder);
+            string fresh = file + ".new";
+            File.WriteAllBytes(fresh, new byte[0]);
+            using (var p = Process.Start(new ProcessStartInfo(renderer, "live \"" + source.Path + "\" \"" + fresh + "\"") {
+                WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true })) {
+                p.WaitForExit();
+                if (p.ExitCode != 0) throw new IOException("Blood could not make the model");
+            }
+            File.Delete(notes);
+            File.Delete(file);
+            File.Move(fresh, file);
+            File.WriteAllText(notes, tag);
+            return Tuple.Create(File.ReadAllBytes(file), revision);
         }
     }
     static string Stamp(Source source) {
@@ -381,6 +461,7 @@ sealed class Review : Form {
                     var next = Source.Read(file, follow ? opened[file.FullName] : work);
                     if (next == null) { ignored[file.FullName] = file.LastWriteTimeUtc; sources.Remove(file.FullName); continue; }
                     if (old != null) next.Pictures = old.Pictures;
+                    if (old != null && next.Project) next.Poses = old.Poses;
                     sources[file.FullName] = next;
                 } catch (Exception ex) {
                     if (!(ex is IOException || ex is ArgumentException || ex is InvalidOperationException ||
@@ -394,7 +475,7 @@ sealed class Review : Form {
             var items = sources.Values.OrderBy(s => Path.GetFileName(s.Path), StringComparer.OrdinalIgnoreCase).Select(s => {
                 var references = s.References();
                 foreach (dynamic r in references) seen.Add((string)r.path);
-                return new { path = s.Path, name = s.Name, project = s.Project, strip = s.Strip, revision = s.Revision,
+                return new { path = s.Path, name = s.Name, project = s.Project, strip = s.Strip, poses = s.Poses, revision = s.Revision,
                     changedUtc = s.Stamp.ToString("o"), references };
             }).ToArray();
             pictures = seen;
@@ -432,8 +513,8 @@ sealed class Review : Form {
                     : ((System.Collections.IEnumerable)attached).Cast<object>().Select(a => Path.GetFileName(Convert.ToString(a))).ToArray();
                 Func<string,object> get = key => { object value; note.Data.TryGetValue(key, out value); return value; };
                 var strokes = get("strokes") as System.Collections.ICollection;
-                found[id] = new { id, done, source = get("source"), priority = get("priority"), text = get("note"),
-                    createdUtc = get("createdUtc"), degrees = get("degrees"), pitch = get("pitch"),
+                found[id] = new { id, done, delivery = !done && thread != null && untold.Contains(id) ? delivery : null, source = get("source"), priority = get("priority"), text = get("note"),
+                    createdUtc = get("createdUtc"), degrees = get("degrees"), pitch = get("pitch"), pose = get("pose"),
                     marks = strokes == null ? 0 : strokes.Count, around = note.Around,
                     files = note.Files.Select(name => new { name, picture = Picture(name) != null }) };
             }
@@ -505,29 +586,81 @@ sealed class Review : Form {
         File.WriteAllBytes(root + ".png", Convert.FromBase64String((string)f["png"]));
         File.WriteAllText(root + ".tmp", json.Serialize(new { name = f["name"], source = f["source"], revisionUtc = f["revisionUtc"],
             createdUtc = DateTime.UtcNow.ToString("o"), priority = f["priority"], thread, note = f["note"],
-            frame = f["frame"], frames = f["frames"], degrees = f["degrees"], pitch = f["pitch"], reference = f["reference"],
+            frame = f["frame"], frames = f["frames"], degrees = f["degrees"], pitch = f["pitch"], pose = f["pose"], reference = f["reference"],
             strokes = f["strokes"], image = id + ".png",
             attachments = ((System.Collections.IEnumerable)f["attachments"]).Cast<string>().Select(name => id + ".files/" + Path.GetFileName(name)) }));
         File.Move(root + ".tmp", root + ".json");
         saving.Remove(id);
+        if (thread != null) { untold.Add(id); KeepUntold(); }
         return id;
     }
-    void Notify(string path, string level) {
+    // T3 only queues a message for a busy thread and never takes it back, even once the agent has handled the note.
+    // So notes are held here until the thread is free, and whatever is still in the inbox then goes as one message.
+    void Tell() {
+        if (thread == null || telling != null || DateTime.UtcNow < nextTell) return;
+        if (untold.RemoveWhere(id => !File.Exists(Path.Combine(inbox, id + ".json"))) > 0) KeepUntold();
+        if (untold.Count == 0) return;
+        var ids = untold.ToArray();
+        telling = Task.Run(() => {
+            try {
+                string found = Availability();
+                if (found == "free") { Notify(); return "sent"; }
+                return found;
+            } catch (Exception) { return "failed"; }
+        });
+        telling.ContinueWith(done => {
+            telling = null;
+            delivery = done.Result;
+            if (delivery == "sent") { untold.ExceptWith(ids); KeepUntold(); delivery = "sending"; }
+            nextTell = DateTime.UtcNow.AddSeconds(delivery == "sending" ? 0 : 10);
+            dirty = true;
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+    // Kept on disk, so a note is still sent if this window stops first.
+    void KeepUntold() { File.WriteAllLines(Path.Combine(inbox, "untold.txt"), untold); }
+    // A closed window cannot wait for the thread, so T3's queue takes over.
+    void TellBeforeClosing() {
         if (thread == null) return;
-        // Only the parsed GUID enters the shell. User content stays in the inbox.
-        var start = new ProcessStartInfo("cmd.exe", "/d /c t3.cmd thread send " + thread + " -") {
+        if (telling != null && telling.Wait(60000)) {
+            delivery = telling.Result;
+            if (delivery == "sent") untold.Clear();
+        }
+        untold.RemoveWhere(id => !File.Exists(Path.Combine(inbox, id + ".json")));
+        if (untold.Count > 0 && delivery != "asking") {
+            try { Notify(); untold.Clear(); } catch (Exception) { }
+        }
+        if (Directory.Exists(inbox)) KeepUntold();
+    }
+    // "free", "busy", or "asking" when a message would be taken as the answer to the agent's question.
+    string Availability() {
+        var reply = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue }
+            .Deserialize<Dictionary<string,object>>(T3("show " + thread + " --messages 0 --json", ""));
+        var now = (Dictionary<string,object>)reply["thread"];
+        if (Convert.ToInt32(now["pendingRequestCount"]) > 0) return "asking";
+        bool ended = new[] { "idle", "completed", "interrupted", "failed", "cancelled", "rolled_back" }.Contains((string)now["status"]);
+        return now["activeRunId"] == null && ended ? "free" : "busy";
+    }
+    void Notify() {
+        T3("send " + thread + " -", "New Blood Review feedback. In this inbox, open every review JSON, its adjacent marked PNG and every file under its attachments. " +
+            "Address Urgent, High, Normal, then Low. " +
+            "Move handled pairs, with their .files folder, into an addressed subfolder. Inbox: " + inbox);
+    }
+    // Only the parsed GUID enters the shell. Paths go through standard input.
+    static string T3(string command, string input) {
+        var start = new ProcessStartInfo("cmd.exe", "/d /c t3.cmd thread " + command) {
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System),
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+            RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8
         };
         using (var p = Process.Start(start)) {
-            string message = "[" + level + " priority] Open this Blood review JSON, its adjacent marked PNG and every file under its attachments. " +
-                "Check the same inbox for pending notes for this thread and address Urgent, High, Normal, then Low. " +
-                "Move handled pairs, with their .files folder, into an addressed subfolder. Review file: " + path;
-            var bytes = Encoding.UTF8.GetBytes(message);
+            var output = p.StandardOutput.ReadToEndAsync();
+            var bytes = Encoding.UTF8.GetBytes(input);
             p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
             p.StandardInput.Close();
-            if (!p.WaitForExit(15000)) throw new IOException("T3 timed out");
+            // On a loaded computer T3 can take over 15 seconds. Giving up early would send the message twice.
+            if (!p.WaitForExit(60000)) throw new IOException("T3 timed out");
             if (p.ExitCode != 0) throw new IOException("Check t3.cmd and the launch thread");
+            return output.Result;
         }
     }
 

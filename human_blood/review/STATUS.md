@@ -42,3 +42,24 @@
 
 - The note field is now a small Tiptap editor, as in T3 Code, so a file can sit in the sentence as a chip. Pictures keep a thumbnail above the text and other files get one quiet line. Repeated names are numbered.
 - Checked in the real window in dark and light: pasting mid-sentence, dropping, undo and redo, removing a thumbnail, switching characters, and sending. The saved note names each placed file in square brackets.
+
+## Trial poses
+
+- A row under the render picks a pose, which streams live and orbits. Pictures with a `human_blood.poses/v1` file beside them step through their panels. Notes gained a `pose`.
+- Checked in the real window: picking, stepping, orbiting, a draft kept over tab changes and over an edit in a pose, notes from a project and from a picture, returning to a sent note's pose, a note from before poses, stills and turntable strips. Dragging is as fast in a pose as at rest, and the rest view still matches the CLI pixel for pixel.
+
+## Many tabs
+
+- Tabs scroll with the wheel and fade where there are more, **All** opens a grid of every picture, arrows and Ctrl+Tab cycle, and plain pictures keep a thumbnail of the whole picture instead of a blank corner.
+- Checked in the real window with 16 and 18 tabs: scrolling to the end, picking from the grid, a full circle by keyboard, and arrows left to the caret inside a note.
+
+## Feedback stuck in T3's queue
+
+- Notes are held while the thread is busy, then go as one message for what is still in the inbox. Before, each note queued its own message, which stayed after the note was handled, and a T3 slower than 15 s looked like a failure, so trying again queued copies.
+- Checked in the real window with a stand-in `t3.cmd`: free, busy, handled meanwhile, waiting for an answer, an 18 s send, failure and retry, closing and reopening. Open: one try against a live thread.
+
+## Characters turn on the graphics card
+
+- `live.blood` writes any character once, plain mesh or studio figure. `ui/src/lib/live.ts` draws it with WebGL while it moves, and Blood's own picture replaces that when the view rests. Models are kept in `%LOCALAPPDATA%\BloodReview\live`; an older one shows while a new one is made. `studio_view.blood` opens a fitted studio character as a project.
+- Measured in the real window: a fitted person drags at 60 new pictures a second at 1280 px, one for every pointer move the test sent, against 0.6 s for a 384 px picture before, and opens in 2.2 s with the window's own start once saved. The drawing matches Blood's picture closely (PSNR 51 and 52 dB for meshes, 37 dB for the studio).
+- Open: poses other than rest are still drawn by Blood. A studio picture at rest takes 2.5 to 5 s, and while turning it has baked shadows only.
