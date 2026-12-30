@@ -131,7 +131,7 @@ pub fn lid_lashes(face: Part, balls: [Eyeball], tone: Vec3) -> Strands {
         let ball = balls[w]
         let o = opening_of(face.pos, tri, ball, Sight { yaw: 0.0, pitch: 0.0, k: 40.0, x: 0.0, y: 0.0 })
         if o.x.len() < 40 { continue }
-        for q in [(true, 74u64), (false, 40)] {
+        for q in [(true, 46u64)] {
             for i in 0..q.1 {
                 let id = w * 1000 + i + (if q.0 { 0 } else { 500 })
                 let t = (i.to_f32() + 0.5 + 0.6 * rnd_n(id, 91)) / q.1.to_f32()

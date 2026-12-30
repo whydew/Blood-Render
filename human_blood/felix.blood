@@ -53,7 +53,7 @@ priv fn bald_studio(p: Person, work: str) -> Studio needs { std.sys.Fs, std.task
     let surf = Surf { verts: [], tris: [] }
     add_face(mut surf, p)
     let eyes: Vec<Eyeball> = [felix_eye(p.face, 2), felix_eye(p.face, 3)]
-    Studio { surf, maps, iris: paint_iris(v3(52.0, 31.0, 19.0), 1), sclera: make_image(8, 8, 124, 114, 110), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), finished: true }
+    Studio { surf, maps, iris: paint_iris(v3(52.0, 31.0, 19.0), 1), sclera: make_image(8, 8, 148, 104, 98), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), finished: true }
 }
 
 priv fn felix_eye(face: Part, slot: u32) -> Eyeball { let e = eyeball(face, slot); e.iris = 0.63; e }
@@ -311,10 +311,10 @@ pub fn felix_pose(rig: Rig) -> Vec<Bend> fails { Err } {
         let hand = rig.bones[joint_of(rig, "hand${side.0}")?].rest
         let along = v_sub(hand, elbow)
         out.push(Bend { bone: "clavicle${side.0}", axis: ahead, deg: 2.0 * side.1 })
-        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 8.0 * side.1 })
-        aim(mut out, rig, "lowerarm${side.0}", "hand${side.0}", v3(0.40 * side.1, 0.09, -0.92))?
+        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 6.0 * side.1 })
+        aim(mut out, rig, "lowerarm${side.0}", "hand${side.0}", v3(0.47 * side.1, 0.09, -0.88))?
         // the palm looks ahead and a little in; the forearm turns with it
-        let way = v_norm(v3(0.37 * side.1, -0.03, -0.93))
+        let way = v_norm(v3(0.42 * side.1, -0.03, -0.91))
         let flat = v3(-0.60 * side.1, 0.80, 0.0)
         let f = stand(rig, out)[joint_of(rig, "hand${side.0}")?]
         let index = rig.bones[joint_of(rig, "index_01${side.0}")?].rest
@@ -327,7 +327,7 @@ pub fn felix_pose(rig: Rig) -> Vec<Bend> fails { Err } {
         let roll = std.f32.atan2(v_dot(v_cross(p, q), way), v_dot(p, q)) * 57.29578
         for t in [("lowerarm_twist_02", 0.3f32), ("lowerarm_twist_01", 0.65), ("hand", 1.0)] { out.push(Bend { bone: "${t.0}${side.0}", axis: along, deg: roll * t.1 }) }
         aim(mut out, rig, "hand${side.0}", "middle_01${side.0}", way)?
-        aim(mut out, rig, "thumb_01${side.0}", "thumb_02${side.0}", v3(0.40 * side.1, 0.32, -0.86))?
+        aim(mut out, rig, "thumb_01${side.0}", "thumb_02${side.0}", v3(0.80 * side.1, 0.22, -0.56))?
         out.push(Bend { bone: "thigh${side.0}", axis: ahead, deg: 2.3 * side.1 })
         out.push(Bend { bone: "foot${side.0}", axis: ahead, deg: -2.3 * side.1 })
         for f in ["index", "middle", "ring", "pinky"] {
@@ -465,7 +465,7 @@ priv fn felix_stubble(face: Part) -> Strands {
     let b = felix_eye(face, 3).c
     let mid = v_scale(v_add(a, b), 0.5)
     let size = 5.953 / v_len(v_sub(a, b))
-    grow_stubble(face, 26000, 0.15, v3(0.042, 0.029, 0.020), { p => let q = v_scale(v_sub(p, mid), size); beard_at(v3(q.x + 0.06, q.y + 7.606, q.z + 153.455)) })
+    grow_stubble(face, 60000, 0.16, v3(0.042, 0.029, 0.020), { p => let q = v_scale(v_sub(p, mid), size); let at = v3(q.x + 0.06, q.y + 7.606, q.z + 153.455); beard_at(at) * std.f32.lerp(0.42, 1.0, sstep(144.9, 143.6, at.z) * sstep(5.0, 7.0, at.y)) })
 }
 
 priv fn short_lashes(face: Part) -> Strands { lid_lashes(face, [felix_eye(face, 2), felix_eye(face, 3)], v3(0.016, 0.010, 0.008)) }
@@ -478,7 +478,7 @@ pub fn Strands.clone_strands(s: Strands) -> Strands {
 priv fn fair_cut() -> Cut {
     Cut { strands: 40000, locks: 420, waves: 130, line: felix_hairline(), soft: 1.3, part: -0.6, fringe: false, lift: 0.15, wave: 0.10, flick: 0.1,
         ends: [(0.0, 3.0), (30.0, 2.0), (50.0, 0.6), (72.0, -0.6), (88.0, -3.0), (102.0, -8.0), (120.0, -10.0), (180.0, -10.6)],
-        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.665, 0.368, 0.200), root: v3(0.050, 0.047, 0.050), grown: 0.0 }
+        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.715, 0.380, 0.196), root: v3(0.050, 0.047, 0.050), grown: 0.0 }
 }
 
 /// Fair hair with dark roots, parted near the middle, in layers down to the nape.
@@ -488,13 +488,13 @@ priv fn fair_hair(face: Part, h: Head, coat: Cut) -> Strands needs { std.tasks.T
 
 /// The brown bowl cut of the fourth outfit.
 priv fn bowl_cut() -> Cut {
-    Cut { strands: 90000, locks: 480, waves: 480, line: felix_hairline(), soft: 1.0, part: 0.0, fringe: true, lift: 1.1, wave: 0.16, flick: -0.15,
-        ends: [(0.0, 3.2), (28.0, 2.9), (42.0, 1.6), (54.0, -0.6), (66.0, -3.2), (80.0, -4.6), (100.0, -6.0), (130.0, -8.4), (180.0, -9.8)],
-        layer: 0.4, ragged: 0.48, cap: [], base: v3(0.041, 0.0245, 0.0160), root: v3(1.0, 1.0, 1.0), grown: 0.0 }
+    Cut { strands: 120000, locks: 480, waves: 480, line: felix_hairline(), soft: 1.0, part: 0.0, fringe: true, lift: 1.1, wave: 0.16, flick: -0.15,
+        ends: [(0.0, 2.3), (28.0, 2.1), (42.0, 1.0), (54.0, -1.4), (66.0, -4.0), (80.0, -5.0), (100.0, -6.0), (130.0, -8.4), (180.0, -9.8)],
+        layer: 0.4, ragged: 0.36, cap: [], base: v3(0.036, 0.0215, 0.0142), root: v3(1.0, 1.0, 1.0), grown: 0.0 }
 }
 
 priv fn felix_hairline() -> Vec<(f32, f32)> {
-    [(0.0, 6.0), (10.0, 6.4), (22.0, 6.6), (36.0, 5.6), (46.0, 4.2), (54.0, 2.2), (60.0, 0.6), (66.0, -0.8), (71.0, -1.4), (76.0, -0.6), (83.0, 0.0), (88.0, 0.5), (95.0, 0.9), (108.0, -1.6), (122.0, -4.4), (142.0, -5.4), (180.0, -5.4)]
+    [(0.0, 7.5), (10.0, 7.4), (22.0, 6.9), (36.0, 5.7), (46.0, 4.2), (54.0, 2.2), (60.0, 0.6), (66.0, -0.8), (71.0, -1.4), (76.0, -0.6), (83.0, 0.0), (88.0, 0.5), (95.0, 0.9), (108.0, -1.6), (122.0, -4.4), (142.0, -5.4), (180.0, -5.4)]
 }
 
 /// Photograph the head with hair from the portraits' cameras.

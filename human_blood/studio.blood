@@ -1001,9 +1001,9 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, p: Vec3, u: f32, w: f32, see
         let l = st.lights[i]
         let ndl = unit01((v_dot(n, l.dir) + 0.2) / 1.2)
         if ndl <= 0.0 { continue }
-        let jx = rnd(seed, i.to_u32() * 2 + 300) * 3.0 - 1.5
-        let jy = rnd(seed, i.to_u32() * 2 + 301) * 3.0 - 1.5
-        let vis = lit(l, st, i, o, jx, jy, 0.12, 2.6)
+        // several looks at the shadow: on the plain white of an eye a single one shows as grain
+        let vis: f32 = 0.0
+        for q in 0..6 { vis += lit(l, st, i, o, rnd(seed * 8 + q, i.to_u32() * 2 + 300) * 3.0 - 1.5, rnd(seed * 8 + q, i.to_u32() * 2 + 301) * 3.0 - 1.5, 0.12, 2.6) / 6.0 }
         irr = v_add(irr, v_scale(l.rad, vis * ndl))
     }
     // the cornea is rounder than the ball: its normals lean further out, so the lamp is seen in it
