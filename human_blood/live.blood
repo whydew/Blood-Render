@@ -1,0 +1,176 @@
+namespace human_blood
+
+// A studio figure as Blood Review's page draws it while it is being turned: the whole model once, for the graphics card,
+// instead of a photograph per view. The page's side is review/ui/src/lib/live.ts.
+//
+// One line of JSON padded with blanks to four bytes, then little-endian: vertices (place f32[3], direction i8[3],
+// openness u8, u and v f32), corners u32[3] per triangle, pictures sRGB u8[4] per point, and for each kind of hair its
+// points (place f32[3], sRGB colour u8[3], openness u8) and widths f32 per hair.
+
+/// What a square picture of a figure shows: `focus` in the middle, `tall` centimetres from top to bottom.
+@derive(Copy)
+pub struct Framed { pub focus: Vec3, pub tall: f32, pub fill: f32 }
+
+const LIVE_MAP: u64 = 1024     // pictures of skin and of large clothes are at most this wide, others half
+const LIVE_EYE: u64 = 256
+const LIVE_POINTS: u64 = 1500000    // of hair; a fuller head keeps every second, third, ... hair and widens it
+
+priv fn live_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(x.to_bits()) }
+priv fn live_i8(x: f32) -> u8 { ((std.f32.max(-1.0, std.f32.min(1.0, x)) * 127.0).round().to_i32() & 255).to_u8() }
+
+pub fn live_model(s: Studio, all: Strands, lashes: Strands, at: Framed) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let hair = lighter_hair(all)
+    // one draw for every material: the corners that share a kind and a picture
+    let order: Vec<(u32, u32)> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..s.surf.tris.len() {
+        let t = s.surf.tris[i]
+        let own = (t.kind, if t.kind == SURF_MOUTH || t.kind == SURF_CARUNCLE { 0 } else { t.tex })
+        let g = order.len()
+        for j in 0..order.len() { if order[j].0 == own.0 && order[j].1 == own.1 { g = j } }
+        if g == order.len() { order.push(own); groups.push([]) }
+        groups[g].push(i)
+    }
+
+    let uv: Vec<(f32, f32)> = Vec.with_capacity(s.surf.verts.len())
+    let places: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
+    let ways: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
+    for q in s.surf.verts { uv.push((q.u, q.v)); places.push(q.p); ways.push(q.n) }
+
+    let pictures: Vec<Image> = []
+    let draws = ""
+    let first: u64 = 0
+    for g in 0..order.len() {
+        let kind = order[g].0
+        let tex = order[g].1.to_u64()
+        if kind == SURF_EYE {
+            // an eye's picture is taken along its gaze
+            let e = s.eyes[tex]
+            let axes = eye_axes(e)
+            for i in groups[g] {
+                let t = s.surf.tris[i]
+                for c in [t.a, t.b, t.c] {
+                    let n = v_norm(v_sub(s.surf.verts[c.to_u64()].p, e.c))
+                    ways[c.to_u64()] = n
+                    uv[c.to_u64()] = (v_dot(n, axes.0) * 0.5 + 0.5, 0.5 - v_dot(n, axes.1) * 0.5)
+                }
+            }
+        }
+        pictures.push(live_picture(s, kind, tex, if kind == SURF_SKIN || groups[g].len() > 30000 { LIVE_MAP } else { LIVE_MAP / 2 }))
+        draws.push("${if g > 0 { "," } else { "" }}{\"kind\":$kind,\"first\":$first,\"count\":${groups[g].len() * 3},\"w\":${pictures[g].w},\"h\":${pictures[g].h}}")
+        first += groups[g].len() * 3
+    }
+
+    let open = openness(s, places, ways, at)
+    let eyes = ""
+    for i in 0..s.eyes.len() { let e = s.eyes[i].gaze; eyes.push("${if i > 0 { "," } else { "" }}[${e.x},${e.y},${e.z}]") }
+    let head = "{\"schema\":\"human_blood.live/v1\",\"focus\":[${at.focus.x},${at.focus.y},${at.focus.z}],\"tall\":${at.tall},\"fill\":${at.fill},\"paper\":[${s.paper.x},${s.paper.y},${s.paper.z}],\"verts\":${places.len()},\"corners\":$first,\"draws\":[$draws],\"eyes\":[$eyes],\"hair\":[${live_hair_says(hair)},${live_hair_says(lashes)}]}"
+    while (head.len() + 1) % 4 != 0 { head.push(" ") }
+    head.push("\n")
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    for i in 0..places.len() {
+        live_f32(mut out, places[i].x); live_f32(mut out, places[i].y); live_f32(mut out, places[i].z)
+        out.push_byte(live_i8(ways[i].x)); out.push_byte(live_i8(ways[i].y)); out.push_byte(live_i8(ways[i].z)); out.push_byte(open[i])
+        live_f32(mut out, uv[i].0); live_f32(mut out, uv[i].1)
+    }
+    for g in groups { for i in g { let t = s.surf.tris[i]; out.push_u32_le(t.a); out.push_u32_le(t.b); out.push_u32_le(t.c) } }
+    for p in pictures { for i in 0..(p.w * p.h) { out.push_byte(p.data[i * 3]); out.push_byte(p.data[i * 3 + 1]); out.push_byte(p.data[i * 3 + 2]); out.push_byte(255) } }
+    live_hair(mut out, s, hair, at)
+    live_hair(mut out, s, lashes, at)
+    out
+}
+
+priv fn live_hair_says(h: Strands) -> str { "{\"n\":${h.tone.len()},\"k\":${h.k},\"taper\":${h.taper}}" }
+
+priv fn live_hair(mut out: std.bytes.Bytes, s: Studio, h: Strands, at: Framed) needs { std.tasks.Tasks } {
+    let light = openness(s, h.pts, [], at)
+    for i in 0..h.tone.len() { for j in 0..h.k {
+        let q = i * h.k + j
+        let c = tone_along(h, i, j.to_f32() / (h.k - 1).to_f32())
+        live_f32(mut out, h.pts[q].x); live_f32(mut out, h.pts[q].y); live_f32(mut out, h.pts[q].z)
+        out.push_byte(srgb_byte(c.x)); out.push_byte(srgb_byte(c.y)); out.push_byte(srgb_byte(c.z)); out.push_byte(light[q])
+    } }
+    for w in h.wide { live_f32(mut out, w) }
+}
+
+/// At most `LIVE_POINTS` of the hair, looking as full.
+priv fn lighter_hair(h: Strands) -> Strands {
+    let step = h.pts.len() / LIVE_POINTS + 1
+    let out = Strands { k: h.k, pts: [], tone: [], wide: [], taper: h.taper, root: h.root, grown: [], tint: [] }
+    for q in 0..(h.tone.len() / step) {
+        let i = q * step
+        for j in 0..h.k { out.pts.push(h.pts[i * h.k + j]); if h.tint.len() > 0 { out.tint.push(h.tint[i * h.k + j]) } }
+        out.tone.push(h.tone[i])
+        out.wide.push(h.wide[i] * std.f32.pow(step.to_f32(), 0.6))
+        if h.grown.len() > 0 { out.grown.push(h.grown[i]) }
+    }
+    out
+}
+
+/// Right and up of an eye as it looks out.
+priv fn eye_axes(e: Eyeball) -> (Vec3, Vec3) {
+    let up = v_norm(v_sub(v3(0.0, 0.0, 1.0), v_scale(e.gaze, e.gaze.z)))
+    (v_cross(up, e.gaze), up)
+}
+
+/// The colour of one material, before any light falls on it.
+priv fn live_picture(s: Studio, kind: u32, tex: u64, most: u64) -> Image needs { std.tasks.Tasks } {
+    if kind == SURF_MOUTH { return make_image(1, 1, srgb_byte(0.09), srgb_byte(0.018), srgb_byte(0.014)) }
+    if kind == SURF_CARUNCLE { return make_image(1, 1, srgb_byte(0.25), srgb_byte(0.095), srgb_byte(0.075)) }
+    if kind == SURF_METAL || kind == SURF_RUBBER {
+        let c = color_at(s.maps[tex].color, s.lin, 0.5, 0.5)
+        return make_image(1, 1, srgb_byte(c.x), srgb_byte(c.y), srgb_byte(c.z))
+    }
+    let eye = kind == SURF_EYE
+    let w = if eye { LIVE_EYE } else { std.num.min(most, s.maps[tex].color.w) }
+    let h = if eye { LIVE_EYE } else { std.num.min(most, s.maps[tex].color.h) }
+    let img = make_image(w, h, 0, 0, 0)
+    std.tasks.par_for_chunks_mut(mut img.data, w * 3, { y, mut row =>
+        for x in 0..w {
+            let sum = v3(0.0, 0.0, 0.0)
+            for q in 0..4 {
+                let u = (x.to_f32() + 0.25 + 0.5 * (q % 2).to_f32()) / w.to_f32()
+                let v = (y.to_f32() + 0.25 + 0.5 * (q / 2).to_f32()) / h.to_f32()
+                let c = if eye {
+                    let e = s.eyes[tex]
+                    let axes = eye_axes(e)
+                    let a = u * 2.0 - 1.0
+                    let b = 1.0 - v * 2.0
+                    let n = v_norm(v_add(v_add(v_scale(axes.0, a), v_scale(axes.1, b)), v_scale(e.gaze, std.f32.max(0.0, 1.0 - a * a - b * b).sqrt())))
+                    eye_color(s, tex, v_add(e.c, v_scale(n, e.r)), e.gaze, 0.1, 0.1).0
+                } else if kind == SURF_SKIN { skin_color(s, tex.to_u32(), u, v) } else {
+                    let m = s.maps[tex]
+                    let c = color_at(m.color, s.lin, u, v)
+                    v3(c.x * m.gain.x, c.y * m.gain.y, c.z * m.gain.z)
+                }
+                sum = v_add(sum, v_scale(c, 0.25))
+            }
+            row[x * 3] = srgb_byte(sum.x)
+            row[x * 3 + 1] = srgb_byte(sum.y)
+            row[x * 3 + 2] = srgb_byte(sum.z)
+        }
+    })
+    img
+}
+
+priv fn flat_corner(x: f32, z: f32) -> SurfVert { SurfVert { p: v3(x, 0.0, z), n: v3(0.0, 1.0, 0.0), t: v3(1.0, 0.0, 0.0), b: v3(0.0, 0.0, -1.0), u: x, v: z } }
+
+test "a live model says what it holds" {
+    let blank = make_image(2, 2, 128, 128, 128)
+    let surf = Surf { verts: [flat_corner(0.0, 0.0), flat_corner(1.0, 0.0), flat_corner(0.0, 1.0)], tris: [SurfTri { a: 0, b: 1, c: 2, kind: SURF_CLOTH, tex: 0 }] }
+    let hair = Strands { k: 2, pts: [v3(0.0, 5.0, 0.0), v3(0.0, 5.0, 1.0)], tone: [v3(1.0, 0.0, 0.0)], wide: [0.01], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+    let s = Studio { surf, maps: [Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(2, 2, 128, 128, 128), normal: blank }], iris: [], sclera: make_image(2, 2, 0, 0, 0), eyes: [], hair: no_hair(), lashes: no_hair(), lin: srgb_table(), paper: v3(1.0, 1.0, 1.0), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    let out = provide { std.tasks.PoolTasks } { live_model(s, hair, no_hair(), Framed { focus: v3(0.0, 0.0, 0.0), tall: 10.0, fill: 0.5 }) }
+    let head: u64 = 0
+    let b = out.view_of()
+    while b[head] != 10 { head += 1 }
+    head += 1
+    assert head % 4 == 0
+    // three vertices, three corners, a 2 by 2 picture, two points of hair and its width
+    assert b.len() - head == 3 * 24 + 3 * 4 + 4 * 4 + 2 * 16 + 4
+    // nothing stands before the free side of the triangle
+    assert b[head + 15] > 200
+    assert b[head + 3 * 24 + 12] == 128
+}

@@ -43,8 +43,15 @@ pub fn skirt_skin(pos: [Vec3], m: Mesh, base: u32, c: Character) -> Nearby {
 /// `apply_pose` with the skirt hanging on her as she stands then, instead of bent by her bones.
 pub fn pose_dressed(m: Mesh, rig: Rig, c: Character, pose: str, phase: f32) -> Mesh {
     let out = apply_pose(m, rig, pose, phase)
+    if pose == "rest" || pose == "turntable" { return out }
+    if hang_skirt(mut out, m, c) { recompute_normals(mut out) }
+    out
+}
+
+/// Let the skirt of a posed character hang. `m` is the character at rest. False if there is none.
+pub fn hang_skirt(mut out: Mesh, m: Mesh, c: Character) -> bool {
     let n = skirt_points(c)
-    if n == 0 || pose == "rest" || pose == "turntable" { return out }
+    if n == 0 { return false }
     let base = m.pos.len() - n
     let held = skirt_held()
     let edges = skirt_edges()
@@ -57,8 +64,7 @@ pub fn pose_dressed(m: Mesh, rig: Rig, c: Character, pose: str, phase: f32) -> M
         hung = hang_cloth(hung, cut, part[base..], held, edges, skirt_skin(part, m, base.to_u32(), c), if step < 12 { 0.05 } else { 0.5 })
     }
     for i in 0..n { out.pos[base + i] = hung[i] }
-    recompute_normals(mut out)
-    out
+    true
 }
 
 const WALK_MOMENTS: u64 = 16

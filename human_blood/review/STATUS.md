@@ -42,3 +42,24 @@
 
 - The note field is now a small Tiptap editor, as in T3 Code, so a file can sit in the sentence as a chip. Pictures keep a thumbnail above the text and other files get one quiet line. Repeated names are numbered.
 - Checked in the real window in dark and light: pasting mid-sentence, dropping, undo and redo, removing a thumbnail, switching characters, and sending. The saved note names each placed file in square brackets.
+
+## Trial poses
+
+- A row under the render picks a pose, which streams live and orbits. Pictures with a `human_blood.poses/v1` file beside them step through their panels. Notes gained a `pose`.
+- Checked in the real window: picking, stepping, orbiting, a draft kept over tab changes and over an edit in a pose, notes from a project and from a picture, returning to a sent note's pose, a note from before poses, stills and turntable strips. Dragging is as fast in a pose as at rest, and the rest view still matches the CLI pixel for pixel.
+
+## Many tabs
+
+- Tabs scroll with the wheel and fade where there are more, **All** opens a grid of every picture, arrows and Ctrl+Tab cycle, and plain pictures keep a thumbnail of the whole picture instead of a blank corner.
+- Checked in the real window with 16 and 18 tabs: scrolling to the end, picking from the grid, a full circle by keyboard, and arrows left to the caret inside a note.
+
+## Feedback stuck in T3's queue
+
+- Notes are held while the thread is busy, then go as one message for what is still in the inbox. Before, each note queued its own message, which stayed after the note was handled, and a T3 slower than 15 s looked like a failure, so trying again queued copies.
+- Checked in the real window with a stand-in `t3.cmd`: free, busy, handled meanwhile, waiting for an answer, an 18 s send, failure and retry, closing and reopening. Open: one try against a live thread.
+
+## Detailed figures turn on the graphics card
+
+- `live.blood` writes a studio figure once, `ui/src/lib/live.ts` draws it with WebGL while it moves, and Blood's own picture replaces that when the view rests. Models are kept in `%LOCALAPPDATA%\BloodReview\live`, so they open at once; an older one shows while a new one is made. Turn bar previews and tab faces of these figures no longer queue in front of the open view.
+- Measured on Felix's head: drag from 2 pictures a second (384 px) to over 100 (1280 px), no page frame over 13 ms; opening from 33 s to 1.6 s with the window's own start, or 15 to 29 s the first time ever. Ordinary characters took 5 ms a frame already and are unchanged. 41 Blood tests pass.
+- Open: Blood's own picture at rest still takes 5 s (about 17 s for the first), and the graphics card shows no cast shadows, only baked ones.

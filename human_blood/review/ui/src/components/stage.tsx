@@ -34,7 +34,9 @@ const cursors = {
 /** Fills the height with the character, unless that would cut off its arms. */
 export function place(item: Shown, w: number, h: number): Box {
   const width = shotWidth(shotOf(item))
-  const needed = item.source.project ? width * item.reach : width
+  // Arms held out need more room than `reach` measured at rest. Blood never fills more than this.
+  const reach = item.pose ? Math.max(item.reach, 0.62) : item.reach
+  const needed = item.source.project ? width * reach : width
   const scale = Math.min(w / needed, h / item.image.height) * item.zoom
   const box = { w: width * scale, h: item.image.height * scale }
   return {

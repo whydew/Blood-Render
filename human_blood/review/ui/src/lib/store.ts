@@ -1,9 +1,11 @@
+import { Live } from "@/lib/live"
 import { useSyncExternalStore } from "react"
 
 import {
   drawCell,
   newSheet,
   portrait,
+  thumbnail,
   sheet,
   toPng,
   type Point,
@@ -31,6 +33,7 @@ type Snapshot = Shot & {
   revisionUtc: string
   frame: number
   pitch: number
+  pose: string | null
   reference: string | null
 }
 
@@ -43,12 +46,26 @@ export type Item = {
   image: ImageBitmap | null
   revision: string
   revisionUtc: string
+  /** The model on the graphics card, for a figure Blood is slow to photograph. */
+  live: Live | null
+  /** The revision `live` was made from. Null until the host has answered, for every project. */
+  liveRevision: string | null
+  liveAsked: boolean
+  /** Whether the image is a drawing of `live` that Blood's own picture still has to replace. */
+  sketch: boolean
   /** Steps in a full turn: 360 for a project, the panels of a turntable strip, 1 for a still. */
   count: number
   frame: number
   pitch: number
   wantedFrame: number
   wantedPitch: number
+  /** The pose on show, counted in `source.poses`. */
+  pose: number
+  wantedPose: number
+  /** What stretches in that pose. */
+  says: string
+  /** Panels in a picture of poses, otherwise 1. */
+  panels: number
   zoom: number
   x: number
   y: number
@@ -64,6 +81,8 @@ export type Item = {
   preferBody: boolean
   /** The face in the character list, and the revision it shows. */
   face: string | null
+  /** The whole picture, for the overview. */
+  thumb: string | null
   faceRevision: string
   /** How much of the frame's width the character needs, from 0 to 1. */
   reach: number
@@ -84,11 +103,13 @@ export const yawOf = (i: Item) => (i.frame * 360) / i.count
 export const shotOf = (i: Shown): Shot => ({
   image: i.image,
   marks: i.marks,
-  column: i.source.project ? 0 : i.frame,
-  columns: i.source.project ? 1 : i.count,
+  column: i.source.project ? 0 : i.panels > 1 ? i.pose : i.frame,
+  columns: i.source.project ? 1 : i.panels > 1 ? i.panels : i.count,
 })
 export const canTurn = (i: Item) => i.count > 1 && i.marks.length === 0
-const previewKey = (i: Item) => `${i.source.revision} ${i.pitch}`
+export const canPose = (i: Item) =>
+  i.source.poses.length > 1 && i.marks.length === 0
+const previewKey = (i: Item) => `${i.source.revision} ${i.pitch} ${i.pose}`
 
 class Store {
   items: Item[] = []
@@ -104,7 +125,6 @@ class Store {
   /** Puts files at the caret of the open note. The editor sets this. */
   place: ((files: Attachment[]) => void) | null = null
   /** Notes saved to the inbox that T3 did not confirm. */
-  undelivered = new Set<string>()
   sending = false
   closing = false
   turning = false
@@ -119,6 +139,8 @@ class Store {
   private version = 0
   private attached = 0
   private rendering = false
+  private moved = 0
+  private settle = 0
   private hostProblem: string | null = null
   private guarded = false
 
@@ -128,6 +150,7 @@ class Store {
   }
   snapshot = () => this.version
   changed() {
+    this.drawLive()
     this.version++
     for (const fn of this.listeners) fn()
     const guard = this.sending || this.items.some(isDraft)
@@ -136,6 +159,79 @@ class Store {
       void host.guard(guard)
     }
     void this.render()
+    void this.fetchLive()
+  }
+
+  /** Whether Blood may be asked for pictures: not while it is making the model for the graphics card. */
+  private ready = (i: Item) =>
+    !i.source.project || i.liveRevision === i.source.revision
+
+  /** Draws the wanted view on the graphics card, at once. */
+  private drawLive() {
+    const i = this.current
+    if (!i?.live || this.drawing) return
+    if (
+      i.image &&
+      i.wantedFrame === i.frame &&
+      i.wantedPitch === i.pitch &&
+      i.revision === i.liveRevision
+    )
+      return
+    // A new model must not replace the finished picture of an older one before anything moves, unless it is newer.
+    const image = i.live.draw((i.wantedFrame * 360) / i.count, i.wantedPitch)
+    if (!image) {
+      // The graphics card was reset. The host still has the model.
+      i.live = null
+      i.liveRevision = null
+      return
+    }
+    this.moved = performance.now()
+    const revisionUtc =
+      i.liveRevision === i.source.revision ? i.source.changedUtc : i.revisionUtc
+    this.show(
+      i,
+      { image, revision: i.liveRevision!, revisionUtc, says: "" },
+      i.wantedFrame,
+      i.wantedPitch,
+      i.wantedPose,
+      true
+    )
+  }
+
+  /** Brings the models in: first the open one as it was saved, then up to date, then the others one by one. */
+  private async fetchLive() {
+    const wanting = (i: Item | null) =>
+      i && i.source.project && !i.liveAsked && !this.ready(i) ? i : null
+    const i =
+      wanting(this.current) ??
+      (this.items.some((o) => o.liveAsked)
+        ? null
+        : this.items.find((o) => wanting(o)))
+    if (!i) return
+    i.liveAsked = true
+    try {
+      for (const kept of i.liveRevision === null ? [true, false] : [false]) {
+        const { data, revision } = await host.live(i.source.path, kept)
+        // Taking in another model holds the page up for a moment, which would show in a drag.
+        while (i !== this.current && (this.turning || this.spinning))
+          await new Promise((done) => setTimeout(done, 200))
+        if (!this.items.includes(i)) return
+        if (data.byteLength || revision === i.source.revision) {
+          i.live?.free()
+          i.live = data.byteLength ? new Live(data) : null
+          i.liveRevision = revision
+        }
+        this.changed()
+        if (this.ready(i)) break
+      }
+    } catch (e) {
+      // Blood's own pictures still work, only slower.
+      console.error(e)
+      i.liveRevision = i.source.revision
+    } finally {
+      i.liveAsked = false
+    }
+    this.changed()
   }
 
   async start() {
@@ -168,11 +264,19 @@ class Store {
         image: null,
         revision: "",
         revisionUtc: "",
+        live: null,
+        liveRevision: null,
+        liveAsked: false,
+        sketch: false,
         count: source.project ? 360 : 1,
         frame: 0,
         pitch: 0,
         wantedFrame: 0,
         wantedPitch: 0,
+        pose: 0,
+        wantedPose: 0,
+        says: "",
+        panels: 1,
         zoom: 1,
         x: 0,
         y: 0,
@@ -185,6 +289,7 @@ class Store {
         wipe: 0.5,
         preferBody: false,
         face: null,
+        thumb: null,
         faceRevision: "",
         reach: 0.5,
         previews: null,
@@ -198,7 +303,10 @@ class Store {
         (gone === this.current && (this.turning || this.drawing))
       )
         next.push(gone)
-      else gone.image?.close()
+      else {
+        gone.image?.close()
+        gone.live?.free()
+      }
     }
     this.items = next
     if (!this.current || !next.includes(this.current))
@@ -207,12 +315,24 @@ class Store {
   }
 
   private needsFrame(i: Item) {
-    if (this.drawing) return false
+    if (this.drawing || !this.ready(i)) return false
+    if (i.live) {
+      if (this.turning || this.spinning) return false
+      // Blood takes seconds for these, so it starts once the view has stopped moving.
+      const rest = this.moved + 300 - performance.now()
+      if (rest > 0) {
+        clearTimeout(this.settle)
+        this.settle = window.setTimeout(() => void this.render(), rest + 10)
+        return false
+      }
+      if (i.sketch) return true
+    }
     if (!i.image || i.revision !== i.source.revision) return true
     return (
       i.source.project &&
       (i.wantedFrame !== i.frame ||
         i.wantedPitch !== i.pitch ||
+        i.wantedPose !== i.pose ||
         (!this.turning && !this.spinning && i.image.width !== restWidth))
     )
   }
@@ -239,7 +359,7 @@ class Store {
   }
 
   private async renderFrame(i: Item) {
-    const { wantedFrame, wantedPitch } = i
+    const { wantedFrame, wantedPitch, wantedPose } = i
     const { path, project } = i.source
     let next: Rendered
     try {
@@ -248,6 +368,7 @@ class Store {
             path,
             wantedFrame,
             wantedPitch,
+            wantedPose,
             this.turning ? "drag" : this.spinning ? "play" : "rest"
           )
         : await host.still(path)
@@ -260,25 +381,30 @@ class Store {
       return
     }
     // A stroke that began meanwhile belongs to the picture under it.
-    if (this.drawing || !this.items.includes(i)) next.image.close()
-    else this.show(i, next, wantedFrame, wantedPitch)
+    const late =
+      i.live &&
+      (this.turning ||
+        this.spinning ||
+        i.wantedFrame !== wantedFrame ||
+        i.wantedPitch !== wantedPitch)
+    if (this.drawing || late || !this.items.includes(i)) next.image.close()
+    else this.show(i, next, wantedFrame, wantedPitch, wantedPose)
   }
 
   private async renderExtra() {
     const i = this.current
-    if (i?.image && i.source.project) {
+    if (i?.image && i.source.project && this.ready(i)) {
       const key = previewKey(i)
       if (i.previews?.key !== key)
         i.previews = { key, canvas: newSheet(), done: 0 }
       const { previews } = i
       if (previews.done < sheet.frames) {
         try {
-          const { image } = await host.frame(
-            i.source.path,
-            (previews.done * 360) / sheet.frames,
-            i.pitch,
-            "drag"
-          )
+          const yaw = (previews.done * 360) / sheet.frames
+          const image =
+            i.live?.draw(yaw, i.pitch) ??
+            (await host.frame(i.source.path, yaw, i.pitch, i.pose, "drag"))
+              .image
           drawCell(previews.canvas, previews.done, image)
           image.close()
           previews.done++
@@ -291,15 +417,30 @@ class Store {
       }
     }
     const faceless = this.items.find(
-      (o) => o.faceRevision !== o.source.revision
+      (o) => o.faceRevision !== o.source.revision && this.ready(o)
     )
     if (!faceless) return false
-    const { path, project, revision } = faceless.source
+    const { path, project, revision, poses, strip } = faceless.source
     try {
-      const { image } = project
-        ? await host.frame(path, 0, 0, "play")
-        : await host.still(path)
-      Object.assign(faceless, portrait(image))
+      const image =
+        faceless.live?.draw(0, 0) ??
+        (project
+          ? await host.frame(path, 0, 0, 0, "play")
+          : await host.still(path)
+        ).image
+      // Each panel of a picture of poses holds the view from ahead, then the one from the side.
+      const sheet = !project && poses.length > 1
+      const width = sheet
+        ? image.width / poses.length / 2
+        : strip
+          ? Math.min(image.width, Math.floor((image.height * 5) / 8))
+          : image.width
+      const front = await createImageBitmap(image, 0, 0, width, image.height)
+      faceless.thumb = thumbnail(front)
+      // A plain picture can show anything on any background, so there is no head to look for.
+      if (project || sheet || strip) Object.assign(faceless, portrait(front))
+      else faceless.face = faceless.thumb
+      front.close()
       image.close()
     } catch {
       // The list falls back to an initial.
@@ -309,7 +450,14 @@ class Store {
     return true
   }
 
-  private show(i: Item, next: Rendered, frame: number, pitch: number) {
+  private show(
+    i: Item,
+    next: Rendered,
+    frame: number,
+    pitch: number,
+    pose: number,
+    sketch = false
+  ) {
     if (i.image) {
       if (isDraft(i) && !i.snapshot && next.revision !== i.revision) {
         i.snapshot = this.capture(i as Shown)
@@ -318,14 +466,23 @@ class Store {
       } else i.image.close()
     }
     let count = i.count
-    if (!i.source.project) {
+    const { project, poses } = i.source
+    const panels = project ? 1 : Math.max(1, poses.length)
+    if (panels > 1) {
+      // Fewer poses than before, or a picture made anew, can leave the old choice behind.
+      if (pose >= panels) i.wantedPose = pose = 0
+      next.says = poses[pose].says
+      count = 1
+      frame = 0
+    } else if (!project) {
+      pose = i.wantedPose = 0
       const width = i.source.strip
         ? Math.floor((next.image.height * 5) / 8)
         : next.image.width
       count = next.image.width % width === 0 ? next.image.width / width : 1
       frame = Math.round((i.frame * count) / i.count) % count
     }
-    Object.assign(i, next, { count, frame, pitch })
+    Object.assign(i, next, { count, frame, pitch, pose, panels, sketch })
     if (!i.source.project) i.wantedFrame = frame
     this.changed()
   }
@@ -335,6 +492,7 @@ class Store {
     revisionUtc: i.revisionUtc,
     frame: i.frame,
     pitch: i.pitch,
+    pose: i.source.poses[i.pose]?.name ?? null,
     reference: this.reference(i)?.path ?? null,
   })
 
@@ -360,6 +518,12 @@ class Store {
     if (this.current?.snapshot && this.mode === "draw") this.mode = "rotate"
     this.changed()
   }
+  /** Opens the next tab, or the one before. */
+  cycle(by: number) {
+    if (this.items.length < 2 || this.drawing || this.turning) return
+    const at = this.items.findIndex((i) => i === this.current)
+    this.select(this.items[wrap(at + by, this.items.length)].source.path)
+  }
   setMode(mode: Mode) {
     if (mode === "draw" && this.current?.snapshot) return
     if (mode === "draw") this.spinning = false
@@ -378,6 +542,27 @@ class Store {
       : 0
     if (!i.source.project) i.frame = i.wantedFrame
     this.changed()
+  }
+  /** Puts the character in a pose, or steps to its panel in a picture of poses. */
+  strike(i: Item, pose: number) {
+    if (!canPose(i)) return
+    i.wantedPose = wrap(pose, i.source.poses.length)
+    if (i.panels > 1) {
+      i.pose = i.wantedPose
+      i.says = i.source.poses[i.pose].says
+    }
+    this.changed()
+  }
+  /** Goes back to what a sent note was about. */
+  revisit(i: Item, { degrees, pitch, pose }: Note) {
+    this.strike(
+      i,
+      Math.max(
+        0,
+        i.source.poses.findIndex((p) => p.name === pose)
+      )
+    )
+    this.face(i, degrees, pitch)
   }
   /** Turns to an angle in degrees and stops any spin. */
   face(i: Item, yaw: number, pitch = 0) {
@@ -406,7 +591,8 @@ class Store {
         item.source.project ? Math.round(frame) : Math.floor(frame),
         item.count
       )
-      if (!this.rendering && next !== item.wantedFrame) this.turn(item, next)
+      if ((item.live || !this.rendering) && next !== item.wantedFrame)
+        this.turn(item, next)
       requestAnimationFrame(step)
     }
     requestAnimationFrame(step)
@@ -550,6 +736,7 @@ class Store {
         frames: i.count,
         degrees: (shot.frame * 360) / i.count,
         pitch: shot.pitch,
+        pose: shot.pose,
         reference:
           shot.reference && !this.broken.has(shot.reference)
             ? shot.reference
@@ -585,20 +772,7 @@ class Store {
     i.priority = "Normal"
     this.detach(i, files)
     if (this.mode === "draw") this.mode = "rotate"
-    this.changed()
-    await this.deliver(id, priority)
     this.sending = false
-    this.changed()
-  }
-  /** Tells the T3 thread about a saved note. Also used to try again. */
-  async deliver(id: string, priority: string) {
-    if (!this.linked) return
-    this.undelivered.delete(id)
-    try {
-      await host.notify(id, priority)
-    } catch {
-      this.undelivered.add(id)
-    }
     this.changed()
   }
 }

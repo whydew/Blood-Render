@@ -65,3 +65,8 @@ pub fn FelixView.picture(mut f: FelixView, view: str, size: u64) -> Image needs 
     f.stage.hair = all
     img
 }
+
+/// The whole of him for the graphics card, framed as `picture` frames him.
+pub fn FelixView.live(f: FelixView) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    live_model(f.stage, f.stage.hair, f.lashes, Framed { focus: if f.near { v3(0.0, 0.5, 164.0) } else { v3(0.0, 0.0, 92.0) }, tall: if f.near { 48.0 } else { 200.0 }, fill: felix_shots()[0].fill })
+}

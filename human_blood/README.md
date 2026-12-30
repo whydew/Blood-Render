@@ -42,15 +42,21 @@ For manual folder monitoring, run `.\review\Review.cmd .\review\live` with the d
 
 Drag to orbit a project through 360° on both axes, or drag the timeline under the render. Hover the timeline to preview an angle. Its yellow ticks are angles with a reference picture. Drag the X/Y/Z compass to orbit, or click one of its ends to look from that side. Right-drag to pan, scroll to zoom, and press **F** to fit. **R**, **P** and **D** pick Rotate, Pan and Draw, and **Space** turns the character all the way round. Drag the gaps between panels to resize them. Blood streams 384 px frames while dragging, 640 px while spinning and 1280 px at rest. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch.
 
+Press **←** and **→** to go through the tabs, or **Ctrl+Tab** while you type a note. When the tabs do not fit, scroll over them with the mouse wheel, or press **All** at their right end to see every picture at once and pick one.
+
+Pick a pose in the row under the render, or step with **[** and **]**, to see where skin or cloth gives. The line above the render names each part that stretches by more than 1 cm and the closest joint; hover it for the exact places. You can orbit in every pose. A character opens at rest, and a note records the pose it was sent from. Characters that only exist as a rigged glTF come as a picture of all poses, see [Trial poses](#trial-poses).
+
+Figures from the studio, with single hairs and real cloth, take Blood seconds to photograph. They turn on the graphics card instead, and Blood's own picture takes over when the view rests. The first opening prepares the model; after that it opens at once.
+
 Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, your note keeps the earlier picture, shown under the note field. Send it, or press **×** there to use the new render.
 
 Drop files anywhere on the Feedback panel to send them with a note, paste a picture into the note, or use the paperclip. Any type works, up to 50 MB each. Folders do not. Once the note has words, a file also joins the sentence at the caret. Deleting it there keeps it attached.
 
-Select Low, Normal, High or Urgent and send with the button or **Ctrl+Enter**. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
+Select Low, Normal, High or Urgent and send with the button or **Ctrl+Enter**. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. While the thread is busy or waiting for your answer, Blood Review holds the notes and shows so under each one. When the thread is free it sends one message for everything still in the inbox, and nothing if the agent already handled it. Closing the window sooner puts that one message in T3's queue, except while the agent waits for an answer: then it goes out the next time the window opens. Priority guides the agent's handling order. A delivery error leaves the files in place and is tried again.
 
 Attached files are saved beside the note in `<note id>.files/`, and the JSON lists them under `attachments` as paths relative to itself. In the note text, a file name in square brackets, such as `[pose side.png]`, marks where the reviewer placed that file.
 
-Agents should read the note, matching image and attachments, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs, with their `.files` folder, to `inbox/addressed/`. The viewer lists sent notes under the note field and marks a note **Handled** once its pair is moved.
+Agents should look in the inbox between steps of long work, because a busy thread gets no message. Read the note, matching image and attachments, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs, with their `.files` folder, to `inbox/addressed/`. The viewer lists sent notes under the note field and marks a note **Handled** once its pair is moved.
 
 ### Change how it looks
 
@@ -101,6 +107,7 @@ Use one picture per direction. Replace or remove the file in that folder to upda
 .\human_blood.exe measure hero.json                           # checks, girths, face proportions
 .\human_blood.exe render hero.json --view head --out head.png # add --tex-dir DIR --ssaa for your own maps
 .\human_blood.exe pose hero.json --pose walk --out walk.png
+.\human_blood.exe trials hero.json --out trials.png            # eight poses, and what stretches in each
 .\human_blood.exe frames hero.json --anim run --count 6 --out frames
 .\human_blood.exe export hero.json --out out --size 512       # obj, rigged glTF, maps, previews, manifest
 ```
@@ -114,6 +121,25 @@ A patch looks like this:
 - `apply` skips field names it does not know and still says `"ok": true`. Compare `applied` with the number of edits you sent. `set` does stop on an unknown field.
 - `presets` lists 29 names for compatibility with `ue5-human-kit`. Only `walter`, `nora` and `omar` have proportions of their own; every other name gives the default body.
 - `lm add|list|rm` moves parts of the face by named landmarks, and `edit` opens an interactive session.
+
+## Trial poses
+
+```powershell
+.\human_blood.exe trials hero.json --out hero_trials.png
+.\human_blood.exe trials person.gltf --out person_trials.png --size 640     # any rigged glTF: carry, person, metahuman, Mixamo, Biped
+.\human_blood.exe trials hero.json --pose sumo-squat --out sumo.png          # one pose; the start of its name is enough
+```
+
+Rest, arms out, arms up, elbows bent with the head turned, squat, sumo squat, bend and twist, and a moment of a run. Every pose is shown from ahead and from the side, and the command prints what stretches:
+
+```
+sumo squat: trousers 10.2 cm near pelvis (1.1, 4.0, 77.4); shirt 1.7 cm near lowerarm_l (-18.7, -5.6, 109.4)
+```
+
+- The number is the most any edge of a triangle grows, per material. The place is in cm on the body at rest: x to its right, y ahead, z up.
+- A glTF needs the 17 main bones under the names of Unreal, Mixamo or 3ds Max Biped, and a separate `.bin`. It is shown in plain colours, without its textures.
+- `hero_trials.json` is written beside the picture and gives Blood Review the pose names and the report. Any other renderer can use the same pair: one panel per pose, side by side, with the front view in its left half, and `{"schema":"human_blood.poses/v1","name":"...","poses":[{"name":"rest","says":""}, ...]}`.
+- The list is `trial_poses` in `trials.blood`. A pose added there appears in the command and in Blood Review.
 
 ## `ue5-human-kit` commands
 
@@ -277,6 +303,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `target.blood` | Loads and applies MakeHuman `.target` shapes |
 | `wardrobe.blood` | Skirts, hair cards, hat, glasses, simple hair for `sculpt` |
 | `cloth.blood` | Cloth that hangs and lies on the skin, for skirts |
+| `stance.blood`, `trials.blood` | Bends at the joints of any rig; the trial poses and how far parts stretch in them |
 | `bind.blood` | Weights by distance through the body |
 | `hair_suite.blood` | The five styles of `hair`: roots, falling, settling on the skull |
 | `strand.blood` | Work on any single hairs: locks, curls, thin ends, cards |

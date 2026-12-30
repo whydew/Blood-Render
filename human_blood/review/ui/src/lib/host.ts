@@ -1,10 +1,14 @@
 // The page talks to Review.cs through these requests and a few pushed messages.
 export type Reference = { view: string; path: string; stamp: string }
+/** `says` is what stretches in it. A project's poses are measured when shown, so theirs is empty here. */
+export type Pose = { name: string; says: string }
 export type Source = {
   path: string
   name: string
   project: boolean
   strip: boolean
+  /** Poses to step through, the first at rest. A picture has one panel for each. */
+  poses: Pose[]
   revision: string
   changedUtc: string
   references: Reference[]
@@ -13,12 +17,16 @@ export type Source = {
 export type Note = {
   id: string
   done: boolean
+  /** Null once T3 has the note. `busy` and `asking` hold it until the thread is free. */
+  delivery: "sending" | "busy" | "asking" | "failed" | null
   source: string
   priority: string
   text: string
   createdUtc: string
   degrees: number
   pitch: number
+  /** The pose on show. Null in notes from before there were poses, and for plain pictures. */
+  pose: string | null
   marks: number
   /** Left, top, right and bottom of the marks, in picture pixels. */
   around: [number, number, number, number] | null
@@ -48,6 +56,8 @@ export type Rendered = {
   image: ImageBitmap
   revision: string
   revisionUtc: string
+  /** What stretches in the pose. */
+  says: string
 }
 
 type Webview = {
@@ -75,6 +85,7 @@ async function ask(url: string, body?: unknown) {
 const stamps = (reply: Response) => ({
   revision: reply.headers.get("X-Revision") ?? "",
   revisionUtc: reply.headers.get("X-Revision-Utc") ?? "",
+  says: decodeURIComponent(reply.headers.get("X-Says") ?? ""),
 })
 
 export const host = {
@@ -88,10 +99,11 @@ export const host = {
     source: string,
     yaw: number,
     pitch: number,
+    pose: number,
     pace: Pace
   ): Promise<Rendered> {
     const reply = await ask(
-      `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, pace })}`
+      `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, pose: `${pose}`, pace })}`
     )
     const bgr = new Uint8Array(await reply.arrayBuffer())
     const size = Math.sqrt(bgr.length / 3)
@@ -103,6 +115,16 @@ export const host = {
       image.data[p + 3] = 255
     }
     return { image: await createImageBitmap(image), ...stamps(reply) }
+  },
+  /**
+   * The model of a figure that is slow to photograph, or no data for any other. `kept` answers at once with what was
+   * saved last time, which can be older than the project. Without it the answer is up to date and can take a while.
+   */
+  async live(source: string, kept: boolean) {
+    const reply = await ask(
+      `/live?${new URLSearchParams({ source, kept: kept ? "1" : "" })}`
+    )
+    return { data: await reply.arrayBuffer(), ...stamps(reply) }
   },
   async still(source: string): Promise<Rendered> {
     const reply = await ask(`/still?${new URLSearchParams({ source })}`)
@@ -137,7 +159,8 @@ export const host = {
     `/attachment?${new URLSearchParams({ id, name })}`,
   submit: async (feedback: object) =>
     (await (await ask("/submit", feedback)).json()).id as string,
-  notify: (id: string, priority: string) => ask("/notify", { id, priority }),
+  /** Notes are sent by themselves. This tries a failed one again now. */
+  notify: () => ask("/notify", {}),
   notePicture: (id: string) => `/note?${new URLSearchParams({ id })}`,
   guard: (on: boolean) => ask("/guard", { on }),
   close: () => ask("/close", {}),

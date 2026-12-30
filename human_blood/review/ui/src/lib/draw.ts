@@ -96,6 +96,18 @@ export function toPng(shot: Shot) {
   return canvas.toDataURL("image/png").split(",")[1]
 }
 
+/** The whole picture, small. */
+export function thumbnail(image: ImageBitmap): string {
+  const scale = Math.min(1, 256 / Math.max(image.width, image.height))
+  const out = document.createElement("canvas")
+  out.width = Math.max(1, Math.round(image.width * scale))
+  out.height = Math.max(1, Math.round(image.height * scale))
+  const g = out.getContext("2d")!
+  g.imageSmoothingQuality = "high"
+  g.drawImage(image, 0, 0, out.width, out.height)
+  return out.toDataURL("image/jpeg", 0.85)
+}
+
 /** Finds the character against the plain backdrop: a square around the head, and how wide a
     window it needs around the middle of the frame. */
 export function portrait(image: ImageBitmap): { face: string; reach: number } {
