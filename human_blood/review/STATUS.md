@@ -11,3 +11,4 @@
 - Verified first-run compilation in a path with spaces, two tabs in one automatic window and idle renderer shutdown. Kept the two sample projects and existing feedback under `review/live/`.
 - UI refresh in progress. Keeping the native streaming viewport and moving feedback into a dedicated side panel.
 - Refreshed the WinForms header, viewport, priority controls and feedback sidebar. Checked two window sizes, confirmed Windows accepted dark caption colors, and verified an Urgent draft survived tab switching and saved locally.
+- Rebased onto the latest default branch. Blood check, 11 tests and the executable build passed. Captured sample orbit and feedback views for the PR.
