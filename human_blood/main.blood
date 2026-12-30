@@ -21,7 +21,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  measure <who|file> [--json]\n")?
     std.sys.Stdio.write_out("  bake <who|file> --out DIR [--size 256]\n")?
-    std.sys.Stdio.write_out("  sculpt <gnm_pack.bin> [--id 0:1.2,2:-0.8] [--expr 0:0.6] [--out sculpt.png] [--size 480]\n")?
+    std.sys.Stdio.write_out("  sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--hair short|bob|long|wavy|curly] [--out sculpt.png] [--size 480]\n")?
+    std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -646,6 +647,51 @@ pub fn main() -> u8 {
                 let obj_out = std.path.join(tex_dir, "${c.name}.obj")
                 human_blood.write_obj(obj_out, m)?
                 std.sys.Stdio.write_out("sculpted GNM1 (${pack.n_verts} verts, ${pack.n_tris} tris) -> $out_path (${img.w}x${img.h}) + $obj_out\n")?
+                return 0
+            }
+
+            if cmd == "hair" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]" } }
+                let pack_path = args[1]
+                let style = "curly"
+                let out_dir = "hair_out"
+                let size: u64 = 480
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--style" { style = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--out" { out_dir = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 480); i += 2; continue }
+                    i += 1
+                }
+                std.sys.Fs.make_dir_all(out_dir)?
+                let pack = human_blood.load_gnm_pack(pack_path)?
+                let id_w: Vec<f32> = Vec.filled(pack.n_id, 0.0)
+                let ex_w: Vec<f32> = Vec.filled(pack.n_expr, 0.0)
+                let m = human_blood.eval_gnm_mesh(pack, id_w.view_of(), ex_w.view_of())
+                let cfg = human_blood.hair_preset(style)
+                let strands = human_blood.generate_hair_strands(m, cfg)
+                let obj_strands = std.path.join(out_dir, "strands_${style}.obj")
+                let json_strands = std.path.join(out_dir, "strands_${style}.json")
+                human_blood.write_strands_obj(obj_strands, strands.view_of())?
+                human_blood.write_strands_json(json_strands, strands.view_of())?
+                human_blood.strands_to_hair_cards(mut m, strands.view_of(), 0.022)
+                let c = human_blood.make_preset("default", "hair_${style}")
+                c.base_mesh = pack_path.clone()
+                c.hair.r = 0.24; c.hair.g = 0.14; c.hair.b = 0.08
+                c.eye.r = 0.22; c.eye.g = 0.38; c.eye.b = 0.52
+                human_blood.bake_face_maps(out_dir, c.name, c.skin, c.hair, 512)?
+                human_blood.bake_hair_maps(out_dir, c.name, c.hair, 256)?
+                human_blood.bake_eye_map(out_dir, c.name, c.eye, 256)?
+                let tex = human_blood.load_textures_from_dir(out_dir, c.name)
+                let img = human_blood.render_turnaround_tex(m, c, tex, size, true)
+                let png_out = std.path.join(out_dir, "hair_${style}_turnaround.png")
+                let cards_obj = std.path.join(out_dir, "hair_${style}_cards.obj")
+                human_blood.write_png(png_out, img)?
+                human_blood.write_obj(cards_obj, m)?
+                std.sys.Stdio.write_out("generated ${strands.len()} $style strands (GroomLab curl + FTL-XPBD + HairDeck cards) -> $png_out\n")?
+                std.sys.Stdio.write_out("  strands_obj:  $obj_strands\n")?
+                std.sys.Stdio.write_out("  strands_json: $json_strands\n")?
+                std.sys.Stdio.write_out("  cards_obj:    $cards_obj\n")?
                 return 0
             }
 

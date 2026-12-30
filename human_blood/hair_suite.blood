@@ -1,0 +1,244 @@
+namespace human_blood
+
+/// Hair strand representation (inspired by GroomLab, mesh-2-hair, and HairDeck).
+/// Each strand is a polyline of 3D points from root (0) to tip (len - 1).
+pub struct HairStrand {
+    pub zone: str    // "head_hair" | "eyebrows" | "mustache" | "beard" | "stubble"
+    pub root_u: f32
+    pub root_v: f32
+    pub pts: Vec<Vec3>
+}
+
+pub struct HairConfig {
+    pub style: str       // "short" | "bob" | "long" | "wavy" | "curly" | "buzz"
+    pub curl_kind: str   // "none" | "wave" | "helix" | "coil" | "zigzag"
+    pub curl_freq: f32
+    pub curl_amp: f32
+    pub clump: f32       // 0..1 bundle pull toward guide center
+    pub frizz: f32       // metres of micro displacement
+    pub length_m: f32
+    pub strands: u64
+    pub segs: u64
+}
+
+pub fn hair_preset(style: str) -> HairConfig {
+    if style == "curly" {
+        return HairConfig { style: "curly", curl_kind: "coil", curl_freq: 4.0, curl_amp: 0.008, clump: 0.55, frizz: 0.0020, length_m: 0.17, strands: 320, segs: 14 }
+    }
+    if style == "wavy" {
+        return HairConfig { style: "wavy", curl_kind: "wave", curl_freq: 2.2, curl_amp: 0.008, clump: 0.45, frizz: 0.0015, length_m: 0.21, strands: 320, segs: 12 }
+    }
+    if style == "long" {
+        return HairConfig { style: "long", curl_kind: "wave", curl_freq: 1.4, curl_amp: 0.005, clump: 0.40, frizz: 0.0012, length_m: 0.26, strands: 340, segs: 12 }
+    }
+    if style == "short" || style == "buzz" {
+        return HairConfig { style: style.clone(), curl_kind: "none", curl_freq: 1.0, curl_amp: 0.0, clump: 0.25, frizz: 0.0010, length_m: 0.05, strands: 280, segs: 6 }
+    }
+    HairConfig { style: "bob", curl_kind: "none", curl_freq: 1.2, curl_amp: 0.002, clump: 0.50, frizz: 0.0012, length_m: 0.15, strands: 320, segs: 10 }
+}
+
+@overflow(wrap)
+priv fn h_rand(a: u32, b: u32) -> f32 {
+    let n = a * 374761393 + b * 668265263
+    n = (n ^ (n >> 13)) * 1274126177
+    n = n ^ (n >> 16)
+    (n & 0xFFFF).to_f32() / 65535.0
+}
+
+priv fn perp_basis(dir: Vec3) -> (Vec3, Vec3) {
+    let ref_v = if dir.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+    let t = v_norm(v_cross(dir, ref_v))
+    let b = v_norm(v_cross(dir, t))
+    (t, b)
+}
+
+/// GroomLab-style Curl node: shapes a strand into wave, helix, coil, or zigzag with gravity stretch.
+priv fn apply_groomlab_curl(mut s: HairStrand, cfg: HairConfig, seed: u32) {
+    if cfg.curl_kind == "none" || cfg.curl_amp < 1e-5 { return }
+    let n = s.pts.len()
+    if n < 3 { return }
+    let two_pi: f32 = 6.28318530718
+    let phase0 = h_rand(seed, 19) * two_pi
+    for i in 1..n {
+        let t = i.to_f32() / (n - 1).to_f32()
+        // Weight & gravity stretch: looser near root, tighter near tip
+        let env = t * (0.45 + 0.55 * t)
+        let dir = v_norm(v_sub(s.pts[i], s.pts[i - 1]))
+        let basis = perp_basis(dir)
+        let ph = phase0 + t * cfg.curl_freq * two_pi
+        let ox: f32 = 0.0
+        let oy: f32 = 0.0
+        if cfg.curl_kind == "wave" {
+            ox = ph.sin() * cfg.curl_amp * env
+        } else if cfg.curl_kind == "helix" {
+            ox = ph.cos() * cfg.curl_amp * env
+            oy = ph.sin() * cfg.curl_amp * env
+        } else if cfg.curl_kind == "coil" {
+            ox = ph.cos() * cfg.curl_amp * env * (1.0 + 0.25 * t)
+            oy = ph.sin() * cfg.curl_amp * env * (1.0 + 0.25 * t)
+        } else if cfg.curl_kind == "zigzag" {
+            let tri = 2.0 * ((ph / two_pi) - (ph / two_pi + 0.5).floor()).abs() - 0.5
+            ox = tri * cfg.curl_amp * env * 2.0
+        }
+        let fx = (h_rand(seed, i.to_u32() * 3 + 1) - 0.5) * cfg.frizz * t
+        let fy = (h_rand(seed, i.to_u32() * 3 + 2) - 0.5) * cfg.frizz * t
+        let off = v_add(v_scale(basis.0, ox + fx), v_scale(basis.1, oy + fy))
+        s.pts[i] = v_add(s.pts[i], off)
+    }
+}
+
+/// any-hair / FTL-XPBD inspired strand physics solver: gravity, distance follow-the-leader,
+/// and smooth skull ellipsoid collision pushout.
+pub fn solve_hair_ftl_xpbd(mut strands: Vec<HairStrand>, skull_center: Vec3, skull_rx: f32, skull_ry: f32, skull_rz: f32, steps: u64) {
+    let grav = v3(0.0, 0.0, -0.012)
+    for _ in 0..steps {
+        for si in 0..strands.len() {
+            let n = strands[si].pts.len()
+            if n < 2 { continue }
+            for i in 1..n {
+                let prev_seg = v_len(v_sub(strands[si].pts[i], strands[si].pts[i - 1]))
+                let cand = v_add(strands[si].pts[i], grav)
+                // Follow-the-leader distance projection
+                let d = v_sub(cand, strands[si].pts[i - 1])
+                let dl = std.f32.max(1e-6, v_len(d))
+                let p = v_add(strands[si].pts[i - 1], v_scale(d, prev_seg / dl))
+                // Skull collision pushout
+                let ex = (p.x - skull_center.x) / (skull_rx + 0.006)
+                let ey = (p.y - skull_center.y) / (skull_ry + 0.006)
+                let ez = (p.z - skull_center.z) / (skull_rz + 0.006)
+                let e2 = ex * ex + ey * ey + ez * ez
+                if e2 < 1.0 && e2 > 1e-6 {
+                    let s = 1.0 / e2.sqrt()
+                    p = v3(
+                        skull_center.x + ex * s * (skull_rx + 0.006),
+                        skull_center.y + ey * s * (skull_ry + 0.006),
+                        skull_center.z + ez * s * (skull_rz + 0.006),
+                    )
+                }
+                strands[si].pts[i] = p
+            }
+        }
+    }
+}
+
+/// Generate GroomLab-shaped, FTL-XPBD-settled hair strands across a head mesh's real cranium bounds.
+pub fn generate_hair_strands(head: Mesh, cfg: HairConfig) -> Vec<HairStrand> {
+    let min_x: f32 = 1e9
+    let max_x: f32 = -1e9
+    let min_y: f32 = 1e9
+    let max_y: f32 = -1e9
+    let max_z: f32 = -1e9
+    for p in head.pos {
+        if p.z < 0.30 { continue }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z > max_z { max_z = p.z }
+    }
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5 - 0.005
+    let rx = (max_x - min_x) * 0.50
+    let ry = (max_y - min_y) * 0.50
+    let rz: f32 = 0.098
+    let cz = max_z - rz + 0.002
+    let pi: f32 = 3.14159265359
+
+    let strands: Vec<HairStrand> = []
+    for si in 0..cfg.strands {
+        let su = h_rand(si.to_u32(), 3)
+        let sv = h_rand(si.to_u32(), 7)
+        // Distribute roots over back + top + side scalp, keeping face open.
+        let ang = 1.5 * pi + (su - 0.5) * (pi * 1.42)
+        let elev = sv * (pi * 0.46) // 0 = crown, pi*0.46 = nape/temples
+        let nx = elev.sin() * ang.cos()
+        let ny = elev.sin() * ang.sin()
+        let nz = elev.cos()
+        let root = v3(cx + rx * nx, cy + ry * ny, cz + rz * nz)
+        let pts: Vec<Vec3> = [root]
+        let step_l = cfg.length_m * (0.82 + 0.34 * h_rand(si.to_u32(), 11)) / cfg.segs.to_f32()
+        for k in 1..=cfg.segs {
+            let t = k.to_f32() / cfg.segs.to_f32()
+            let outward = v_scale(v_norm(v3(nx, ny, 0.0)), step_l * 0.14 * (1.0 - t))
+            let down = v3(0.0, 0.0, -step_l * (0.85 + 0.25 * t))
+            let prev = pts[k - 1]
+            pts.push(v_add(prev, v_add(outward, down)))
+        }
+        let st = HairStrand { zone: "head_hair", root_u: su, root_v: sv, pts }
+        apply_groomlab_curl(mut st, cfg, si.to_u32())
+        strands.push(st)
+    }
+    solve_hair_ftl_xpbd(mut strands, v3(cx, cy, cz), rx, ry, rz, 28)
+    strands
+}
+
+/// HairDeck-style conversion: turn strand polylines into tapered, UV-mapped hair-card quad strips inside `m`.
+pub fn strands_to_hair_cards(mut m: Mesh, strands: [HairStrand], root_width: f32) {
+    for st in strands {
+        let n = st.pts.len()
+        if n < 2 { continue }
+        let base = m.pos.len().to_u32()
+        for i in 0..n {
+            let t = i.to_f32() / (n - 1).to_f32()
+            let w = root_width * (1.0 - t * 0.78)
+            let dir = if i + 1 < n { v_norm(v_sub(st.pts[i + 1], st.pts[i])) } else { v_norm(v_sub(st.pts[i], st.pts[i - 1])) }
+            let side = perp_basis(dir).0
+            let p_l = v_sub(st.pts[i], v_scale(side, w * 0.5))
+            let p_r = v_add(st.pts[i], v_scale(side, w * 0.5))
+            m.pos.push(p_l)
+            m.pos.push(p_r)
+            m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.uv.push((0.0, t))
+            m.uv.push((1.0, t))
+        }
+        for i in 0..(n - 1) {
+            let a = base + (i * 2).to_u32()
+            let b = a + 1
+            let c = a + 2
+            let d = a + 3
+            m.tris.push(Tri { a, b, c: d, mat: MAT_HAIR })
+            m.tris.push(Tri { a, b: d, c, mat: MAT_HAIR })
+        }
+    }
+    recompute_normals(mut m)
+}
+
+/// mesh-2-hair inspired polyline OBJ export (Unreal Groom / Blender Hair Curves compatible).
+pub fn write_strands_obj(path: str, strands: [HairStrand]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(strands.len() * 256)
+    out.push_str("# human_blood hair strands (mesh-2-hair / GroomLab / HairDeck compatible)\n")
+    let v_idx: u64 = 1
+    for st in strands {
+        for p in st.pts {
+            out.push_str("v ${p.x} ${p.y} ${p.z}\n")
+        }
+        out.push_str("l")
+        for i in 0..st.pts.len() {
+            let k = v_idx + i
+            out.push_str(" $k")
+        }
+        out.push_str("\n")
+        v_idx += st.pts.len()
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// mesh-2-hair inspired JSON curves export (with anatomical zone + groom_root_uv).
+pub fn write_strands_json(path: str, strands: [HairStrand]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sb = "{\n  \"schema\": \"human_blood.hair_strands/v1\",\n  \"count\": ${strands.len()},\n  \"strands\": [\n"
+    for si in 0..strands.len() {
+        let st = strands[si]
+        let comma = if si + 1 < strands.len() { "," } else { "" }
+        sb.push("    { \"zone\": \"${st.zone}\", \"root_uv\": [${st.root_u}, ${st.root_v}], \"pts\": [")
+        for i in 0..st.pts.len() {
+            let p = st.pts[i]
+            let pc = if i + 1 < st.pts.len() { "," } else { "" }
+            sb.push("[${p.x},${p.y},${p.z}]$pc")
+        }
+        sb.push("] }$comma\n")
+    }
+    sb.push("  ]\n}\n")
+    std.sys.write_text(path, sb)?
+}
