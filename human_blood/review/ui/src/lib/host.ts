@@ -117,7 +117,7 @@ export const host = {
     return { image: await createImageBitmap(image), ...stamps(reply) }
   },
   /**
-   * The model of a figure that is slow to photograph, or no data for any other. `kept` answers at once with what was
+   * The character for the graphics card. `kept` answers at once with what was
    * saved last time, which can be older than the project. Without it the answer is up to date and can take a while.
    */
   async live(source: string, kept: boolean) {

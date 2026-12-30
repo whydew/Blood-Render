@@ -46,7 +46,7 @@ export type Item = {
   image: ImageBitmap | null
   revision: string
   revisionUtc: string
-  /** The model on the graphics card, for a figure Blood is slow to photograph. */
+  /** The model on the graphics card. */
   live: Live | null
   /** The revision `live` was made from. Null until the host has answered, for every project. */
   liveRevision: string | null
@@ -109,6 +109,8 @@ export const shotOf = (i: Shown): Shot => ({
 export const canTurn = (i: Item) => i.count > 1 && i.marks.length === 0
 export const canPose = (i: Item) =>
   i.source.poses.length > 1 && i.marks.length === 0
+/** The model on the graphics card stands at rest. Blood draws every other pose, as it bends the mesh. */
+const liveOf = (i: Item) => (i.wantedPose === 0 ? i.live : null)
 const previewKey = (i: Item) => `${i.source.revision} ${i.pitch} ${i.pose}`
 
 class Store {
@@ -169,16 +171,17 @@ class Store {
   /** Draws the wanted view on the graphics card, at once. */
   private drawLive() {
     const i = this.current
-    if (!i?.live || this.drawing) return
+    if (!i || !liveOf(i) || this.drawing) return
     if (
       i.image &&
       i.wantedFrame === i.frame &&
       i.wantedPitch === i.pitch &&
+      i.pose === 0 &&
       i.revision === i.liveRevision
     )
       return
     // A new model must not replace the finished picture of an older one before anything moves, unless it is newer.
-    const image = i.live.draw((i.wantedFrame * 360) / i.count, i.wantedPitch)
+    const image = i.live!.draw((i.wantedFrame * 360) / i.count, i.wantedPitch)
     if (!image) {
       // The graphics card was reset. The host still has the model.
       i.live = null
@@ -316,7 +319,7 @@ class Store {
 
   private needsFrame(i: Item) {
     if (this.drawing || !this.ready(i)) return false
-    if (i.live) {
+    if (liveOf(i)) {
       if (this.turning || this.spinning) return false
       // Blood takes seconds for these, so it starts once the view has stopped moving.
       const rest = this.moved + 300 - performance.now()
@@ -382,7 +385,7 @@ class Store {
     }
     // A stroke that began meanwhile belongs to the picture under it.
     const late =
-      i.live &&
+      liveOf(i) &&
       (this.turning ||
         this.spinning ||
         i.wantedFrame !== wantedFrame ||
@@ -402,7 +405,7 @@ class Store {
         try {
           const yaw = (previews.done * 360) / sheet.frames
           const image =
-            i.live?.draw(yaw, i.pitch) ??
+            (i.pose === 0 ? i.live : null)?.draw(yaw, i.pitch) ??
             (await host.frame(i.source.path, yaw, i.pitch, i.pose, "drag"))
               .image
           drawCell(previews.canvas, previews.done, image)
@@ -591,7 +594,7 @@ class Store {
         item.source.project ? Math.round(frame) : Math.floor(frame),
         item.count
       )
-      if ((item.live || !this.rendering) && next !== item.wantedFrame)
+      if ((liveOf(item) || !this.rendering) && next !== item.wantedFrame)
         this.turn(item, next)
       requestAnimationFrame(step)
     }

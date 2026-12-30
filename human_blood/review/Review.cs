@@ -48,6 +48,10 @@ sealed class Source {
         if (data.TryGetValue("name", out value) && !String.IsNullOrWhiteSpace(value as string)) source.Name = (string)value;
         if (data.TryGetValue("base_mesh", out value) && !String.IsNullOrEmpty(value as string))
             source.Mesh = System.IO.Path.Combine(work, (string)value);
+        object parts, who;
+        var studio = data.TryGetValue("studio", out value) ? value as Dictionary<string,object> : null;
+        if (studio != null && studio.TryGetValue("parts", out parts) && studio.TryGetValue("who", out who))
+            source.Mesh = System.IO.Path.Combine(work, Convert.ToString(parts), who + "_face_v.bin");
         source.MeshStamp = source.MeshNow;
         return source;
     }
@@ -401,8 +405,7 @@ sealed class Review : Form {
                 status == 200 ? "OK" : "Failed", "Content-Type: " + type + "\nCache-Control: no-store" + headers);
         }
     }
-    // The model of a figure that is slow to photograph, kept on disk so it opens at once next time. Blood writes nothing for
-    // any other project, which is kept as an empty file. A note beside it names the revision and the build it came from.
+    // The model for the graphics card, kept on disk so it opens at once next time. A note beside it names the revision and the build it came from.
     Tuple<byte[],string> Live(Source source, string revision, bool kept) {
         string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BloodReview", "live"), name;
         using (var hash = System.Security.Cryptography.SHA256.Create())

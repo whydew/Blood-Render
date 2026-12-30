@@ -46,7 +46,9 @@ Press **←** and **→** to go through the tabs, or **Ctrl+Tab** while you type
 
 Pick a pose in the row under the render, or step with **[** and **]**, to see where skin or cloth gives. The line above the render names each part that stretches by more than 1 cm and the closest joint; hover it for the exact places. You can orbit in every pose. A character opens at rest, and a note records the pose it was sent from. Characters that only exist as a rigged glTF come as a picture of all poses, see [Trial poses](#trial-poses).
 
-Figures from the studio, with single hairs and real cloth, take Blood seconds to photograph. They turn on the graphics card instead, and Blood's own picture takes over when the view rests. The first opening prepares the model; after that it opens at once.
+Characters turn on the graphics card, and Blood's own picture takes over when the view rests. The first opening prepares the model and saves it, so the next one is quick.
+
+A person fitted for the `studio` command, with single hairs and real cloth, opens as a project too: `{"schema": "human_blood.project/v1", "name": "Maya", "studio": {"parts": "parts-dir", "who": "maya", "look": "looks/maya.json", "sheet": "body"}}`. `sheet` is `body` or `bust`; `look` can be left out.
 
 Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, your note keeps the earlier picture, shown under the note field. Send it, or press **×** there to use the new render.
 

@@ -43,17 +43,12 @@ pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env }
 pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, human_blood.Err } {
     let c = human_blood.load_any_character(path)?
     if with_pictures { std.sys.Stdio.write_out("${human_blood.pictures_json(c)}\n")? }
-    let felix = human_blood.felix_project(path)
-    let shown: Vec<human_blood.FelixView> = []
-    if felix is .Some(f) {
-        // he is dressed for one stance, so there is nothing to pick from
-        if with_poses { std.sys.Stdio.write_out("[]\n")? }
-        let p = human_blood.felix_sits()?
-        shown.push(human_blood.felix_view(mut p, human_blood.load_face_model(f.1)?, f.0, f.2, f.3)?)
-    }
+    let figure = human_blood.studio_project(path)?
+    // a studio figure is dressed for one stance, so there is nothing to pick from
+    if with_poses && figure.is_some() { std.sys.Stdio.write_out("[]\n")? }
     let p = human_blood.poser_of(c, human_blood.build_character(c)?)
     let trials = human_blood.trial_poses(p.rig)
-    if with_poses && shown.len() == 0 {
+    if with_poses && figure.is_none() {
         let names: Vec<(str, str)> = []
         for t in trials { names.push((t.name.clone(), "")) }
         std.sys.Stdio.write_out("${human_blood.trials_json(names)}\n")?
@@ -76,7 +71,7 @@ pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { s
         }
         if line == "says" { std.sys.Stdio.write_out("${posed.1}\n")?; continue }
         let size: u64 = if line.ends_with(":drag") { 384 } else if line.ends_with(":play") { 640 } else { 1280 }
-        let img = if shown.len() > 0 { shown[0].picture(line, size) } else { human_blood.render_single(posed.0, c, line, size) }
+        let img = if figure is .Some(f) { f.picture(line, size) } else { human_blood.render_single(posed.0, c, line, size) }
         for i in 0..(size * size) {
             let p = i * 3
             let r = img.data[p]
@@ -87,11 +82,14 @@ pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { s
     }
 }
 
-/// Write the model of a character that is slow to photograph, for the page to turn on the graphics card. Every other
-/// character is quick enough as it is, and nothing is written.
+/// Write the character for the page to turn on the graphics card.
 pub fn write_live(path: str, out: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, human_blood.Err } {
-    let f = human_blood.felix_project(path) ?? return
-    let p = human_blood.felix_sits()?
-    let v = human_blood.felix_view(mut p, human_blood.load_face_model(f.1)?, f.0, f.2, f.3)?
-    std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move v.live()))?
+    let model = match human_blood.studio_project(path)? {
+        .Some(v) => human_blood.live_model(v.stage, v.stage.hair, v.stage.lashes, v.at)
+        .None => {
+            let c = human_blood.load_any_character(path)?
+            human_blood.live_mesh(human_blood.build_character(c)?, c)
+        }
+    }
+    std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move model))?
 }

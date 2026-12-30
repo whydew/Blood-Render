@@ -58,8 +58,8 @@
 - Notes are held while the thread is busy, then go as one message for what is still in the inbox. Before, each note queued its own message, which stayed after the note was handled, and a T3 slower than 15 s looked like a failure, so trying again queued copies.
 - Checked in the real window with a stand-in `t3.cmd`: free, busy, handled meanwhile, waiting for an answer, an 18 s send, failure and retry, closing and reopening. Open: one try against a live thread.
 
-## Detailed figures turn on the graphics card
+## Characters turn on the graphics card
 
-- `live.blood` writes a studio figure once, `ui/src/lib/live.ts` draws it with WebGL while it moves, and Blood's own picture replaces that when the view rests. Models are kept in `%LOCALAPPDATA%\BloodReview\live`, so they open at once; an older one shows while a new one is made. Turn bar previews and tab faces of these figures no longer queue in front of the open view.
-- Measured on Felix's head: drag from 2 pictures a second (384 px) to over 100 (1280 px), no page frame over 13 ms; opening from 33 s to 1.6 s with the window's own start, or 15 to 29 s the first time ever. Ordinary characters took 5 ms a frame already and are unchanged. 41 Blood tests pass.
-- Open: Blood's own picture at rest still takes 5 s (about 17 s for the first), and the graphics card shows no cast shadows, only baked ones.
+- `live.blood` writes any character once, plain mesh or studio figure. `ui/src/lib/live.ts` draws it with WebGL while it moves, and Blood's own picture replaces that when the view rests. Models are kept in `%LOCALAPPDATA%\BloodReview\live`; an older one shows while a new one is made. `studio_view.blood` opens a fitted studio character as a project.
+- Measured in the real window: a fitted person drags at 60 new pictures a second at 1280 px, one for every pointer move the test sent, against 0.6 s for a 384 px picture before, and opens in 2.2 s with the window's own start once saved. The drawing matches Blood's picture closely (PSNR 51 and 52 dB for meshes, 37 dB for the studio).
+- Open: poses other than rest are still drawn by Blood. A studio picture at rest takes 2.5 to 5 s, and while turning it has baked shadows only.

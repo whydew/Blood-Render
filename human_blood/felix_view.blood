@@ -3,8 +3,6 @@ namespace human_blood
 // Felix in Blood Review: dressed once, then photographed from whichever side the viewer asks for. His project file has
 // "felix": {"work": folder, "model": folder of the face model, "outfit": 1..4, "near": true for the head alone}.
 
-pub struct FelixView { stage: Studio, few: Strands, lashes: Strands, near: bool }
-
 /// MetaHuman's plain head and tall lean body, which he is made from.
 pub fn felix_sits() -> Sitter needs { std.sys.Fs } fails { std.sys.IoError, Err } {
     let ue = "D:/Epic Games/UE_5.9/Engine/Plugins/MetaHuman"
@@ -20,20 +18,11 @@ pub fn felix_project(path: str) -> Option<(str, str, u64, bool)> needs { std.sys
     .Some((j_str(f, "work", ""), j_str(f, "model", ""), j_f32(f, "outfit", 1.0).to_u64(), j_bool(f, "near", false)))
 }
 
-pub fn felix_view(mut p: Sitter, model: FaceModel, work: str, outfit: u64, near: bool) -> FelixView needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn felix_view(mut p: Sitter, model: FaceModel, work: str, outfit: u64, near: bool) -> StudioView needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = felix_dress(mut p, model, work, outfit)?
     let s = felix_dressing_room(p, d, work)?
     s.lashes = felix_enters(mut s, p, d, felix_pose(p.rig)?, 0.0)?
     if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
-    // every tenth hair, wider, while he is being turned
-    let few = Strands { k: s.hair.k, pts: [], tone: [], wide: [], taper: s.hair.taper, root: s.hair.root, grown: [], tint: [] }
-    for i in 0..(s.hair.tone.len() / 10) {
-        let q = i * 10
-        for j in 0..few.k { few.pts.push(s.hair.pts[q * few.k + j]); if s.hair.tint.len() > 0 { few.tint.push(s.hair.tint[q * few.k + j]) } }
-        few.tone.push(s.hair.tone[q])
-        few.wide.push(s.hair.wide[q] * 4.0)
-        if s.hair.grown.len() > 0 { few.grown.push(s.hair.grown[q]) }
-    }
     let lashes = s.lashes.clone_strands()
     if !near {
         // from afar a hair of the beard is far finer than a point of the picture
@@ -45,28 +34,7 @@ pub fn felix_view(mut p: Sitter, model: FaceModel, work: str, outfit: u64, near:
             lashes.wide.push(s.lashes.wide[i * 9])
         }
     }
-    FelixView { stage: s, few, lashes, near }
-}
-
-/// A square picture, `size` points wide; `view` is `yaw:DEGREES:PITCH` and what the viewer adds to it.
-pub fn FelixView.picture(mut f: FelixView, view: str, size: u64) -> Image needs { std.tasks.Tasks } {
-    let part = view.split(":")
-    let yaw = if part.len() > 1 { parse_f32_or(part[1], 0.0) } else { 0.0 }
-    let pitch = if part.len() > 2 { parse_f32_or(part[2], 0.0) } else { 0.0 }
-    let quick = size < 1280
-    let n = size.to_f32()
-    let img = make_image(size, size, 0, 0, 0)
-    let sh = Shot { yaw, pitch, x0: 0.0, x1: n, at_x: n * 0.5, at_y: n * 0.5, focus: if f.near { v3(0.0, 0.5, 164.0) } else { v3(0.0, 0.0, 92.0) }, px_cm: n / (if f.near { 48.0 } else { 200.0 }), floor_y: 0.0, ..felix_shots()[0] }
-    let all = f.stage.hair.clone_strands()
-    if quick { f.stage.hair = f.few.clone_strands() }
-    f.stage.lashes = if quick { no_hair() } else { f.lashes.clone_strands() }
-    let half: f32 = if f.near { 30.0 } else { 100.0 }
-    shoot(mut img, f.stage, sh, 1.0, if quick { 1 } else { 2 }, if quick { 8 } else { 40 }, half, if f.near { v3(0.0, 0.0, 160.0) } else { v3(0.0, 0.0, 90.0) }, 0)
-    f.stage.hair = all
-    img
-}
-
-/// The whole of him for the graphics card, framed as `picture` frames him.
-pub fn FelixView.live(f: FelixView) -> std.bytes.Bytes needs { std.tasks.Tasks } {
-    live_model(f.stage, f.stage.hair, f.lashes, Framed { focus: if f.near { v3(0.0, 0.5, 164.0) } else { v3(0.0, 0.0, 92.0) }, tall: if f.near { 48.0 } else { 200.0 }, fill: felix_shots()[0].fill })
+    s.lashes = lashes
+    let at = Framed { focus: if near { v3(0.0, 0.5, 164.0) } else { v3(0.0, 0.0, 92.0) }, tall: if near { 48.0 } else { 200.0 }, fill: felix_shots()[0].fill, paper: s.paper }
+    StudioView { stage: s, at }
 }

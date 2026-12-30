@@ -1,13 +1,26 @@
-// Draws a studio figure on the graphics card while it is being turned. Blood sends the whole model once (live.blood has
+// Draws a character on the graphics card while it is being turned. Blood sends the whole model once (live.blood has
 // the layout). The light is the studio's (studio.blood) without its cast shadows: those come as `open`, baked per point.
 type Head = {
   focus: [number, number, number]
   tall: number
+  /** From the middle to the farthest point. */
+  deep: number
+  /** One mesh in plain colours, lit as raster.blood does. Otherwise a studio figure. */
+  plain: boolean
   fill: number
   paper: [number, number, number]
   verts: number
   corners: number
-  draws: { kind: number; first: number; count: number; w: number; h: number }[]
+  draws: {
+    kind: number
+    first: number
+    count: number
+    w: number
+    h: number
+    /** Of a plain mesh: its colour, and how rough, shiny and see-through it is. */
+    color?: number[]
+    finish?: number[]
+  }[]
   eyes: [number, number, number][]
   hair: { n: number; k: number; taper: number }[]
 }
@@ -17,9 +30,9 @@ const size = 1280
 
 const common = `#version 300 es
 precision highp float;
-uniform mat3 turn; uniform vec3 focus; uniform float scale;
+uniform mat3 turn; uniform vec3 focus; uniform float scale; uniform float deep;
 vec3 place(vec3 p) { return turn * (p - focus); }
-vec4 film(vec3 q) { return vec4(q.xy * scale, -q.z / 400.0, 1.0); }
+vec4 film(vec3 q) { return vec4(q.xy * scale, -q.z / deep, 1.0); }
 `
 const tone = `
 uniform sampler2D light; uniform float fill;
@@ -63,6 +76,42 @@ void main() {
   color = vec4(curved(e * a + s), 1.0);
 }`,
 ]
+// `shade` of raster.blood. Its lamps stand still while the character turns, so it works in the character's own space.
+const plain = [
+  surface[0],
+  `${common}
+in vec3 n; in vec2 t; in float o; out vec4 color;
+uniform vec3 base; uniform vec3 finish;
+vec3 tone(vec3 c) { vec3 x = c * 0.72; return pow(clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0), vec3(1.0 / 2.2)); }
+float unit(float x) { return clamp(x, 0.0, 1.0); }
+void main() {
+  vec3 m = normalize(transpose(turn) * n), eye = transpose(turn) * vec3(0.0, 0.0, 1.0);
+  vec3 sun = normalize(vec3(-0.48, 0.72, 0.50));
+  float ndl = dot(m, sun), sss = finish.z;
+  float diffuse = unit((ndl + sss) / (1.0 + sss));
+  float fill = unit(dot(m, normalize(vec3(0.65, 0.55, 0.15))) * 0.5 + 0.5) * 0.24;
+  float scatter = sss > 0.0 ? unit(1.0 - abs(ndl * 2.3)) * sss * 0.42 : 0.0;
+  vec3 sky = mix(vec3(0.11, 0.11, 0.12), vec3(0.24, 0.27, 0.34), unit(m.z * 0.5 + 0.5));
+  vec3 h = normalize(sun + eye);
+  float ndh = unit(dot(m, h)), a = max(0.04, finish.x * finish.x), a2 = a * a, d = ndh * ndh * (a2 - 1.0) + 1.0;
+  float f0 = 0.04 + finish.y * 0.06, f = f0 + (1.0 - f0) * pow(1.0 - unit(dot(eye, h)), 5.0);
+  float spec = min(2.5, a2 / (3.14159265 * d * d + 1e-6) * f * unit(ndl) * 1.15);
+  float rim = pow(1.0 - unit(dot(m, eye)), 3.2) * unit(dot(m, normalize(vec3(0.55, -0.70, 0.45))) * 0.6 + 0.4) * 0.40;
+  vec3 c = base * (sky + fill * vec3(0.90, 0.96, 1.08) + diffuse * vec3(1.55, 1.46, 1.34) + scatter * vec3(0.95, 0.24, 0.12))
+    + spec * vec3(1.0, 0.96, 0.90) + rim * vec3(0.85, 0.92, 1.0);
+  color = vec4(tone(c), 1.0);
+}`,
+]
+/** The backdrop of `render_panel`, one row of the picture at a time. */
+const wall = Array.from({ length: size }, (_, y) => {
+  const light = (0.2 - (0.08 * y) / size) * 0.72
+  return [0.96, 0.99, 1.06].map((tint) => {
+    const x = light * tint
+    return (
+      ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)) ** (1 / 2.2)
+    )
+  })
+})
 // Each stretch of a hair is a flat ribbon that faces the viewer, never thinner than a point of the picture. Beard and lashes,
 // which lie singly on skin, are then partly see-through; a head of hair would never add up to a solid one.
 const strand = [
@@ -152,12 +201,14 @@ class Studio {
   })!
   surface: WebGLProgram
   strand: WebGLProgram
+  plain: WebGLProgram
   light: WebGLTexture
 
   constructor() {
     if (!this.gl) throw new Error("No WebGL 2")
     this.surface = this.program(surface)
     this.strand = this.program(strand)
+    this.plain = this.program(plain)
     const { n, out } = studioLight()
     this.light = this.texture(n, n, out, false)
   }
@@ -251,7 +302,7 @@ export class Live {
     gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 24, 16)
     for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i)
     buffer(gl.ELEMENT_ARRAY_BUFFER, take(head.corners * 4))
-    for (const { w, h } of head.draws) {
+    for (const { w, h } of head.plain ? [] : head.draws) {
       const map = studio.texture(w, h, take(w * h * 4), true)
       this.maps.push(map)
       this.held.push(() => gl.deleteTexture(map))
@@ -304,7 +355,7 @@ export class Live {
 
   /** The view Blood would photograph for `yaw:pitch`, or null if the graphics card has gone away. */
   draw(yaw: number, pitch: number): ImageBitmap | null {
-    const { gl, canvas, surface, strand, light } = studio!
+    const { gl, canvas, surface, strand, plain, light } = studio!
     if (gl.isContextLost()) {
       studio = null
       return null
@@ -339,12 +390,31 @@ export class Live {
       gl.uniformMatrix3fv(at("turn"), false, turn)
       gl.uniform3fv(at("focus"), head.focus)
       gl.uniform1f(at("scale"), 2 / head.tall)
+      gl.uniform1f(at("deep"), head.deep)
       gl.uniform1f(at("fill"), head.fill)
       gl.uniform1i(at("light"), 0)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, light)
       gl.activeTexture(gl.TEXTURE1)
       return at
+    }
+    if (head.plain) {
+      gl.enable(gl.SCISSOR_TEST)
+      for (const [y, c] of wall.entries()) {
+        gl.scissor(0, size - 1 - y, size, 1)
+        gl.clearColor(c[0], c[1], c[2], 1)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+      }
+      gl.disable(gl.SCISSOR_TEST)
+      const at = start(plain)
+      gl.bindVertexArray(this.body)
+      for (const { first, count, color, finish } of head.draws) {
+        gl.uniform3fv(at("base"), color!)
+        gl.uniform3fv(at("finish"), finish!)
+        gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4)
+      }
+      gl.bindVertexArray(null)
+      return canvas.transferToImageBitmap()
     }
     let at = start(surface)
     gl.uniform1i(at("map"), 1)
