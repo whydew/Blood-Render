@@ -37,9 +37,15 @@ pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env }
 /// Keep one mesh hot while orbiting. Each input line requests a square BGR24 frame.
 /// Small frames keep up with a drag or a spin. The view at rest is large enough to
 /// stay sharp on a big window, and is what the reviewer marks and sends.
-pub fn stream_review(path: str, with_pictures: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+pub fn stream_review(path: str, with_pictures: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, human_blood.Err } {
     let c = human_blood.load_any_character(path)?
     if with_pictures { std.sys.Stdio.write_out("${human_blood.pictures_json(c)}\n")? }
+    let felix = human_blood.felix_project(path)
+    let shown: Vec<human_blood.FelixView> = []
+    if felix is .Some(f) {
+        let p = human_blood.felix_sits()?
+        shown.push(human_blood.felix_view(mut p, human_blood.load_face_model(f.1)?, f.0, f.2, f.3)?)
+    }
     let mesh = human_blood.build_character(c)?
     let reader = std.io.StdinLineReader.new(.{})
     while true {
@@ -50,7 +56,7 @@ pub fn stream_review(path: str, with_pictures: bool) needs { std.sys.Fs, std.sys
         }
         let line = match request { .Some(s) => s.trim(), .None => return }
         let size: u64 = if line.ends_with(":drag") { 384 } else if line.ends_with(":play") { 640 } else { 1280 }
-        let img = human_blood.render_single(mesh, c, line, size)
+        let img = if shown.len() > 0 { shown[0].picture(line, size) } else { human_blood.render_single(mesh, c, line, size) }
         for i in 0..(size * size) {
             let p = i * 3
             let r = img.data[p]

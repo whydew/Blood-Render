@@ -216,9 +216,10 @@ priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], ro
             put_f32(mut pos, p.y)
             put_f32(mut pos, p.z)
             put_f32(mut wide, width_along(s, i, j.to_f32() / (rows - 1).to_f32()))
-            put_f32(mut tone, s.tone[i].x)
-            put_f32(mut tone, s.tone[i].y)
-            put_f32(mut tone, s.tone[i].z)
+            let c = if s.tint.len() > 0 { tone_along(s, i, j.to_f32() / (rows - 1).to_f32()) } else { s.tone[i] }
+            put_f32(mut tone, c.x)
+            put_f32(mut tone, c.y)
+            put_f32(mut tone, c.z)
         }
         count.push_u32_le(rows.to_u32())
         ids.push_u32_le(id)

@@ -88,13 +88,15 @@ sealed class OrbitRenderer {
     readonly string renderer;
     readonly Stopwatch idle = new Stopwatch();
     Process worker;
+    long patience = 5000;               // a mesh that takes long to load stays longer
     string project, revision;
+    Stopwatch loading;
     Dictionary<string,string> pictures;
     public OrbitRenderer(string renderer) { this.renderer = renderer; }
 
     public void ReleaseIdle() {
         if (!Monitor.TryEnter(this)) return;
-        try { if (worker != null && idle.ElapsedMilliseconds > 5000) Stop(); }
+        try { if (worker != null && idle.ElapsedMilliseconds > patience) Stop(); }
         finally { Monitor.Exit(this); }
     }
     void Stop() {
@@ -108,6 +110,7 @@ sealed class OrbitRenderer {
         lock (this) {
             if (worker == null || worker.HasExited || project != source.Path || revision != source.Revision) {
                 Stop();
+                loading = Stopwatch.StartNew();
                 worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures") {
                     WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardInput = true, RedirectStandardOutput = true
@@ -128,6 +131,7 @@ sealed class OrbitRenderer {
                 if (n == 0) { Stop(); throw new IOException("Blood stopped before returning a frame"); }
                 offset += n;
             }
+            if (loading != null) { patience = loading.ElapsedMilliseconds > 4000 ? 600000 : 5000; loading = null; }
             idle.Restart();
             return pixels;
         }

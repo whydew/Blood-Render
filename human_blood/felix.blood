@@ -61,7 +61,7 @@ priv fn bald_studio(p: Sitter, work: str) -> Studio needs { std.sys.Fs, std.task
 
 priv fn felix_eye(face: Part, slot: u32) -> Eyeball { let e = eyeball(face, slot); e.iris = 0.63; e }
 
-priv fn no_hair() -> Strands { Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] } }
+pub fn no_hair() -> Strands { Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] } }
 
 priv fn add_face(mut surf: Surf, p: Sitter) {
     add_part(mut surf, p.face, [8], SURF_SKIN, 0, 0.0)
@@ -209,7 +209,7 @@ pub fn felix_join(mut p: Sitter, model: FaceModel, work: str) needs { std.sys.Fs
     for q in head { crown = std.f32.max(crown, q.z) }
     let chin: f32 = 1e9
     for q in head { if q.x.abs() < 0.8 && q.y > 7.5 && q.z > 135.0 && q.z < 150.0 { chin = std.f32.min(chin, q.z) } }
-    let s = 23.8 / (crown - chin)
+    let s = 23.3 / (crown - chin)
     let top: f32 = FELIX_TALL
     // the neck keeps its place: mean of a band below the ears
     let a = v3(0.0, 0.0, 0.0)
@@ -320,10 +320,10 @@ pub fn felix_pose(rig: Rig) -> Vec<Bend> fails { Err } {
         let hand = rig.bones[joint_of(rig, "hand${side.0}")?].rest
         let along = v_sub(hand, elbow)
         out.push(Bend { bone: "clavicle${side.0}", axis: ahead, deg: 2.0 * side.1 })
-        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 6.0 * side.1 })
-        aim(mut out, rig, "lowerarm${side.0}", "hand${side.0}", v3(0.47 * side.1, 0.09, -0.88))?
+        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 5.0 * side.1 })
+        aim(mut out, rig, "lowerarm${side.0}", "hand${side.0}", v3(0.37 * side.1, 0.09, -0.92))?
         // the palm looks ahead and a little in; the forearm turns with it
-        let way = v_norm(v3(0.42 * side.1, -0.03, -0.91))
+        let way = v_norm(v3(0.38 * side.1, -0.03, -0.92))
         let flat = v3(-0.60 * side.1, 0.80, 0.0)
         let f = stand(rig, out)[joint_of(rig, "hand${side.0}")?]
         let index = rig.bones[joint_of(rig, "index_01${side.0}")?].rest
@@ -400,9 +400,9 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
     let c = read_floats(std.path.join(work, "sights.bin")) catch { _ => [] }
     let out = head_of(m, x)
     for i in 0..out.len() {
-        // the chin a little longer
+        // the chin a little longer, the whole jaw going along with it
         let j = out[i]
-        out[i] = v3(j.x, j.y, j.z - 0.28 * sstep(146.8, 143.6, j.z) * sstep(140.0, 141.6, j.z) * sstep(4.5, 8.0, j.y) * sstep(5.5, 2.0, j.x.abs()))
+        out[i] = v3(j.x, j.y, j.z - 0.28 * sstep(147.2, 143.2, j.z) * sstep(137.5, 141.5, j.z) * sstep(0.5, 6.5, j.y) * sstep(7.5, 0.5, j.x.abs()))
         let p = out[i]
         if p.y < 7.0 || p.x.abs() > 4.0 { continue }
         let side: f32 = if p.x < -0.15 { -1.43 } else { 1.13 }
@@ -430,6 +430,18 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
     let old = p.head_points()
     let want = drawn_eyes()
     let near = neighbours(head_tris(p), out.len())
+    // one even curve from the edge of the jaw under the chin to the throat
+    for _ in 0..16 {
+        let was = out.clone()
+        for i in 0..out.len() {
+            let p = was[i]
+            let much = sstep(138.6, 140.4, p.z) * sstep(145.2, 143.0, p.z) * sstep(-0.5, 1.5, p.y) * sstep(9.6, 8.6, p.y) * sstep(5.4, 3.4, p.x.abs())
+            if much <= 0.0 || near[i].len() == 0 { continue }
+            let m = v3(0.0, 0.0, 0.0)
+            for j in near[i] { m = v_add(m, v_scale(was[j.to_u64()], 1.0 / near[i].len().to_f32())) }
+            out[i] = v_mix(p, m, 0.5 * much)
+        }
+    }
     // small folds of the mesh where the wing of the nose meets the cheek
     for _ in 0..20 {
         let was = out.clone()

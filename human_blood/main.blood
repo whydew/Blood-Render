@@ -261,7 +261,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "review-stream" && args.len() >= 2 {
-                stream_review(args[1], args.len() == 3 && args[2] == "--pictures")?
+                provide { std.tasks.PoolTasks } { stream_review(args[1], args.len() == 3 && args[2] == "--pictures")? }
                 return 0
             }
 
@@ -565,8 +565,7 @@ pub fn main() -> u8 {
 
             if cmd == "felix" {
                 if args.len() < 4 { fail human_blood.Err { msg: "usage: felix look|mould <work> <face-model-dir>" } }
-                let ue = "D:/Epic Games/UE_5.9/Engine/Plugins/MetaHuman"
-                let p = human_blood.load_person("$ue/MetaHumanCoreTechLib/Content/ArchetypeDNA/SKM_Face.dna", "$ue/MetaHumanCharacter/Content/Optional/Body/FixedCompatibility/m_tal_unw.dna")?
+                let p = human_blood.felix_sits()?
                 let model = human_blood.load_face_model(args[3])?
                 let cmd = args[1]
                 let of = human_blood.parse_u64_or(cmd[(cmd.len() - 1)..], 1)

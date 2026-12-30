@@ -82,6 +82,13 @@ priv fn joggers(body: Shell, stripe: bool, color: Vec3) -> Vec<Wear> needs { std
     smooth_out(mut s, 12, true)
     fit_legs(mut s)
     smooth_out(mut s, 10, true)
+    // gathered above the cuff, the cloth hangs over it
+    let out = normals_of(s.pos, s.tri)
+    for i in 0..s.pos.len() {
+        let z = s.pos[i].z
+        let over = 0.75 * sstep(CUFF_TOP - 0.2, CUFF_TOP + 1.3, z) * sstep(CUFF_TOP + 9.0, CUFF_TOP + 2.5, z) - 0.30 * sstep(CUFF_TOP + 0.3, CUFF_TOP - 0.8, z)
+        s.pos[i] = v_add(s.pos[i], v_scale(v3(out[i].x, out[i].y, 0.0), over))
+    }
     s = cut(s, { p, n, arm, down => min2(p.z - CUFF_LOW, 101.0 - p.z) })
     turn_edges(mut s, 0.35)
     let piece = piece_of([s])
@@ -412,7 +419,7 @@ priv fn undershirt(body: Shell) -> Wear needs { std.tasks.Tasks } {
     let s = part_shell(body, { p, arm, down => p.z > 134.0 && p.z < 156.0 && arm < 0.05 })
     loosen(mut s, { p, n, arm, down => 0.05 + 0.17 * sstep(0.2, -0.3, below_neck(p, 0.0)) }, 8)
     s = finer_shell(s)
-    s = cut(s, { p, n, arm, down => min2(below_neck(p, -0.95), 0.6 - below_neck(p, 0.0)) })
+    s = cut(s, { p, n, arm, down => min2(below_neck(p, -1.3), 0.6 - below_neck(p, 0.0)) })
     turn_edges(mut s, 0.12)
     let piece = piece_of([s])
     let maps = paint_piece(piece, 1024, Ink { cloth: .Undershirt, color: v3(0.72, 0.71, 0.70), a: 0.0 })
@@ -698,7 +705,7 @@ priv fn blazer(body: Shell, j: Joints) -> (Vec<Wear>, Shell) needs { std.tasks.T
     loosen_more(mut s, 10)
     remeasure(mut s, j)
     fit_trunk(mut s, [(84.0, 17.4, -11.3, 14.2), (90.0, 18.2, -11.6, 14.4), (98.0, 17.9, -11.5, 14.4), (106.0, 17.2, -11.2, 14.3), (114.0, 15.8, -11.2, 14.6), (122.0, 16.1, -11.5, 14.6), (130.0, 16.8, -12.0, 13.9)], 136.0)
-    fit_sleeves(mut s, [(6.0, 5.5), (16.0, 5.1), (26.0, 5.0), (36.0, 5.0), (46.0, 4.8), (56.0, 4.6)], 0.7, 8.0)
+    fit_sleeves(mut s, [(6.0, 5.5), (16.0, 5.1), (26.0, 4.8), (36.0, 4.7), (46.0, 4.6), (56.0, 4.5)], 0.35, 8.0)
     slim_shoulder(mut s, 4.7)
     smooth_out(mut s, 10, false)
     // pads: a straight line from the collar to a clear point, the sleeve falling from there
@@ -884,18 +891,17 @@ priv fn bag(shells: [Shell], body: Shell) -> Vec<Wear> needs { std.tasks.Tasks }
     add_cord(mut metal, frame, 0.22, 0.20, { i => v3(out.x, out.y, out.z) }, false, true)
     // the bar the strap goes round
     add_cord(mut metal, [v_add(l[at], v3(-way.x * 1.8 + out.x * 0.42, -way.y * 1.8 + out.y * 0.42, -way.z * 1.8 + out.z * 0.42)), v_add(l[at], v3(way.x * 1.8 + out.x * 0.42, way.y * 1.8 + out.y * 0.42, way.z * 1.8 + out.z * 0.42))], 0.16, 0.16, { i => v3(out.x, out.y, out.z) }, false, false)
-    // a pattern of bright bars woven into the strap above the buckle
+    // bright signs woven into the strap above the buckle
     let upward: i64 = if l[(at + 1) % l.len()].z > l[at].z { 1 } else { -1 }
-    for i in 0..10 {
-        let e = ((at.to_i64() + upward * (3 + i.to_i64()) + l.len().to_i64()) % l.len().to_i64()).to_u64()
+    for i in 0..6 {
+        let e = ((at.to_i64() + upward * (3 + 2 * i.to_i64()) + l.len().to_i64()) % l.len().to_i64()).to_u64()
         let run = v_norm(v_sub(l[(e + 1) % l.len()], l[e]))
         let up = v_norm(v_cross(run, way))
         if v_dot(up, v_sub(l[e], c)) < 0.0 { up = v_scale(up, -1.0) }
-        let mid = v_add(l[e], v_scale(up, 0.24))
-        let bar: (f32, f32) = if i % 2 == 0 { (0.55f32, 0.52f32) } else { (0.85f32, 0.16f32) }
-        for q in [bar, (-bar.0, bar.1)] {
-            add_lump(mut metal, v_add(mid, v_scale(way, q.0)), v_scale(way, q.1), v_scale(run, 0.14), v_scale(up, 0.05), 5.0)
-        }
+        let mid = v_add(l[e], v_scale(up, 0.21))
+        // square signs, turn about: strokes by their middle and half size, across and along
+        let strokes: Vec<(f32, f32, f32, f32)> = if i % 3 == 0 { [(0.0, -0.8, 0.95, 0.13), (0.0, 0.8, 0.95, 0.13), (-0.85, 0.0, 0.13, 0.8), (0.85, 0.0, 0.13, 0.8)] } else if i % 3 == 1 { [(0.0, -0.8, 0.95, 0.13), (0.0, 0.0, 0.95, 0.13), (0.0, 0.8, 0.95, 0.13), (-0.85, 0.4, 0.13, 0.4), (0.85, -0.4, 0.13, 0.4)] } else { [(0.0, -0.8, 0.95, 0.13), (0.0, 0.8, 0.95, 0.13), (-0.85, 0.0, 0.13, 0.8), (0.4, 0.0, 0.5, 0.13), (0.85, 0.4, 0.13, 0.4)] }
+        for q in strokes { add_lump(mut metal, v_add(mid, v_add(v_scale(way, q.0), v_scale(run, q.1))), v_scale(way, q.2), v_scale(run, q.3), v_scale(up, 0.05), 8.0) }
     }
     // bag: a soft box on the left hip, a little to the back
     let m = v3(-18.6, -9.6, 99.6)
@@ -980,7 +986,7 @@ priv fn watch(body: Shell, rig: Rig, j: Joints, hand: u64) -> Vec<Wear> fails { 
 /// Half width of the shoe and middle line, by length share from the heel.
 priv fn shoe_wide(s: f32) -> f32 { table_at([(0.0, 0.0), (0.02, 2.0), (0.06, 3.1), (0.15, 3.85), (0.30, 3.85), (0.45, 4.05), (0.60, 4.75), (0.72, 5.05), (0.84, 4.75), (0.93, 3.95), (0.98, 2.55), (1.0, 0.0)], s) }
 priv fn shoe_mid(s: f32) -> f32 { table_at([(0.0, 0.0), (0.4, 0.15), (0.7, -0.15), (1.0, -0.9)], s) }
-priv fn shoe_high(s: f32) -> f32 { table_at([(0.0, 6.5), (0.10, 9.0), (0.34, 10.0), (0.44, 9.7), (0.53, 8.3), (0.62, 6.7), (0.74, 5.1), (0.84, 4.35), (0.90, 3.95), (0.94, 3.55), (0.97, 3.0), (0.99, 2.3), (1.0, 1.4)], s) }
+priv fn shoe_high(s: f32) -> f32 { table_at([(0.0, 6.5), (0.10, 9.0), (0.34, 10.0), (0.44, 9.7), (0.53, 8.3), (0.62, 7.4), (0.74, 5.9), (0.84, 5.35), (0.90, 5.0), (0.94, 4.7), (0.97, 4.3), (0.99, 3.8), (1.0, 2.8)], s) }
 
 /// Height of the upper over the foot's length and breadth: a rounded vault on the sole.
 priv fn shoe_roof(s: f32, b: f32) -> f32 { 0.6 + (shoe_high(s) - 0.6) * std.f32.pow(max2(0.0, 1.0 - std.f32.pow(min2(1.0, (b / max2(0.3, shoe_wide(s))).abs()), std.f32.lerp(1.75, 2.5, sstep(0.60, 0.85, s)))), std.f32.lerp(0.66, 0.42, sstep(0.60, 0.85, s))) }
@@ -1041,7 +1047,7 @@ priv fn sneakers(rig: Rig, j: Joints) -> Vec<Wear> needs { std.tasks.Tasks } fai
             let shrink = 1.0 - 0.09 * sstep(0.0, 0.4, into)
             let sr = 0.212 - 0.192 * g.cos() * shrink
             let br = 4.25 * g.sin() * shrink
-            let zr = 7.9 + (if g.cos() > 0.0 { 1.9 } else { 1.9 }) * g.cos() * g.cos()
+            let zr = 7.2 + (if g.cos() > 0.0 { 2.5 } else { 2.4 }) * g.cos() * g.cos()
             // over the toes the way to the rim is long and flat, at the sides and heel it is a wall
             let ahead = sstep(0.30, 0.66, s0)
             let flat = sstep(0.10, 0.75, s0)
@@ -1054,7 +1060,8 @@ priv fn sneakers(rig: Rig, j: Joints) -> Vec<Wear> needs { std.tasks.Tasks } fai
             let b = half + shoe_mid(s)
             let wall = 0.6 + (zr - 0.6) * std.f32.pow(t, 0.85)
             let roof = shoe_roof(s, half * (1.0 - 0.38 * unit01(q * 2.2)))
-            // the roof ends in the rim
+            // the tip of the toe is a wall down to the sole; the roof ends in the rim
+            roof = 0.6 + (roof - 0.6) * sstep(-0.02, 0.10, t)
             roof = roof * (1.0 - sstep(0.75, 1.0, t)) + zr * sstep(0.75, 1.0, t)
             let z = wall * (1.0 - ahead) + roof * ahead - 4.5 * sstep(0.2, 1.0, into)
             // the padded rim stands out a little
@@ -1095,7 +1102,7 @@ priv fn sneakers(rig: Rig, j: Joints) -> Vec<Wear> needs { std.tasks.Tasks } fai
         }
         // the tongue comes out from under them and stands up before the ankle
         let lick: Vec<Vec3> = []
-        for q in [(0.58f32, 7.3f32), (0.53, 8.55), (0.48, 9.45), (0.44, 10.1), (0.41, 10.6), (0.392, 11.1), (0.384, 11.4)] { let at = place(heel, f, r, side, q.0 * long, shoe_mid(q.0), q.1); lick.push(if q.0 > 0.45 { v3(at.x, at.y, over(top, at) - 0.18) } else { at }) }
+        for q in [(0.58f32, 7.3f32), (0.53, 8.55), (0.48, 9.45), (0.44, 10.3), (0.415, 11.2), (0.398, 12.0), (0.388, 12.6)] { let at = place(heel, f, r, side, q.0 * long, shoe_mid(q.0), q.1); lick.push(if q.0 > 0.45 { v3(at.x, at.y, over(top, at) - 0.18) } else { at }) }
         let was = tongue.pos.len()
         add_cord(mut tongue, lick, 2.1, 0.34, { i => v3(r.x * side, r.y, 0.0) }, true, false)
         // its end is round
@@ -1176,7 +1183,7 @@ priv fn cap(h: Head, bone: u64) -> Vec<Wear> needs { std.tasks.Tasks } {
     for i in 0..na { for k in 0..nt {
         let a = (i * row + k).to_u32()
         let b = ((i + 1) % na * row + k).to_u32()
-        for v in [a, b, a + 1, b, b + 1, a + 1] { s.tri.push(v) }
+        for v in [a, a + 1, b, b, a + 1, b + 1] { s.tri.push(v) }
     } }
     // the gap over the strap at the back
     for _ in 0..s.pos.len() { s.held.push(hang); s.out.push(v3(0.0, 0.0, 1.0)) }
@@ -1195,7 +1202,7 @@ priv fn cap(h: Head, bone: u64) -> Vec<Wear> needs { std.tasks.Tasks } {
         // ahead, spreading a little, bent down at the sides
         let w = v_norm(v3(g.sin() * 0.45, 1.0, 0.0))
         let p = v_add(q, v_scale(w, long * r - 0.4 * (1.0 - r)))
-        s.pos.push(v_add(h.o, v3(p.x, p.y, p.z + 0.12 - 0.09 * long * r - 0.028 * p.x * p.x * r * std.f32.min(1.0, long / 5.0) - under * std.f32.min(1.0, 0.15 + long / 3.0))))
+        s.pos.push(v_add(h.o, v3(p.x, p.y, p.z + 0.12 - 0.13 * long * r - 0.10 * long * r * r * r - 0.030 * p.x * p.x * r * std.f32.min(1.0, long / 5.0) - under * std.f32.min(1.0, 0.15 + long / 3.0))))
         s.under.push(v3(0.0, 0.0, 1.0))
         s.arm.push(u)
         s.down.push(r)
@@ -1204,12 +1211,12 @@ priv fn cap(h: Head, bone: u64) -> Vec<Wear> needs { std.tasks.Tasks } {
     for i in 0..(nb - 1) { for k in 0..(nr - 1) {
         let a = base + (i * nr + k).to_u32()
         let b = a + nr.to_u32()
-        for v in [a, a + 1, b, b, a + 1, b + 1, a + low, b + low, a + 1 + low, b + low, b + 1 + low, a + 1 + low] { s.tri.push(v) }
+        for v in [a, b, a + 1, b, b + 1, a + 1, a + low, a + 1 + low, b + low, b + low, a + 1 + low, b + 1 + low] { s.tri.push(v) }
     } }
     for i in 0..(nb - 1) {
         let a = base + (i * nr + nr - 1).to_u32()
         let b = a + nr.to_u32()
-        for v in [a, a + low, b, b, a + low, b + low] { s.tri.push(v) }
+        for v in [a, b, a + low, b, b + low, a + low] { s.tri.push(v) }
     }
     while s.held.len() < s.pos.len() { s.held.push(hang); s.out.push(v3(0.0, 0.0, 1.0)) }
     let top = dome(h, 0.0, 1.0, line)
@@ -1340,7 +1347,7 @@ pub fn hidden_by(outfit: u64, j: Joints, p: Vec3) -> bool {
     let arm = p.x.abs() > 19.0 && p.z > 80.0
     // ears inside the cups
     if outfit == 4 && p.x.abs() > (if p.z < 150.8 { 6.5f32 } else { 7.1f32 }) && p.x.abs() < 12.0 && p.z > 145.5 && p.z < 153.5 && p.y > -5.0 && p.y < 1.3 { return true }
-    if p.z < 8.6 { return true }
+    if p.z < (if p.y > j.ankle.y + 3.5 { 8.6f32 } else { 6.2f32 }) { return true }
     if p.z > 16.5 && p.z < 97.0 && !arm { return true }
     if arm { return if outfit < 3 { down < 49.5 } else { down < 9.0 } }
     let neck: f32 = if outfit == 2 { 2.5 } else { -2.0 }
@@ -1396,7 +1403,7 @@ priv fn tee_look(k: Ink, p: Vec3, n: Vec3, q: Vec3) -> (Vec3, f32) {
     for d in [p.z - 92.4 - 0.45 * noise3(v3(p.x * 0.16, p.y * 0.16, 3.0), 41), (if q.x > 0.3 { 15.6 - q.y } else { 9.0 })] { h -= 0.03 * line_at(d, 0.08); c = v_scale(c, 1.0 - 0.30 * line_at(d, 0.08)) }
     c = v_scale(c, hollow(top_folds(p, q.x, q.y, 90.0, 0.6), 0.5))
     // the seam where the sleeve is set in, and the one along the shoulder
-    if p.z > 129.0 { h -= 0.05 * line_at(armhole(p), 0.12); c = v_scale(c, 1.0 - 0.35 * line_at(armhole(p), 0.13)) }
+    if p.z > 136.5 { h -= 0.05 * line_at(armhole(p), 0.12); c = v_scale(c, 1.0 - 0.35 * line_at(armhole(p), 0.13)) }
     (c, h)
 }
 
@@ -1441,7 +1448,7 @@ priv fn track_look(k: Ink, p: Vec3, n: Vec3, q: Vec3) -> (Vec3, f32) {
     let collar = track_collar(p)
     let rib = (p.z < 98.6 && q.x < 0.3) || q.y > cuff
     if rib { h = ribs(if q.y > cuff { std.f32.atan2(p.y - 9.0, p.x.abs() - p.z * 0.6) * 9.0 } else { p.x + p.y }); c = v_scale(c, 0.92) }
-    let near: Vec<f32> = [(if q.x < 0.3 { p.z - 98.7 } else { 9.0 }), (if q.x > 0.3 { q.y - cuff } else { 9.0 }), (if q.x < 0.1 { collar } else { 9.0 }), (if p.z > 129.0 { armhole(p) } else { 9.0 })]
+    let near: Vec<f32> = [(if q.x < 0.3 { p.z - 98.7 } else { 9.0 }), (if q.x > 0.3 { q.y - cuff } else { 9.0 }), (if q.x < 0.1 { collar } else { 9.0 }), (if p.z > 136.5 { armhole(p) } else { 9.0 })]
     for d in near { h -= 0.05 * line_at(d, 0.12); c = v_scale(c, 1.0 - 0.4 * line_at(d, 0.13)) }
     // white zip tape from the collar to the breast
     if n.y > 0.0 && p.z > 133.5 && q.x < 0.2 && p.y > 0.0 {
@@ -1508,7 +1515,7 @@ priv fn jacket_look(k: Ink, p: Vec3, n: Vec3, q: Vec3) -> (Vec3, f32) {
     }
     // seams: sleeve, middle of the back, the darts in front
     if k.a < 0.5 {
-        let seams: Vec<f32> = [(if n.y > 0.3 && q.x < 0.5 && p.z < 116.5 && p.z > 105.5 { p.x + 0.9 } else { 9.0 }), (if p.z > 129.0 { armhole(p) } else { 9.0 }), (if p.y < 0.0 && q.x < 0.5 { p.x } else { 9.0 }), (if n.y > 0.3 && q.x < 0.5 && p.z < 131.0 && p.z > 109.0 { p.x.abs() - 10.6 } else { 9.0 }), (if p.y < 0.0 && q.x < 0.5 && p.z < 136.0 { p.x.abs() - 11.5 - 0.02 * (p.z - 85.0) } else { 9.0 })]
+        let seams: Vec<f32> = [(if n.y > 0.3 && q.x < 0.5 && p.z < 116.5 && p.z > 105.5 { p.x + 0.9 } else { 9.0 }), (if p.z > 136.5 { armhole(p) } else { 9.0 }), (if p.y < 0.0 && q.x < 0.5 { p.x } else { 9.0 }), (if n.y > 0.3 && q.x < 0.5 && p.z < 131.0 && p.z > 109.0 { p.x.abs() - 10.6 } else { 9.0 }), (if p.y < 0.0 && q.x < 0.5 && p.z < 136.0 { p.x.abs() - 11.5 - 0.02 * (p.z - 85.0) } else { 9.0 })]
         for e in seams { h -= 0.05 * line_at(e, 0.12); c = v_scale(c, 1.0 - 0.55 * line_at(e, 0.13)) }
     }
     (c, h)
@@ -1553,7 +1560,7 @@ priv fn shoe_look(k: Ink, p: Vec3, n: Vec3, q: Vec3) -> (Vec3, f32) {
     let toe = if b < 9.0 { (s - 0.735 + 0.012 * b * b * sstep(5.0, 0.0, z)) * 28.0 } else { 9.0 }
     let counter = if z < 6.3 { (s - 0.235 + 0.0035 * z * z) * 28.0 } else { 9.0 }
     let round = (0.212 - s) / 0.192
-    let tab = if s < 0.38 { z - 6.5 - 1.9 * round * round } else { 9.0 }
-    for d in [face, toe, counter, tab] { h -= 0.06 * line_at(d, 0.10); c = v_scale(c, 1.0 - 0.55 * line_at(d, 0.12) + 0.8 * line_at(d.abs() - 0.30, 0.08)) }
+    let tab = if s < 0.38 { z - 5.9 - 2.3 * round * round } else { 9.0 }
+    for d in [face, toe, counter, tab] { h -= 0.06 * line_at(d, 0.10); c = v_scale(c, 1.0 - 0.65 * line_at(d, 0.13) + 1.1 * line_at(d.abs() - 0.30, 0.09)) }
     (c, h)
 }

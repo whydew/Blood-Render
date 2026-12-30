@@ -324,7 +324,7 @@ pub fn grow_drawn(h: Head, views: [HairView], s: HairShell, part: Parting, n: u6
 }
 
 /// The colour a hair must have to look `d` among others in the studio: measured on this hair in plain greys.
-priv fn dyed(d: f32) -> f32 { table_at([(0.0, 0.0), (0.073, 0.03), (0.259, 0.10), (0.39, 0.17), (0.507, 0.25), (0.60, 0.36), (0.677, 0.50), (0.735, 0.72), (1.0, 0.78)], d) }
+priv fn dyed(d: f32) -> f32 { table_at([(0.0, 0.0), (0.03, 0.017), (0.073, 0.036), (0.259, 0.10), (0.39, 0.17), (0.507, 0.25), (0.60, 0.36), (0.677, 0.50), (0.735, 0.72), (1.0, 0.78)], d) }
 
 const WISP_LONG: f32 = 3.2
 
@@ -461,7 +461,7 @@ priv fn grow_one(h: Head, views: [HairView], s: HairShell, part: Parting, id: u6
         tint[i] = v_add(tint[i], v3(1.62 * low, low, 0.56 * low))
         // brighter than hair gets here it would only lose its colour
         tint[i] = v_scale(tint[i], std.f32.min(1.0, 0.72 / std.f32.max(0.01, tint[i].x)))
-        let c = v3(dyed(tint[i].x * (1.0 - 0.05 * fair)), dyed(tint[i].y * (1.0 + 0.06 * fair)), dyed(tint[i].z * (1.0 + 0.04 * fair)))
+        let c = v3(dyed(tint[i].x * (1.0 - 0.05 * fair)), dyed(tint[i].y * (1.0 + 0.09 * fair)), dyed(tint[i].z * (1.0 + 0.13 * fair)))
         tint[i] = v_scale(c, std.f32.min(own, 0.85 / std.f32.max(0.01, c.x)))
     }
     .Some(DrawnHair { pts, tint, rim, wide: 0.0085 + 0.0045 * rnd(id, 917) })
