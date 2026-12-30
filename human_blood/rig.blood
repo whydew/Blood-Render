@@ -119,8 +119,6 @@ pub fn build_rig(c: Character, m: Mesh) -> Rig {
     let s = c.height_m / 1.76
     let sh = c.shoulder_scale
     let hi = c.hip_scale
-    let bounds = mesh_bounds(m)
-    let _ = bounds
 
     let bones: Vec<Bone> = [
         Bone { parent: -1, rest: v3(0.0, 0.0, 0.92 * s) },                     // pelvis
@@ -145,7 +143,7 @@ pub fn build_rig(c: Character, m: Mesh) -> Rig {
     let names: Vec<str> = []
     for i in 0..NUM_BONES { names.push(bone_name(i)) }
 
-    // Segment endpoints for smooth capsule weighting.
+    // Where each bone ends.
     let seg_end: Vec<Vec3> = [
         v3(0.0, 0.0, 1.04 * s),
         v3(0.0, 0.0, 1.24 * s),
@@ -166,51 +164,18 @@ pub fn build_rig(c: Character, m: Mesh) -> Rig {
         v3(0.086 * hi * s, 0.14 * s, 0.03 * s),
     ]
 
-    let held: Vec<Held> = Vec.with_capacity(m.pos.len())
-
-    for vi in 0..m.pos.len() {
-        let p = m.pos[vi]
-        let best_i: u32 = 0
-        let best_d: f32 = 1e9
-        let sec_i: u32 = 0
-        let sec_d: f32 = 1e9
-        for bi in 0..NUM_BONES {
-            let d = seg_dist(p, bones[bi].rest, seg_end[bi])
-            // Region guards prevent arms/thighs from pulling torso/pelvis vertices.
-            let is_arm = bi >= BONE_UPPERARM_L && bi <= BONE_HAND_R
-            let is_leg = bi >= BONE_THIGH_L && bi <= BONE_FOOT_R
-            let is_torso = bi <= BONE_CHEST
-            let bx = bones[bi].rest.x
-            if (bx < -0.04 && p.x > 0.01) || (bx > 0.04 && p.x < -0.01) {
-                d = d + 1.0
-            }
-            if is_arm && p.x.abs() < 0.152 * sh * s {
-                d = d + 1.0
-            }
-            if is_torso && p.x.abs() > 0.168 * sh * s {
-                d = d + 1.0
-            }
-            if is_leg && p.z > 0.92 * s {
-                d = d + 1.0
-            }
-            if (is_torso || bi == BONE_PELVIS) && p.z < 0.87 * s {
-                d = d + 1.0
-            }
-            if d < best_d {
-                sec_i = best_i
-                sec_d = best_d
-                best_i = bi.to_u32()
-                best_d = d
-            } else if d < sec_d {
-                sec_i = bi.to_u32()
-                sec_d = d
-            }
+    let skirt = m.pos.len() - skirt_points(c)
+    let body: Vec<Tri> = []
+    for t in m.tris { if t.a.to_u64() < skirt { body.push(t) } }
+    let held = bind_through(m.pos[..skirt], body, bones, seg_end)
+    if skirt < m.pos.len() {
+        // a skirt moves with the hips and legs under it
+        let under = skirt_skin(m.pos, m, skirt.to_u32(), c)
+        for i in skirt..m.pos.len() {
+            if nearest_spot(under, m.pos[i], 0.5) is .Some(h) {
+                held.push(held[(if h.w.x >= h.w.y && h.w.x >= h.w.z { h.tri.a } else if h.w.y >= h.w.z { h.tri.b } else { h.tri.c }).to_u64()])
+            } else { held.push(held_by(BONE_PELVIS, 1.0, 0, 0.0)) }
         }
-        // Only blend second bone when it is close; keeps rigid limbs/torso clean.
-        let wa = 1.0 / ((best_d + 0.012) * (best_d + 0.012))
-        let wb = if sec_d < best_d + 0.08 { 1.0 / ((sec_d + 0.012) * (sec_d + 0.012)) } else { 0.0 }
-        let sum = wa + wb
-        held.push(held_by(best_i.to_u64(), wa / sum, sec_i.to_u64(), wb / sum))
     }
 
     Rig { names, bones, held }

@@ -269,12 +269,14 @@ pub fn recompute_normals(mut m: Mesh) {
     }
 }
 
-/// Build the character mesh: loads `c.base_mesh` (.obj) if set, otherwise builds the procedural mannequin.
+/// Build the character mesh: loads `c.base_mesh` (.obj, .gltf or MetaHuman .dna) if set, otherwise builds the procedural mannequin.
 /// Applies all built-in face offsets and custom named RBF landmarks.
 pub fn build_character(c: Character) -> Mesh needs { std.sys.Fs } fails { std.sys.IoError, Err } {
     if c.base_mesh.len() > 0 {
         let m = if c.base_mesh.ends_with(".gltf") {
             load_gltf(c.base_mesh, MAT_SKIN)?
+        } else if c.base_mesh.ends_with(".dna") {
+            dna_mesh(read_dna(std.sys.Fs.read(c.base_mesh)?)?, false)
         } else {
             load_obj(c.base_mesh, MAT_SKIN)?
         }
