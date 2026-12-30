@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# human-blood
+# Blood Render
 
 A standalone character creator for Unreal Engine 5, written in Blood and made for AI agents. It models, sculpts, rigs, paints, renders and exports people without opening Unreal or Blender.
 
