@@ -243,7 +243,7 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
             // the upper one is dark with lashes, the lower one wet and pink; folds the drawing cannot look into are dark
             let high = sstep(0.55, 0.25, (look.1 - table_at(lid.up, look.0)) / std.f32.max(1.0, table_at(lid.low, look.0) - table_at(lid.up, look.0)))
             base = v_mix(base, v_scale(tone, 0.10), eye * (1.0 - rim))
-            base = v_mix(base, v_mix(v_mul(tone, v_mix(v3(0.66, 0.50, 0.48), v3(0.24, 0.14, 0.12), sstep(16.0, 4.0, (look.0 - (if t.p.x > 0.0 { lid.up[0].0 } else { lid.up[lid.up.len() - 1].0 })).abs()))), v3(0.045, 0.024, 0.018), high), rim)
+            base = v_mix(base, v_mix(v_mul(tone, v_mix(v3(0.84, 0.68, 0.67), v3(0.24, 0.14, 0.12), sstep(16.0, 4.0, (look.0 - (if t.p.x > 0.0 { lid.up[0].0 } else { lid.up[lid.up.len() - 1].0 })).abs()))), v3(0.045, 0.024, 0.018), high), rim)
             // skin under stubble is greyer, also under the chin, where no drawing looks
             let beard = beard_at(t.p)
             let below = sstep(0.05, -0.35, t.n.z) * sstep(4.0, 7.0, t.p.y)
@@ -259,7 +259,7 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
             let hole = soft_at(shut, SHUT_N, x.to_f32() / SKIN_N.to_f32(), y.to_f32() / SKIN_N.to_f32())
             let fold = 1.25 * hole * ear * sstep(147.7, 148.6, t.p.z)
             hole = if t.p.y > 6.5 && t.p.z > 147.9 { hole * sstep(1.60, 1.25, (t.p.x + 0.15).abs()) * sstep(148.85, 149.35, t.p.z) } else { 0.0 }
-            let deep = sstep(0.12, 0.45, hole) * std.f32.lerp(1.0, 0.45, sstep(-0.2, 0.5, t.n.z))
+            let deep = sstep(0.12, 0.45, hole) * std.f32.lerp(1.0, 0.85, sstep(-0.2, 0.5, t.n.z))
             let under = sstep(0.08, 0.30, hole)
             // ears keep the picture made for this mesh: their folds are finer than the fit
             base = v_mix(base, v_mul(tone, v3(1.0, 0.88, 0.83)), 0.65 * ear)
@@ -283,7 +283,7 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
                 w += g
             }
             mix = v_mix(mix, v_scale(v_mul(tone, v_mix(v3(0.94, 0.94, 0.95), v3(0.84, 0.86, 0.86), std.f32.min(1.0, beard * 1.6) * sstep(0.6, -0.2, jaw))), w * (1.0 + 0.06 * noise3(v_scale(t.p, 9.0), 84))), 0.92 * shaded)
-            mix = v_mix(mix, v3(0.060 * w, 0.026 * w, 0.019 * w), deep * 0.96)
+            mix = v_mix(mix, v3(0.105 * w, 0.046 * w, 0.030 * w), deep * 0.94)
             mix = v_scale(mix, 1.0 - 0.30 * sstep(0.03, 0.22, hole))
             mix = v_mul(mix, v3(1.0 - 0.62 * std.f32.min(1.0, fold), 1.0 - 0.76 * std.f32.min(1.0, fold), 1.0 - 0.80 * std.f32.min(1.0, fold)))
             // the way into the ear
