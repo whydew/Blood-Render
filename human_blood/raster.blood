@@ -1,0 +1,240 @@
+namespace human_blood
+
+@derive(Copy)
+pub struct Camera {
+    pub eye: Vec3
+    pub target: Vec3
+    pub half_h: f32
+}
+
+priv fn mat_for(c: Character, id: u32) -> Material {
+    if id == MAT_HAIR { c.hair }
+    else if id == MAT_EYE { c.eye }
+    else if id == MAT_SHIRT { c.shirt }
+    else if id == MAT_TROUSERS { c.trousers }
+    else if id == MAT_SHOES { c.shoes }
+    else { c.skin }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn powf(base: f32, exp_v: f32) -> f32 {
+    if base <= 0.0 { 0.0 } else { (exp_v * base.ln()).exp() }
+}
+
+priv fn to_srgb_u8(lin: f32) -> u8 {
+    let mapped = lin / (1.0 + lin * 0.45)
+    let g = powf(clamp01(mapped), 1.0 / 2.2)
+    (g * 255.0 + 0.5).to_i32().to_u8()
+}
+
+priv fn shade(mat: Material, n: Vec3, view_dir: Vec3) -> Vec3 {
+    let sun_dir = v_norm(v3(-0.48, 0.72, 0.50))
+    let rim_dir = v_norm(v3(0.55, -0.70, 0.45))
+
+    let ndl = v_dot(n, sun_dir)
+    let wrap = mat.sss
+    let diff = clamp01((ndl + wrap) / (1.0 + wrap))
+    let scatter = if mat.sss > 0.0 {
+        clamp01(1.0 - (ndl * 2.5).abs()) * mat.sss * 0.35
+    } else {
+        0.0
+    }
+
+    let sky_t = clamp01(n.z * 0.5 + 0.5)
+    let amb_r = 0.14 * (1.0 - sky_t) + 0.28 * sky_t
+    let amb_g = 0.13 * (1.0 - sky_t) + 0.31 * sky_t
+    let amb_b = 0.12 * (1.0 - sky_t) + 0.38 * sky_t
+
+    let half_v = v_norm(v_add(sun_dir, view_dir))
+    let shininess = 4.0 + (1.0 - mat.rough) * (1.0 - mat.rough) * 96.0
+    let spec_p = powf(clamp01(v_dot(n, half_v)), shininess) * mat.spec
+
+    let ndv = clamp01(v_dot(n, view_dir))
+    let fresnel = powf(1.0 - ndv, 3.0)
+    let rim = fresnel * clamp01(v_dot(n, rim_dir) * 0.6 + 0.4) * 0.36
+
+    let r = mat.r * (amb_r + diff * 1.35 + scatter * 0.90) + spec_p * 1.00 + rim * 0.85
+    let g = mat.g * (amb_g + diff * 1.28 + scatter * 0.22) + spec_p * 0.95 + rim * 0.92
+    let b = mat.b * (amb_b + diff * 1.18 + scatter * 0.12) + spec_p * 0.88 + rim * 1.00
+    v3(r, g, b)
+}
+
+priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, cam: Camera) {
+    let fwd = v_norm(v_sub(cam.target, cam.eye))
+    let right = v_norm(v_cross(fwd, v3(0.0, 0.0, 1.0)))
+    let up = v_norm(v_cross(right, fwd))
+    let view_dir = v_scale(fwd, -1.0)
+    let aspect = pw.to_f32() / ph.to_f32()
+    let half_w = cam.half_h * aspect
+
+    let zbuf: Vec<f32> = Vec.filled(pw * ph, 1e9)
+
+    for y in 0..ph {
+        let t = y.to_f32() / ph.to_f32()
+        let bg = 0.13 + (1.0 - t) * 0.07
+        let r = to_srgb_u8(bg * 0.96)
+        let g = to_srgb_u8(bg * 0.99)
+        let b = to_srgb_u8(bg * 1.06)
+        for x in 0..pw {
+            let p = ((oy + y) * img.w + (ox + x)) * 3
+            img.data[p] = r
+            img.data[p + 1] = g
+            img.data[p + 2] = b
+        }
+    }
+
+    let fw = pw.to_f32()
+    let fh = ph.to_f32()
+
+    for tri in m.tris {
+        let pa = m.pos[tri.a.to_u64()]
+        let pb = m.pos[tri.b.to_u64()]
+        let pc = m.pos[tri.c.to_u64()]
+
+        let da = v_sub(pa, cam.eye)
+        let db = v_sub(pb, cam.eye)
+        let dc = v_sub(pc, cam.eye)
+
+        let sax = (v_dot(da, right) / half_w * 0.5 + 0.5) * fw
+        let say = (0.5 - v_dot(da, up) / cam.half_h * 0.5) * fh
+        let sbx = (v_dot(db, right) / half_w * 0.5 + 0.5) * fw
+        let sby = (0.5 - v_dot(db, up) / cam.half_h * 0.5) * fh
+        let scx = (v_dot(dc, right) / half_w * 0.5 + 0.5) * fw
+        let scy = (0.5 - v_dot(dc, up) / cam.half_h * 0.5) * fh
+
+        let area = edge(sax, say, sbx, sby, scx, scy)
+        if area.abs() < 1e-4 { continue }
+
+        let za = v_dot(da, fwd)
+        let zb = v_dot(db, fwd)
+        let zc = v_dot(dc, fwd)
+
+        let min_x = std.f32.max(0.0, std.f32.min(sax, std.f32.min(sbx, scx)).floor()).to_i32().to_u64()
+        let max_x = std.f32.min(fw - 1.0, std.f32.max(sax, std.f32.max(sbx, scx)).ceil()).to_i32().to_u64()
+        let min_y = std.f32.max(0.0, std.f32.min(say, std.f32.min(sby, scy)).floor()).to_i32().to_u64()
+        let max_y = std.f32.min(fh - 1.0, std.f32.max(say, std.f32.max(sby, scy)).ceil()).to_i32().to_u64()
+        if max_x >= pw || max_y >= ph { continue }
+
+        let na = m.nrm[tri.a.to_u64()]
+        let nb = m.nrm[tri.b.to_u64()]
+        let nc = m.nrm[tri.c.to_u64()]
+        let mat = mat_for(c, tri.mat)
+        let inv_a = 1.0 / area
+
+        for y in min_y..=max_y {
+            let py = y.to_f32() + 0.5
+            for x in min_x..=max_x {
+                let px = x.to_f32() + 0.5
+                let w0 = edge(sbx, sby, scx, scy, px, py) * inv_a
+                let w1 = edge(scx, scy, sax, say, px, py) * inv_a
+                let w2 = 1.0 - w0 - w1
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue }
+                let z = w0 * za + w1 * zb + w2 * zc
+                let zi = y * pw + x
+                if z < zbuf[zi] {
+                    zbuf[zi] = z
+                    let nx = w0 * na.x + w1 * nb.x + w2 * nc.x
+                    let ny = w0 * na.y + w1 * nb.y + w2 * nc.y
+                    let nz = w0 * na.z + w1 * nb.z + w2 * nc.z
+                    let col = shade(mat, v_norm(v3(nx, ny, nz)), view_dir)
+                    let p = ((oy + y) * img.w + (ox + x)) * 3
+                    img.data[p] = to_srgb_u8(col.x)
+                    img.data[p + 1] = to_srgb_u8(col.y)
+                    img.data[p + 2] = to_srgb_u8(col.z)
+                }
+            }
+        }
+    }
+}
+
+priv fn auto_frame(m: Mesh) -> (Vec3, f32) {
+    let bounds = mesh_bounds(m)
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = v3((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5)
+    let dz = (hi.z - lo.z) * 0.5
+    let dx = (hi.x - lo.x) * 0.5
+    let dy = (hi.y - lo.y) * 0.5
+    let r = std.f32.max(dz, std.f32.max(dx, dy))
+    (center, std.f32.max(0.05, r * 1.12))
+}
+
+priv fn cam_for_view(m: Mesh, c: Character, view_name: str) -> Camera {
+    let frame = auto_frame(m)
+    let center = frame.0
+    let half_h = frame.1
+    let dist = half_h * 3.2
+    if view_name == "side" || view_name == "profile" {
+        return Camera { eye: v_add(center, v3(dist, 0.0, 0.0)), target: center, half_h }
+    }
+    if view_name == "back" {
+        return Camera { eye: v_add(center, v3(0.0, -dist, 0.0)), target: center, half_h }
+    }
+    if view_name == "3q" {
+        return Camera { eye: v_add(center, v3(dist * 0.58, dist * 0.80, dist * 0.14)), target: center, half_h }
+    }
+    if view_name == "head" {
+        let head_z = if c.base_mesh.len() > 0 { center.z } else { 1.605 * (c.height_m / 1.76) }
+        let hh = if c.base_mesh.len() > 0 { half_h * 0.9 } else { 0.21 * (c.height_m / 1.76) }
+        let ht = v3(center.x, center.y, head_z)
+        return Camera { eye: v_add(ht, v3(hh * 5.0, hh * 10.0, hh * 0.3)), target: ht, half_h: hh }
+    }
+    Camera { eye: v_add(center, v3(0.0, dist, 0.0)), target: center, half_h }
+}
+
+priv fn draw_dividers(mut img: Image, pw: u64, ph: u64, count: u64) {
+    for d in 1..count {
+        let dx = pw * d
+        for y in 0..ph {
+            let p = (y * img.w + dx) * 3
+            img.data[p] = 74
+            img.data[p + 1] = 78
+            img.data[p + 2] = 86
+        }
+    }
+}
+
+pub fn render_single(m: Mesh, c: Character, view_name: str, height: u64) -> Image {
+    let img = make_image(height, height, 24, 26, 30)
+    render_panel(mut img, 0, 0, height, height, m, c, cam_for_view(m, c, view_name))
+    img
+}
+
+/// 4-panel turnaround sheet (Front, Right Profile, Back, Head 3/4 Closeup).
+pub fn render_turnaround(m: Mesh, c: Character, panel_h: u64) -> Image {
+    let pw = (panel_h * 5) / 8
+    let ph = panel_h
+    let img = make_image(pw * 4, ph, 24, 26, 30)
+    render_panel(mut img, 0, 0, pw, ph, m, c, cam_for_view(m, c, "front"))
+    render_panel(mut img, pw, 0, pw, ph, m, c, cam_for_view(m, c, "side"))
+    render_panel(mut img, pw * 2, 0, pw, ph, m, c, cam_for_view(m, c, "back"))
+    render_panel(mut img, pw * 3, 0, pw, ph, m, c, cam_for_view(m, c, "head"))
+    draw_dividers(mut img, pw, ph, 4)
+    img
+}
+
+/// 4-panel side-by-side comparison sheet (A Front | B Front | A Profile | B Profile).
+pub fn render_compare(ma: Mesh, ca: Character, mb: Mesh, cb: Character, panel_h: u64) -> Image {
+    let pw = (panel_h * 5) / 8
+    let ph = panel_h
+    let img = make_image(pw * 4, ph, 24, 26, 30)
+    let frame = auto_frame(ma)
+    let center = frame.0
+    let half_h = frame.1
+    let dist = half_h * 3.2
+    let cam_f = Camera { eye: v_add(center, v3(0.0, dist, 0.0)), target: center, half_h }
+    let cam_s = Camera { eye: v_add(center, v3(dist, 0.0, 0.0)), target: center, half_h }
+    render_panel(mut img, 0, 0, pw, ph, ma, ca, cam_f)
+    render_panel(mut img, pw, 0, pw, ph, mb, cb, cam_f)
+    render_panel(mut img, pw * 2, 0, pw, ph, ma, ca, cam_s)
+    render_panel(mut img, pw * 3, 0, pw, ph, mb, cb, cam_s)
+    draw_dividers(mut img, pw, ph, 4)
+    img
+}

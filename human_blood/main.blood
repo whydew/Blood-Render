@@ -1,0 +1,406 @@
+namespace human_blood.cli
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("human_blood — standalone Blood character creator/editor\n")?
+    std.sys.Stdio.write_out("commands:\n")?
+    std.sys.Stdio.write_out("  new <file.json> [--preset P] [--name N] [--mesh file.obj]\n")?
+    std.sys.Stdio.write_out("  info <file.json>\n")?
+    std.sys.Stdio.write_out("  set <file.json> <key> <value> [--no-render]\n")?
+    std.sys.Stdio.write_out("  lm list <file.json>\n")?
+    std.sys.Stdio.write_out("  lm add <file.json> <name> <ax> <ay> <az> <dx_mm> <dy_mm> <dz_mm> <radius_m>\n")?
+    std.sys.Stdio.write_out("  lm rm <file.json> <name>\n")?
+    std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q]\n")?
+    std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
+    std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
+    std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
+    std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
+    std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
+    std.sys.Stdio.write_out("  edit <file.json>   (interactive REPL session)\n")?
+}
+
+priv fn default_preview_path(proj_path: str) -> str {
+    let dir = std.path.parent_in(.Windows, proj_path) catch {
+        std.NotFound => std.path.parent(proj_path) catch { std.NotFound => "." }
+    }
+    let stem = proj_path.clone()
+    if stem.ends_with(".json") {
+        let b = std.bytes.of_str(stem)
+        let out = std.bytes.Bytes.with_capacity(b.len() - 5)
+        out.push_bytes(b.view_of()[0..(b.len() - 5)])
+        stem = out.to_str() catch { std.Malformed { .. } => proj_path.clone() }
+    }
+    let _ = dir
+    "${stem}_preview.png"
+}
+
+priv fn print_info(c: human_blood.Character) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+    let m = human_blood.build_character(c)?
+    let b = human_blood.mesh_bounds(m)
+    let src = if c.base_mesh.len() > 0 { c.base_mesh } else { "procedural" }
+    std.sys.Stdio.write_out("name:       ${c.name} (preset=${c.preset}, source=$src)\n")?
+    std.sys.Stdio.write_out("mesh:       ${m.pos.len()} verts, ${m.tris.len()} tris\n")?
+    std.sys.Stdio.write_out("bounds:     (${b.0.x}, ${b.0.y}, ${b.0.z}) -> (${b.1.x}, ${b.1.y}, ${b.1.z})\n")?
+    std.sys.Stdio.write_out("body:       height_m=${c.height_m} shoulder=${c.shoulder_scale} waist=${c.waist_scale} hip=${c.hip_scale} head=${c.head_scale}\n")?
+    std.sys.Stdio.write_out("face (mm):  jaw_width=${c.jaw_width} nose=${c.nose_proj_mm} chin=${c.chin_proj_mm} brow=${c.brow_proj_mm}\n")?
+    std.sys.Stdio.write_out("parts:      hair=${c.has_hair} clothes=${c.has_clothes}\n")?
+    std.sys.Stdio.write_out("landmarks:  ${c.landmarks.len()}\n")?
+    for e in c.landmarks {
+        std.sys.Stdio.write_out("  - ${e.name}: at=(${e.at.x},${e.at.y},${e.at.z}) delta_mm=(${e.delta.x * 1000.0},${e.delta.y * 1000.0},${e.delta.z * 1000.0}) r=${e.radius}\n")?
+    }
+}
+
+priv fn do_render(c: human_blood.Character, out_path: str, view_name: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+    let m = human_blood.build_character(c)?
+    let img = if view_name == "turnaround" {
+        human_blood.render_turnaround(m, c, size)
+    } else {
+        human_blood.render_single(m, c, view_name, size)
+    }
+    human_blood.write_png(out_path, img)?
+    std.sys.Stdio.write_out("rendered $out_path (${img.w}x${img.h}, view=$view_name)\n")?
+}
+
+priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let m = human_blood.build_character(c)?
+    let obj_path = std.path.join(out_dir, "${c.name}.obj")
+    let png_path = std.path.join(out_dir, "${c.name}_turnaround.png")
+    let json_path = std.path.join(out_dir, "${c.name}_manifest.json")
+    human_blood.write_obj(obj_path, m)?
+    let img = human_blood.render_turnaround(m, c, size)
+    human_blood.write_png(png_path, img)?
+    std.sys.write_text(json_path, human_blood.to_manifest_json(c, m.pos.len(), m.tris.len()))?
+    std.sys.Stdio.write_out("exported ${c.name}: ${m.pos.len()} verts, ${m.tris.len()} tris\n")?
+    std.sys.Stdio.write_out("  obj:      $obj_path\n")?
+    std.sys.Stdio.write_out("  preview:  $png_path (${img.w}x${img.h})\n")?
+    std.sys.Stdio.write_out("  manifest: $json_path\n")?
+}
+
+priv fn run_validate(c: human_blood.Character, as_json: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+    let m = human_blood.build_character(c)?
+    let b = human_blood.mesh_bounds(m)
+    let checks_ok = true
+    let bad_verts: u64 = 0
+    for p in m.pos {
+        if !(p.x == p.x) || !(p.y == p.y) || !(p.z == p.z) { bad_verts += 1 }
+    }
+    let degen_tris: u64 = 0
+    for t in m.tris {
+        let pa = m.pos[t.a.to_u64()]
+        let pb = m.pos[t.b.to_u64()]
+        let pc = m.pos[t.c.to_u64()]
+        let area2 = human_blood.v_len(human_blood.v_cross(human_blood.v_sub(pb, pa), human_blood.v_sub(pc, pa)))
+        if area2 < 1e-10 { degen_tris += 1 }
+    }
+    let mesh_h = b.1.z - b.0.z
+    let ok_nan = bad_verts == 0
+    let ok_height = mesh_h >= 0.15 && mesh_h <= 3.0
+    let ok_tris = m.tris.len() >= 100
+    let ok_name = c.name.len() > 0
+    if !ok_nan || !ok_height || !ok_tris || !ok_name { checks_ok = false }
+
+    if as_json {
+        let ok_s = if checks_ok { "true" } else { "false" }
+        std.sys.Stdio.write_out("{\"ok\":$ok_s,\"name\":\"${c.name}\",\"verts\":${m.pos.len()},\"tris\":${m.tris.len()},\"mesh_height_m\":$mesh_h,\"nan_verts\":$bad_verts,\"degen_tris\":$degen_tris,\"checks\":{\"name\":$ok_name,\"height_range\":$ok_height,\"no_nan\":$ok_nan,\"min_tris\":$ok_tris}}\n")?
+    } else {
+        let sn = if ok_name { "PASS" } else { "FAIL" }
+        let sh = if ok_height { "PASS" } else { "FAIL" }
+        let sf = if ok_nan { "PASS" } else { "FAIL" }
+        let sg = if ok_tris { "PASS" } else { "FAIL" }
+        std.sys.Stdio.write_out("$sn name (${c.name})\n")?
+        std.sys.Stdio.write_out("$sh height (${mesh_h} m, expected 0.15..3.0)\n")?
+        std.sys.Stdio.write_out("$sf finite_verts (nan=$bad_verts)\n")?
+        std.sys.Stdio.write_out("$sg geometry (verts=${m.pos.len()}, tris=${m.tris.len()}, degen=$degen_tris)\n")?
+    }
+    checks_ok
+}
+
+priv fn run_repl(proj_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+    let c = human_blood.load_character(proj_path)?
+    let dirty = false
+    let preview = default_preview_path(proj_path)
+    std.sys.Stdio.write_out("editing $proj_path (preview -> $preview). type 'help' or 'quit'.\n")?
+    let reader = std.io.StdinLineReader.new(.{})
+    while true {
+        std.sys.Stdio.write_out("blood> ")?
+        let line_opt = reader.next_line() catch {
+            std.io.TooLong { .. } => { std.sys.Stdio.eprintln("line too long"); continue }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid utf-8 input"); continue }
+            std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        }
+        let line = match line_opt {
+            .Some(l) => l.trim(),
+            .None => break,
+        }
+        if line.len() == 0 { continue }
+        let tok = human_blood.split_ws(line)
+        let cmd = tok[0]
+        if cmd == "quit" || cmd == "exit" || cmd == "q" {
+            if dirty {
+                human_blood.save_character(proj_path, c)?
+                std.sys.Stdio.write_out("saved $proj_path\n")?
+            }
+            break
+        } else if cmd == "help" {
+            std.sys.Stdio.write_out("  info | set <k> <v> | lm list | lm add <name> ax ay az dx_mm dy_mm dz_mm r | lm rm <name>\n")?
+            std.sys.Stdio.write_out("  render [turnaround|head|front|side|back|3q] [size] | save | reload | export <dir> | quit\n")?
+        } else if cmd == "info" {
+            print_info(c)?
+        } else if cmd == "save" {
+            human_blood.save_character(proj_path, c)?
+            dirty = false
+            std.sys.Stdio.write_out("saved $proj_path\n")?
+        } else if cmd == "reload" {
+            c = human_blood.load_character(proj_path)?
+            dirty = false
+            std.sys.Stdio.write_out("reloaded $proj_path\n")?
+        } else if cmd == "set" && tok.len() >= 3 {
+            let ok = true
+            try {
+                human_blood.set_field(mut c, tok[1], tok[2])?
+            } catch {
+                human_blood.Err { msg } => { ok = false; std.sys.Stdio.eprintln("error: $msg") }
+            }
+            if ok {
+                dirty = true
+                std.sys.Stdio.write_out("ok: ${tok[1]} = ${tok[2]}\n")?
+            }
+        } else if cmd == "lm" && tok.len() >= 2 && tok[1] == "list" {
+            for e in c.landmarks {
+                std.sys.Stdio.write_out("  ${e.name}: at=(${e.at.x},${e.at.y},${e.at.z}) delta_mm=(${e.delta.x * 1000.0},${e.delta.y * 1000.0},${e.delta.z * 1000.0}) r=${e.radius}\n")?
+            }
+        } else if cmd == "lm" && tok.len() >= 10 && tok[1] == "add" {
+            let edit = human_blood.LandmarkEdit {
+                name: tok[2].clone(),
+                at: human_blood.v3(human_blood.parse_f32_or(tok[3], 0.0), human_blood.parse_f32_or(tok[4], 0.0), human_blood.parse_f32_or(tok[5], 0.0)),
+                delta: human_blood.v3(human_blood.parse_f32_or(tok[6], 0.0) * 0.001, human_blood.parse_f32_or(tok[7], 0.0) * 0.001, human_blood.parse_f32_or(tok[8], 0.0) * 0.001),
+                radius: human_blood.parse_f32_or(tok[9], 0.03),
+            }
+            human_blood.upsert_landmark(mut c, edit)
+            dirty = true
+            std.sys.Stdio.write_out("ok: landmark ${tok[2]} updated\n")?
+        } else if cmd == "lm" && tok.len() >= 3 && tok[1] == "rm" {
+            if human_blood.remove_landmark(mut c, tok[2]) {
+                dirty = true
+                std.sys.Stdio.write_out("ok: removed ${tok[2]}\n")?
+            } else {
+                std.sys.Stdio.write_out("not found: ${tok[2]}\n")?
+            }
+        } else if cmd == "render" {
+            let vname = if tok.len() >= 2 { tok[1].clone() } else { "turnaround" }
+            let sz = if tok.len() >= 3 { human_blood.parse_u64_or(tok[2], 512) } else { 512 }
+            do_render(c, preview, vname, sz)?
+        } else if cmd == "export" && tok.len() >= 2 {
+            do_export(c, tok[1], 512)?
+        } else {
+            std.sys.Stdio.write_out("unknown or incomplete command: $line (try 'help')\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() == 0 {
+                print_usage()?
+                return 2
+            }
+            let cmd = args[0]
+
+            if cmd == "help" || cmd == "--help" || cmd == "-h" {
+                print_usage()?
+                return 0
+            }
+
+            if cmd == "new" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: new <file.json> [--preset P] [--name N] [--mesh file.obj]" } }
+                let path = args[1]
+                let preset = "default"
+                let name = "hero"
+                let mesh_p = ""
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--preset" { preset = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--name" { name = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--mesh" { mesh_p = args[i + 1].clone(); i += 2; continue }
+                    i += 1
+                }
+                let c = human_blood.make_preset(preset, name)
+                c.base_mesh = mesh_p
+                human_blood.save_character(path, c)?
+                std.sys.Stdio.write_out("created $path (preset=${c.preset}, name=${c.name})\n")?
+                return 0
+            }
+
+            if cmd == "info" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: info <file.json>" } }
+                let c = human_blood.load_character(args[1])?
+                print_info(c)?
+                return 0
+            }
+
+            if cmd == "set" {
+                if args.len() < 4 { fail human_blood.Err { msg: "usage: set <file.json> <key> <value> [--no-render]" } }
+                let path = args[1]
+                let no_render = false
+                for k in 4..args.len() {
+                    if args[k] == "--no-render" { no_render = true }
+                }
+                let c = human_blood.load_character(path)?
+                human_blood.set_field(mut c, args[2], args[3])?
+                human_blood.save_character(path, c)?
+                std.sys.Stdio.write_out("updated $path: ${args[2]} = ${args[3]}\n")?
+                if !no_render {
+                    do_render(c, default_preview_path(path), "turnaround", 512)?
+                }
+                return 0
+            }
+
+            if cmd == "lm" {
+                if args.len() < 3 { fail human_blood.Err { msg: "usage: lm list|add|rm <file.json> ..." } }
+                let sub = args[1]
+                let path = args[2]
+                let c = human_blood.load_character(path)?
+                if sub == "list" {
+                    for e in c.landmarks {
+                        std.sys.Stdio.write_out("${e.name}: at=(${e.at.x},${e.at.y},${e.at.z}) delta_mm=(${e.delta.x * 1000.0},${e.delta.y * 1000.0},${e.delta.z * 1000.0}) r=${e.radius}\n")?
+                    }
+                    return 0
+                } else if sub == "add" {
+                    if args.len() < 11 { fail human_blood.Err { msg: "usage: lm add <file.json> <name> ax ay az dx_mm dy_mm dz_mm radius_m" } }
+                    let edit = human_blood.LandmarkEdit {
+                        name: args[3].clone(),
+                        at: human_blood.v3(human_blood.parse_f32_or(args[4], 0.0), human_blood.parse_f32_or(args[5], 0.0), human_blood.parse_f32_or(args[6], 0.0)),
+                        delta: human_blood.v3(human_blood.parse_f32_or(args[7], 0.0) * 0.001, human_blood.parse_f32_or(args[8], 0.0) * 0.001, human_blood.parse_f32_or(args[9], 0.0) * 0.001),
+                        radius: human_blood.parse_f32_or(args[10], 0.03),
+                    }
+                    human_blood.upsert_landmark(mut c, edit)
+                    human_blood.save_character(path, c)?
+                    std.sys.Stdio.write_out("updated landmark ${args[3]} in $path\n")?
+                    return 0
+                } else if sub == "rm" {
+                    if args.len() < 4 { fail human_blood.Err { msg: "usage: lm rm <file.json> <name>" } }
+                    if !human_blood.remove_landmark(mut c, args[3]) {
+                        fail human_blood.Err { msg: "landmark not found: ${args[3]}" }
+                    }
+                    human_blood.save_character(path, c)?
+                    std.sys.Stdio.write_out("removed landmark ${args[3]} from $path\n")?
+                    return 0
+                }
+                fail human_blood.Err { msg: "unknown lm subcommand: $sub" }
+            }
+
+            if cmd == "render" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: render <file.json> [--out file.png] [--size PX] [--view NAME]" } }
+                let path = args[1]
+                let out_path = default_preview_path(path)
+                let size: u64 = 512
+                let view_name = "turnaround"
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
+                    if args[i] == "--view" { view_name = args[i + 1].clone(); i += 2; continue }
+                    i += 1
+                }
+                let c = human_blood.load_character(path)?
+                do_render(c, out_path, view_name, size)?
+                return 0
+            }
+
+            if cmd == "export" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: export <file.json> --out DIR [--size PX]" } }
+                let path = args[1]
+                let out_dir = "out"
+                let size: u64 = 512
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--out" { out_dir = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
+                    i += 1
+                }
+                let c = human_blood.load_character(path)?
+                do_export(c, out_dir, size)?
+                return 0
+            }
+
+            if cmd == "compare" {
+                if args.len() < 3 { fail human_blood.Err { msg: "usage: compare <a.json> <b.json> --out cmp.png [--size PX]" } }
+                let out_path = "compare.png"
+                let size: u64 = 512
+                let i: u64 = 3
+                while i + 1 < args.len() {
+                    if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
+                    i += 1
+                }
+                let ca = human_blood.load_character(args[1])?
+                let cb = human_blood.load_character(args[2])?
+                let ma = human_blood.build_character(ca)?
+                let mb = human_blood.build_character(cb)?
+                let img = human_blood.render_compare(ma, ca, mb, cb, size)
+                human_blood.write_png(out_path, img)?
+                std.sys.Stdio.write_out("compared ${ca.name} vs ${cb.name} -> $out_path (${img.w}x${img.h})\n")?
+                return 0
+            }
+
+            if cmd == "edit" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: edit <file.json>" } }
+                run_repl(args[1])?
+                return 0
+            }
+
+            if cmd == "schema" {
+                std.sys.Stdio.write_out(human_blood.schema_json())?
+                return 0
+            }
+
+            if cmd == "validate" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: validate <file.json> [--json]" } }
+                let as_json = args.len() >= 3 && args[2] == "--json"
+                let c = human_blood.load_character(args[1])?
+                let ok = run_validate(c, as_json)?
+                return if ok { 0 } else { 1 }
+            }
+
+            if cmd == "apply" {
+                if args.len() < 3 { fail human_blood.Err { msg: "usage: apply <file.json> <patch.json> [--no-render] [--json]" } }
+                let proj_path = args[1]
+                let patch_path = args[2]
+                let no_render = false
+                let as_json = false
+                for k in 3..args.len() {
+                    if args[k] == "--no-render" { no_render = true }
+                    if args[k] == "--json" { as_json = true }
+                }
+                let c = human_blood.load_character(proj_path)?
+                let applied = human_blood.apply_patch_file(mut c, patch_path)?
+                human_blood.save_character(proj_path, c)?
+                let preview_path = default_preview_path(proj_path)
+                if !no_render {
+                    let m = human_blood.build_character(c)?
+                    let img = human_blood.render_turnaround(m, c, 512)
+                    human_blood.write_png(preview_path, img)?
+                    if as_json {
+                        std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$applied,\"project\":\"$proj_path\",\"preview\":\"$preview_path\",\"verts\":${m.pos.len()},\"tris\":${m.tris.len()}}\n")?
+                    } else {
+                        std.sys.Stdio.write_out("applied $applied patch field(s) to $proj_path; rendered $preview_path\n")?
+                    }
+                } else {
+                    if as_json {
+                        std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$applied,\"project\":\"$proj_path\"}\n")?
+                    } else {
+                        std.sys.Stdio.write_out("applied $applied patch field(s) to $proj_path\n")?
+                    }
+                }
+                return 0
+            }
+
+            fail human_blood.Err { msg: "unknown command '$cmd' (run with --help)" }
+        } catch {
+            human_blood.Err { msg } => { std.sys.Stdio.eprintln("error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("io error at $path: $kind"); 1 }
+        }
+    }
+}

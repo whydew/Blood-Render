@@ -1,0 +1,493 @@
+namespace human_blood
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn v_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn v_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn v_scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn v_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn v_len(a: Vec3) -> f32 {
+    v_dot(a, a).sqrt()
+}
+
+pub fn v_norm(a: Vec3) -> Vec3 {
+    let l = v_len(a)
+    if l < 1e-8 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { v_scale(a, 1.0 / l) }
+}
+
+@derive(Copy)
+pub struct Material {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub rough: f32
+    pub spec: f32
+    pub sss: f32
+}
+
+/// Named face/body landmark displacement (position & radius in metres, delta in metres).
+pub struct LandmarkEdit {
+    pub name: str
+    pub at: Vec3
+    pub delta: Vec3
+    pub radius: f32
+}
+
+/// Editable character project file (`human_blood.project/v1`).
+pub struct Character {
+    pub name: str
+    pub preset: str
+    pub base_mesh: str // optional .obj path; empty = procedural mannequin
+    pub height_m: f32
+    pub shoulder_scale: f32
+    pub waist_scale: f32
+    pub hip_scale: f32
+    pub head_scale: f32
+    pub jaw_width: f32
+    pub nose_proj_mm: f32
+    pub chin_proj_mm: f32
+    pub brow_proj_mm: f32
+    pub has_clothes: bool
+    pub has_hair: bool
+    pub skin: Material
+    pub hair: Material
+    pub eye: Material
+    pub shirt: Material
+    pub trousers: Material
+    pub shoes: Material
+    pub landmarks: Vec<LandmarkEdit>
+}
+
+/// Split a string on ASCII spaces/tabs/CR/LF, dropping empty tokens.
+pub fn split_ws(s: str) -> Vec<str> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') { i += 1 }
+        if i >= raw.len() { break }
+        let start = i
+        while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' { i += 1 }
+        let buf = std.bytes.Bytes.with_capacity(i - start)
+        buf.push_bytes(raw.view_of()[start..i])
+        let tok = buf.to_str() catch { std.Malformed { .. } => continue }
+        if tok.len() > 0 { out.push(tok) }
+    }
+    out
+}
+
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 { return fallback }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return fallback }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    acc
+}
+
+pub fn parse_f32_or(s: str, fallback: f32) -> f32 {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 { return fallback }
+    let i: u64 = 0
+    let neg = false
+    if bytes[0] == '-' { neg = true; i = 1 }
+    else if bytes[0] == '+' { i = 1 }
+    let acc: f32 = 0.0
+    let frac: f32 = 0.0
+    let div: f32 = 1.0
+    let in_frac = false
+    let saw_digit = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '.' && !in_frac {
+            in_frac = true
+        } else if b >= '0' && b <= '9' {
+            let d = (b - '0').to_f32()
+            saw_digit = true
+            if in_frac {
+                div = div * 10.0
+                frac = frac + d / div
+            } else {
+                acc = acc * 10.0 + d
+            }
+        } else {
+            return fallback
+        }
+        i += 1
+    }
+    if !saw_digit { return fallback }
+    let val = acc + frac
+    if neg { -val } else { val }
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10 }
+    else { -1 }
+}
+
+/// Parse color from `#rrggbb` hex or `r,g,b` floats in 0..1.
+pub fn parse_rgb(s: str) -> (f32, f32, f32) fails { Err } {
+    let raw = std.bytes.of_str(s)
+    if raw.len() == 7 && raw[0] == '#' {
+        let r0 = hex_val(raw[1])
+        let r1 = hex_val(raw[2])
+        let g0 = hex_val(raw[3])
+        let g1 = hex_val(raw[4])
+        let b0 = hex_val(raw[5])
+        let b1 = hex_val(raw[6])
+        if r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0 {
+            fail Err { msg: "invalid hex color: $s" }
+        }
+        let r = (r0 * 16 + r1).to_f32() / 255.0
+        let g = (g0 * 16 + g1).to_f32() / 255.0
+        let b = (b0 * 16 + b1).to_f32() / 255.0
+        return (r, g, b)
+    }
+    let parts = s.split(",")
+    if parts.len() != 3 {
+        fail Err { msg: "expected color as #rrggbb or r,g,b, got: $s" }
+    }
+    let r = parse_f32_or(parts[0], -1.0)
+    let g = parse_f32_or(parts[1], -1.0)
+    let b = parse_f32_or(parts[2], -1.0)
+    if r < 0.0 || g < 0.0 || b < 0.0 {
+        fail Err { msg: "invalid r,g,b color: $s" }
+    }
+    (r, g, b)
+}
+
+priv fn parse_bool_strict(s: str) -> bool fails { Err } {
+    if s == "true" || s == "1" || s == "yes" || s == "on" { return true }
+    if s == "false" || s == "0" || s == "no" || s == "off" { return false }
+    fail Err { msg: "expected true/false, got: $s" }
+}
+
+pub fn make_preset(preset: str, name: str) -> Character {
+    let c = Character {
+        name: name.clone(),
+        preset: preset.clone(),
+        base_mesh: "",
+        height_m: 1.76,
+        shoulder_scale: 1.00,
+        waist_scale: 1.00,
+        hip_scale: 1.00,
+        head_scale: 1.00,
+        jaw_width: 1.00,
+        nose_proj_mm: 0.0,
+        chin_proj_mm: 0.0,
+        brow_proj_mm: 0.0,
+        has_clothes: true,
+        has_hair: true,
+        skin: Material { r: 0.78, g: 0.57, b: 0.44, rough: 0.52, spec: 0.28, sss: 0.45 },
+        hair: Material { r: 0.14, g: 0.09, b: 0.06, rough: 0.62, spec: 0.24, sss: 0.0 },
+        eye: Material { r: 0.16, g: 0.28, b: 0.36, rough: 0.08, spec: 0.85, sss: 0.0 },
+        shirt: Material { r: 0.22, g: 0.34, b: 0.44, rough: 0.82, spec: 0.08, sss: 0.0 },
+        trousers: Material { r: 0.18, g: 0.19, b: 0.21, rough: 0.88, spec: 0.05, sss: 0.0 },
+        shoes: Material { r: 0.12, g: 0.09, b: 0.07, rough: 0.48, spec: 0.30, sss: 0.0 },
+        landmarks: [],
+    }
+    if preset == "walter" {
+        c.height_m = 1.74
+        c.shoulder_scale = 0.96
+        c.waist_scale = 1.14
+        c.jaw_width = 1.06
+        c.nose_proj_mm = 3.5
+        c.chin_proj_mm = -1.5
+        c.brow_proj_mm = 2.5
+        c.skin = Material { r: 0.80, g: 0.62, b: 0.50, rough: 0.58, spec: 0.22, sss: 0.42 }
+        c.hair = Material { r: 0.62, g: 0.61, b: 0.59, rough: 0.66, spec: 0.20, sss: 0.0 }
+        c.shirt = Material { r: 0.36, g: 0.38, b: 0.31, rough: 0.84, spec: 0.06, sss: 0.0 }
+        c.trousers = Material { r: 0.24, g: 0.21, b: 0.17, rough: 0.86, spec: 0.05, sss: 0.0 }
+    } else if preset == "nora" {
+        c.height_m = 1.66
+        c.shoulder_scale = 0.86
+        c.waist_scale = 0.84
+        c.hip_scale = 1.08
+        c.head_scale = 0.96
+        c.jaw_width = 0.90
+        c.nose_proj_mm = -1.5
+        c.skin = Material { r: 0.82, g: 0.63, b: 0.52, rough: 0.48, spec: 0.30, sss: 0.48 }
+        c.hair = Material { r: 0.34, g: 0.16, b: 0.09, rough: 0.52, spec: 0.32, sss: 0.0 }
+        c.eye = Material { r: 0.22, g: 0.36, b: 0.20, rough: 0.08, spec: 0.85, sss: 0.0 }
+        c.shirt = Material { r: 0.56, g: 0.22, b: 0.22, rough: 0.78, spec: 0.08, sss: 0.0 }
+        c.trousers = Material { r: 0.15, g: 0.17, b: 0.22, rough: 0.86, spec: 0.05, sss: 0.0 }
+    } else if preset == "omar" {
+        c.height_m = 1.82
+        c.shoulder_scale = 1.08
+        c.waist_scale = 0.96
+        c.jaw_width = 1.04
+        c.nose_proj_mm = 2.0
+        c.chin_proj_mm = 2.0
+        c.skin = Material { r: 0.42, g: 0.26, b: 0.17, rough: 0.44, spec: 0.36, sss: 0.38 }
+        c.hair = Material { r: 0.05, g: 0.04, b: 0.04, rough: 0.68, spec: 0.18, sss: 0.0 }
+        c.eye = Material { r: 0.12, g: 0.08, b: 0.05, rough: 0.08, spec: 0.85, sss: 0.0 }
+        c.shirt = Material { r: 0.72, g: 0.66, b: 0.54, rough: 0.80, spec: 0.07, sss: 0.0 }
+        c.trousers = Material { r: 0.16, g: 0.17, b: 0.16, rough: 0.86, spec: 0.05, sss: 0.0 }
+    }
+    c
+}
+
+/// Apply a single key=value edit to a Character (used by both `set` CLI and `edit` REPL).
+pub fn set_field(mut c: Character, key: str, val: str) fails { Err } {
+    if key == "name" { c.name = val.clone() }
+    else if key == "preset" { c.preset = val.clone() }
+    else if key == "base_mesh" { c.base_mesh = if val == "none" || val == "" { "" } else { val.clone() } }
+    else if key == "height_m" { c.height_m = parse_f32_or(val, c.height_m) }
+    else if key == "shoulder_scale" { c.shoulder_scale = parse_f32_or(val, c.shoulder_scale) }
+    else if key == "waist_scale" { c.waist_scale = parse_f32_or(val, c.waist_scale) }
+    else if key == "hip_scale" { c.hip_scale = parse_f32_or(val, c.hip_scale) }
+    else if key == "head_scale" { c.head_scale = parse_f32_or(val, c.head_scale) }
+    else if key == "jaw_width" { c.jaw_width = parse_f32_or(val, c.jaw_width) }
+    else if key == "nose_proj_mm" { c.nose_proj_mm = parse_f32_or(val, c.nose_proj_mm) }
+    else if key == "chin_proj_mm" { c.chin_proj_mm = parse_f32_or(val, c.chin_proj_mm) }
+    else if key == "brow_proj_mm" { c.brow_proj_mm = parse_f32_or(val, c.brow_proj_mm) }
+    else if key == "hair" { c.has_hair = parse_bool_strict(val)? }
+    else if key == "clothes" { c.has_clothes = parse_bool_strict(val)? }
+    else if key == "skin.color" { let t = parse_rgb(val)?; c.skin.r = t.0; c.skin.g = t.1; c.skin.b = t.2 }
+    else if key == "hair.color" { let t = parse_rgb(val)?; c.hair.r = t.0; c.hair.g = t.1; c.hair.b = t.2 }
+    else if key == "eye.color" { let t = parse_rgb(val)?; c.eye.r = t.0; c.eye.g = t.1; c.eye.b = t.2 }
+    else if key == "shirt.color" { let t = parse_rgb(val)?; c.shirt.r = t.0; c.shirt.g = t.1; c.shirt.b = t.2 }
+    else if key == "trousers.color" { let t = parse_rgb(val)?; c.trousers.r = t.0; c.trousers.g = t.1; c.trousers.b = t.2 }
+    else if key == "shoes.color" { let t = parse_rgb(val)?; c.shoes.r = t.0; c.shoes.g = t.1; c.shoes.b = t.2 }
+    else if key == "skin.rough" { c.skin.rough = parse_f32_or(val, c.skin.rough) }
+    else if key == "skin.sss" { c.skin.sss = parse_f32_or(val, c.skin.sss) }
+    else if key == "hair.rough" { c.hair.rough = parse_f32_or(val, c.hair.rough) }
+    else if key == "shirt.rough" { c.shirt.rough = parse_f32_or(val, c.shirt.rough) }
+    else if key == "trousers.rough" { c.trousers.rough = parse_f32_or(val, c.trousers.rough) }
+    else if key == "shoes.rough" { c.shoes.rough = parse_f32_or(val, c.shoes.rough) }
+    else { fail Err { msg: "unknown field '$key'" } }
+}
+
+/// Add or replace a named landmark edit.
+pub fn upsert_landmark(mut c: Character, edit: LandmarkEdit) {
+    for i in 0..c.landmarks.len() {
+        if c.landmarks[i].name == edit.name {
+            c.landmarks[i] = LandmarkEdit { name: edit.name.clone(), at: edit.at, delta: edit.delta, radius: edit.radius }
+            return
+        }
+    }
+    c.landmarks.push(LandmarkEdit { name: edit.name.clone(), at: edit.at, delta: edit.delta, radius: edit.radius })
+}
+
+/// Remove a named landmark edit. Returns true if removed.
+pub fn remove_landmark(mut c: Character, lm_name: str) -> bool {
+    let kept: Vec<LandmarkEdit> = []
+    let found = false
+    for e in c.landmarks {
+        if e.name == lm_name { found = true }
+        else { kept.push(LandmarkEdit { name: e.name.clone(), at: e.at, delta: e.delta, radius: e.radius }) }
+    }
+    c.landmarks = kept
+    found
+}
+
+priv fn json_esc(s: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(s)
+    let buf = std.bytes.Bytes.with_capacity(b.len())
+    for ch in b {
+        if ch == '\\' { buf.push_str("\\\\") }
+        else if ch == '"' { buf.push_str("\\\"") }
+        else { buf.push_byte(ch) }
+    }
+    out = buf.to_str() catch { std.Malformed { .. } => s.clone() }
+    out
+}
+
+priv fn j_mat_str(m: Material) -> str {
+    "{ \"color\": [${m.r}, ${m.g}, ${m.b}], \"rough\": ${m.rough}, \"spec\": ${m.spec}, \"sss\": ${m.sss} }"
+}
+
+/// Serialize a Character project file (`human_blood.project/v1`).
+pub fn to_project_json(c: Character) -> str {
+    let clothes_s = if c.has_clothes { "true" } else { "false" }
+    let hair_s = if c.has_hair { "true" } else { "false" }
+    let sb = "{\n"
+    sb.push("  \"schema\": \"human_blood.project/v1\",\n")
+    sb.push("  \"name\": \"${json_esc(c.name)}\",\n")
+    sb.push("  \"preset\": \"${json_esc(c.preset)}\",\n")
+    sb.push("  \"base_mesh\": \"${json_esc(c.base_mesh)}\",\n")
+    sb.push("  \"height_m\": ${c.height_m},\n")
+    sb.push("  \"shoulder_scale\": ${c.shoulder_scale},\n")
+    sb.push("  \"waist_scale\": ${c.waist_scale},\n")
+    sb.push("  \"hip_scale\": ${c.hip_scale},\n")
+    sb.push("  \"head_scale\": ${c.head_scale},\n")
+    sb.push("  \"jaw_width\": ${c.jaw_width},\n")
+    sb.push("  \"nose_proj_mm\": ${c.nose_proj_mm},\n")
+    sb.push("  \"chin_proj_mm\": ${c.chin_proj_mm},\n")
+    sb.push("  \"brow_proj_mm\": ${c.brow_proj_mm},\n")
+    sb.push("  \"hair\": $hair_s,\n")
+    sb.push("  \"clothes\": $clothes_s,\n")
+    sb.push("  \"materials\": {\n")
+    sb.push("    \"skin\": ${j_mat_str(c.skin)},\n")
+    sb.push("    \"hair\": ${j_mat_str(c.hair)},\n")
+    sb.push("    \"eye\": ${j_mat_str(c.eye)},\n")
+    sb.push("    \"shirt\": ${j_mat_str(c.shirt)},\n")
+    sb.push("    \"trousers\": ${j_mat_str(c.trousers)},\n")
+    sb.push("    \"shoes\": ${j_mat_str(c.shoes)}\n")
+    sb.push("  },\n")
+    sb.push("  \"landmarks\": [\n")
+    for i in 0..c.landmarks.len() {
+        let e = c.landmarks[i]
+        let comma = if i + 1 < c.landmarks.len() { "," } else { "" }
+        sb.push("    { \"name\": \"${json_esc(e.name)}\", \"at\": [${e.at.x}, ${e.at.y}, ${e.at.z}], \"delta\": [${e.delta.x}, ${e.delta.y}, ${e.delta.z}], \"radius\": ${e.radius} }$comma\n")
+    }
+    sb.push("  ]\n")
+    sb.push("}\n")
+    sb
+}
+
+priv fn j_f32(v: view std.json.Value, key: str, fallback: f32) -> f32 {
+    let field = v.get_view(key) ?? return fallback
+    let n = field.as_f64() ?? return fallback
+    n.to_f32()
+}
+
+priv fn j_str(v: view std.json.Value, key: str, fallback: str) -> str {
+    let field = v.get_view(key) ?? return fallback.clone()
+    let s = field.as_str() ?? return fallback.clone()
+    s.clone()
+}
+
+priv fn j_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    let field = v.get_view(key) ?? return fallback
+    field.as_bool() ?? fallback
+}
+
+priv fn j_vec3(v: view std.json.Value, key: str, fallback: Vec3) -> Vec3 {
+    let arr = v.get_view(key) ?? return fallback
+    if arr.len() != 3 { return fallback }
+    let x = (arr.at_view(0) ?? return fallback).as_f64() ?? return fallback
+    let y = (arr.at_view(1) ?? return fallback).as_f64() ?? return fallback
+    let z = (arr.at_view(2) ?? return fallback).as_f64() ?? return fallback
+    v3(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+priv fn j_mat(mats: view std.json.Value, key: str, fallback: Material) -> Material {
+    let mv = mats.get_view(key) ?? return fallback
+    let c = j_vec3(mv, "color", v3(fallback.r, fallback.g, fallback.b))
+    Material {
+        r: c.x,
+        g: c.y,
+        b: c.z,
+        rough: j_f32(mv, "rough", fallback.rough),
+        spec: j_f32(mv, "spec", fallback.spec),
+        sss: j_f32(mv, "sss", fallback.sss),
+    }
+}
+
+pub fn save_character(path: str, c: Character) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, to_project_json(c))?
+}
+
+pub fn load_character(path: str) -> Character needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in $path" }
+    }
+    let doc = std.json.Value.parse(text) catch { _ => fail Err { msg: "invalid JSON in $path" } }
+    let preset = j_str(doc, "preset", "default")
+    let name = j_str(doc, "name", "hero")
+    let c = make_preset(preset, name)
+    c.base_mesh = j_str(doc, "base_mesh", "")
+    c.height_m = j_f32(doc, "height_m", c.height_m)
+    c.shoulder_scale = j_f32(doc, "shoulder_scale", c.shoulder_scale)
+    c.waist_scale = j_f32(doc, "waist_scale", c.waist_scale)
+    c.hip_scale = j_f32(doc, "hip_scale", c.hip_scale)
+    c.head_scale = j_f32(doc, "head_scale", c.head_scale)
+    c.jaw_width = j_f32(doc, "jaw_width", c.jaw_width)
+    c.nose_proj_mm = j_f32(doc, "nose_proj_mm", c.nose_proj_mm)
+    c.chin_proj_mm = j_f32(doc, "chin_proj_mm", c.chin_proj_mm)
+    c.brow_proj_mm = j_f32(doc, "brow_proj_mm", c.brow_proj_mm)
+    c.has_hair = j_bool(doc, "hair", c.has_hair)
+    c.has_clothes = j_bool(doc, "clothes", c.has_clothes)
+
+    let mats = doc.get_view("materials")
+    if mats is .Some(mv) {
+        c.skin = j_mat(mv, "skin", c.skin)
+        c.hair = j_mat(mv, "hair", c.hair)
+        c.eye = j_mat(mv, "eye", c.eye)
+        c.shirt = j_mat(mv, "shirt", c.shirt)
+        c.trousers = j_mat(mv, "trousers", c.trousers)
+        c.shoes = j_mat(mv, "shoes", c.shoes)
+    }
+
+    let lms = doc.get_view("landmarks")
+    if lms is .Some(lv) {
+        for i in 0..lv.len() {
+            let item = lv.at_view(i) ?? continue
+            let lname = j_str(item, "name", "lm_$i")
+            let at = j_vec3(item, "at", v3(0.0, 0.0, 0.0))
+            let delta = j_vec3(item, "delta", v3(0.0, 0.0, 0.0))
+            let rad = j_f32(item, "radius", 0.03)
+            c.landmarks.push(LandmarkEdit { name: lname, at, delta, radius: rad })
+        }
+    }
+    c
+}
+
+/// Emit a UE5-ready JSON manifest matching what scripts/unreal/*.py consumes.
+pub fn to_manifest_json(c: Character, num_verts: u64, num_tris: u64) -> str {
+    let clothes_s = if c.has_clothes { "true" } else { "false" }
+    let hair_s = if c.has_hair { "true" } else { "false" }
+    let sb = "{\n"
+    sb.push("  \"schema\": \"human_blood.manifest/v1\",\n")
+    sb.push("  \"name\": \"${json_esc(c.name)}\",\n")
+    sb.push("  \"preset\": \"${json_esc(c.preset)}\",\n")
+    sb.push("  \"base_mesh\": \"${json_esc(c.base_mesh)}\",\n")
+    sb.push("  \"unreal_blueprint\": \"/Game/Humans/${json_esc(c.name)}/BP_${json_esc(c.name)}\",\n")
+    sb.push("  \"skeleton\": \"/MetaHumanCharacter/Skeleton/SKM_Manny_Simple\",\n")
+    sb.push("  \"geometry\": { \"verts\": $num_verts, \"tris\": $num_tris, \"obj\": \"${json_esc(c.name)}.obj\" },\n")
+    sb.push("  \"body\": { \"height_m\": ${c.height_m}, \"shoulder_scale\": ${c.shoulder_scale}, \"waist_scale\": ${c.waist_scale}, \"hip_scale\": ${c.hip_scale} },\n")
+    sb.push("  \"face_landmarks_mm\": { \"nose_proj\": ${c.nose_proj_mm}, \"chin_proj\": ${c.chin_proj_mm}, \"brow_proj\": ${c.brow_proj_mm}, \"jaw_width\": ${c.jaw_width} },\n")
+    sb.push("  \"custom_landmark_count\": ${c.landmarks.len()},\n")
+    sb.push("  \"parts\": { \"hair\": $hair_s, \"clothes\": $clothes_s },\n")
+    sb.push("  \"materials\": {\n")
+    sb.push("    \"M_Skin\": { \"base_color\": [${c.skin.r}, ${c.skin.g}, ${c.skin.b}], \"roughness\": ${c.skin.rough}, \"sss\": ${c.skin.sss}, \"shading_model\": \"MSM_SUBSURFACE_PROFILE\" },\n")
+    sb.push("    \"M_Hair\": { \"base_color\": [${c.hair.r}, ${c.hair.g}, ${c.hair.b}], \"roughness\": ${c.hair.rough} },\n")
+    sb.push("    \"M_Shirt\": { \"base_color\": [${c.shirt.r}, ${c.shirt.g}, ${c.shirt.b}], \"roughness\": ${c.shirt.rough} },\n")
+    sb.push("    \"M_Trousers\": { \"base_color\": [${c.trousers.r}, ${c.trousers.g}, ${c.trousers.b}], \"roughness\": ${c.trousers.rough} },\n")
+    sb.push("    \"M_Shoes\": { \"base_color\": [${c.shoes.r}, ${c.shoes.g}, ${c.shoes.b}], \"roughness\": ${c.shoes.rough} }\n")
+    sb.push("  },\n")
+    sb.push("  \"lighting_rig\": {\n")
+    sb.push("    \"sun_rot_deg\": [0, -42, -65],\n")
+    sb.push("    \"sun_color\": [1.0, 0.95, 0.88],\n")
+    sb.push("    \"sky_cubemap\": \"/Engine/MapTemplates/Sky/DaylightAmbientCubemap\",\n")
+    sb.push("    \"backdrop\": [0.16, 0.17, 0.19]\n")
+    sb.push("  }\n")
+    sb.push("}\n")
+    sb
+}

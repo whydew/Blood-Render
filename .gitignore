@@ -1,0 +1,11 @@
+# Blood compiler cache & build outputs
+.blood/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+
+# Generated renders & test artifacts
+human_blood/out/
+human_blood/test_run/
