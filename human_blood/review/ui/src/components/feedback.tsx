@@ -1,18 +1,11 @@
 import { useEffect, useRef, useState } from "react"
-import {
-  Check,
-  Clock,
-  FileIcon,
-  Paperclip,
-  RotateCcw,
-  Send,
-  X,
-} from "lucide-react"
+import { Check, Clock, Paperclip, RotateCcw, Send, X } from "lucide-react"
 import { cn } from "cn"
 
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { aroundMarks, closeUp, drawShot, shotWidth } from "@/lib/draw"
 import { host, type Note } from "@/lib/host"
+import { readBack, token } from "@/lib/note"
 import {
   priorities,
   shotOf,
@@ -23,11 +16,13 @@ import {
   type Priority,
   type Shown,
 } from "@/lib/store"
-import { AttachmentTile, FileDropOverlay } from "@/t3code/attachments"
 import {
-  makeWorkspaceFileDropHandlers,
-  splitTransferredFiles,
-} from "@/t3code/workspaceFileDrop"
+  AttachmentStrip,
+  FileChip,
+  FileDropOverlay,
+} from "@/t3code/attachments"
+import { makeWorkspaceFileDropHandlers } from "@/t3code/workspaceFileDrop"
+import { NoteEditor } from "./note-editor"
 import { Ring } from "./ring"
 import { PanelHeader, Small } from "./workspace"
 
@@ -127,44 +122,14 @@ function Compose({ item }: { item: Item }) {
       }}
     >
       <div className="rounded-lg border border-line bg-app focus-within:border-focus">
-        <textarea
-          aria-label="Note"
-          className="block field-sizing-content max-h-64 min-h-28 w-full resize-none bg-transparent px-3 py-2.5 leading-normal outline-none placeholder:text-muted"
-          disabled={!item.image}
-          id="note"
-          onChange={(e) => store.write(item, e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter" || !e.ctrlKey) return
-            e.preventDefault()
-            void store.send(item)
-          }}
-          onPaste={(e) => {
-            // Copied cells and web text bring a picture of themselves along. Keep those as text.
-            const { files } = splitTransferredFiles(e.clipboardData)
-            if (!files.length || e.clipboardData.types.includes("text/plain"))
-              return
-            e.preventDefault()
-            store.attach(item, files)
-          }}
-          placeholder="What should change?"
-          value={item.note}
+        <AttachmentStrip
+          files={item.files.filter(
+            (f) => f.url || !item.note.includes(token(f.id))
+          )}
+          onRemove={(f) => store.detach(item, [f])}
+          onUnreadable={(f) => store.unreadable(f)}
         />
-        {item.files.length > 0 && (
-          <ul
-            aria-label="Attached files"
-            className="flex max-h-37 flex-wrap gap-2 overflow-y-auto px-2 pb-2"
-          >
-            {item.files.map((f) => (
-              <AttachmentTile
-                key={`${f.file.name} ${f.file.size} ${f.file.lastModified}`}
-                name={f.file.name}
-                onRemove={() => store.detach(item, [f])}
-                size={f.file.size}
-                url={f.url}
-              />
-            ))}
-          </ul>
-        )}
+        <NoteEditor item={item} />
         <div className="flex items-center gap-1 border-t border-line p-2">
           <div className="min-w-0 flex-1">
             {item.image ? (
@@ -257,6 +222,8 @@ function NotePicture({ note }: { note: Note }) {
 
 function Sent({ note, item, now }: { note: Note; item: Item; now: number }) {
   const { undelivered } = useStore()
+  const text = readBack(note.text, note.files)
+  const loose = note.files.filter((f) => f.picture || !text.includes(f))
   return (
     <li className="flex gap-3 rounded-lg p-1.5 hover:bg-raised/60">
       <button
@@ -270,7 +237,10 @@ function Sent({ note, item, now }: { note: Note; item: Item; now: number }) {
       </button>
       <div className="min-w-0 flex-1">
         <p className="text-[13px] leading-snug wrap-anywhere whitespace-pre-wrap select-text">
-          {note.text || (
+          {text.map((part, n) =>
+            typeof part === "string" ? part : <FileChip key={n} {...part} />
+          )}
+          {!text.length && (
             <span className="text-muted">
               {[count(note.marks, "mark"), count(note.files.length, "file")]
                 .filter(Boolean)
@@ -279,35 +249,25 @@ function Sent({ note, item, now }: { note: Note; item: Item; now: number }) {
             </span>
           )}
         </p>
-        {note.files.length > 0 && (
+        {loose.length > 0 && (
           <ul
             aria-label="Attached files"
-            className="mt-1.5 flex flex-wrap gap-1"
+            className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px]"
           >
-            {note.files.map((f) =>
-              f.picture ? (
-                <li key={f.name} title={f.name}>
+            {loose.map((f) => (
+              <li className="max-w-full min-w-0" key={f.name} title={f.name}>
+                {f.picture ? (
                   <img
                     alt={f.name}
-                    className="size-8 rounded border border-line object-cover"
+                    className="size-8 rounded-md object-cover ring-1 ring-line"
                     draggable={false}
                     src={host.attachment(note.id, f.name)}
                   />
-                </li>
-              ) : (
-                <li
-                  className="flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded border border-line px-2 text-[12px]"
-                  key={f.name}
-                  title={f.name}
-                >
-                  <FileIcon
-                    aria-hidden
-                    className="size-3.5 shrink-0 text-muted"
-                  />
-                  <span className="truncate">{f.name}</span>
-                </li>
-              )
-            )}
+                ) : (
+                  <FileChip {...f} />
+                )}
+              </li>
+            ))}
           </ul>
         )}
         <p className="mt-1 flex flex-wrap items-center gap-x-2.5 text-[12px] text-muted">
@@ -375,7 +335,7 @@ export function Feedback({ item }: { item: Item }) {
           onClick={() => store.toggleFeedback()}
         />
       </PanelHeader>
-      <Compose item={item} />
+      <Compose item={item} key={item.source.path} />
       <section
         aria-label="Sent"
         className="flex min-h-0 flex-1 flex-col border-t border-line"

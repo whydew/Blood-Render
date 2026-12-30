@@ -21,7 +21,7 @@ function shortcut(e: KeyboardEvent) {
   if (
     !item ||
     store.closing ||
-    target.tagName === "TEXTAREA" ||
+    target.isContentEditable ||
     target.closest("[role=menu]")
   )
     return

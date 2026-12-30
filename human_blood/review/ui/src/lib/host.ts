@@ -119,19 +119,16 @@ export const host = {
   /** Starts a note and returns its id. Files go up next, then submit writes the note itself. */
   begin: async () => (await (await ask("/begin", {})).json()).id as string,
   /** Returns the name the file was saved under. */
-  async attach(id: string, file: File): Promise<string> {
+  async attach(id: string, name: string, file: File): Promise<string> {
     const body = await file.arrayBuffer().catch(() => {
       throw new Error(
-        `${file.name} can't be read any more. Remove it, or drop it again.`
+        `${name} can't be read any more. Remove it, or drop it again.`
       )
     })
-    const reply = await fetch(
-      `/attach?${new URLSearchParams({ id, name: file.name })}`,
-      {
-        method: "POST",
-        body,
-      }
-    )
+    const reply = await fetch(`/attach?${new URLSearchParams({ id, name })}`, {
+      method: "POST",
+      body,
+    })
     if (!reply.ok) throw new Error(await reply.text())
     return (await reply.json()).name
   },

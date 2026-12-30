@@ -1,6 +1,7 @@
-/*! Adapted from pingdotgg/t3code at 3a0f27b: TimelineOverlays.tsx, ComposerAttachmentStrip.tsx and formatAttachmentSize. MIT, Copyright (c) 2026 T3 Tools Inc. See LICENSE. */
-import { useState } from "react"
-import { FileIcon, PaperclipIcon, XIcon } from "lucide-react"
+/*! Adapted from pingdotgg/t3code at 3a0f27b: TimelineOverlays.tsx, ComposerAttachmentStrip.tsx, ContextChip.tsx, composerInlineChip.ts and formatAttachmentSize. MIT, Copyright (c) 2026 T3 Tools Inc. See LICENSE. */
+import { FileIcon, ImageIcon, PaperclipIcon, XIcon } from "lucide-react"
+
+import type { Attachment } from "@/lib/note"
 
 export function FileDropOverlay() {
   return (
@@ -25,59 +26,106 @@ function formatSize(bytes: number) {
     : `${(kilobytes / 1024).toFixed(1)} MB`
 }
 
-function Remove({ name, onClick }: { name: string; onClick: () => void }) {
+/** Shortens the middle, so the start and the file type both stay readable. */
+function middleTruncate(name: string, max = 28) {
+  const characters = Array.from(name)
+  if (characters.length <= max) return name
+  const end = 11
+  return `${characters.slice(0, max - 1 - end).join("")}…${characters.slice(-end).join("")}`
+}
+
+/** A file where it was placed in the text: an icon and its name, in the text's own color. */
+export function FileChip({
+  name,
+  picture,
+}: {
+  name: string
+  picture: boolean
+}) {
+  const Icon = picture ? ImageIcon : FileIcon
   return (
-    <button
-      aria-label={`Remove ${name}`}
-      className="absolute top-1 right-1 grid size-5 place-items-center rounded-full bg-black/70 text-white hover:bg-black"
-      onClick={onClick}
-      title="Remove"
-      type="button"
+    <span
+      className="inline-flex max-w-full items-center gap-[0.25em] leading-[normal] font-semibold"
+      title={name}
     >
-      <XIcon className="size-3" />
-    </button>
+      <Icon aria-hidden className="size-[1em] shrink-0 self-center" />
+      <span className="min-w-0 self-baseline overflow-x-clip text-ellipsis whitespace-nowrap">
+        {middleTruncate(name)}
+      </span>
+    </span>
   )
 }
 
-/** A square for a picture, or a wide tile with the name and size for anything else. */
-export function AttachmentTile({
-  name,
-  size,
-  url,
+/** Pictures as thumbnails, then one quiet line for each other file. */
+export function AttachmentStrip({
+  files,
   onRemove,
+  onUnreadable,
 }: {
-  name: string
-  size: number
-  url: string | null
-  onRemove: () => void
+  files: Attachment[]
+  onRemove: (file: Attachment) => void
+  /** Windows calls some files pictures that the page cannot show, such as HEIC. */
+  onUnreadable: (file: Attachment) => void
 }) {
-  // Windows calls some files pictures that the page cannot show, such as HEIC.
-  const [failed, setFailed] = useState(false)
+  if (!files.length) return null
   return (
-    <li
-      className={`relative h-16 overflow-hidden rounded-lg border border-line bg-panel ${url && !failed ? "w-16" : "w-40"}`}
-      title={name}
+    <ul
+      aria-label="Attached files"
+      className="flex max-h-40 flex-wrap gap-x-2 gap-y-1.5 overflow-y-auto px-3 pt-3"
     >
-      {url && !failed ? (
-        <img
-          alt={name}
-          className="size-full object-cover"
-          draggable={false}
-          onError={() => setFailed(true)}
-          src={url}
-        />
-      ) : (
-        <div className="flex h-full items-center gap-2 pr-7 pl-2.5">
-          <FileIcon aria-hidden className="size-4 shrink-0 text-muted" />
-          <span className="min-w-0 text-xs leading-snug">
-            <span className="block truncate">{name}</span>
-            <span className="block text-muted tabular-nums">
-              {formatSize(size)}
-            </span>
-          </span>
-        </div>
+      {files.map(
+        (f) =>
+          f.url && (
+            <li
+              className="group/file relative size-14 overflow-hidden rounded-lg bg-video"
+              key={f.id}
+              title={f.name}
+            >
+              <img
+                alt={f.name}
+                className="size-full object-cover"
+                draggable={false}
+                onError={() => onUnreadable(f)}
+                src={f.url}
+              />
+              <span className="pointer-events-none absolute inset-0 rounded-lg ring-1 ring-white/15 ring-inset" />
+              <button
+                aria-label={`Remove ${f.name}`}
+                className="absolute top-1 right-1 grid size-5 place-items-center rounded-full bg-black/65 text-white opacity-0 ring-1 ring-white/20 transition-opacity group-hover/file:opacity-100 hover:bg-black/85 focus-visible:opacity-100"
+                onClick={() => onRemove(f)}
+                title="Remove"
+                type="button"
+              >
+                <XIcon className="size-3" />
+              </button>
+            </li>
+          )
       )}
-      <Remove name={name} onClick={onRemove} />
-    </li>
+      {files.map(
+        (f) =>
+          !f.url && (
+            <li
+              className="flex h-6 w-full min-w-0 items-center gap-2 text-[13px]"
+              key={f.id}
+              title={f.name}
+            >
+              <FileIcon aria-hidden className="size-4 shrink-0 text-muted" />
+              <span className="min-w-0 truncate">{f.name}</span>
+              <span className="ml-auto shrink-0 text-xs text-muted tabular-nums">
+                {formatSize(f.file.size)}
+              </span>
+              <button
+                aria-label={`Remove ${f.name}`}
+                className="-mr-1 icon-btn size-6! text-muted hover:text-text"
+                onClick={() => onRemove(f)}
+                title="Remove"
+                type="button"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            </li>
+          )
+      )}
+    </ul>
   )
 }

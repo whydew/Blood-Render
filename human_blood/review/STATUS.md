@@ -37,3 +37,8 @@
 - Added drag and drop, paste and a file button to the Feedback panel. The drop handler is T3 Code's, unchanged. Files go into `<note id>.files/` and the note lists them under `attachments`.
 - Checked in the real window with drag events sent to the page: pictures, text, an empty file and 30 MB arrive byte for byte; repeated names, a folder, a file over 50 MB, a file deleted before sending, and a drop outside the panel are handled.
 - Open: a drag from a real file manager and the paperclip's file picker need one try by hand.
+
+## Files inside the note
+
+- The note field is now a small Tiptap editor, as in T3 Code, so a file can sit in the sentence as a chip. Pictures keep a thumbnail above the text and other files get one quiet line. Repeated names are numbered.
+- Checked in the real window in dark and light: pasting mid-sentence, dropping, undo and redo, removing a thumbnail, switching characters, and sending. The saved note names each placed file in square brackets.

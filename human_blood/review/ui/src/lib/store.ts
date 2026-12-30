@@ -18,6 +18,7 @@ import {
   type Rendered,
   type Source,
 } from "./host"
+import { token, words, written, type Attachment } from "./note"
 import { closestView, parseView, sameDirection, type View } from "./views"
 
 export const priorities = ["Low", "Normal", "High", "Urgent"] as const
@@ -33,7 +34,6 @@ type Snapshot = Shot & {
   reference: string | null
 }
 
-export type Attachment = { file: File; url: string | null }
 /** The same limit as a T3 message. */
 const maxFileBytes = 50 * 1024 * 1024
 
@@ -54,7 +54,7 @@ export type Item = {
   y: number
   marks: Point[][]
   note: string
-  /** Files that go with the note. `url` shows a picture. */
+  /** Files that go with the note, whether or not they are placed in it. */
   files: Attachment[]
   priority: Priority
   snapshot: Snapshot | null
@@ -101,6 +101,8 @@ class Store {
   problem: string | null = null
   /** One line above the note field, such as a picture that could not be added. */
   notice: string | null = null
+  /** Puts files at the caret of the open note. The editor sets this. */
+  place: ((files: Attachment[]) => void) | null = null
   /** Notes saved to the inbox that T3 did not confirm. */
   undelivered = new Set<string>()
   sending = false
@@ -115,6 +117,7 @@ class Store {
 
   private listeners = new Set<() => void>()
   private version = 0
+  private attached = 0
   private rendering = false
   private hostProblem: string | null = null
   private guarded = false
@@ -448,17 +451,41 @@ class Store {
       a.size === b.size &&
       a.lastModified === b.lastModified
     const large = files.filter((f) => f.size > maxFileBytes)
+    const taken: Attachment[] = []
     for (const file of files) {
-      if (large.includes(file) || i.files.some((f) => same(f.file, file)))
-        continue
-      i.files.push({
-        file,
-        url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
-      })
+      if (large.includes(file)) continue
+      let entry = i.files.find((f) => same(f.file, file))
+      if (!entry) {
+        // Every screenshot is called image.png, so number the repeats.
+        const [, stem, extension] = /^(.*?)(\.[^.]*)?$/s.exec(file.name)!
+        let name = file.name
+        for (let n = 2; i.files.some((f) => f.name === name); n++)
+          name = `${stem} ${n}${extension ?? ""}`
+        entry = {
+          id: `${++this.attached}`,
+          name,
+          file,
+          url: file.type.startsWith("image/")
+            ? URL.createObjectURL(file)
+            : null,
+        }
+        i.files.push(entry)
+      }
+      taken.push(entry)
     }
+    this.changed()
+    // As in T3 Code, files join the sentence once there is one. Before that they sit above it.
+    const loose = taken.filter((f) => !i.note.includes(token(f.id)))
+    if (words(i.note) && loose.length && i === this.current) this.place?.(loose)
     this.notice = large.length
       ? `Files can be up to 50 MB. Left out ${large.map((f) => f.name).join(", ")}.`
       : null
+    this.changed()
+  }
+  /** A picture the page cannot show is listed as a plain file. */
+  unreadable(f: Attachment) {
+    if (f.url) URL.revokeObjectURL(f.url)
+    f.url = null
     this.changed()
   }
   refuseFolders() {
@@ -468,7 +495,11 @@ class Store {
   }
   detach(i: Item, files: Attachment[]) {
     i.files = i.files.filter((f) => !files.includes(f))
-    for (const { url } of files) if (url) URL.revokeObjectURL(url)
+    for (const { id, url } of files) {
+      if (url) URL.revokeObjectURL(url)
+      // The space that came with it goes too.
+      i.note = i.note.replaceAll(`${token(id)} `, "").replaceAll(token(id), "")
+    }
     this.keepSnapshot(i)
   }
 
@@ -512,7 +543,6 @@ class Store {
         source: i.source.path,
         revisionUtc: shot.revisionUtc,
         priority,
-        note: note.trim(),
         frame: shot.frame,
         frames: i.count,
         degrees: (shot.frame * 360) / i.count,
@@ -526,9 +556,17 @@ class Store {
       }
       id = await host.begin()
       const attachments: string[] = []
-      for (const { file } of files)
-        attachments.push(await host.attach(id, file))
-      await host.submit({ ...feedback, id, attachments })
+      const saved = new Map<string, string>()
+      for (const f of files) {
+        saved.set(f.id, await host.attach(id, f.name, f.file))
+        attachments.push(saved.get(f.id)!)
+      }
+      await host.submit({
+        ...feedback,
+        note: written(note, saved),
+        id,
+        attachments,
+      })
     } catch (e) {
       if (id) void host.discard(id).catch(() => {})
       this.sending = false
