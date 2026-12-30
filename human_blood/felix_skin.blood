@@ -1,0 +1,332 @@
+namespace human_blood
+
+// Felix's skin: the bald portraits and the undressed body sheet painted onto the head and the body.
+
+const SKIN_N: u64 = 4096
+const WARMTH: Vec3 = Vec3 { x: 0.975, y: 0.96, z: 0.975 }
+
+/// One view of the painter: a drawing, its camera, where it may be used and how features shift to land on the mesh.
+priv struct Painter {
+    d: Drawn
+    clean: Vec<f32>
+    nudge: Nudge
+    mirror: bool
+    from: f32
+    to: f32
+    gain: f32
+}
+
+/// Colour and weight a painter gives a place.
+priv fn painted(p: Painter, t: Texel, lin: [f32]) -> (Vec3, f32) {
+    let u = if p.mirror { Texel { p: v3(-t.p.x, t.p.y, t.p.z), n: v3(-t.n.x, t.n.y, t.n.z), on: true } } else { t }
+    let k = shows(p.d, u, p.from, p.to) * p.gain
+    if k <= 0.0 { return (v3(0.0, 0.0, 0.0), 0.0) }
+    let q = nudged(p.nudge, seen_at(p.d.s, u.p))
+    if q.0 < 2.0 || q.1 < 2.0 || q.0 >= p.d.img.w.to_f32() - 3.0 || q.1 >= p.d.img.h.to_f32() - 3.0 { return (v3(0.0, 0.0, 0.0), 0.0) }
+    k = k * sstep(0.30, 1.0, p.clean[q.1.to_u64() * p.d.img.w + q.0.to_u64()])
+    let l = light_on(p.d, u.n)
+    let c = color_at(p.d.img, lin, q.0 / p.d.img.w.to_f32(), q.1 / p.d.img.h.to_f32())
+    (v3(c.x / l.x, c.y / l.y, c.z / l.z), k)
+}
+
+priv fn mean_tone(c: Vec3, w: Vec3) -> Vec3 { v3(c.x / std.f32.max(1e-4, w.x), c.y / std.f32.max(1e-4, w.y), c.z / std.f32.max(1e-4, w.z)) }
+
+/// Straps of the picture's own vest are grey, skin is not.
+priv fn is_grey(c: Vec3) -> bool { c.x < c.z * 1.22 }
+
+/// Share of the open sky every point about the nose loses to the skin around it, in x; elsewhere 0.
+priv fn nose_shut(face: Part) -> Vec<Vec3> {
+    let near: fn(Vec3, f32) -> bool = { p, by => p.x.abs() < 2.2 + by && p.z > 148.0 - by && p.z < 151.6 + by && p.y > 7.4 - by }
+    let tri: Vec<(Vec3, Vec3, Vec3)> = []
+    for t in 0..face.slot.len() {
+        if face.slot[t] != 8 { continue }
+        let a = face.pos[face.tri[t * 3].to_u64()]
+        if near(a, 1.2) { tri.push((a, face.pos[face.tri[t * 3 + 1].to_u64()], face.pos[face.tri[t * 3 + 2].to_u64()])) }
+    }
+    let out: Vec<Vec3> = Vec.filled(face.pos.len(), v3(0.0, 0.0, 0.0))
+    let seen: Vec<bool> = Vec.filled(face.pos.len(), false)
+    for t in 0..face.slot.len() { if face.slot[t] == 8 { for c in 0..3 { seen[face.tri[t * 3 + c].to_u64()] = true } } }
+    for i in 0..out.len() {
+        if !seen[i] || !near(face.pos[i], 0.0) { continue }
+        let n = face.nrm[i]
+        let from = v_add(face.pos[i], v_scale(n, 0.03))
+        let hit: f32 = 0.0
+        let all: f32 = 0.0
+        for k in 0..72 {
+            let z = 1.0 - (k.to_f32() + 0.5) / 36.0
+            let g = 2.3999632 * k.to_f32()
+            let d = v3((1.0 - z * z).sqrt() * g.cos(), (1.0 - z * z).sqrt() * g.sin(), z)
+            let c = v_dot(d, n)
+            if c < 0.08 { continue }
+            all += c
+            for q in tri { if pierced(from, d, q.0, q.1, q.2, 3.0) { hit += c; break } }
+        }
+        out[i] = v3(hit / std.f32.max(0.01, all), 0.0, 0.0)
+    }
+    out
+}
+
+/// Does a ray meet a triangle before `far`?
+priv fn pierced(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3, far: f32) -> bool {
+    let u = v_sub(b, a)
+    let v = v_sub(c, a)
+    let h = v_cross(d, v)
+    let det = v_dot(u, h)
+    if det.abs() < 1e-9 { return false }
+    let s = v_sub(o, a)
+    let x = v_dot(s, h) / det
+    if x < 0.0 || x > 1.0 { return false }
+    let q = v_cross(s, u)
+    let y = v_dot(d, q) / det
+    if y < 0.0 || x + y > 1.0 { return false }
+    let t = v_dot(v, q) / det
+    t > 0.001 && t < far
+}
+
+/// A flat piece of stubble cut from the drawing's chin, its light taken out, to lay where no drawing looks.
+priv struct Beard { wide: u64, high: u64, k: f32, px: Vec<Vec3>, mean: Vec3 }
+
+priv fn beard_tile(d: Drawn, lin: [f32]) -> Beard {
+    let x0: u64 = 560
+    let y0: u64 = 752
+    let b = Beard { wide: 130, high: 40, k: d.s.k, px: [], mean: v3(0.0, 0.0, 0.0) }
+    let at: fn(Image, [f32], u64, u64) -> Vec3 = { img, lin, x, y => let i = (y * img.w + x) * 3; v3(lin[img.data[i].to_u64()], lin[img.data[i + 1].to_u64()], lin[img.data[i + 2].to_u64()]) }
+    for y in 0..b.high { for x in 0..b.wide {
+        let sum = v3(0.0, 0.0, 0.0)
+        for j in 0..13 { for i in 0..13 { sum = v_add(sum, v_scale(at(d.img, lin, x0 + x + i - 6, y0 + y + j - 6), 1.0 / 169.0)) } }
+        let c = at(d.img, lin, x0 + x, y0 + y)
+        b.px.push(v3(c.x / sum.x, c.y / sum.y, c.z / sum.z))
+        b.mean = v_add(b.mean, v_scale(c, 1.0 / (b.wide * b.high).to_f32()))
+    } }
+    b
+}
+
+/// The tile over and over, every other one mirrored so that no edge shows.
+priv fn Beard.at(b: Beard, x: f32, y: f32) -> Vec3 {
+    let fold: fn(f32, u64) -> u64 = { v, n => let m = (v + 4000.0).to_u64() % (n * 2); if m < n { m } else { n * 2 - 1 - m } }
+    b.px[fold((y + 0.2 * x) * b.k, b.high) * b.wide + fold(x * b.k, b.wide)]
+}
+
+/// The tile laid on from the three sides, each where the surface faces it.
+priv fn Beard.over(b: Beard, p: Vec3, n: Vec3) -> Vec3 {
+    let w = v3(n.x * n.x * n.x * n.x, n.y * n.y * n.y * n.y, n.z * n.z * n.z * n.z)
+    let sum = w.x + w.y + w.z
+    v_scale(v_add(v_scale(b.at(p.y, p.z), w.x), v_add(v_scale(b.at(p.x, p.z), w.y), v_scale(b.at(p.x, p.y), w.z))), 1.0 / sum)
+}
+
+/// Paint `skin_face.png` and `skin_body.png` in `work`.
+pub fn felix_paint(mut p: Person, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let lin = srgb_table()
+    let x = read_floats(std.path.join(work, "face.bin"))?
+    let cams = read_floats(std.path.join(work, "sights.bin"))?
+    p.set_head(felix_head(model, x))
+    let tri: Vec<u32> = []
+    for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 { for c in 0..3 { tri.push(p.face.tri[t * 3 + c]) } } }
+    let ts = texels(p.face, 8, 0.0, SKIN_N, p.face.pos, p.face.nrm)
+    let head_nrm: Vec<Vec3> = Vec.filled(HEAD_SPOTS, v3(0.0, 0.0, 1.0))
+    for i in 0..p.face_spot.len() { head_nrm[p.face_spot[i].to_u64()] = p.face.nrm[i] }
+    let now = p.head_points()
+    let list: Vec<Painter> = []
+    let names: [str; 5] = ["front", "three", "side", "three", "side"]
+    for i in 0..5 {
+        let j: u64 = if i < 3 { i } else { i - 2 }
+        let s = Sight { yaw: cams[j * 5], pitch: cams[j * 5 + 1], k: cams[j * 5 + 2], x: cams[j * 5 + 3], y: cams[j * 5 + 4] }
+        let img = read_png(std.path.join(work, "in/portrait-bald-${names[i]}.png"))?
+        let nudge = Nudge { at: [], by: [], reach: 45.0 }
+        if j < 2 {
+            let mine = read_marks(std.path.join(work, "seen_${names[i]}.lm"))?
+            let want = read_marks(std.path.join(work, "in/portrait-bald-${names[i]}.lm"))?
+            let on = points_under(now, head_nrm, s, mine)
+            for q in 0..std.num.min(mine.len(), 468) { if on[q] != NONE && mark_weight(q) > 0.0 && (j == 0 || now[on[q].to_u64()].x > -2.4) {
+                nudge.at.push(mine[q])
+                // brows stand where they are drawn, the finder misses the edge of the chin, everything else where the mesh has it
+                nudge.by.push(if mark_on_brow(q) { (0.0, 0.0) } else if j == 0 && (q == 152 || q == 148 || q == 377) { (0.0, -9.0) } else { (want[q].0 - mine[q].0, want[q].1 - mine[q].1) })
+            } }
+        }
+        // the jacket, the paper and what lies close to either is no skin
+        let clean = clean_of(img, 60, { x, y, r, g, b => (y > 780 && r < 105) || (r > 236 && g > 226 && b > 208) || y > 1240 })
+        let deep = depths(p.face.pos, tri, s, img.w, img.h)
+        let d = Drawn { img, s, deep, light: no_light(), tone: v3(0.6, 0.4, 0.3) }
+        learn_light(mut d, ts, lin, { p, c => lum(c) > 0.22 && lum(c) < 0.80 && c.x > c.z * 1.9 && p.z > 139.0 })
+        // front rules the face, the side the ear and the back of the head
+        let from: f32 = if j == 0 { 0.38 } else if j == 1 { 0.30 } else { 0.28 }
+        let to: f32 = if j == 0 { 0.85 } else if j == 1 { 0.85 } else { 0.80 }
+        list.push(Painter { d, clean, nudge, mirror: i > 2, from, to, gain: if j == 0 { 3.0 } else if i == 1 { 1.0 } else if i == 3 { 0.8 } else { 1.0 } })
+    }
+    // one tone for all drawings: that of the front
+    let tone = list[0].d.tone
+    let own = read_png(std.path.join(work, "in/face-albedo.png"))?
+    let sum = v3(0.0, 0.0, 0.0)
+    let n: f32 = 0.0
+    for i in 0..(ts.len() / 101) { let t = ts[i * 101]; if t.on {
+        let q = i * 101 * 3
+        let c = v3(lin[own.data[q].to_u64()], lin[own.data[q + 1].to_u64()], lin[own.data[q + 2].to_u64()])
+        if !is_grey(c) { sum = v_add(sum, c); n += 1.0 }
+    } }
+    let mean = v_scale(sum, 1.0 / std.f32.max(1.0, n))
+    let gain = mean_tone(tone, mean)
+    let says = "light"
+    for q in list { says = "$says tone ${q.d.tone.x} ${q.d.tone.y} ${q.d.tone.z};" }
+    let out = make_image(SKIN_N, SKIN_N, 0, 0, 0)
+    let on: Vec<bool> = []
+    for t in ts { on.push(t.on) }
+    let shut = texels(p.face, 8, 0.0, 1024, nose_shut(p.face), p.face.nrm)
+    let beard = beard_tile(list[0].d, lin)
+    let roots = lash_roots(p.face)
+    std.tasks.par_for_chunks_mut(mut out.data, SKIN_N * 3, { y, mut row =>
+        for x in 0..SKIN_N {
+            let t = ts[y * SKIN_N + x]
+            if !t.on { continue }
+            let i = (y * SKIN_N + x) * 3
+            let c = v3(lin[own.data[i].to_u64()], lin[own.data[i + 1].to_u64()], lin[own.data[i + 2].to_u64()])
+            let base = if is_grey(c) { tone } else { v3(c.x * gain.x, c.y * gain.y, c.z * gain.z) }
+            // its own moles are not his, nor is the vest across the shoulders
+            let l = lum(base) / lum(tone)
+            // round the eyes the picture made for this mesh fits its lids; a drawing smears over them
+            let ex = (t.p.x.abs() - 2.95) / 1.75
+            let ez = (t.p.z - 153.70) / 0.62
+            let eye = sstep(1.0, 0.60, (ex * ex + ez * ez).sqrt()) * sstep(5.0, 6.0, t.p.y)
+            if l < 0.93 && t.p.x.abs() < 6.5 && t.p.z > 146.5 { base = v_mix(base, tone, 0.8 - 0.45 * eye) }
+            base = v_mix(base, tone, sstep(0.86, 0.90, y.to_f32() / SKIN_N.to_f32()))
+            // the corner by the nose is shaded by the lamps, not by the drawing
+            let cx = (t.p.x.abs() - 1.60) / 0.70
+            let cz = (t.p.z - 153.55) / 0.85
+            let corner = sstep(1.0, 0.2, (cx * cx + cz * cz).sqrt()) * sstep(5.0, 6.0, t.p.y)
+            base = v_mix(base, v_scale(tone, 0.86), corner * (1.0 - eye))
+            // stubble goes on under the chin, where no drawing looks
+            let down = sstep(-0.10, -0.45, t.n.z) * sstep(2.0, 4.5, t.p.y) * sstep(138.0, 141.0, t.p.z) * sstep(147.6, 146.6, t.p.z)
+            if down > 0.0 { base = v_mix(base, v_mul(beard.over(v3(t.p.x + 0.35 * noise3(v_scale(t.p, 1.7), 31), t.p.y + 0.35 * noise3(v_scale(t.p, 1.9), 32), t.p.z), t.n), v3(beard.mean.x * 0.70, beard.mean.y * 0.70, beard.mean.z * 0.66)), down) }
+            // the hole of the nose
+            let hole = shut[(y / 4) * 1024 + x / 4]
+            let deep = if hole.on { sstep(0.32, 0.52, hole.p.x) * sstep(1.62, 1.40, (t.p.x + 0.15).abs()) } else { 0.0 }
+            let under = if hole.on { sstep(0.24, 0.40, hole.p.x) * sstep(1.75, 1.50, (t.p.x + 0.15).abs()) } else { 0.0 }
+            // ears keep the picture made for this mesh: their folds are finer than the fit
+            let eu = ((x.to_f32() / SKIN_N.to_f32() - 0.5).abs() - 0.367) / 0.058
+            let ev = (y.to_f32() / SKIN_N.to_f32() - 0.475) / 0.135
+            let ear = sstep(1.0, 0.8, (eu * eu + ev * ev).sqrt())
+            base = v_mix(base, v_mul(tone, v3(0.62, 0.48, 0.42)), under * (1.0 - deep))
+            let w: f32 = 0.004 + ear * 30.0 + eye * 3.0 + corner * 0.35 + down * 1.2 + under * 12.0
+            let mix = v_scale(base, w)
+            // the drawing that sees a place best has nearly all the say: the mean of three blurs every hair
+            let seen: [(Vec3, f32); 5] = [(tone, 0.0), (tone, 0.0), (tone, 0.0), (tone, 0.0), (tone, 0.0)]
+            let best: f32 = 1e-6
+            for q in 0..5 { seen[q] = painted(list[q], t, lin); seen[q].1 = seen[q].1 * sstep(130.5, 138.5, t.p.z); best = std.f32.max(best, seen[q].1) }
+            for got in seen {
+                let g = got.1 * (got.1 / best) * (got.1 / best) * (got.1 / best)
+                mix = v_add(mix, v_scale(got.0, g))
+                w += g
+            }
+            // the dark line lashes make along the edge of the lid
+            if eye > 0.0 {
+                let near: f32 = 9.0
+                for r in roots { near = std.f32.min(near, v_len(v_sub(r, t.p))) }
+                mix = v_mix(mix, v3(0.030 * w, 0.016 * w, 0.012 * w), 0.75 * sstep(0.085, 0.03, near))
+            }
+            mix = v_mix(mix, v3(0.105, 0.042, 0.030), deep * 0.9)
+            // the stubble's shade, which the light taken out of the drawings took with it
+            let shade = sstep(147.6, 145.0, t.p.z) * sstep(140.5, 142.0, t.p.z) * sstep(4.0, 7.5, t.p.y)
+            mix = v_mul(mix, v3(1.0 - 0.17 * shade, 1.0 - 0.14 * shade, 1.0 - 0.09 * shade))
+            // the chin shades the throat under it, more than soft lamps show
+            let throat = sstep(138.2, 141.6, t.p.z) * sstep(144.5, 143.0, t.p.z) * sstep(9.6, 8.4, t.p.y) * sstep(0.5, 3.5, t.p.y) * sstep(7.0, 3.5, t.p.x.abs())
+            mix = v_mul(mix, v3(1.0 - 0.30 * throat, 1.0 - 0.38 * throat, 1.0 - 0.42 * throat))
+            // the lamps are warmer than the light of the drawing
+            mix = v_mul(v_scale(mix, 1.0 / w), v_scale(WARMTH, 1.0 + 0.03 * sstep(0.84, 0.88, y.to_f32() / SKIN_N.to_f32()) * rnd_n(y * SKIN_N + x, 5)))
+            row[x * 3] = srgb_byte(mix.x)
+            row[x * 3 + 1] = srgb_byte(mix.y)
+            row[x * 3 + 2] = srgb_byte(mix.z)
+        }
+    })
+    bleed(mut out, on, 12)
+    write_png(std.path.join(work, "skin_face.png"), out)?
+    write_floats(std.path.join(work, "tone.bin"), [tone.x * WARMTH.x, tone.y * WARMTH.y, tone.z * WARMTH.z])?
+    says
+}
+
+/// The body in Unreal's own colours turned to his tone, chest, back and legs from the undressed sheet, navy briefs.
+/// Writes `skin_body.png` and `skin_body_n.png`.
+pub fn felix_paint_body(mut p: Person, model: FaceModel, work: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let lin = srgb_table()
+    let tb = read_floats(std.path.join(work, "tone.bin"))?
+    let tone = v3(tb[0], tb[1], tb[2])
+    felix_join(mut p, model, read_floats(std.path.join(work, "face.bin"))?)
+    let rest = texels(p.skin, 0, 1.0, SKIN_N, p.skin.pos, p.skin.nrm)
+    let nails = nails_of(p.skin, p.skin_held, p.rig)?
+    felix_stands(mut p)?
+    let ts = texels(p.skin, 0, 1.0, SKIN_N, p.skin.pos, p.skin.nrm)
+    let img = read_png(std.path.join(work, "in/body-bald-sculpt.png"))?
+    let own = read_png(std.path.join(work, "in/body-skin.png"))?
+    let nm = read_png(std.path.join(work, "in/body-normal.png"))?
+    let list: Vec<Painter> = []
+    let shots = felix_shots()
+    for i in [0u64, 3] {
+        let h = shots[i]
+        let s = Sight { yaw: h.yaw, pitch: 0.0, k: h.px_cm, x: 0.0, y: 0.0 }
+        // the painter looks at the middle of a head, the sheet at the ground between the feet
+        let o = seen_at(s, v3(0.0, 0.0, 0.0))
+        s.x = h.at_x - o.0
+        s.y = h.at_y - o.1
+        let deep = depths(p.skin.pos, p.skin.tri, s, img.w, img.h)
+        let d = Drawn { img: img.clone(), s, deep, light: no_light(), tone }
+        learn_light(mut d, ts, lin, { q, c => lum(c) > 0.35 && c.x > c.z * 1.25 && q.z > 20.0 })
+        let clean = clean_of(d.img, 5, { x, y, r, g, b => (r > 238 && g > 231 && b > 218) || r < 120 })
+        list.push(Painter { d, clean, nudge: Nudge { at: [], by: [], reach: 10.0 }, mirror: false, from: 0.45, to: 0.9, gain: 1.0 })
+    }
+    let mean = v3(0.0, 0.0, 0.0)
+    let n: f32 = 0.0
+    for i in 0..(ts.len() / 101) { if ts[i * 101].on {
+        let q = i * 303
+        let c = v3(lin[own.data[q].to_u64()], lin[own.data[q + 1].to_u64()], lin[own.data[q + 2].to_u64()])
+        if !is_grey(c) { mean = v_add(mean, c); n += 1.0 }
+    } }
+    mean = v_scale(mean, 1.0 / std.f32.max(1.0, n))
+    let out = make_image(SKIN_N, SKIN_N, 0, 0, 0)
+    let on: Vec<bool> = []
+    for t in ts { on.push(t.on) }
+    std.tasks.par_for_chunks_mut(mut out.data, SKIN_N * 3, { y, mut row =>
+        for x in 0..SKIN_N {
+            let j = y * SKIN_N + x
+            let t = ts[j]
+            if !t.on { continue }
+            let at = rest[j].p
+            let c = v3(lin[own.data[j * 3].to_u64()], lin[own.data[j * 3 + 1].to_u64()], lin[own.data[j * 3 + 2].to_u64()])
+            let near_neck = sstep(134.0, 140.0, at.z)
+            let base = if is_grey(c) { tone } else { v_mix(v3(c.x / mean.x * tone.x, c.y / mean.y * tone.y, c.z / mean.z * tone.z), tone, 0.10 + 0.90 * near_neck) }
+            let mix = base
+            // hands and feet are drawn too small to use
+            let use = sstep(24.0, 21.0, at.x.abs()) * sstep(12.0, 18.0, at.z) * (1.0 - near_neck)
+            if use > 0.0 {
+                let sum = v3(0.0, 0.0, 0.0)
+                let w: f32 = 0.0
+                for q in list {
+                    let got = painted(q, t, lin)
+                    if got.1 <= 0.0 { continue }
+                    let g = mean_tone(tone, q.d.tone)
+                    sum = v_add(sum, v_scale(v3(got.0.x * g.x, got.0.y * g.y, got.0.z * g.z), got.1))
+                    w += got.1
+                }
+                if w > 0.0 { mix = v_mix(base, v_scale(sum, 1.0 / w), use * std.f32.min(0.8, w * 2.0)) }
+            }
+            let leg = 86.5 + 11.0 * std.f32.pow(std.f32.min(1.0, at.x.abs() / 15.5), 1.3)
+            if at.x.abs() < 21.0 {
+                let navy = sstep(leg - 0.06, leg + 0.06, at.z) * sstep(100.6, 100.5, at.z)
+                let hem = std.f32.max(sstep(99.2, 99.3, at.z) * 0.25, sstep(leg + 0.9, leg + 0.8, at.z) * 0.25)
+                // no navy of the drawing past the edge
+                if navy < 1.0 && mix.z > mix.x * 0.75 { mix = tone }
+                mix = v_mix(mix, v_scale(v3(0.020, 0.031, 0.075), 1.0 - hem), navy)
+            }
+            row[x * 3] = srgb_byte(mix.x)
+            row[x * 3 + 1] = srgb_byte(mix.y)
+            row[x * 3 + 2] = srgb_byte(mix.z)
+        }
+    })
+    paint_nails(mut out, nails, 1.0)
+    bleed(mut out, on, 8)
+    // where the picture has a vest the skin under it is smooth
+    let normal = nm.clone()
+    for i in 0..(SKIN_N * SKIN_N) {
+        let c = v3(lin[own.data[i * 3].to_u64()], lin[own.data[i * 3 + 1].to_u64()], lin[own.data[i * 3 + 2].to_u64()])
+        if is_grey(c) { normal.data[i * 3] = 128; normal.data[i * 3 + 1] = 128; normal.data[i * 3 + 2] = 255 }
+    }
+    write_png(std.path.join(work, "skin_body.png"), out)?
+    write_png(std.path.join(work, "skin_body_n.png"), normal)?
+}

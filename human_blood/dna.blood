@@ -12,7 +12,7 @@ pub struct DnaPart {
     pub mesh: Mesh
     pub held: Vec<Held>
     pub morphs: Vec<Morph>
-    spot: Vec<u32>
+    pub spot: Vec<u32>
     turn: Vec<u32>
     spots: u64
     turns: u64
@@ -286,7 +286,7 @@ pub fn write_dna_gltf(path: str, bin_name: str, bin_path: str, name: str, d: Dna
     let base: u32 = 0
     for p in d.parts {
         if dna_clear(p.name) { continue }
-        mats.push(GltfMaterial { name: p.name.clone(), r: 0.6, g: 0.45, b: 0.38, rough: 0.5, color: "", normal: "", cut: false })
+        mats.push(GltfMaterial { name: p.name.clone(), r: 0.6, g: 0.45, b: 0.38, rough: 0.5, color: "", normal: "", metal: false, cut: false })
         rig.held.append_cloned(p.held)
         for s in p.morphs {
             let k: u64 = 0

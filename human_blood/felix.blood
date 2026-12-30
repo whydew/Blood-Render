@@ -1,0 +1,592 @@
+namespace human_blood
+
+// Felix, 30: long nose, brown eyes, stubble, fair hair with dark roots. Built from his approved sheets, which stay
+// outside this repository, on a tall thin MetaHuman body. `work/in` holds the drawings and the landmarks `lm.py` found.
+
+priv fn flat_normal() -> Image { make_image(8, 8, 128, 128, 255) }
+
+/// One bald portrait: its picture, the first guess of the camera, the last row above the collar.
+priv fn felix_views() -> Vec<(str, Sight, u64)> {
+    [("front", Sight { yaw: 0.0, pitch: 3.0, k: 36.0, x: 622.0, y: 470.0 }, 860),
+     ("three", Sight { yaw: 31.0, pitch: 3.0, k: 36.0, x: 700.0, y: 470.0 }, 860),
+     ("side", Sight { yaw: 90.0, pitch: 0.0, k: 36.0, x: 700.0, y: 490.0 }, 880)]
+}
+
+priv fn read_marks(path: str) -> Vec<(f32, f32)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = read_words(path)?
+    let out: Vec<(f32, f32)> = []
+    for i in 0..(w.len() / 2) { out.push((f32.from_bits(w[i * 2]), f32.from_bits(w[i * 2 + 1]))) }
+    out
+}
+
+pub fn write_floats(path: str, v: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    for x in v { b.push_u32_le(x.to_bits()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+pub fn read_floats(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<f32> = []
+    for w in read_words(path)? { out.push(f32.from_bits(w)) }
+    out
+}
+
+/// How much a landmark counts (MediaPipe's numbers): corners and edges of features most, the outline of the face
+/// little, for it slides over the cheek with the view; the forehead's rim is a guess of the finder.
+priv fn mark_weight(i: u64) -> f32 {
+    let none: Vec<u64> = [10, 109, 338, 67, 297, 103, 332, 54, 284, 21, 251, 162, 389, 127, 356, 234, 454, 93, 323, 132, 361, 58, 288, 172, 397, 136, 365, 150, 379]
+    let much: Vec<u64> = [33, 133, 263, 362, 159, 145, 386, 374, 1, 4, 2, 98, 327, 61, 291, 0, 17, 13, 14, 152, 37, 267, 40, 270, 84, 314, 91, 321, 64, 294, 168, 6, 197, 195, 5]
+    if i >= 468 || none.contains(i) { 0.0 } else if much.contains(i) { 2.2 } else { 1.0 }
+}
+
+/// Landmarks of the brows, which are paint alone.
+pub fn mark_on_brow(i: u64) -> bool {
+    let brow: Vec<u64> = [70, 63, 105, 66, 107, 46, 53, 52, 65, 55, 336, 296, 334, 293, 300, 276, 283, 282, 295, 285]
+    brow.contains(i)
+}
+
+/// A bald head on plain paper, for the landmark finder and the eye.
+priv fn bald_studio(p: Person, work: str) -> Studio needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let pics = load_maps(work, [if std.sys.Fs.exists(std.path.join(work, "skin_face.png"))? { "skin_face" } else { "in/face-albedo" }])?
+    let maps: Vec<Maps> = []
+    for q in move pics { maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: q, normal: flat_normal() }) }
+    let surf = Surf { verts: [], tris: [] }
+    add_face(mut surf, p)
+    let eyes: Vec<Eyeball> = [felix_eye(p.face, 2), felix_eye(p.face, 3)]
+    Studio { surf, maps, iris: paint_iris(v3(78.0, 50.0, 34.0), 1), sclera: make_image(8, 8, 200, 190, 184), eyes, hair: no_hair(), lashes: short_lashes(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), finished: true }
+}
+
+priv fn felix_eye(face: Part, slot: u32) -> Eyeball { let e = eyeball(face, slot); e.iris = 0.63; e }
+
+priv fn no_hair() -> Strands { Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [] } }
+
+priv fn add_face(mut surf: Surf, p: Person) {
+    add_part(mut surf, p.face, [8], SURF_SKIN, 0, 0.0)
+    add_part(mut surf, p.face, [2], SURF_EYE, 0, 0.0)
+    add_part(mut surf, p.face, [3], SURF_EYE, 1, 0.0)
+    add_part(mut surf, p.face, [7], SURF_CARUNCLE, 0, 0.0)
+    add_part(mut surf, p.face, [0], SURF_MOUTH, 0, 0.0)
+}
+
+pub fn shot_of(s: Sight, w: f32) -> Shot {
+    Shot { yaw: s.yaw, pitch: s.pitch, x0: 0.0, x1: w, at_x: s.x, at_y: s.y, focus: mould_middle(), px_cm: s.k, cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: 0.42, floor_y: 0.0 }
+}
+
+priv fn head_tris(p: Person) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 {
+        out.push((p.face_spot[p.face.tri[t * 3].to_u64()], p.face_spot[p.face.tri[t * 3 + 1].to_u64()], p.face_spot[p.face.tri[t * 3 + 2].to_u64()]))
+    } }
+    out
+}
+
+/// Photograph the head as `face.bin` has it (Creator's default without one) from the three portraits' cameras:
+/// `seen_front.png` and so on, with `sights.bin`.
+pub fn felix_look(mut p: Person, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let x = read_floats(std.path.join(work, "face.bin")) catch { _ => Vec.filled(model.n, 0.0) }
+    let sights = read_floats(std.path.join(work, "sights.bin")) catch { _ => [] }
+    p.set_head(felix_head(model, x))
+    let s = bald_studio(p, work)?
+    let views = felix_views()
+    for i in 0..3 {
+        let c = if sights.len() == 15 { Sight { yaw: sights[i * 5], pitch: sights[i * 5 + 1], k: sights[i * 5 + 2], x: sights[i * 5 + 3], y: sights[i * 5 + 4] } } else { views[i].1 }
+        let img = make_image(1254, 1254, 0, 0, 0)
+        shoot(mut img, s, shot_of(c, 1254.0), 1.0, 2, 32, 22.0, v3(0.0, 0.0, 150.0))
+        write_png(std.path.join(work, "seen_${views[i].0}.png"), img)?
+        if i == 0 {
+            // brows to chin, near enough to count lashes
+            let near = make_image(1254, 1254, 0, 0, 0)
+            let n: f32 = 1254.0 / 580.0
+            shoot(mut near, s, shot_of(Sight { k: c.k * n, x: (c.x - 340.0) * n, y: (c.y - 300.0) * n, ..c }, 1254.0), 1.0, 3, 32, 22.0, v3(0.0, 0.0, 150.0))
+            write_png(std.path.join(work, "seen_close.png"), near)?
+        }
+    }
+    "looked"
+}
+
+/// One round: the head moves towards the three bald portraits. Needs `seen_*.lm` beside `seen_*.png`.
+pub fn felix_mould(mut p: Person, model: FaceModel, work: str, near: f32, calm: f32) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let x = read_floats(std.path.join(work, "face.bin")) catch { _ => Vec.filled(model.n, 0.0) }
+    let old = read_floats(std.path.join(work, "sights.bin")) catch { _ => [] }
+    let now = head_of(model, x)
+    p.set_head(now)
+    let nrm: Vec<Vec3> = Vec.filled(HEAD_SPOTS, v3(0.0, 0.0, 1.0))
+    for i in 0..p.face_spot.len() { nrm[p.face_spot[i].to_u64()] = p.face.nrm[i] }
+    let tris = head_tris(p)
+    let views = felix_views()
+    let marks: Vec<Vec<Pin>> = []
+    let rims: Vec<Vec<Rim>> = []
+    let sights: Vec<Sight> = []
+    let front: Vec<u32> = []
+    for i in 0..3 {
+        let c = if old.len() == 15 { Sight { yaw: old[i * 5], pitch: old[i * 5 + 1], k: old[i * 5 + 2], x: old[i * 5 + 3], y: old[i * 5 + 4] } } else { views[i].1 }
+        rims.push(drawn_rim(read_png(std.path.join(work, "in/portrait-bald-${views[i].0}.png"))?, views[i].2))
+        let l: Vec<Pin> = []
+        if i < 2 {
+            let mine = read_marks(std.path.join(work, "seen_${views[i].0}.lm"))?
+            let want = read_marks(std.path.join(work, "in/portrait-bald-${views[i].0}.lm"))?
+            let on = points_under(now, nrm, c, mine)
+            if i == 0 { front = on.clone() }
+            for q in 0..mine.len() {
+                let w = mark_weight(q)
+                if on[q] == NONE || w == 0.0 { continue }
+                // past the ridge of the nose the far half of a turned face is only outline
+                if i == 1 && now[on[q].to_u64()].x < -2.4 { continue }
+                for e in pin_at(on[q], want[q].0, want[q].1, w) { l.push(e) }
+            }
+        } else {
+            // read off the drawing: corners of eye and mouth, wing of the nose, the ear
+            for q in [(33u64, 852.0f32, 432.0f32), (61, 902.0, 685.0), (64, 921.0, 575.0)] { if front[q.0] != NONE { for e in pin_at(front[q.0], q.1, q.2, 3.0) { l.push(e) } } }
+            for q in ear_points(model.base) { for e in pin_at(q.0, q.1, q.2, 5.0) { l.push(e) } }
+        }
+        marks.push(l)
+        sights.push(c)
+    }
+    let says = ""
+    for turn in 0..4 {
+        now = head_of(model, x)
+        let all: Vec<(Sight, Vec<Pin>)> = []
+        says = ""
+        for i in 0..3 {
+            let pins = marks[i].clone()
+            for q in rim_pins(now, tris, sights[i], rims[i], 142.0, 5.0, 60.0, 1.0) { pins.push(q) }
+            sights[i] = find_sight(now, sights[i], pins, i < 2)
+            pins = marks[i].clone()
+            let edge = rim_pins(now, tris, sights[i], rims[i], 142.0, 5.0, 60.0, if i == 2 { 2.4 } else { 1.4 })
+            says = "$says ${views[i].0}: marks ${pins_rms(now, sights[i], marks[i])} cm, outline ${pins_rms(now, sights[i], edge)} cm, yaw ${sights[i].yaw} pitch ${sights[i].pitch} px/cm ${sights[i].k};"
+            for q in edge { pins.push(q) }
+            all.push((sights[i], pins))
+        }
+        if turn < 3 { x = mould(model, x, all, tris, near, calm) }
+    }
+    write_floats(std.path.join(work, "face.bin"), x)?
+    let c: Vec<f32> = []
+    for s in sights { for v in [s.yaw, s.pitch, s.k, s.x, s.y] { c.push(v) } }
+    write_floats(std.path.join(work, "sights.bin"), c)?
+    let size: f32 = 0.0
+    for v in x { size += v * v / x.len().to_f32() }
+    "$says size of the numbers ${size.sqrt()}"
+}
+
+/// The right ear's top, back and lobe on Creator's default head, and where the side portrait has them.
+priv fn ear_points(base: [Vec3]) -> Vec<(u32, f32, f32)> {
+    let best: [u32; 3] = [NONE, NONE, NONE]
+    let far: [f32; 3] = [-1e9, -1e9, -1e9]
+    for i in 0..base.len() {
+        let p = base[i]
+        if p.x < 7.4 || p.y > 3.0 || p.y < -5.0 || p.z < 148.0 || p.z > 162.0 { continue }
+        for q in [(0u64, p.z), (1, -p.y), (2, -p.z)] { if q.1 > far[q.0] { far[q.0] = q.1; best[q.0] = i.to_u32() } }
+    }
+    [(best[0], 500.0, 414.0), (best[1], 436.0, 500.0), (best[2], 560.0, 641.0)]
+}
+
+// --- the whole body ---
+
+const FELIX_TALL: f32 = 180.9          // crown to sole, centimetres
+const SHEET_PX: f32 = 4.328            // the body sheet's pixels per centimetre: 783 for the whole of him
+
+/// Set the moulded head on the body: size and place read off the body sheet, neck flowing into the shoulders.
+pub fn felix_join(mut p: Person, model: FaceModel, x: [f32]) needs { std.tasks.Tasks } {
+    let old = p.head_points()
+    let head = felix_head(model, x)
+    let tris = head_tris(p)
+    // crown and chin: the highest point, the lowest one of the middle line ahead of the throat
+    let crown: f32 = -1e9
+    for q in head { crown = std.f32.max(crown, q.z) }
+    let chin: f32 = 1e9
+    for q in head { if q.x.abs() < 0.8 && q.y > 7.5 && q.z > 135.0 && q.z < 150.0 { chin = std.f32.min(chin, q.z) } }
+    let s = 23.8 / (crown - chin)
+    let top: f32 = FELIX_TALL
+    // the neck keeps its place: mean of a band below the ears
+    let a = v3(0.0, 0.0, 0.0)
+    let b = v3(0.0, 0.0, 0.0)
+    let n: f32 = 0.0
+    for i in 0..old.len() { if old[i].z > 152.0 && old[i].z < 158.0 && old[i].y < 2.0 && old[i].x.abs() < 5.0 { a = v_add(a, head[i]); b = v_add(b, old[i]); n += 1.0 } }
+    let shift = v3(0.0, (b.y - a.y * s) / std.f32.max(1.0, n), top - crown * s)
+    shift = v3(0.0, shift.y + 1.2, shift.z)
+    let off_edge = from_edge(tris, old)
+    let now: Vec<Vec3> = []
+    for i in 0..old.len() {
+        let q = v_add(v_scale(head[i], s), shift)
+        // over to the body's own neck, sooner at the nape than under the chin
+        let k = sstep(147.5, 156.0, old[i].z + std.f32.max(0.0, -old[i].y) * 0.15) * sstep(0.3, 6.0, off_edge[i])
+        now.push(v_mix(old[i], q, k))
+    }
+    let near = neighbours(tris, now.len())
+    // iron the way over
+    for _ in 0..30 {
+        let was = now.clone()
+        for i in 0..now.len() {
+            let k = sstep(146.0, 149.0, old[i].z) * sstep(158.0, 154.0, old[i].z) * sstep(0.3, 2.5, off_edge[i]) * 0.5
+            if k <= 0.0 || near[i].len() == 0 { continue }
+            let m = v3(0.0, 0.0, 0.0)
+            for j in near[i] { m = v_add(m, v_scale(was[j.to_u64()], 1.0 / near[i].len().to_f32())) }
+            now[i] = v_mix(was[i], m, k)
+        }
+    }
+    p.set_head(now)
+}
+
+/// How far every point is from the open edge of the shoulders.
+priv fn from_edge(tris: [(u32, u32, u32)], pos: [Vec3]) -> Vec<f32> {
+    let times: Map<u64, u32> = Map.new<u64, u32>()
+    for t in tris { for e in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+        let k = (std.num.min(e.0, e.1).to_u64() << 32) | std.num.max(e.0, e.1).to_u64()
+        times.insert(k, (times.lookup(k) ?? 0u32) + 1)
+    } }
+    let edge: Vec<Vec3> = []
+    for t in tris { for e in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+        let k = (std.num.min(e.0, e.1).to_u64() << 32) | std.num.max(e.0, e.1).to_u64()
+        if (times.lookup(k) ?? 0u32) == 1 && pos[e.0.to_u64()].z < 154.0 { edge.push(pos[e.0.to_u64()]) }
+    } }
+    let out: Vec<f32> = []
+    for p in pos {
+        let d: f32 = 99.0
+        if p.z < 160.0 { for q in edge { d = std.f32.min(d, v_len(v_sub(p, q))) } }
+        out.push(d)
+    }
+    out
+}
+
+priv fn neighbours(tris: [(u32, u32, u32)], n: u64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..n { out.push([]) }
+    for t in tris { for e in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+        if !out[e.0.to_u64()].contains(e.1) { out[e.0.to_u64()].push(e.1) }
+        if !out[e.1.to_u64()].contains(e.0) { out[e.1.to_u64()].push(e.0) }
+    } }
+    out
+}
+
+/// The four figures of the body sheets, 1900 x 828.
+pub fn felix_shots() -> Vec<Shot> {
+    let a = Shot { yaw: 0.0, pitch: 0.0, x0: 0.0, x1: 545.0, at_x: 296.5, at_y: 803.5, focus: v3(0.0, 0.0, 0.0), px_cm: SHEET_PX, cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: 0.42, floor_y: 802.0 }
+    [a, Shot { yaw: 34.0, x0: 545.0, x1: 1000.0, at_x: 736.0, ..a }, Shot { yaw: 90.0, x0: 1000.0, x1: 1340.0, at_x: 1140.0, ..a }, Shot { yaw: 180.0, x0: 1340.0, x1: 1900.0, at_x: 1590.0, ..a }]
+}
+
+/// The pose of the sheets: arms held out in the plane of the body, palms ahead.
+pub fn felix_pose(rig: Rig) -> Vec<Bend> fails { Err } {
+    let across = v3(1.0, 0.0, 0.0)
+    let ahead = v3(0.0, 1.0, 0.0)
+    let out: Vec<Bend> = []
+    for side in [("_r", 1.0f32), ("_l", -1.0)] {
+        let elbow = rig.bones[joint_of(rig, "lowerarm${side.0}")?].rest
+        let hand = rig.bones[joint_of(rig, "hand${side.0}")?].rest
+        let along = v_sub(hand, elbow)
+        out.push(Bend { bone: "clavicle${side.0}", axis: ahead, deg: 6.0 * side.1 })
+        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 1.0 * side.1 })
+        out.push(Bend { bone: "hand${side.0}", axis: ahead, deg: 12.0 * side.1 })
+        out.push(Bend { bone: "lowerarm${side.0}", axis: across, deg: -30.0 })
+        for t in [("lowerarm_twist_02", 0.3f32), ("lowerarm_twist_01", 0.65), ("hand", 1.0)] { out.push(Bend { bone: "${t.0}${side.0}", axis: along, deg: -95.0 * side.1 * t.1 }) }
+        out.push(Bend { bone: "thigh${side.0}", axis: ahead, deg: 2.3 * side.1 })
+        out.push(Bend { bone: "foot${side.0}", axis: ahead, deg: -2.3 * side.1 })
+        for f in ["index", "middle", "ring", "pinky"] {
+            let a = rig.bones[joint_of(rig, "${f}_01${side.0}")?].rest
+            let b = rig.bones[joint_of(rig, "${f}_02${side.0}")?].rest
+            let c = rig.bones[joint_of(rig, "${f}_03${side.0}")?].rest
+            let curl = v_cross(v_sub(b, a), v_sub(c, b))
+            // fingers lie together, as wide as the middle one points
+            let ma = rig.bones[joint_of(rig, "middle_01${side.0}")?].rest
+            let md = v_norm(v_sub(rig.bones[joint_of(rig, "middle_02${side.0}")?].rest, ma))
+            let fd = v_norm(v_sub(b, a))
+            let turn = v_cross(fd, md)
+            if v_len(turn) > 0.02 { out.push(Bend { bone: "${f}_01${side.0}", axis: turn, deg: 0.8 * 57.29578 * std.f32.min(1.0, v_len(turn)) }) }
+            for j in [("_01", -10.0f32), ("_02", -14.0), ("_03", -8.0)] { out.push(Bend { bone: "$f${j.0}${side.0}", axis: curl, deg: j.1 }) }
+        }
+    }
+    out
+}
+
+/// Bend him into the pose of the sheets.
+priv fn felix_stands(mut p: Person) fails { Err } {
+    let f = stand(p.rig, felix_pose(p.rig)?)
+    p.face.pos = stood(f, p.face_held, p.face.pos)
+    p.skin.pos = stood(f, p.skin_held, p.skin.pos)
+    part_normals(mut p.face)
+    part_normals(mut p.skin)
+}
+
+/// Photograph the undressed body.
+pub fn felix_body(mut p: Person, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    felix_join(mut p, model, read_floats(std.path.join(work, "face.bin"))?)
+    felix_stands(mut p)?
+    let s = bald_studio(p, work)?
+    s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
+    add_part(mut s.surf, p.skin, [], SURF_SKIN, 1, 1.0)
+    let img = make_image(1900, 828, 0, 0, 0)
+    for c in felix_shots() { shoot(mut img, s, c, 1.0, 2, 64, 100.0, v3(0.0, 0.0, 90.0)) }
+    write_png(std.path.join(work, "body_seen.png"), img)?
+    "body"
+}
+
+/// The moulded head with what the face model cannot do: heavier upper lids, lower wings of the nose, a shorter
+/// partition between the nostrils.
+priv fn felix_head(m: FaceModel, x: [f32]) -> Vec<Vec3> needs { std.tasks.Tasks } {
+    let out = head_of(m, x)
+    for i in 0..out.len() {
+        // the chin a little longer
+        let j = out[i]
+        out[i] = v3(j.x, j.y, j.z - 0.28 * sstep(146.8, 143.6, j.z) * sstep(140.0, 141.6, j.z) * sstep(4.5, 8.0, j.y) * sstep(5.5, 2.0, j.x.abs()))
+        let p = out[i]
+        if p.y < 5.0 || p.x.abs() > 6.0 { continue }
+        let side: f32 = if p.x < -0.15 { -1.43 } else { 1.13 }
+        // lids: down over the ball, most at the middle of the edge
+        let ex: f32 = if p.x < -0.15 { -3.10 } else { 2.95 }
+        let dx = (p.x - ex) / 1.55
+        let dz = p.z - 153.75
+        if dx.abs() < 1.0 && dz > -0.35 && dz < 1.15 {
+            let k = (1.0 - dx * dx) * sstep(-0.10, 0.30, dz) * sstep(1.15, 0.45, dz)
+            out[i] = v3(p.x, p.y + 0.09 * k, p.z - 0.24 * k)
+        }
+        if dx.abs() < 1.0 && dz < 0.10 && dz > -1.3 {
+            let k = (1.0 - dx * dx) * sstep(0.10, -0.25, dz) * sstep(-1.3, -0.6, dz)
+            out[i] = v3(p.x, p.y + 0.01 * k, p.z + 0.06 * k)
+        }
+        // the outer corners a little nearer to the nose
+        let o = v3((p.x.abs() - 4.35) / 1.1, 0.0, dz / 0.8)
+        let far = v_dot(o, o)
+        if far < 1.0 { out[i] = v3(out[i].x - 0.14 * (1.0 - far) * (if p.x < 0.0 { -1.0 } else { 1.0 }), out[i].y, out[i].z) }
+        let w = v3((p.x - side) / 0.75, 0.0, (p.z - 149.6) / 0.55)
+        let q = v_dot(w, w)
+        if q < 1.0 && p.y > 8.5 { out[i] = v3(p.x, p.y, p.z - 0.32 * (1.0 - q)) }
+        // the wings a little narrower
+        let wing = v3((p.x - side * 1.35) / 0.9, 0.0, (p.z - 149.9) / 1.0)
+        let near = v_dot(wing, wing)
+        if near < 1.0 && p.y > 7.0 { out[i] = v3(out[i].x - side * 0.11 * (1.0 - near), out[i].y, out[i].z) }
+        let c = v3((p.x + 0.18) / 0.6, 0.0, (p.z - 149.0) / 0.5)
+        let r = v_dot(c, c)
+        if r < 1.0 && p.y > 9.0 { out[i] = v3(p.x, p.y, p.z + 0.16 * (1.0 - r)) }
+    }
+    out
+}
+
+/// Where the upper lashes grow.
+pub fn lash_roots(face: Part) -> Vec<Vec3> {
+    let l = short_lashes(face)
+    let out: Vec<Vec3> = []
+    for i in 0..l.tone.len() { if l.wide[i] > 0.008 { out.push(l.pts[i * l.k]) } }
+    out
+}
+
+/// Lashes of a man, grown anew from the roots of the lash cards: moulding the face crumples the cards themselves.
+priv fn short_lashes(face: Part) -> Strands {
+    let all = grow_lashes(face)
+    let k: u64 = 12
+    let out = Strands { k, pts: [], tone: [], wide: [], taper: 1.0, root: v3(1.0, 1.0, 1.0), grown: [] }
+    let eyes: Vec<Eyeball> = [felix_eye(face, 2), felix_eye(face, 3)]
+    for i in 0..all.tone.len() {
+        if i % 5 > 1 { continue }
+        let a = all.pts[i * all.k]
+        let e = if v_len(v_sub(a, eyes[0].c)) < v_len(v_sub(a, eyes[1].c)) { eyes[0] } else { eyes[1] }
+        let d = v_sub(a, e.c)
+        let across = d.x / e.r
+        let upper = d.z > e.r * 0.10 * (1.0 - across * across) - 0.10
+        let more: u64 = 1
+        for m in 0..more {
+            let id = i * 4 + m
+            let from = v3(a.x + 0.035 * rnd_n(id, 91), a.y, a.z)
+            let out_way = v_norm(v3(d.x * 0.9, d.y, 0.0))
+            let way = v_norm(v_add(out_way, v3(0.10 * rnd_n(id, 92), 0.0, if upper { 0.30 } else { -0.75 })))
+            let long = (if upper { 0.34 } else { 0.12 }) * (0.75 + 0.5 * rnd(id, 93)) * (1.0 - 0.45 * unit01(across.abs() - 0.3))
+            for j in 0..k {
+                let t = j.to_f32() / (k - 1).to_f32()
+                let q = v_add(from, v_scale(way, long * t))
+                out.pts.push(v3(q.x, q.y, q.z + (if upper { 0.16 } else { -0.03 }) * t * t))
+            }
+            out.tone.push(v3(0.016, 0.010, 0.008))
+            out.wide.push(if upper { 0.010 } else { 0.006 })
+        }
+    }
+    out
+}
+
+pub fn Strands.clone_strands(s: Strands) -> Strands {
+    Strands { k: s.k, pts: s.pts.clone(), tone: s.tone.clone(), wide: s.wide.clone(), taper: s.taper, root: s.root, grown: s.grown.clone() }
+}
+
+/// Fair hair with dark roots, parted near the middle, layers down to the nape.
+priv fn fair_cut() -> Cut {
+    Cut { strands: 90000, locks: 520, waves: 120, line: felix_hairline(), soft: 1.3, part: -0.6, fringe: false, lift: 2.1, wave: 0.95, flick: 1.9,
+        ends: [(0.0, -2.6), (30.0, -3.0), (55.0, -4.5), (75.0, -8.0), (95.0, -11.6), (120.0, -12.6), (180.0, -13.2)],
+        layer: 8.5, ragged: 1.0, cap: [], base: v3(0.555, 0.280, 0.133), root: v3(0.105, 0.120, 0.140), grown: 10.0 }
+}
+
+/// The brown bowl cut of the fourth outfit.
+priv fn bowl_cut() -> Cut {
+    Cut { strands: 80000, locks: 500, waves: 500, line: felix_hairline(), soft: 1.0, part: 0.0, fringe: true, lift: 1.0, wave: 0.10, flick: -0.25,
+        ends: [(0.0, 2.3), (28.0, 2.0), (42.0, 0.4), (55.0, -2.0), (75.0, -4.0), (100.0, -6.0), (130.0, -8.6), (180.0, -9.6)],
+        layer: 0.4, ragged: 0.8, cap: [], base: v3(0.027, 0.0150, 0.0095), root: v3(1.0, 1.0, 1.0), grown: 0.0 }
+}
+
+priv fn felix_hairline() -> Vec<(f32, f32)> {
+    [(0.0, 6.6), (10.0, 7.0), (22.0, 7.3), (36.0, 6.2), (46.0, 4.2), (54.0, 2.2), (60.0, 0.6), (66.0, -0.8), (71.0, -1.4), (76.0, -0.6), (83.0, 0.0), (88.0, 0.5), (95.0, 0.9), (108.0, -1.6), (122.0, -4.4), (142.0, -5.4), (180.0, -5.4)]
+}
+
+/// Photograph the head with hair from the portraits' cameras.
+pub fn felix_hair(mut p: Person, model: FaceModel, work: str, which: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    p.set_head(felix_head(model, read_floats(std.path.join(work, "face.bin"))?))
+    let c = read_floats(std.path.join(work, "sights.bin"))?
+    let s = bald_studio(p, work)?
+    let h = measure_head(p.face, [])
+    s.hair = grow_layered(p.face, h, if which == "bowl" { bowl_cut() } else { fair_cut() })
+    thin_brows(mut s.lashes, p.face, s.maps[0].color, h.o.z)
+    dark_scalp(mut s.maps[0].color, p.face, h, if which == "bowl" { bowl_cut() } else { fair_cut() })
+    let img = make_image(3762, 1254, 0, 0, 0)
+    let shots: Vec<Shot> = []
+    for i in 0..3 {
+        let g = shot_of(Sight { yaw: c[i * 5], pitch: c[i * 5 + 1], k: c[i * 5 + 2], x: c[i * 5 + 3], y: c[i * 5 + 4] }, 1254.0)
+        g.x0 = 1254.0 * i.to_f32()
+        g.x1 = g.x0 + 1254.0
+        g.at_x = g.at_x + g.x0
+        g.at_y = g.at_y + 46.0
+        shots.push(g)
+    }
+    for g in shots { shoot(mut img, s, g, 1.0, 2, 64, 24.0, v3(0.0, 0.0, 150.0)) }
+    write_png(std.path.join(work, "hair_$which.png"), img)?
+    let back = make_image(1254, 1254, 0, 0, 0)
+    let g = shot_of(Sight { yaw: 180.0, pitch: 0.0, k: c[2], x: 627.0, y: c[4] + 46.0 }, 1254.0)
+    shoot(mut back, s, g, 1.0, 2, 64, 24.0, v3(0.0, 0.0, 150.0))
+    write_png(std.path.join(work, "hair_${which}_back.png"), back)?
+    "${s.hair.tone.len()} hairs"
+}
+
+/// Him dressed, in the pose the body rests in; skin that an outfit hides for good is in slot 9.
+pub struct Dressed { pub hair: Strands, pub lashes: Strands, pub wears: Vec<Wear>, pub under: Vec<f32>, pub cut: Cut }
+
+pub fn felix_dress(mut p: Person, model: FaceModel, work: str, outfit: u64) -> Dressed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    felix_join(mut p, model, read_floats(std.path.join(work, "face.bin"))?)
+    part_normals(mut p.face)
+    let h = measure_head(p.face, [])
+    let cut = if outfit == 4 { bowl_cut() } else { fair_cut() }
+    if outfit == 3 { cut.cap = cap_line() }
+    let hair = grow_layered(p.face, h, cut)
+    let under = cut_scalp(p.face, h, cut)
+    let wears = felix_wears(p, h, outfit)?
+    let j = joints_of(p.rig)?
+    // the ankle bones would stand through the rim of the shoes
+    for i in 0..p.skin.pos.len() {
+        let q = p.skin.pos[i]
+        if q.z > 13.0 { continue }
+        let k = 1.0 - 0.20 * sstep(13.0, 10.5, q.z)
+        let x = j.ankle.x * (if q.x < 0.0 { -1.0 } else { 1.0 })
+        p.skin.pos[i] = v3(x + (q.x - x) * k, q.y, q.z)
+    }
+    for t in 0..p.skin.slot.len() {
+        let all = true
+        for c in 0..3 { if !hidden_by(outfit, j, p.skin.pos[p.skin.tri[t * 3 + c].to_u64()]) { all = false } }
+        p.skin.slot[t] = if all { 9 } else { 1 }
+    }
+    for t in 0..p.face.slot.len() {
+        if p.face.slot[t] != 8 { continue }
+        let all = true
+        for c in 0..3 { let q = p.face.pos[p.face.tri[t * 3 + c].to_u64()]; if q.z > 156.0 || !hidden_by(outfit, j, q) { all = false } }
+        if all { p.face.slot[t] = 9 }
+    }
+    Dressed { hair, lashes: short_lashes(p.face), wears, under, cut }
+}
+
+/// Pictures of everything he wears after those of face and body.
+pub fn felix_dressing_room(p: Person, d: Dressed, work: str) -> Studio needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let s = bald_studio(p, work)?
+    shade_scalp(mut s.maps[0].color, d.under, d.cut)
+    s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
+    for w in d.wears { s.maps.push(Maps { gain: w.maps.gain, color: w.maps.color.clone(), normal: w.maps.normal.clone() }) }
+    s
+}
+
+priv fn moved(pos: [Vec3], up: f32) -> Vec<Vec3> { let out: Vec<Vec3> = []; for q in pos { out.push(v3(q.x, q.y, q.z + up)) }; out }
+
+priv fn bent(q: Part, move pos: Vec<Vec3>) -> Part {
+    let o = Part { pos, nrm: [], tri: q.tri.clone(), uv: q.uv.clone(), slot: q.slot.clone() }
+    part_normals(mut o)
+    o
+}
+
+/// Take his place in the studio, his joints turned as `bends` say, moved up by `up`. Lashes are left to the caller.
+pub fn felix_enters(mut s: Studio, p: Person, d: Dressed, bends: [Bend], up: f32) -> Strands fails { Err } {
+    let f = stand(p.rig, bends)
+    let face = bent(p.face, move moved(stood(f, p.face_held, p.face.pos), up))
+    let head = joint_of(p.rig, "head")?
+    s.surf = Surf { verts: [], tris: [] }
+    add_part(mut s.surf, face, [8], SURF_SKIN, 0, 0.0)
+    add_part(mut s.surf, face, [2], SURF_EYE, 0, 0.0)
+    add_part(mut s.surf, face, [3], SURF_EYE, 1, 0.0)
+    add_part(mut s.surf, face, [7], SURF_CARUNCLE, 0, 0.0)
+    add_part(mut s.surf, face, [0], SURF_MOUTH, 0, 0.0)
+    s.eyes = [felix_eye(face, 2), felix_eye(face, 3)]
+    add_part(mut s.surf, bent(p.skin, move moved(stood(f, p.skin_held, p.skin.pos), up)), [1], SURF_SKIN, 1, 1.0)
+    for i in 0..d.wears.len() { add_part(mut s.surf, bent(d.wears[i].part, move moved(stood(f, d.wears[i].held, d.wears[i].part.pos), up)), [], d.wears[i].kind, (i + 2).to_u32(), 0.0) }
+    s.hair = d.hair.clone_strands()
+    s.hair.pts = moved(stood(f, hung(d.hair.pts.len(), head), d.hair.pts), up)
+    s.lashes = no_hair()
+    let l = d.lashes.clone_strands()
+    l.pts = moved(stood(f, hung(l.pts.len(), head), l.pts), up)
+    l
+}
+
+/// Photograph him dressed: `out_01.png` and so on, the four figures of a sheet.
+pub fn felix_dressed(mut p: Person, model: FaceModel, work: str, outfit: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = felix_dress(mut p, model, work, outfit)?
+    let s = felix_dressing_room(p, d, work)?
+    // from this far the painted brows and lash lines are finer than any strand
+    let lashes = felix_enters(mut s, p, d, felix_pose(p.rig)?, 0.0)?
+    if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
+    let k: f32 = 2.0
+    let img = make_image((1900.0 * k).to_u64(), (828.0 * k).to_u64(), 0, 0, 0)
+    for c in felix_shots() { let e = c; e.at_y = e.at_y - 6.0; e.floor_y = e.at_y + 9.0; shoot(mut img, s, e, k, 2, 48, 100.0, v3(0.0, 0.0, 90.0)) }
+    write_png(std.path.join(work, "out_0$outfit.png"), img)?
+    // the feet, and him from the hips up
+    let feet = make_image(1500, 500, 0, 0, 0)
+    for i in 0..4 { let e = felix_shots()[i]; shoot(mut feet, s, Shot { x0: 375.0 * i.to_f32(), x1: 375.0 * (i + 1).to_f32(), at_x: 187.0 + 375.0 * i.to_f32() - (if i == 2 { 60.0 } else { 0.0 }), at_y: 440.0, px_cm: 8.0, floor_y: 0.0, ..e }, 1.0, 2, 48, 100.0, v3(0.0, 0.0, 90.0)) }
+    write_png(std.path.join(work, "feet_0$outfit.png"), feet)?
+    s.lashes = lashes
+    let big = make_image(1500, 1000, 0, 0, 0)
+    for i in 0..2 {
+        let e = felix_shots()[i]
+        shoot(mut big, s, Shot { x0: 750.0 * i.to_f32(), x1: 750.0 * i.to_f32() + 750.0, at_x: 375.0 + 750.0 * i.to_f32(), at_y: 1560.0, px_cm: 8.4, floor_y: 0.0, ..e }, 1.0, 2, 48, 100.0, v3(0.0, 0.0, 90.0))
+    }
+    write_png(std.path.join(work, "near_0$outfit.png"), big)?
+    "outfit $outfit: ${s.surf.tris.len()} triangles"
+}
+
+/// Brow hairs over the painted brow: every third, the paint does the rest.
+priv fn thin_brows(mut lashes: Strands, face: Part, img: Image, eye_z: f32) {
+    let all = Strands { k: lashes.k, pts: [], tone: [], wide: [], taper: lashes.taper, root: lashes.root, grown: [] }
+    grow_brows(mut all, face, img, eye_z, v3(0.040, 0.026, 0.018))
+    for i in 0..all.tone.len() {
+        if i % 3 != 0 { continue }
+        for j in 0..all.k { lashes.pts.push(all.pts[i * all.k + j]) }
+        lashes.tone.push(all.tone[i])
+        lashes.wide.push(all.wide[i])
+    }
+}
+
+const SCALP_N: u64 = 1024
+
+/// How thickly hair stands on every part of the head's picture.
+priv fn cut_scalp(face: Part, h: Head, c: Cut) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in texels(face, 8, 0.0, SCALP_N, face.pos, face.nrm) {
+        let q = v_sub(t.p, h.o)
+        out.push(if !t.on { 0.0 } else { sstep(0.1, 1.6, q.z - table_at(c.line, std.f32.atan2(q.x.abs(), q.y - 1.0) * 57.29578)) })
+    }
+    out
+}
+
+/// Skin between the hairs is seen through their roots.
+priv fn shade_scalp(mut img: Image, under: [f32], c: Cut) {
+    let lin = srgb_table()
+    let root = v3(c.base.x * c.root.x, c.base.y * c.root.y, c.base.z * c.root.z)
+    for y in 0..img.h { for x in 0..img.w {
+        let k = 0.8 * under[(y * SCALP_N / img.h) * SCALP_N + x * SCALP_N / img.w]
+        if k <= 0.0 { continue }
+        let i = (y * img.w + x) * 3
+        let was = v3(lin[img.data[i].to_u64()], lin[img.data[i + 1].to_u64()], lin[img.data[i + 2].to_u64()])
+        let now = v_mix(was, v_add(root, v3(0.03, 0.02, 0.015)), k)
+        img.data[i] = srgb_byte(now.x)
+        img.data[i + 1] = srgb_byte(now.y)
+        img.data[i + 2] = srgb_byte(now.z)
+    } }
+}
+
+priv fn dark_scalp(mut img: Image, face: Part, h: Head, c: Cut) { shade_scalp(mut img, cut_scalp(face, h, c), c) }

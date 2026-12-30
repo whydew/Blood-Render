@@ -46,6 +46,7 @@ pub struct GltfMaterial {
     pub rough: f32
     pub color: str
     pub normal: str
+    pub metal: bool
     pub cut: bool       // the colour picture has clear parts; seen from both sides
 }
 
@@ -56,7 +57,7 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     let mats: Vec<GltfMaterial> = []
     for i in 0..6 {
         let s = mat_slot_spec(c, i.to_u32())
-        mats.push(GltfMaterial { name: mat_slot_name(i.to_u32()), r: s.r, g: s.g, b: s.b, rough: s.rough, color: "", normal: "", cut: false })
+        mats.push(GltfMaterial { name: mat_slot_name(i.to_u32()), r: s.r, g: s.g, b: s.b, rough: s.rough, color: "", normal: "", metal: false, cut: false })
     }
     write_gltf_with(gltf_path, bin_name, bin_path, c.name, mats, m, rig, [])?
 }
@@ -166,9 +167,11 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
         let uv_view = end_view(mut p, off, 34962)
         let a_uv = add_accessor(mut p, "\"bufferView\": $uv_view, \"componentType\": 5126, \"count\": ${from.len()}, \"type\": \"VEC2\"")
         off = p.bin.len()
-        for i in from { for k in 0..4 { p.bin.push_byte(rig.held[i.to_u64()].b[k].to_u8()) } }
+        // a byte cannot count past 256 bones
+        let wide = nb > 256
+        for i in from { for k in 0..4 { let b = rig.held[i.to_u64()].b[k]; if wide { p.bin.push_u16_le(b.to_u16()) } else { p.bin.push_byte(b.to_u8()) } } }
         let j_view = end_view(mut p, off, 34962)
-        let a_jnt = add_accessor(mut p, "\"bufferView\": $j_view, \"componentType\": 5121, \"count\": ${from.len()}, \"type\": \"VEC4\"")
+        let a_jnt = add_accessor(mut p, "\"bufferView\": $j_view, \"componentType\": ${if wide { "5123" } else { "5121" }}, \"count\": ${from.len()}, \"type\": \"VEC4\"")
         off = p.bin.len()
         for i in from { for k in 0..4 { push_f32_le(mut p.bin, rig.held[i.to_u64()].w[k]) } }
         let w_view = end_view(mut p, off, 34962)
@@ -242,7 +245,7 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
         if ms.color.len() > 0 { base = ", \"baseColorTexture\": { \"index\": ${pics.len()} }"; pics.push(ms.color.clone()) }
         if ms.normal.len() > 0 { extra = ", \"normalTexture\": { \"index\": ${pics.len()} }"; pics.push(ms.normal.clone()) }
         if ms.cut { extra.push(", \"alphaMode\": \"MASK\", \"alphaCutoff\": 0.35, \"doubleSided\": true") }
-        sb.push("    { \"name\": \"${ms.name}\", \"pbrMetallicRoughness\": { \"baseColorFactor\": [${ms.r}, ${ms.g}, ${ms.b}, 1.0], \"metallicFactor\": 0.0, \"roughnessFactor\": ${ms.rough}$base }$extra }$comma\n")
+        sb.push("    { \"name\": \"${ms.name}\", \"pbrMetallicRoughness\": { \"baseColorFactor\": [${ms.r}, ${ms.g}, ${ms.b}, 1.0], \"metallicFactor\": ${if ms.metal { "1.0" } else { "0.0" }}, \"roughnessFactor\": ${ms.rough}$base }$extra }$comma\n")
     }
     sb.push("  ],\n")
 
@@ -386,4 +389,19 @@ pub fn load_gltf(gltf_path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } 
     }
     recompute_normals(mut m)
     m
+}
+
+test "a skeleton of more than 256 bones keeps its bone numbers" {
+    let rig = Rig { names: [], bones: [], held: [held_by(300, 1.0, 0, 0.0), held_by(300, 1.0, 0, 0.0), held_by(300, 1.0, 0, 0.0)] }
+    for i in 0..301 { rig.names.push("b$i"); rig.bones.push(Bone { parent: i.to_i32() - 1, rest: v3(0.0, 0.0, 0.0) }) }
+    let m = Mesh { pos: [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)], nrm: Vec.filled(3, v3(0.0, 0.0, 1.0)), uv: Vec.filled(3, (0.0, 0.0)), tris: [Tri { a: 0, b: 1, c: 2, mat: 0 }] }
+    let mats: Vec<GltfMaterial> = [GltfMaterial { name: "m", r: 1.0, g: 1.0, b: 1.0, rough: 0.5, color: "", normal: "", metal: false, cut: false }]
+    let dir = "test_run/wide_rig"
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all(dir)?
+        write_gltf_with(std.path.join(dir, "a.gltf"), "a.bin", std.path.join(dir, "a.bin"), "a", mats, m, rig, [])?
+        let b = std.sys.Fs.read(std.path.join(dir, "a.bin"))?
+        // matrices, three points, three directions, three picture places, then the bones
+        assert read_u16_le(b, 301 * 64 + 36 + 36 + 24) == 300
+    }
 }

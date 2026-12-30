@@ -26,6 +26,8 @@ pub struct Studio {
     pub hair: Strands
     pub lashes: Strands
     pub lin: Vec<f32>        // sRGB byte -> linear
+    pub paper: Vec3          // linear
+    pub finished: bool       // the skin pictures are used as they are; false repaints Maya's
 }
 
 @derive(Copy)
@@ -33,6 +35,7 @@ pub struct Eyeball {
     pub c: Vec3
     pub gaze: Vec3
     pub r: f32
+    pub iris: f32       // its radius, centimetres
 }
 
 /// One figure of a sheet: from where it is seen and where it stands on the paper (all in sheet pixels).
@@ -410,6 +413,10 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
         let top = sstep(0.10, 0.30, p.z - s.eyes[0].c.z)
         alb = v_mix(v3(0.46, 0.17, 0.13), v3(0.045, 0.022, 0.018), top)
         rough = 0.28
+    } else if t.kind == SURF_METAL || t.kind == SURF_RUBBER {
+        alb = color_at(s.maps[t.tex.to_u64()].color, s.lin, 0.5, 0.5)
+        rough = if t.kind == SURF_METAL { 0.34 } else { 0.62 }
+        f0 = if t.kind == SURF_METAL { 0.62 } else { 0.045 }
     } else if t.kind == SURF_SKIN || t.kind == SURF_CLOTH {
         let m = s.maps[t.tex.to_u64()]
         alb = if t.kind == SURF_SKIN { skin_color(s, t.tex, u, w) } else { v_mul(color_at(m.color, s.lin, u, w), m.gain) }
@@ -887,6 +894,7 @@ pub fn fade_neck(mut img: Image, a: f32, b: f32) {
 
 pub fn skin_color(s: Studio, tex: u32, u: f32, w: f32) -> Vec3 {
     let a = color_at(s.maps[tex.to_u64()].color, s.lin, u, w)
+    if s.finished { return a }
     if tex == 0 { a = head_paint(a, u, w) } else {
         let g = 1.0 + 0.10 * (soft_noise(u * 1500.0, w * 1500.0) - 0.5) + 0.07 * (soft_noise(u * 560.0, w * 560.0) - 0.5)
         let r = 0.05 * (soft_noise(u * 75.0, w * 75.0) - 0.5)
@@ -930,7 +938,7 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
     let flat = v_sub(n, v_scale(e.gaze, v_dot(n, e.gaze)))
     // the iris lies behind the cornea: it moves a little against the outside
     let vt = v_sub(v, v_scale(e.gaze, v_dot(v, e.gaze)))
-    let ri: f32 = 0.72
+    let ri = e.iris
     let off = v_sub(v_scale(flat, e.r), v_scale(vt, 0.10))
     let rho = v_len(off) / ri
     let front = v_dot(n, e.gaze) > 0.3
@@ -1006,6 +1014,7 @@ priv fn light_strands(s: Strands, st: Stage, thick: f32) -> Vec<Vec3> needs { st
             let id = c * 64 + j
             let f = fiber(s.tone[id], HAIR_ROUGH, HAIR_ROUGH_ROUND, HAIR_SHINE)
             for i in 0..k {
+                if s.grown.len() > 0 { f = fiber(tone_along(s, id, i.to_f32() / (k - 1).to_f32()), HAIR_ROUGH, HAIR_ROUGH_ROUND, HAIR_SHINE) }
                 let p = s.pts[id * k + i]
                 let a = s.pts[id * k + (if i > 0 { i - 1 } else { i })]
                 let b = s.pts[id * k + (if i + 1 < k { i + 1 } else { i })]
@@ -1068,7 +1077,7 @@ priv fn draw_strands(mut band: [Hit], w: u64, y0: u64, s: Strands, film: [Vec3],
     }
 }
 
-priv fn draw_surface(mut band: [Hit], w: u64, y0: u64, s: Surf, film: [Vec3], sh: Shot, kk: f32) {
+priv fn draw_surface(mut band: [Hit], w: u64, y0: u64, s: Surf, film: [Vec3], sh: Shot, kk: f32, sunk: f32) {
     let rows = band.len() / w
     let fy0 = y0.to_f32()
     let fy1 = (y0 + rows).to_f32()
@@ -1106,7 +1115,7 @@ priv fn draw_surface(mut band: [Hit], w: u64, y0: u64, s: Surf, film: [Vec3], sh
                     if sy > sh.cut_y - 120.0 && std.f32.max(sh.hair_l - sx, sx - sh.hair_r) - in > 4.0 + fine { z = z + 30.0 }
                 }
                 // cloth lies on the skin even where the fit has let it sink in a little
-                if t.kind == SURF_CLOTH { z = z - 0.6 }
+                if t.kind == SURF_CLOTH { z = z - sunk }
                 if z >= band[at].z { continue }
                 if sh.cut_y > 0.0 && cut_off(sh, sh.x0 + x.to_f32() / kk, y.to_f32() / kk, rnd(y * 65536 + x, 88)) { continue }
                 band[at] = Hit { z, id: ti.to_u32(), b: w1, c: w2 }
@@ -1116,8 +1125,7 @@ priv fn draw_surface(mut band: [Hit], w: u64, y0: u64, s: Surf, film: [Vec3], sh
 }
 
 /// The paper behind her, with the soft shadow she stands on.
-priv fn paper(sh: Shot, x: f32, y: f32) -> Vec3 {
-    let c = v3(0.973, 0.853, 0.691)
+priv fn paper(c: Vec3, sh: Shot, x: f32, y: f32) -> Vec3 {
     if sh.floor_y <= 0.0 { return c }
     let dx = (x - sh.at_x) / (sh.px_cm * 26.0)
     let dy = (y - sh.floor_y) / (sh.px_cm * 2.6)
@@ -1150,7 +1158,7 @@ pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64
         let y0 = ci * rows
         let n = out.len() / w
         let band: Vec<Hit> = Vec.filled(ww * n * ss, Hit { z: 1e9, id: NONE, b: 0.0, c: 0.0 })
-        draw_surface(mut band, ww, y0 * ss, s.surf, st.film, sh, kk)
+        draw_surface(mut band, ww, y0 * ss, s.surf, st.film, sh, kk, if s.finished { 0.0 } else { 0.6 })
         draw_strands(mut band, ww, y0 * ss, s.hair, st.hair, v, HAIR_BIT, keep, 0.0)
         draw_strands(mut band, ww, y0 * ss, s.lashes, st.lash, v, LASH_BIT, 1.0, 0.03)
         let part = 1.0 / (ss * ss).to_f32()
@@ -1162,7 +1170,7 @@ pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64
                 let sx = sh.x0 + (x.to_f32() + 0.5) / kk
                 let sy = ((y0 * ss + y).to_f32() + 0.5) / kk
                 let seed = (y0 * ss + y) * 65536 + x
-                let back = paper(sh, sx, sy)
+                let back = paper(s.paper, sh, sx, sy)
                 if hit.id == NONE {
                     a.rest = v_add(a.rest, v_scale(back, part))
                     out[at] = a
