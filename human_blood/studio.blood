@@ -338,9 +338,15 @@ pub fn normal_at(t: Image, u: f32, v: f32) -> Vec3 {
 
 /// How much of a light reaches a point; hair in the way lets some through.
 @inline
-priv fn lit(l: Light, m: LightMap, c: Vec3, half: f32, p: Vec3, jx: f32, jy: f32, bias: f32, thick: f32) -> f32 {
-    let h = hair_before(l, m, c, half, p, jx, jy, bias)
+priv fn lit(l: Light, st: Stage, i: u64, p: Vec3, jx: f32, jy: f32, bias: f32, thick: f32) -> f32 {
+    let h = before(l, st, i, p, jx, jy, bias)
     if h < 0.0 { 0.0 } else { (-thick * h).exp() }
+}
+
+/// `hair_before` in the finest map of lamp `i` that holds the point.
+@inline
+priv fn before(l: Light, st: Stage, i: u64, p: Vec3, jx: f32, jy: f32, bias: f32) -> f32 {
+    if st.near.len() > 0 && lm_cell(l, st.near_c, st.near_half, p, jx, jy) < LM * LM { hair_before(l, st.near[i], st.near_c, st.near_half, p, jx, jy, bias) } else { hair_before(l, st.maps[i], st.c, st.half, p, jx, jy, bias) }
 }
 
 /// Centimetres of hair between a light and a point, -1 where something solid is in the way.
@@ -366,6 +372,9 @@ priv struct Stage {
     maps: Vec<LightMap>
     c: Vec3
     half: f32
+    near: Vec<LightMap>      // finer ones round the hair, when the others are too coarse to see single locks
+    near_c: Vec3
+    near_half: f32
     fill: f32
     film: Vec<Vec3>          // surface vertices on the film
     hair: Vec<Vec3>
@@ -454,7 +463,7 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
         if ndl < -0.22 || g < -0.25 { continue }
         let jx = rnd(seed, i.to_u32() * 2 + 300) * 2.4 - 1.2
         let jy = rnd(seed, i.to_u32() * 2 + 301) * 2.4 - 1.2
-        let vis = lit(l, st.maps[i], st.c, st.half, o, jx, jy, 0.10 + 0.12 * (1.0 - unit01(g)), 2.6)
+        let vis = lit(l, st, i, o, jx, jy, 0.10 + 0.12 * (1.0 - unit01(g)), 2.6)
         // a lamp that only grazes hard things would speckle them
         if t.kind == SURF_METAL || t.kind == SURF_RUBBER { vis = vis * sstep(0.04, 0.32, g) }
         if vis <= 0.0 { continue }
@@ -994,7 +1003,7 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, p: Vec3, u: f32, w: f32, see
         if ndl <= 0.0 { continue }
         let jx = rnd(seed, i.to_u32() * 2 + 300) * 3.0 - 1.5
         let jy = rnd(seed, i.to_u32() * 2 + 301) * 3.0 - 1.5
-        let vis = lit(l, st.maps[i], st.c, st.half, o, jx, jy, 0.12, 2.6)
+        let vis = lit(l, st, i, o, jx, jy, 0.12, 2.6)
         irr = v_add(irr, v_scale(l.rad, vis * ndl))
     }
     // the cornea is rounder than the ball: its normals lean further out, so the lamp is seen in it
@@ -1035,7 +1044,7 @@ priv fn light_strands(s: Strands, st: Stage, thick: f32) -> Vec<Vec3> needs { st
                     let l = st.lights[q]
                     let jx = rnd(id * 64 + i, q.to_u32() * 2 + 500) * 2.0 - 1.0
                     let jy = rnd(id * 64 + i, q.to_u32() * 2 + 501) * 2.0 - 1.0
-                    let deep = hair_before(l, st.maps[q], st.c, st.half, p, jx, jy, 0.10)
+                    let deep = before(l, st, q, p, jx, jy, 0.10)
                     if deep < 0.0 { continue }
                     sum = v_add(sum, v_mul(l.rad, fiber_light(f, t, l.dir, st.v.d, hairs_between(deep * thick))))
                 }
@@ -1153,9 +1162,18 @@ pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64
     let v = make_view(sh, kk, sh.x0)
     let lights = make_lights(v, n_lights)
     let maps = std.tasks.par_map_dynamic(lights, 1, { l => make_map(s, sh, v, l, center, half) })
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    for q in s.hair.pts {
+        lo = v3(std.f32.min(lo.x, q.x), std.f32.min(lo.y, q.y), std.f32.min(lo.z, q.z))
+        hi = v3(std.f32.max(hi.x, q.x), std.f32.max(hi.y, q.y), std.f32.max(hi.z, q.z))
+    }
+    let near_c = v_mix(lo, hi, 0.5)
+    let near_half = 0.5 * v_len(v_sub(hi, lo)) + 1.0
+    let near: Vec<LightMap> = if s.hair.pts.len() > 0 && near_half < 0.5 * half { std.tasks.par_map_dynamic(lights, 1, { l => make_map(s, sh, v, l, near_c, near_half) }) } else { [] }
     let verts: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
     for q in s.surf.verts { verts.push(q.p) }
-    let st = Stage { v, lights, maps, c: center, half, fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [] }
+    let st = Stage { v, lights, maps, c: center, half, near, near_c, near_half, fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [] }
     let hl = light_strands(s.hair, st, 1.55)
     let ll = light_strands(s.lashes, st, 1.55)
     st.hair_lit = hl

@@ -400,13 +400,16 @@ pub fn piece_of(shells: [Shell]) -> Piece {
         o.part.nrm.append_cloned(normals_of(s.pos, s.tri))
         o.held.append_cloned(s.held)
         for i in 0..s.pos.len() { o.cloth.push(v3(s.arm[i], s.down[i], s.under[i].z)) }
-        for t in 0..(s.tri.len() / 3) {
+        // turned-in cloth shares the picture with the outside behind it: it goes first, so the outside is painted over it
+        for lining in [true, false] { for t in 0..(s.tri.len() / 3) {
             let q = [s.tri[t * 3].to_u64(), s.tri[t * 3 + 1].to_u64(), s.tri[t * 3 + 2].to_u64()]
             let n = v_cross(v_sub(s.pos[q[1]], s.pos[q[0]]), v_sub(s.pos[q[2]], s.pos[q[0]]))
+            if (v_dot(v_norm(n), s.out[q[0]]) < 0.35) != lining { continue }
             let ahead = n.y.abs() >= n.x.abs() * 0.9
             // the trunk under the armpit moves with the arm, yet lies on the trunk's side
             let flank = s.pos[q[0]].z < 138.0 && s.pos[q[0]].z > 86.0 && s.pos[q[0]].x.abs() < 19.5 && n.x * s.pos[q[0]].x > 0.0
-            let limb = !flank && (s.arm[q[0]] > 0.5 || s.pos[q[0]].z < 86.0)
+            // outer sides are hidden by nothing: a leg's stays in one piece with the hip
+            let limb = !flank && (s.arm[q[0]] > 0.5 || n.x * s.pos[q[0]].x <= 0.0)
             let column: f32 = if !limb { 0.0 } else if s.pos[q[0]].x > 0.0 { wy } else { wy * 2.0 }
             for i in q {
                 o.part.tri.push(base + i.to_u32())
@@ -417,7 +420,7 @@ pub fn piece_of(shells: [Shell]) -> Piece {
                 o.part.uv.push((down + 1.0) / all)
             }
             o.part.slot.push(0)
-        }
+        } }
     }
     o
 }

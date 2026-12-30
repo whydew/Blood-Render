@@ -53,7 +53,7 @@ priv fn bald_studio(p: Person, work: str) -> Studio needs { std.sys.Fs, std.task
     let surf = Surf { verts: [], tris: [] }
     add_face(mut surf, p)
     let eyes: Vec<Eyeball> = [felix_eye(p.face, 2), felix_eye(p.face, 3)]
-    Studio { surf, maps, iris: paint_iris(v3(52.0, 31.0, 19.0), 1), sclera: make_image(8, 8, 222, 204, 197), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), finished: true }
+    Studio { surf, maps, iris: paint_iris(v3(52.0, 31.0, 19.0), 1), sclera: make_image(8, 8, 124, 114, 110), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), finished: true }
 }
 
 priv fn felix_eye(face: Part, slot: u32) -> Eyeball { let e = eyeball(face, slot); e.iris = 0.63; e }
@@ -283,8 +283,22 @@ priv fn neighbours(tris: [(u32, u32, u32)], n: u64) -> Vec<Vec<u32>> {
 
 /// The four figures of the body sheets, 1900 x 828.
 pub fn felix_shots() -> Vec<Shot> {
-    let a = Shot { yaw: 0.0, pitch: 0.0, x0: 0.0, x1: 545.0, at_x: 296.5, at_y: 803.5, focus: v3(0.0, 0.0, 0.0), px_cm: SHEET_PX, cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: 0.42, floor_y: 802.0 }
+    let a = Shot { yaw: 0.0, pitch: 0.0, x0: 0.0, x1: 545.0, at_x: 296.5, at_y: 803.5, focus: v3(0.0, 0.0, 0.0), px_cm: SHEET_PX, cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: 0.52, floor_y: 802.0 }
     [a, Shot { yaw: 34.0, x0: 545.0, x1: 1000.0, at_x: 736.0, ..a }, Shot { yaw: 90.0, x0: 1000.0, x1: 1340.0, at_x: 1140.0, ..a }, Shot { yaw: 180.0, x0: 1340.0, x1: 1900.0, at_x: 1590.0, ..a }]
+}
+
+/// Turn `bone`, after the bends it already has, so that `child` lies in the direction `way` from it.
+priv fn aim(mut out: Vec<Bend>, rig: Rig, bone: str, child: str, way: Vec3) fails { Err } {
+    let i = joint_of(rig, bone)?
+    let f = stand(rig, out)
+    let was = v_norm(v_sub(framed(f[i], rig.bones[joint_of(rig, child)?].rest), framed(f[i], rig.bones[i].rest)))
+    let to = v_norm(way)
+    let a = v_cross(was, to)
+    // the axis as the parent sees it
+    let up = f[rig.bones[i].parent.to_u64()]
+    let o = framed(up, v3(0.0, 0.0, 0.0))
+    let axis = v3(v_dot(a, v_sub(framed(up, v3(1.0, 0.0, 0.0)), o)), v_dot(a, v_sub(framed(up, v3(0.0, 1.0, 0.0)), o)), v_dot(a, v_sub(framed(up, v3(0.0, 0.0, 1.0)), o)))
+    if v_len(a) > 1e-4 { out.push(Bend { bone: bone.clone(), axis, deg: std.f32.atan2(v_len(a), v_dot(was, to)) * 57.29578 }) }
 }
 
 /// The pose of the sheets: arms held out in the plane of the body, palms ahead.
@@ -296,13 +310,24 @@ pub fn felix_pose(rig: Rig) -> Vec<Bend> fails { Err } {
         let elbow = rig.bones[joint_of(rig, "lowerarm${side.0}")?].rest
         let hand = rig.bones[joint_of(rig, "hand${side.0}")?].rest
         let along = v_sub(hand, elbow)
-        out.push(Bend { bone: "clavicle${side.0}", axis: ahead, deg: 8.0 * side.1 })
-        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 5.0 * side.1 })
-        out.push(Bend { bone: "lowerarm${side.0}", axis: ahead, deg: -9.0 * side.1 })
-        out.push(Bend { bone: "hand${side.0}", axis: ahead, deg: -3.0 * side.1 })
-        out.push(Bend { bone: "lowerarm${side.0}", axis: across, deg: -30.0 })
-        out.push(Bend { bone: "hand${side.0}", axis: across, deg: -36.0 })
-        for t in [("lowerarm_twist_02", 0.3f32), ("lowerarm_twist_01", 0.65), ("hand", 1.0)] { out.push(Bend { bone: "${t.0}${side.0}", axis: along, deg: 72.0 * side.1 * t.1 }) }
+        out.push(Bend { bone: "clavicle${side.0}", axis: ahead, deg: 2.0 * side.1 })
+        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 8.0 * side.1 })
+        aim(mut out, rig, "lowerarm${side.0}", "hand${side.0}", v3(0.40 * side.1, 0.09, -0.92))?
+        // the palm looks ahead and a little in; the forearm turns with it
+        let way = v_norm(v3(0.37 * side.1, -0.03, -0.93))
+        let flat = v3(-0.60 * side.1, 0.80, 0.0)
+        let f = stand(rig, out)[joint_of(rig, "hand${side.0}")?]
+        let index = rig.bones[joint_of(rig, "index_01${side.0}")?].rest
+        let pinky = rig.bones[joint_of(rig, "pinky_01${side.0}")?].rest
+        let o = framed(f, v3(0.0, 0.0, 0.0))
+        let palm = v_scale(v_sub(framed(f, v_cross(v_sub(index, hand), v_sub(pinky, hand))), o), side.1)
+        // both square to the hand
+        let p = v_norm(v_sub(palm, v_scale(way, v_dot(palm, way))))
+        let q = v_norm(v_sub(flat, v_scale(way, v_dot(flat, way))))
+        let roll = std.f32.atan2(v_dot(v_cross(p, q), way), v_dot(p, q)) * 57.29578
+        for t in [("lowerarm_twist_02", 0.3f32), ("lowerarm_twist_01", 0.65), ("hand", 1.0)] { out.push(Bend { bone: "${t.0}${side.0}", axis: along, deg: roll * t.1 }) }
+        aim(mut out, rig, "hand${side.0}", "middle_01${side.0}", way)?
+        aim(mut out, rig, "thumb_01${side.0}", "thumb_02${side.0}", v3(0.40 * side.1, 0.32, -0.86))?
         out.push(Bend { bone: "thigh${side.0}", axis: ahead, deg: 2.3 * side.1 })
         out.push(Bend { bone: "foot${side.0}", axis: ahead, deg: -2.3 * side.1 })
         for f in ["index", "middle", "ring", "pinky"] {
@@ -316,7 +341,7 @@ pub fn felix_pose(rig: Rig) -> Vec<Bend> fails { Err } {
             let fd = v_norm(v_sub(b, a))
             let turn = v_cross(fd, md)
             if v_len(turn) > 0.02 { out.push(Bend { bone: "${f}_01${side.0}", axis: turn, deg: 0.8 * 57.29578 * std.f32.min(1.0, v_len(turn)) }) }
-            for j in [("_01", -10.0f32), ("_02", -14.0), ("_03", -8.0)] { out.push(Bend { bone: "$f${j.0}${side.0}", axis: curl, deg: j.1 }) }
+            for j in [("_01", -14.0f32), ("_02", -20.0), ("_03", -12.0)] { out.push(Bend { bone: "$f${j.0}${side.0}", axis: curl, deg: j.1 }) }
         }
     }
     out
@@ -451,9 +476,9 @@ pub fn Strands.clone_strands(s: Strands) -> Strands {
 
 /// The dark coat under his fair locks; it also tells where hair stands on the scalp.
 priv fn fair_cut() -> Cut {
-    Cut { strands: 40000, locks: 420, waves: 130, line: felix_hairline(), soft: 1.3, part: -0.6, fringe: false, lift: 0.55, wave: 0.35, flick: 0.6,
+    Cut { strands: 40000, locks: 420, waves: 130, line: felix_hairline(), soft: 1.3, part: -0.6, fringe: false, lift: 0.15, wave: 0.10, flick: 0.1,
         ends: [(0.0, 3.0), (30.0, 2.0), (50.0, 0.6), (72.0, -0.6), (88.0, -3.0), (102.0, -8.0), (120.0, -10.0), (180.0, -10.6)],
-        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.665, 0.368, 0.200), root: v3(0.085, 0.100, 0.115), grown: 0.0 }
+        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.665, 0.368, 0.200), root: v3(0.050, 0.047, 0.050), grown: 0.0 }
 }
 
 /// Fair hair with dark roots, parted near the middle, in layers down to the nape.
@@ -463,13 +488,13 @@ priv fn fair_hair(face: Part, h: Head, coat: Cut) -> Strands needs { std.tasks.T
 
 /// The brown bowl cut of the fourth outfit.
 priv fn bowl_cut() -> Cut {
-    Cut { strands: 90000, locks: 900, waves: 900, line: felix_hairline(), soft: 1.0, part: 0.0, fringe: true, lift: 1.0, wave: 0.05, flick: -0.35,
+    Cut { strands: 90000, locks: 480, waves: 480, line: felix_hairline(), soft: 1.0, part: 0.0, fringe: true, lift: 1.1, wave: 0.16, flick: -0.15,
         ends: [(0.0, 3.2), (28.0, 2.9), (42.0, 1.6), (54.0, -0.6), (66.0, -3.2), (80.0, -4.6), (100.0, -6.0), (130.0, -8.4), (180.0, -9.8)],
-        layer: 0.2, ragged: 0.22, cap: [], base: v3(0.050, 0.0300, 0.0195), root: v3(1.0, 1.0, 1.0), grown: 0.0 }
+        layer: 0.4, ragged: 0.48, cap: [], base: v3(0.041, 0.0245, 0.0160), root: v3(1.0, 1.0, 1.0), grown: 0.0 }
 }
 
 priv fn felix_hairline() -> Vec<(f32, f32)> {
-    [(0.0, 6.6), (10.0, 7.0), (22.0, 7.3), (36.0, 6.2), (46.0, 4.2), (54.0, 2.2), (60.0, 0.6), (66.0, -0.8), (71.0, -1.4), (76.0, -0.6), (83.0, 0.0), (88.0, 0.5), (95.0, 0.9), (108.0, -1.6), (122.0, -4.4), (142.0, -5.4), (180.0, -5.4)]
+    [(0.0, 6.0), (10.0, 6.4), (22.0, 6.6), (36.0, 5.6), (46.0, 4.2), (54.0, 2.2), (60.0, 0.6), (66.0, -0.8), (71.0, -1.4), (76.0, -0.6), (83.0, 0.0), (88.0, 0.5), (95.0, 0.9), (108.0, -1.6), (122.0, -4.4), (142.0, -5.4), (180.0, -5.4)]
 }
 
 /// Photograph the head with hair from the portraits' cameras.
@@ -583,7 +608,7 @@ pub fn felix_dressed(mut p: Person, model: FaceModel, work: str, outfit: u64) ->
     if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
     let k: f32 = 2.0
     let img = make_image((1900.0 * k).to_u64(), (828.0 * k).to_u64(), 0, 0, 0)
-    for c in felix_shots() { let e = c; e.at_y = e.at_y - 6.0; e.floor_y = e.at_y + 9.0; shoot(mut img, s, e, k, 2, 48, 100.0, v3(0.0, 0.0, 90.0)) }
+    for c in felix_shots() { let e = c; e.at_y = e.at_y - 3.0; e.floor_y = e.at_y + 9.0; shoot(mut img, s, e, k, 3, 48, 100.0, v3(0.0, 0.0, 90.0)) }
     write_png(std.path.join(work, "out_0$outfit.png"), img)?
     // the feet, and him from the hips up
     let feet = make_image(1500, 500, 0, 0, 0)
@@ -603,7 +628,7 @@ pub fn felix_dressed(mut p: Person, model: FaceModel, work: str, outfit: u64) ->
     let big = make_image(1500, 1000, 0, 0, 0)
     for i in 0..2 {
         let e = felix_shots()[i]
-        shoot(mut big, s, Shot { x0: 750.0 * i.to_f32(), x1: 750.0 * i.to_f32() + 750.0, at_x: 375.0 + 750.0 * i.to_f32(), at_y: 1560.0, px_cm: 8.4, floor_y: 0.0, ..e }, 1.0, 2, 48, 100.0, v3(0.0, 0.0, 90.0))
+        shoot(mut big, s, Shot { x0: 750.0 * i.to_f32(), x1: 750.0 * i.to_f32() + 750.0, at_x: 375.0 + 750.0 * i.to_f32(), at_y: 1560.0, px_cm: 8.4, floor_y: 0.0, ..e }, 1.0, 4, 48, 100.0, v3(0.0, 0.0, 90.0))
     }
     write_png(std.path.join(work, "near_0$outfit.png"), big)?
     "outfit $outfit: ${s.surf.tris.len()} triangles"
