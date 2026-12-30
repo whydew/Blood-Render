@@ -1,0 +1,115 @@
+namespace human_blood
+
+/// Deterministic hash noise in 0..1 for procedural PBR texture baking (replaces paint.py + Blender bake).
+@overflow(wrap)
+priv fn hash2(x: u32, y: u32, seed: u32) -> f32 {
+    let n = x * 374761393 + y * 668265263 + seed * 1442695041
+    n = (n ^ (n >> 13)) * 1274126177
+    n = n ^ (n >> 16)
+    (n & 0xFFFF).to_f32() / 65535.0
+}
+
+priv fn u8_clamp(x: f32) -> u8 {
+    let v = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    (v * 255.0 + 0.5).to_i32().to_u8()
+}
+
+/// Bake procedural skin PBR maps (colour, tangent-space normal, roughness/SSS masks) in pure Blood.
+pub fn bake_skin_maps(out_dir: str, who: str, skin: Material, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let col = make_image(size, size, 0, 0, 0)
+    let nrm = make_image(size, size, 128, 128, 255)
+    let msk = make_image(size, size, 128, 128, 128)
+
+    for y in 0..size {
+        for x in 0..size {
+            let u = x.to_f32() / size.to_f32()
+            let v = y.to_f32() / size.to_f32()
+            let pore = hash2(x.to_u32(), y.to_u32(), 11)
+            let macro_n = hash2((x / 8).to_u32(), (y / 8).to_u32(), 29)
+            let blotch = (macro_n - 0.5) * 0.06
+            // Subtle warm cheek/nose blush band
+            let blush = std.f32.max(0.0, 1.0 - ((u - 0.5).abs() * 3.0 + (v - 0.52).abs() * 4.0)) * 0.06
+            let r = skin.r + blotch + blush - (pore - 0.5) * 0.04
+            let g = skin.g + blotch * 0.85 - (pore - 0.5) * 0.04
+            let b = skin.b + blotch * 0.70 - (pore - 0.5) * 0.03
+
+            let p = (y * size + x) * 3
+            col.data[p] = u8_clamp(r)
+            col.data[p + 1] = u8_clamp(g)
+            col.data[p + 2] = u8_clamp(b)
+
+            // Tangent-space normal perturbed by micro-pores
+            let dx = hash2((x + 1).to_u32(), y.to_u32(), 11) - pore
+            let dy = hash2(x.to_u32(), (y + 1).to_u32(), 11) - pore
+            nrm.data[p] = u8_clamp(0.5 + dx * 0.35)
+            nrm.data[p + 1] = u8_clamp(0.5 + dy * 0.35)
+            nrm.data[p + 2] = 248
+
+            // Masks: R = AO/pore cavity, G = roughness, B = SSS weight
+            msk.data[p] = u8_clamp(0.88 + (pore - 0.5) * 0.22)
+            msk.data[p + 1] = u8_clamp(skin.rough + (pore - 0.5) * 0.10)
+            msk.data[p + 2] = u8_clamp(skin.sss)
+        }
+    }
+
+    write_png(std.path.join(out_dir, "${who}_skin_colour.png"), col)?
+    write_png(std.path.join(out_dir, "${who}_skin_normal.png"), nrm)?
+    write_png(std.path.join(out_dir, "${who}_skin_masks.png"), msk)?
+}
+
+/// Bake procedural hair strand albedo + normal + masks maps.
+pub fn bake_hair_maps(out_dir: str, who: str, hair: Material, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let col = make_image(size, size, 0, 0, 0)
+    let nrm = make_image(size, size, 128, 128, 255)
+    for y in 0..size {
+        for x in 0..size {
+            let strand = hash2(x.to_u32(), 0, 73)
+            let grain = hash2(x.to_u32(), (y / 4).to_u32(), 97)
+            let root_fade = 0.78 + 0.22 * (y.to_f32() / size.to_f32())
+            let k = root_fade * (0.82 + 0.30 * strand + 0.08 * grain)
+            let p = (y * size + x) * 3
+            col.data[p] = u8_clamp(hair.r * k)
+            col.data[p + 1] = u8_clamp(hair.g * k)
+            col.data[p + 2] = u8_clamp(hair.b * k)
+            nrm.data[p] = u8_clamp(0.5 + (strand - 0.5) * 0.5)
+            nrm.data[p + 1] = 128
+            nrm.data[p + 2] = 240
+        }
+    }
+    write_png(std.path.join(out_dir, "${who}_hair_colour.png"), col)?
+    write_png(std.path.join(out_dir, "${who}_hair_normal.png"), nrm)?
+}
+
+/// Bake woven cloth fabric colour + normal + masks maps.
+pub fn bake_cloth_maps(out_dir: str, who: str, cloth: Material, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let col = make_image(size, size, 0, 0, 0)
+    let nrm = make_image(size, size, 128, 128, 255)
+    let msk = make_image(size, size, 230, 210, 0)
+    for y in 0..size {
+        for x in 0..size {
+            let wx = ((x / 2) % 2).to_f32()
+            let wy = ((y / 2) % 2).to_f32()
+            let weave = if (wx + wy - 1.0).abs() < 0.1 { 0.045 } else { -0.045 }
+            let n = (hash2(x.to_u32(), y.to_u32(), 131) - 0.5) * 0.04
+            let p = (y * size + x) * 3
+            col.data[p] = u8_clamp(cloth.r + weave + n)
+            col.data[p + 1] = u8_clamp(cloth.g + weave + n)
+            col.data[p + 2] = u8_clamp(cloth.b + weave + n)
+            nrm.data[p] = u8_clamp(0.5 + (wx - 0.5) * 0.35)
+            nrm.data[p + 1] = u8_clamp(0.5 + (wy - 0.5) * 0.35)
+            nrm.data[p + 2] = 242
+            msk.data[p + 1] = u8_clamp(cloth.rough + weave * 0.6)
+        }
+    }
+    write_png(std.path.join(out_dir, "${who}_clothes_colour.png"), col)?
+    write_png(std.path.join(out_dir, "${who}_clothes_normal.png"), nrm)?
+    write_png(std.path.join(out_dir, "${who}_clothes_masks.png"), msk)?
+}
+
+/// Bake all PBR texture sets required by `measure.py` (skin, hair, clothes).
+pub fn bake_all_maps(out_dir: str, c: Character, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let sz = if size < 64 { 64 } else { size }
+    bake_skin_maps(out_dir, c.name, c.skin, sz)?
+    bake_hair_maps(out_dir, c.name, c.hair, sz)?
+    bake_cloth_maps(out_dir, c.name, c.shirt, sz)?
+}

@@ -1,0 +1,90 @@
+namespace human_blood
+
+priv const W_PI: f32 = 3.14159265359
+
+/// Append a procedural flared skirt around the waist/hips (`pencil_skirt`, `straight_skirt`,
+/// `skater_skirt`, `midi_skirt`, `ruffled_skirt`, `tiered_skirt`), replacing `scripts/engine/skirts.py`.
+pub fn add_skirt(mut m: Mesh, style: str, c: Character) {
+    let s = c.height_m / 1.76
+    let wa = c.waist_scale
+    let hi = c.hip_scale
+    let waist_z = 0.99 * s
+    let length = if style == "midi_skirt" || style == "tiered_skirt" { 0.56 * s } else { 0.40 * s }
+    let flare = if style == "skater_skirt" || style == "ruffled_skirt" { 1.65 }
+        else if style == "pencil_skirt" { 0.92 }
+        else if style == "tiered_skirt" { 1.48 }
+        else { 1.15 }
+    let ruff_amp = if style == "ruffled_skirt" || style == "tiered_skirt" { 0.018 * s } else { 0.0 }
+    let rings: u64 = 10
+    let segs: u64 = 28
+    let base = m.pos.len().to_u32()
+
+    for r in 0..=rings {
+        let t = r.to_f32() / rings.to_f32()
+        let z = waist_z - t * length
+        let rx = (0.145 * wa * (1.0 - t) + 0.175 * hi * flare * t) * s
+        let ry = (0.112 * wa * (1.0 - t) + 0.132 * hi * flare * t) * s
+        for sg in 0..segs {
+            let th = 2.0 * W_PI * sg.to_f32() / segs.to_f32()
+            let ruffle = ruff_amp * t * (th * 7.0).sin()
+            let px = (rx + ruffle) * th.cos()
+            let py = (ry + ruffle) * th.sin()
+            m.pos.push(v3(px, py, z))
+            m.nrm.push(v3(th.cos(), th.sin(), 0.0))
+        }
+    }
+    let su = segs.to_u32()
+    for r in 0..rings {
+        let row0 = base + r.to_u32() * su
+        let row1 = row0 + su
+        for sg in 0..segs {
+            let sn = (sg + 1) % segs
+            let a = row0 + sg.to_u32()
+            let b = row0 + sn.to_u32()
+            let d = row1 + sn.to_u32()
+            let e = row1 + sg.to_u32()
+            m.tris.push(Tri { a, b: d, c: b, mat: MAT_TROUSERS })
+            m.tris.push(Tri { a, b: e, c: d, mat: MAT_TROUSERS })
+        }
+    }
+}
+
+/// Append a layered strand-ribbon hairstyle replacing `hair.py`, `hair_cards.py`, and `hair_grow.py`.
+pub fn add_hair_style(mut m: Mesh, style: str, c: Character) {
+    let s = c.height_m / 1.76
+    let hs = c.head_scale * s
+    let head_z = 1.605 * s
+
+    // Base scalp volume
+    add_ellipsoid(mut m, v3(0.0, -0.012 * hs, head_z + 0.028 * hs), 0.088 * hs, 0.104 * hs, 0.098 * hs, 12, 24, MAT_HAIR, false, 1.0)
+    add_ellipsoid(mut m, v3(0.0, -0.048 * hs, head_z - 0.012 * hs), 0.078 * hs, 0.066 * hs, 0.068 * hs, 10, 18, MAT_HAIR, false, 1.0)
+
+    if style == "buzz" || style == "short" { return }
+
+    // Hanging layered hair cards around back and sides
+    let drop = if style == "long" || style == "ponytail" { 0.24 * hs } else { 0.11 * hs }
+    let cards: u64 = 12
+    for i in 0..cards {
+        let u = i.to_f32() / (cards - 1).to_f32()
+        // Cover back arc from -120° to +120° around -Y
+        let ang = W_PI + (u - 0.5) * 2.15
+        let cx = 0.086 * hs * ang.sin()
+        let cy = 0.096 * hs * ang.cos()
+        let top = v3(cx, cy, head_z + 0.02 * hs)
+        let tip = v3(cx * 1.10, cy * 1.12 - 0.015 * hs, head_z - drop)
+        add_tube(mut m, top, tip, 0.022 * hs, 0.010 * hs, 0.010 * hs, 0.005 * hs, 3, 6, MAT_HAIR)
+    }
+}
+
+/// Append a simple accessory (`glasses` or `hat`) replacing key primitives of `accessories.py`.
+pub fn add_accessory(mut m: Mesh, kind: str, c: Character) {
+    let s = c.height_m / 1.76
+    let hs = c.head_scale * s
+    let head_z = 1.605 * s
+    if kind == "hat" {
+        add_tube(mut m, v3(0.0, -0.005 * hs, head_z + 0.072 * hs), v3(0.0, -0.005 * hs, head_z + 0.084 * hs), 0.155 * hs, 0.165 * hs, 0.155 * hs, 0.165 * hs, 2, 24, MAT_SHOES)
+        add_ellipsoid(mut m, v3(0.0, -0.008 * hs, head_z + 0.095 * hs), 0.092 * hs, 0.106 * hs, 0.068 * hs, 8, 20, MAT_SHOES, false, 1.0)
+    } else if kind == "glasses" {
+        add_tube(mut m, v3(-0.048 * hs, 0.090 * hs, head_z + 0.018 * hs), v3(0.048 * hs, 0.090 * hs, head_z + 0.018 * hs), 0.004 * hs, 0.004 * hs, 0.004 * hs, 0.004 * hs, 1, 6, MAT_SHOES)
+    }
+}
