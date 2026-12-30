@@ -18,7 +18,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
     std.sys.Stdio.write_out("  metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna [--who NAME] [--out dir]\n")?
-    std.sys.Stdio.write_out("  dna <file.dna> [--shape edited.obj|character.json] [--out new.dna|model.gltf|model.obj]\n")?
+    std.sys.Stdio.write_out("  dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--out new.dna|model.gltf|model.obj]\n")?
     std.sys.Stdio.write_out("  pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\n")?
     std.sys.Stdio.write_out("  frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  measure <who|file> [--json]\n")?
@@ -524,12 +524,17 @@ pub fn main() -> u8 {
             }
 
             if cmd == "dna" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: dna <file.dna> [--shape edited.obj|character.json] [--out new.dna|model.gltf|model.obj]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--plain] [--out new.dna|model.gltf|model.obj]" } }
                 let out_path = ""
                 let shape = ""
+                let bend = ""
+                let small = true
                 let i: u64 = 2
-                while i + 1 < args.len() {
+                while i < args.len() {
+                    if args[i] == "--plain" { small = false }
+                    if i + 1 == args.len() { break }
                     if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--bend" { bend = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--shape" { shape = args[i + 1].clone(); i += 2; continue }
                     i += 1
                 }
@@ -545,8 +550,9 @@ pub fn main() -> u8 {
                     let n = human_blood.reshape_dna(mut raw, d, pos)?
                     std.sys.Fs.write(out_path, raw)?
                     std.sys.Stdio.write_out("moved $n points -> $out_path\n")?
+                } else if bend.len() > 0 && !out_path.ends_with(".obj") { fail human_blood.Err { msg: "--bend writes a bent shape: give --out model.obj" }
                 } else if out_path.ends_with(".obj") {
-                    human_blood.write_obj(out_path, human_blood.dna_mesh(d, false))?
+                    human_blood.write_obj(out_path, if bend.len() == 0 { human_blood.dna_mesh(d, false) } else { human_blood.bend_dna(d, human_blood.read_dna_moves(raw)?, human_blood.parse_bends(bend)?, small)? })?
                 } else if out_path.ends_with(".gltf") {
                     let stem = human_blood.path_stem(out_path)
                     let bin_path = "${out_path[..(out_path.len() - 5)]}.bin"
@@ -744,10 +750,11 @@ pub fn main() -> u8 {
             }
 
             if cmd == "person" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle ..] [--weight ..] [--height ..] [--proportions ..] [--african ..] [--asian ..] [--caucasian ..] [--out person.png] [--size 480]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle ..] [--weight ..] [--height ..] [--proportions ..] [--african ..] [--asian ..] [--caucasian ..] [--wear pattern.json ..] [--out person.png] [--size 480]" } }
                 let p = human_blood.middling()
                 let out_path = "person.png"
                 let size: u64 = 480
+                let worn: Vec<str> = []
                 let i: u64 = 2
                 while i + 1 < args.len() {
                     let v = human_blood.parse_f32_or(args[i + 1], 0.5)
@@ -760,6 +767,7 @@ pub fn main() -> u8 {
                     else if args[i] == "--african" { p.african = v }
                     else if args[i] == "--asian" { p.asian = v }
                     else if args[i] == "--caucasian" { p.caucasian = v }
+                    else if args[i] == "--wear" { worn.push(args[i + 1].clone()) }
                     else if args[i] == "--out" { out_path = args[i + 1].clone() }
                     else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 480) }
                     else { fail human_blood.Err { msg: "person: unknown option ${args[i]}" } }
@@ -767,6 +775,10 @@ pub fn main() -> u8 {
                 }
                 open_review(out_path)
                 let made = human_blood.make_person(args[1], p)?
+                for w in worn {
+                    let text = std.sys.Fs.read_text(w) catch { std.Malformed { .. } => fail human_blood.Err { msg: "not text: $w" }, std.sys.IoError { path: at, kind } => fail std.sys.IoError { path: at, kind } }
+                    provide { std.tasks.PoolTasks } { human_blood.wear(mut made.0, mut made.1, text, w != worn[0])? }
+                }
                 let dir = std.path.parent_in(.Windows, out_path) catch { std.NotFound => "." }
                 if dir.len() == 0 { dir = "." }
                 std.sys.Fs.make_dir_all(dir)?

@@ -1,0 +1,399 @@
+namespace human_blood
+
+// Bending a MetaHuman body as Unreal does: skin that keeps its volume at a bent knee, elbow or shoulder.
+//
+// Ported from Epic's OpenRigLogic at d3d329b (MIT licence): src/riglogic/rbf/cpu (how near a bend is to each sculpted one),
+// joints/cpu/quaternions (the small bones each sculpted bend moves) and joints/cpu/twistswing (turns shared out along a limb).
+// Changes: one plain loop instead of vector code, and only the interpolating solver, the one MetaHuman bodies use.
+
+/// The bends one bone was sculpted in, and how to tell how close it is to each.
+priv struct DnaSense {
+    ctl: Vec<u32>
+    pose: Vec<u32>
+    goals: Vec<Quat>        // `ctl.len() / 4` for each pose
+    radius: f32
+    least: f32
+    how: Vec<u64>           // kind, automatic radius, distance, normalise, weight, axis
+    mix: Vec<Vec<f64>>
+}
+
+/// Bones that take a part of the turn of another.
+priv struct DnaShare {
+    part: Vec<f32>
+    bones: Vec<u32>
+    ctl: Vec<u32>
+    axis: u64
+    swing: bool
+    back: bool              // turned against the bone, which then hangs above them
+}
+
+/// How much each control moves each of a few bones; `row` is bone * 9 + place, turn or size along x, y or z.
+priv struct DnaGroup {
+    col: Vec<u32>
+    row: Vec<u32>
+    by: Vec<f32>
+}
+
+pub struct DnaMoves {
+    controls: Vec<str>
+    senses: Vec<DnaSense>
+    scale: Vec<f32>
+    gates: Vec<(Vec<u32>, Vec<u32>, Vec<f32>)>
+    shares: Vec<DnaShare>
+    groups: Vec<DnaGroup>
+    turn: f32
+}
+
+/// What is added to a bone in its own frame, in the file's units.
+@derive(Copy)
+pub struct DnaFix {
+    pub at: Vec3
+    pub turn: Quat
+    pub size: Vec3
+}
+
+priv fn q_none() -> Quat { Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+priv fn q_dot(a: Quat, b: Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+priv fn q_unit(q: Quat) -> Quat {
+    let l = q_dot(q, q).sqrt()
+    if l == 0.0 { q_none() } else { Quat { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l } }
+}
+
+priv fn q_turned(q: Quat, v: Vec3) -> Vec3 {
+    let r = q_mul(q_mul(q, Quat { x: v.x, y: v.y, z: v.z, w: 0.0 }), q_back(q))
+    v3(r.x, r.y, r.z)
+}
+
+/// The part of a turn that is about one axis.
+priv fn q_twist(q: Quat, axis: u64) -> Quat {
+    q_unit(Quat { x: if axis == 0 { q.x } else { 0.0 }, y: if axis == 1 { q.y } else { 0.0 }, z: if axis == 2 { q.z } else { 0.0 }, w: q.w })
+}
+
+/// `q` with the share `t` of it taken back.
+priv fn q_less(q: Quat, t: f32) -> Quat {
+    let c = q.w.abs()
+    if c > 0.9999999 { return q }
+    let s: f32 = if q.w < 0.0 { -1.0 } else { 1.0 }
+    let a = std.num.min(c, 1.0).acos()
+    let k = ((1.0 - t) * a).sin() / a.sin()
+    Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k + s * (t * a).sin() / a.sin() }
+}
+
+priv fn sense_seen(how: [u64], q: Quat) -> Quat {
+    if how[2] == 1 { return q }
+    let twist = q_twist(q, how[5])
+    if how[2] == 3 { twist } else { q_mul(q, q_back(twist)) }
+}
+
+priv fn twist_angle(q: Quat) -> f32 {
+    let a = 2.0 * (q.x + q.y + q.z).atan2(q.w)
+    if a > PI { a - 2.0 * PI } else if a < -PI { a + 2.0 * PI } else { a }
+}
+
+/// How near the turns `b` are to `a`, 1 when they are the same.
+priv fn sense_near(how: [u64], radius: f32, a: [Quat], b: [Quat]) -> f64 {
+    let sum: f32 = 0.0
+    for i in 0..a.len() {
+        let d = if how[2] == 3 { twist_angle(a[i]) - twist_angle(b[i]) } else {
+            let c = q_dot(a[i], b[i])
+            if c * c > 1.0 { 0.0 } else { (2.0 * c * c - 1.0).acos() }
+        }
+        sum += d * d
+    }
+    let d = sum.sqrt().to_f64()
+    let r = radius.to_f64()
+    let u = d / r
+    if how[4] == 0 { return (-d / (r * r)).exp() }
+    if how[4] == 1 { return (-2.0 * u).exp() }
+    std.num.max(0.0, 1.0 - (if how[4] == 2 { u } else if how[4] == 3 { u * u * u } else { u * u * u * u * u }))
+}
+
+priv fn inverted(m: Vec<Vec<f64>>) -> Vec<Vec<f64>> fails { Err } {
+    let n = m.len()
+    let a = m.clone()
+    let out: Vec<Vec<f64>> = []
+    for i in 0..n { let row: Vec<f64> = Vec.filled(n, 0.0); row[i] = 1.0; out.push(row) }
+    for c in 0..n {
+        let best = c
+        for r in c..n { if a[r][c].abs() > a[best][c].abs() { best = r } }
+        if a[best][c].abs() < 1e-14 { fail Err { msg: "two sculpted bends of the DNA file are the same" } }
+        a.swap(c, best)
+        out.swap(c, best)
+        let k = 1.0 / a[c][c]
+        for j in 0..n { a[c][j] *= k; out[c][j] *= k }
+        for r in 0..n {
+            let f = a[r][c]
+            if r == c || f == 0.0 { continue }
+            for j in 0..n { a[r][j] -= f * a[c][j]; out[r][j] -= f * out[c][j] }
+        }
+    }
+    out
+}
+
+priv fn make_sense(move ctl: Vec<u32>, move pose: Vec<u32>, values: [f32], radius: f32, least: f32, move how: Vec<u64>) -> DnaSense fails { Err } {
+    let k = ctl.len() / 4
+    if how[0] != 1 || how[1] != 1 || how[2] < 1 || how[2] > 3 || how[4] > 4 || how[5] > 2 { fail Err { msg: "a bend solver of the DNA file is of a kind that is not read" } }
+    if k == 0 || ctl.len() % 4 != 0 || values.len() != ctl.len() * pose.len() || radius <= 0.0 { fail Err { msg: "a bend solver of the DNA file does not hold together" } }
+    let goals: Vec<Quat> = []
+    for i in 0..(values.len() / 4) { goals.push(sense_seen(how, Quat { x: values[i * 4], y: values[i * 4 + 1], z: values[i * 4 + 2], w: values[i * 4 + 3] })) }
+    let near: Vec<Vec<f64>> = []
+    for i in 0..pose.len() {
+        let row: Vec<f64> = []
+        for j in 0..pose.len() { row.push(sense_near(how, radius, goals[(i * k)..(i * k + k)], goals[(j * k)..(j * k + k)])) }
+        near.push(row)
+    }
+    DnaSense { ctl: move ctl, pose: move pose, goals, radius, least, how: move how, mix: inverted(near)? }
+}
+
+/// How much of each sculpted bend is in the turns `now`.
+priv fn sensed(s: DnaSense, scale: [f32], now: [Quat]) -> Vec<f32> {
+    let k = now.len()
+    let seen: Vec<Quat> = []
+    for q in now { seen.push(sense_seen(s.how, q)) }
+    let near: Vec<f64> = []
+    for i in 0..s.pose.len() { near.push(sense_near(s.how, s.radius, s.goals[(i * k)..(i * k + k)], seen)) }
+    let out: Vec<f32> = []
+    let sum: f64 = 0.0
+    for i in 0..near.len() {
+        let w: f64 = 0.0
+        for j in 0..near.len() { w += s.mix[i][j] * near[j] }
+        w = std.num.min(std.num.max(w, 0.0), 1.0)
+        sum += w
+        out.push(w.to_f32())
+    }
+    let by: f64 = if sum > 1.0 || (s.how[3] == 1 && sum > 0.0) { 1.0 / sum } else { 1.0 }
+    for i in 0..out.len() {
+        let w = out[i] * by.to_f32() * scale[s.pose[i].to_u64()]
+        out[i] = if w > s.least { w } else { 0.0 }
+    }
+    out
+}
+
+/// The part of the file that says how its small bones follow the large ones. A file without it moves nothing.
+pub fn read_dna_moves(b: [u8]) -> DnaMoves fails { Err } {
+    let broken = Err { msg: "the bends of the DNA file do not belong together" }
+    let m = DnaMoves { controls: [], senses: [], scale: [], gates: [], shares: [], groups: [], turn: 1.0 }
+    let at = dna_layer(b, 0x64657363)?                 // description
+    dna_skip(b, mut at)?
+    at += 6
+    for _ in 0..dna_len(b, mut at, 8)? { for _ in 0..2 { dna_skip(b, mut at)? } }
+    at += 2
+    if dna_u16(b, mut at)? == 0 { m.turn = PI / 180.0 }
+
+    at = dna_layer(b, 0x6465666e)?                     // names
+    for _ in 0..4 { dna_u16s(b, mut at)?; for _ in 0..dna_len(b, mut at, 4)? { dna_u16s(b, mut at)? } }
+    dna_strs(b, mut at)?
+    m.controls = dna_strs(b, mut at)?
+    let nb = dna_strs(b, mut at)?.len()
+
+    at = dna_layer(b, 0x72626662)?                     // bend solvers
+    if at == 0 { return m }
+    dna_u16s(b, mut at)?
+    for _ in 0..dna_len(b, mut at, 4)? { dna_u16s(b, mut at)? }
+    for _ in 0..dna_len(b, mut at, 4)? {
+        dna_u32(b, mut at)?
+        dna_skip(b, mut at)?
+        let ctl = dna_u16s(b, mut at)?
+        let pose = dna_u16s(b, mut at)?
+        let values = dna_f32s(b, mut at)?
+        let radius = f32.from_bits(dna_u32(b, mut at)?.to_u32()) * m.turn
+        let least = f32.from_bits(dna_u32(b, mut at)?.to_u32())
+        let how: Vec<u64> = []
+        for _ in 0..6 { how.push(dna_u16(b, mut at)?) }
+        for c in ctl { if c.to_u64() >= m.controls.len() { fail broken } }
+        m.senses.push(make_sense(move ctl, move pose, values, radius, least, move how)?)
+    }
+    for _ in 0..dna_len(b, mut at, 8)? { dna_skip(b, mut at)?; m.scale.push(f32.from_bits(dna_u32(b, mut at)?.to_u32())) }
+
+    at = dna_layer(b, 0x72626665)?                     // which controls each bend sets
+    if at == 0 { fail broken }
+    let nc = m.controls.len() + dna_strs(b, mut at)?.len()
+    for _ in 0..dna_len(b, mut at, 12)? {
+        let gate = dna_u16s(b, mut at)?
+        let out = dna_u16s(b, mut at)?
+        let by = dna_f32s(b, mut at)?
+        if by.len() != out.len() { fail broken }
+        for c in gate { if c.to_u64() >= nc { fail broken } }
+        for c in out { if c.to_u64() >= nc { fail broken } }
+        m.gates.push((gate, out, by))
+    }
+    if m.gates.len() != m.scale.len() { fail broken }
+    for s in m.senses { for p in s.pose { if p.to_u64() >= m.scale.len() { fail broken } } }
+
+    at = dna_layer(b, 0x74777377)?                     // twists, then swings
+    if at > 0 { for swing in [false, true] { for _ in 0..dna_len(b, mut at, 14)? {
+        let s = DnaShare { part: dna_f32s(b, mut at)?, bones: dna_u16s(b, mut at)?, ctl: dna_u16s(b, mut at)?, axis: dna_u16(b, mut at)?, swing, back: swing }
+        if s.part.len() != s.bones.len() || s.ctl.len() != 4 || s.axis > 2 { fail broken }
+        for c in s.ctl { if c.to_u64() >= nc { fail broken } }
+        for j in s.bones { if j.to_u64() >= nb { fail broken } }
+        m.shares.push(s)
+    } } }
+    for i in 0..m.shares.len() { for k in 0..m.shares.len() {
+        if m.shares[k].swing && m.shares[k].ctl == m.shares[i].ctl { m.shares[i].back = true }
+    } }
+
+    at = dna_layer(b, 0x62687672)?                     // what the controls do to the bones
+    if at == 0 { fail broken }
+    at += 2
+    for k in 0..9 { if k < 2 || k == 6 || k == 7 { dna_u16s(b, mut at)? } else { dna_f32s(b, mut at)? } }
+    at += 4
+    for _ in 0..dna_len(b, mut at, 20)? {
+        dna_u16s(b, mut at)?
+        let g = DnaGroup { col: dna_u16s(b, mut at)?, row: dna_u16s(b, mut at)?, by: dna_f32s(b, mut at)? }
+        dna_u16s(b, mut at)?
+        if g.by.len() != g.col.len() * g.row.len() { fail broken }
+        for c in g.col { if c.to_u64() >= nc { fail broken } }
+        for r in g.row { if r.to_u64() >= nb * 9 { fail broken } }
+        m.groups.push(g)
+    }
+    m
+}
+
+priv fn turn_of(v: [f32], ctl: [u32], at: u64) -> Quat {
+    Quat { x: v[ctl[at].to_u64()], y: v[ctl[at + 1].to_u64()], z: v[ctl[at + 2].to_u64()], w: v[ctl[at + 3].to_u64()] }
+}
+
+/// What the small bones do when each bone is turned by `turns` from its rest, in its own frame.
+pub fn dna_fixes(m: DnaMoves, names: [str], turns: [Quat]) -> Vec<DnaFix> {
+    let v: Vec<f32> = Vec.filled(m.controls.len() + m.scale.len(), 0.0)
+    for i in 0..m.controls.len() {
+        let c = m.controls[i]
+        if c.len() < 4 { continue }
+        let q = q_none()
+        for j in 0..names.len() { if names[j] == c[..(c.len() - 3)] { q = turns[j] } }
+        if c.ends_with(".qx") { v[i] = q.x } else if c.ends_with(".qy") { v[i] = q.y } else if c.ends_with(".qz") { v[i] = q.z } else if c.ends_with(".qw") { v[i] = q.w }
+    }
+    for s in m.senses {
+        let now: Vec<Quat> = []
+        for k in 0..(s.ctl.len() / 4) { now.push(turn_of(v, s.ctl, k * 4)) }
+        let w = sensed(s, m.scale, now)
+        for i in 0..w.len() {
+            let g = m.gates[s.pose[i].to_u64()]
+            let by = w[i]
+            for c in g.0 { by *= v[c.to_u64()] }
+            for k in 0..g.1.len() { v[g.1[k].to_u64()] += g.2[k] * by }
+        }
+    }
+
+    let out: Vec<DnaFix> = Vec.filled(names.len(), DnaFix { at: v3(0.0, 0.0, 0.0), turn: q_none(), size: v3(1.0, 1.0, 1.0) })
+    for g in m.groups {
+        for c in 0..g.col.len() {
+            let w = v[g.col[c].to_u64()]
+            if w == 0.0 { continue }
+            let r: u64 = 0
+            while r < g.row.len() {
+                // the rows of one bone follow each other
+                let j = g.row[r].to_u64() / 9
+                let by: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                while r < g.row.len() && g.row[r].to_u64() / 9 == j { by[g.row[r].to_u64() % 9] = g.by[r * g.col.len() + c]; r += 1 }
+                out[j].at = v_add(out[j].at, v_scale(v3(by[0], by[1], by[2]), w))
+                out[j].size = v_add(out[j].size, v_scale(v3(by[6], by[7], by[8]), w))
+                let q = euler_quat(v_scale(v3(by[3], by[4], by[5]), m.turn))
+                let rest: f32 = if q.w >= 0.0 { 1.0 - w } else { w - 1.0 }
+                out[j].turn = q_mul(q_unit(Quat { x: q.x * w, y: q.y * w, z: q.z * w, w: q.w * w + rest }), out[j].turn)
+            }
+        }
+    }
+    for s in m.shares {
+        let q = turn_of(v, s.ctl, 0)
+        let twist = q_twist(q, s.axis)
+        let pass = if s.back { q_back(twist) } else { twist }
+        for k in 0..s.bones.len() {
+            let j = s.bones[k].to_u64()
+            out[j].turn = if s.swing { q_mul(pass, q_less(q_back(q_mul(q, q_back(twist))), s.part[k])) } else { q_less(pass, s.part[k]) }
+        }
+    }
+    out
+}
+
+/// The body of `d` with some bones bent, `bends` in degrees about each bone's own x, y and z. `small` also moves the small bones.
+pub fn bend_dna(d: Dna, m: DnaMoves, bends: [(str, Vec3)], small: bool) -> Mesh fails { Err } {
+    let nb = d.names.len()
+    let turns: Vec<Quat> = Vec.filled(nb, q_none())
+    for e in bends {
+        let j = d.names.index_of(e.0) ?? fail Err { msg: "the DNA file has no bone ${e.0}" }
+        turns[j] = euler_quat(v_scale(e.1, PI / 180.0))
+    }
+    let fix = if small { dna_fixes(m, d.names, turns) } else { Vec.filled(nb, DnaFix { at: v3(0.0, 0.0, 0.0), turn: q_none(), size: v3(1.0, 1.0, 1.0) }) }
+
+    let rest: Vec<Quat> = []
+    let turn: Vec<Quat> = []
+    let place: Vec<Vec3> = []
+    let size: Vec<Vec3> = []
+    for j in 0..nb {
+        let own = q_mul(d.spun[j], q_mul(turns[j], fix[j].turn))
+        let up = d.bones[j].parent
+        if up < 0 {
+            rest.push(d.spun[j])
+            turn.push(own)
+            place.push(v_add(d.moved[j], fix[j].at))
+            size.push(fix[j].size)
+        } else {
+            let p = up.to_u64()
+            let s = size[p]
+            let by = v_add(d.moved[j], fix[j].at)
+            rest.push(q_mul(rest[p], d.spun[j]))
+            turn.push(q_mul(turn[p], own))
+            place.push(v_add(place[p], q_turned(turn[p], v3(by.x * s.x, by.y * s.y, by.z * s.z))))
+            size.push(v3(s.x * fix[j].size.x, s.y * fix[j].size.y, s.z * fix[j].size.z))
+        }
+    }
+
+    let out = dna_mesh(d, false)
+    let base: u64 = 0
+    for p in d.parts {
+        if !dna_shown(p) { continue }
+        for i in 0..p.held.len() {
+            let h = p.held[i]
+            let at = v3(0.0, 0.0, 0.0)
+            let nrm = v3(0.0, 0.0, 0.0)
+            for k in 0..4 {
+                if h.w[k] == 0.0 { continue }
+                let j = h.b[k].to_u64()
+                let s = size[j]
+                let l = q_turned(q_back(rest[j]), v_scale(dna_filed(v_sub(p.mesh.pos[i], d.bones[j].rest), d.axes), 1.0 / d.unit))
+                let q = q_turned(turn[j], v3(l.x * s.x, l.y * s.y, l.z * s.z))
+                at = v_add(at, v_scale(v_add(place[j], q), h.w[k]))
+                nrm = v_add(nrm, v_scale(q_turned(q_mul(turn[j], q_back(rest[j])), dna_filed(p.mesh.nrm[i], d.axes)), h.w[k]))
+            }
+            out.pos[base + i] = dna_turned(at, d.axes, d.unit)
+            out.nrm[base + i] = v_norm(dna_turned(nrm, d.axes, 1.0))
+        }
+        base += p.held.len()
+    }
+    out
+}
+
+/// A direction here in the axes of the file.
+priv fn dna_filed(v: Vec3, axes: [Vec3; 3]) -> Vec3 { v3(v_dot(v, axes[0]), v_dot(v, axes[1]), v_dot(v, axes[2])) }
+
+/// "calf_l=0,0,-90 upperarm_l=0,0,40": bones and how far they bend.
+pub fn parse_bends(s: str) -> Vec<(str, Vec3)> fails { Err } {
+    let out: Vec<(str, Vec3)> = []
+    for one in split_ws(s) {
+        let half = one.split("=")
+        let by: Vec<f32> = []
+        if half.len() == 2 { for x in half[1].split(",") { by.push((std.num.parse_f64(x) catch { _ => fail Err { msg: "$x in $one is not a number of degrees" } }).to_f32()) } }
+        if by.len() != 3 { fail Err { msg: "a bend is written bone=x,y,z in degrees, not $one" } }
+        out.push((half[0].clone(), v3(by[0], by[1], by[2])))
+    }
+    out
+}
+
+test "a bent knee is told apart from the sculpted ones" {
+    // the left knee of Epic's MetaHuman body, with what OpenRigLogic at d3d329b answers
+    let goals = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, -0.866025, 0.5, 0.0, 0.0, -0.707107, 0.707107, 0.0, 0.0, -0.965926, 0.258819, 0.0, 0.0, -0.422618, 0.906308, 0.0, 0.0, -0.906308, 0.422618]
+    let s = make_sense([0, 1, 2, 3], [0, 1, 2, 3, 4, 5], goals, 50.0 * PI / 180.0, 0.001, [1, 1, 2, 0, 0, 0])?
+    let q = Quat { x: 0.1, y: 0.0, z: -0.5, w: 0.860233 }
+    let w = sensed(s, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [q])
+    let said = [0.0f32, 0.002331, 0.242279, 0.0, 0.742511, 0.0]
+    for i in 0..6 { assert (w[i] - said[i]).abs() < 2e-3 }
+
+    let twist = q_twist(q, 0)
+    let half = q_mul(q_back(twist), q_less(q_back(q_mul(q, q_back(twist))), 0.5))
+    assert (half.x + 0.111535).abs() < 1e-4 && half.y.abs() < 1e-4 && (half.z - 0.258819).abs() < 1e-4 && (half.w - 0.959465).abs() < 1e-4
+    let bends = parse_bends("calf_l=0,0,-90 hand_r=1.5,0,2")?
+    assert bends.len() == 2 && bends[1].0 == "hand_r" && bends[1].1.x == 1.5
+}

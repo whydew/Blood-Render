@@ -24,6 +24,8 @@ pub struct Dna {
     pub names: Vec<str>
     pub bones: Vec<Bone>
     pub parts: Vec<DnaPart>
+    moved: Vec<Vec3>        // each bone from its parent, in the parent's frame and the file's units
+    spun: Vec<Quat>
     frames: Vec<[Vec3; 3]>  // where the x, y and z of each bone point in the file
     bone_at: [u64; 3]       // where in the file the x, y and z of the bones start
     axes: [Vec3; 3]         // where the file's x, y and z point here
@@ -109,24 +111,29 @@ priv fn dna_turned(v: Vec3, axes: [Vec3; 3], by: f32) -> Vec3 {
     v_scale(v_add(v_add(v_scale(axes[0], v.x), v_scale(axes[1], v.y)), v_scale(axes[2], v.z)), by)
 }
 
+/// Where the layer `id` starts, 0 when the file has none.
+priv fn dna_layer(b: [u8], id: u64) -> u64 fails { Err } {
+    let at: u64 = 7
+    let from: u64 = 0
+    for _ in 0..dna_len(b, mut at, 16)? {
+        let same = dna_u32(b, mut at)? == id
+        at += 4
+        let start = dna_u32(b, mut at)?
+        if same { from = start }
+        at += 4
+    }
+    from
+}
+
 pub fn read_dna(b: [u8]) -> Dna fails { Err } {
     if b.len() < 11 || b[0] != 68 || b[1] != 78 || b[2] != 65 { fail Err { msg: "not a DNA file" } }
     let at: u64 = 3
     let gen = dna_u16(b, mut at)?
     let ver = dna_u16(b, mut at)?
     if gen != 2 || ver < 2 { fail Err { msg: "DNA version $gen.$ver is not read, only 2.2 and later" } }
-    let desc: u64 = 0
-    let defn: u64 = 0
-    let geom: u64 = 0
-    for _ in 0..dna_len(b, mut at, 16)? {
-        let id = dna_u32(b, mut at)?
-        at += 4
-        let from = dna_u32(b, mut at)?
-        at += 4
-        if id == 0x64657363 { desc = from }
-        if id == 0x6465666e { defn = from }
-        if id == 0x67656f6d { geom = from }
-    }
+    let desc = dna_layer(b, 0x64657363)?
+    let defn = dna_layer(b, 0x6465666e)?
+    let geom = dna_layer(b, 0x67656f6d)?
     if desc == 0 || defn == 0 || geom == 0 { fail Err { msg: "the DNA file has no description, bones or shape" } }
 
     at = desc
@@ -163,12 +170,14 @@ pub fn read_dna(b: [u8]) -> Dna fails { Err } {
 
     // each bone is placed in the frame of its parent
     let bones: Vec<Bone> = []
+    let turns: Vec<Quat> = []
     let place: Vec<Vec3> = []
     let frame: Vec<[Vec3; 3]> = []
     for i in 0..nb {
         let up = parent[i].to_u64()
         let e = v_scale(spun[i], turn)
         let own: [Vec3; 3] = [rot_xyz(v3(1.0, 0.0, 0.0), e), rot_xyz(v3(0.0, 1.0, 0.0), e), rot_xyz(v3(0.0, 0.0, 1.0), e)]
+        turns.push(euler_quat(e))
         let p = moved[i]
         if up != i {
             if up > i { fail Err { msg: "a bone of the DNA file comes before its parent" } }
@@ -190,7 +199,7 @@ pub fn read_dna(b: [u8]) -> Dna fails { Err } {
         parts[i].fine = finest.contains(i.to_u32())
         at = next
     }
-    Dna { names, bones, parts, frames: frame, bone_at: set.1, axes, unit }
+    Dna { names, bones, parts, moved, spun: turns, frames: frame, bone_at: set.1, axes, unit }
 }
 
 priv fn dna_part(b: [u8], from: u64, name: str, nb: u64, shapes: [str], axes: [Vec3; 3], unit: f32) -> DnaPart fails { Err } {
@@ -446,7 +455,7 @@ test "a DNA file is read, reshaped and read back" {
     for i in 0..2 { assert v_len(v_sub(bent.bones[i].rest, far[i])) < 1e-6 }
     let cut = b[..(b.len() - 9)].to_vec()
     let broke = false
-    read_dna(cut) catch { _ => { broke = true; Dna { names: [], bones: [], parts: [], frames: [], bone_at: [0, 0, 0], axes: d.axes, unit: 1.0 } } }
+    read_dna(cut) catch { _ => { broke = true; Dna { names: [], bones: [], parts: [], moved: [], spun: [], frames: [], bone_at: [0, 0, 0], axes: d.axes, unit: 1.0 } } }
     assert broke
 }
 
