@@ -12,3 +12,4 @@ human_blood/test_run/
 human_blood/review/live/
 **/.review/
 *.refs/
+__pycache__/
