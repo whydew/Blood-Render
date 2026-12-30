@@ -5,13 +5,16 @@ A character creator, editor, sculptor, rigger, texture baker and renderer in **B
 - [STATUS.md](STATUS.md): what was done last and what is open.
 - [PORTS.md](PORTS.md): outside repos worth porting to Blood, their licences and the order to do them in.
 
-## Three ways to make a character
+## Four ways to make a character
 
 | Way | Start from | Looks like | Commands |
 |---|---|---|---|
 | **Project** | a JSON file and a preset | a simple mannequin, for proportions, colours and pipeline tests; or your own `.obj`, `.gltf` or MetaHuman `.dna` as `base_mesh` | `new`, `apply`, `export` |
 | **Sculpt** | a GNM head or body pack | real anatomy, painted skin, simple hair, 64 joints with fingers | `sculpt`, `hair` |
 | **Fitted** | a folder of fitted parts and painted maps | the best quality here: single hairs, lit skin, drawn muscle form, expressions | `studio`, `carry` |
+| **Sliders** | age, sex, weight, muscle and more | plain but real anatomy in a bodysuit, or in clothes sewn from a pattern | `person` |
+
+Fitted people, slider people and any rigged glTF can then become MetaHumans with `metahuman`.
 
 ## Build (Windows)
 
@@ -101,10 +104,10 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 ```powershell
 .\human_blood.exe init --project MyGame.uproject --route metahuman --quality high
 .\human_blood.exe check cole
-.\human_blood.exe import cole --project MyGame.uproject --editor UnrealEditor-Cmd.exe --json
+.\human_blood.exe import cole --project MyGame.uproject --editor UnrealEditor.exe --json
 ```
 
-`import` prepares the files and prints the Unreal command. `ue_bridge/import_manifest.py` brings them in as a static mesh, `SM_<who>`, and has not been tested in a live editor. For a skinned mesh, import the `.gltf` in Unreal.
+`import` prepares the files and prints the Unreal command, which brings in the rigged mesh with its materials and a walk. See [Into Unreal](#into-unreal).
 
 ## Sculpting GNM heads and bodies
 
@@ -126,9 +129,52 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 .\human_blood.exe dna SKM_Face.dna --shape edited.obj --out new.dna      # the new shape in the same file
 ```
 
+Bend a body as Unreal does, with the small bones that keep knees, elbows and shoulders full:
+
+```powershell
+.\human_blood.exe dna SKM_Body.dna --bend 'calf_l=0,0,-90 lowerarm_r=0,0,60' --out bent.obj    # --plain leaves the small bones out
+```
+
 - `--shape` takes an `.obj` that `dna` wrote and you edited, with its points in the same order, or a project whose `base_mesh` is that `.dna`, with landmarks to sculpt it.
 - Only the finest level of detail is read and changed. Files of version 2.2 and later work; older ones are refused.
 - In Unreal, attach the new file with `unreal.DNAImporterLibrary.import_and_attach_dna(file, skeletal_mesh, True)`. The engine's own files are in `Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA`.
+
+## People from sliders
+
+```powershell
+$mpfb = 'anny\src\anny\data\mpfb2'       # from a clone of naver/anny; MakeHuman's CC0 shapes
+.\human_blood.exe person $mpfb --gender 1 --weight 0.8 --age 0.9 --out person.png
+.\human_blood.exe person $mpfb --gender 1 --wear dress_pencil_specification.json --out dressed.png
+```
+
+- Writes the picture, and `person.gltf` with the 17 bones beside it. Sliders run from 0 to 1; ages are 0 baby, 0.33 child, 0.67 young adult, 1 old.
+- `--wear` takes a pattern file of [GarmentCode](https://github.com/maria-korosteleva/GarmentCode) (`assets/Patterns/*_specification.json`), sizes it to the person, sews it and lets it hang. Give it more than once for several pieces.
+
+## MetaHumans from other people
+
+```powershell
+$dna = 'UE_5.9\Engine\Plugins\MetaHuman\MetaHumanCoreTechLib\Content\ArchetypeDNA'
+.\human_blood.exe metahuman fit --who <who> --face $dna\SKM_Face.dna --body $dna\SKM_Body.dna --out metahuman
+.\human_blood.exe metahuman person.gltf --who ann --face $dna\SKM_Face.dna --body $dna\SKM_Body.dna --out metahuman
+```
+
+Lays Epic's head and body onto the person, moves the bones along and writes `<who>_face.dna` and `<who>_body.dna`. Fitted parts are shaped by their [look file](#the-look-file-what-is-particular-to-one-person) first. A glTF needs the bone names of Unreal, Mixamo or 3ds Max Biped, a separate `.bin`, and arms held away from the body.
+
+## Hair from a sculpted shape
+
+```powershell
+.\human_blood.exe shape-hair hair.obj head.obj --count 60000 --out hair_out
+```
+
+Traces single hairs along the locks of a solid hair mesh (metres, z up) and writes them as an Unreal Groom (`hair.abc`).
+
+## Into Unreal
+
+```powershell
+UnrealEditor.exe MyGame.uproject -ExecCmds="py C:/full/path/ue_bridge/import_human.py --who maya --carry C:/full/path/export --metahuman C:/full/path/metahuman"
+```
+
+`--carry` is a folder of `carry` or `export`, `--metahuman` one of `metahuman`; either may be left out. The project needs the plugins `PythonScriptPlugin` and `EditorScriptingUtilities`, and for hair and MetaHumans `HairStrands`, `AlembicHairImporter`, `RigLogic` and `MetaHumanCharacter`. Everything lands in `/Game/Humans/<who>`.
 
 ## Fitted characters
 
@@ -140,11 +186,11 @@ Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their pa
 .\human_blood.exe carry fit --who <who> --out export --size 2048                                    # rigged glTF, maps and checks
 ```
 
-For a quick look use `--scale 0.5 --ss 2 --lights 24`. `carry` and `studio` print which look file they used.
+For a quick look use `--scale 0.5 --ss 2 --lights 24`. For the most natural light add `--trace 128`: it follows single paths of light through skin and hair, and takes minutes instead of seconds. Fewer paths are quicker and grainier. `studio`, `carry` and `metahuman` print which look file they used.
 
 ### The look file: what is particular to one person
 
-`studio` and `carry` read `<who>_look.json` from the folder of fitted parts, or the file given with `--look`. Without one, the parts and pictures are used as they come, with brown eyes and brown hair. Every field is optional, and a misspelled field stops the command. Start small:
+`studio`, `carry` and `metahuman` read `<who>_look.json` from the folder of fitted parts, or the file given with `--look`. Without one, the parts and pictures are used as they come, with brown eyes and brown hair. Every field is optional, and a misspelled field stops the command. Start small:
 
 ```json
 {"iris": [96, 118, 138], "brows_linear": [0.09, 0.055, 0.032], "hair": {"linear": [0.34, 0.23, 0.12]}}
@@ -186,8 +232,9 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 - Fitted characters have 17 bones: no fingers. Only GNM characters have them.
 - `lod2` has no expressions and no eyelashes.
 - A closed eyelid shows the dark lash line painted into the skin map, stretched.
-- Skirts are the only cloth that hangs, and only in `pose` and `frames`: exports have them on the bones. Ruffled ones can sink a few points into the body on a long stride.
-- `dna` moves the skin but not the bones, so keep to changes that leave eyes, mouth and joints where they are.
+- Project skirts hang in `pose`, `frames` and the walk inside exported glTFs; other animations move them by the bones. Clothes from patterns hang once, standing, and then follow the bones. Ruffled skirts can sink a few points into the body on a long stride.
+- `metahuman` turns over a few hundred of the 122,000 triangles, on the inner lips and between the toes. People with few triangles leave facets.
+- `studio --trace` finds the lamps by chance, so dark places stay grainy the longest. Its hair is darker than in the plain studio, and faint lines show on the neck.
 - `load_mh_target` (MakeHuman shapes) works in code but no command uses it.
 
 ## Modules
@@ -229,4 +276,10 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `expression.blood` | Face shapes carried over from another face |
 | `simplify.blood` | Fewer triangles for lighter copies |
 | `export.blood` | `carry`: fitted parts and hair cards on the rig, maps, lighter copies, checks |
-| `ue_bridge/import_manifest.py` | Imports a manifest inside Unreal |
+| `dna_pose.blood` | Bends a MetaHuman body with its small helper bones |
+| `wrap.blood`, `rigged.blood` | `metahuman`: Epic's meshes laid onto a person; rigged glTFs from elsewhere |
+| `anny.blood` | `person`: age, sex, weight, muscle and build from MakeHuman's shapes |
+| `sewing.blood` | Clothes sewn from GarmentCode's pattern files |
+| `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
+| `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
+| `ue_bridge/import_human.py` | Brings a person into Unreal: rigged mesh, materials, hair, MetaHuman |

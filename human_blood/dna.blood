@@ -3,8 +3,7 @@ namespace human_blood
 // MetaHuman DNA files: the shape, bones, weights and blend shapes of a face or body.
 //
 // Read as Epic's OpenRigLogic at 994deb4 lays them out (src/dna/DNA.h, src/terse/archives/binary, MIT licence): big-endian,
-// a list of layers, every list after its length. Changes: only what a mesh and its bones need is read, at the finest
-// level of detail. A changed shape is written into the file it came from, so the layers that move the face stay as they are.
+// a list of layers, every list after its length. Changes: only what a mesh and its bones need is read. A changed shape is written into the file it came from, so the layers that move the face stay as they are.
 
 /// One mesh of the file. Its corners are the vertices of `mesh`; `spot` and `turn` are the point and normal each uses.
 pub struct DnaPart {
@@ -12,6 +11,7 @@ pub struct DnaPart {
     pub mesh: Mesh
     pub held: Vec<Held>
     pub morphs: Vec<Morph>
+    pub fine: bool          // of the finest level of detail
     spot: Vec<u32>
     turn: Vec<u32>
     spots: u64
@@ -24,6 +24,10 @@ pub struct Dna {
     pub names: Vec<str>
     pub bones: Vec<Bone>
     pub parts: Vec<DnaPart>
+    moved: Vec<Vec3>        // each bone from its parent, in the parent's frame and the file's units
+    spun: Vec<Quat>
+    frames: Vec<[Vec3; 3]>  // where the x, y and z of each bone point in the file
+    bone_at: [u64; 3]       // where in the file the x, y and z of the bones start
     axes: [Vec3; 3]         // where the file's x, y and z point here
     unit: f32               // metres
 }
@@ -107,24 +111,29 @@ priv fn dna_turned(v: Vec3, axes: [Vec3; 3], by: f32) -> Vec3 {
     v_scale(v_add(v_add(v_scale(axes[0], v.x), v_scale(axes[1], v.y)), v_scale(axes[2], v.z)), by)
 }
 
+/// Where the layer `id` starts, 0 when the file has none.
+priv fn dna_layer(b: [u8], id: u64) -> u64 fails { Err } {
+    let at: u64 = 7
+    let from: u64 = 0
+    for _ in 0..dna_len(b, mut at, 16)? {
+        let same = dna_u32(b, mut at)? == id
+        at += 4
+        let start = dna_u32(b, mut at)?
+        if same { from = start }
+        at += 4
+    }
+    from
+}
+
 pub fn read_dna(b: [u8]) -> Dna fails { Err } {
     if b.len() < 11 || b[0] != 68 || b[1] != 78 || b[2] != 65 { fail Err { msg: "not a DNA file" } }
     let at: u64 = 3
     let gen = dna_u16(b, mut at)?
     let ver = dna_u16(b, mut at)?
     if gen != 2 || ver < 2 { fail Err { msg: "DNA version $gen.$ver is not read, only 2.2 and later" } }
-    let desc: u64 = 0
-    let defn: u64 = 0
-    let geom: u64 = 0
-    for _ in 0..dna_len(b, mut at, 16)? {
-        let id = dna_u32(b, mut at)?
-        at += 4
-        let from = dna_u32(b, mut at)?
-        at += 4
-        if id == 0x64657363 { desc = from }
-        if id == 0x6465666e { defn = from }
-        if id == 0x67656f6d { geom = from }
-    }
+    let desc = dna_layer(b, 0x64657363)?
+    let defn = dna_layer(b, 0x6465666e)?
+    let geom = dna_layer(b, 0x67656f6d)?
     if desc == 0 || defn == 0 || geom == 0 { fail Err { msg: "the DNA file has no description, bones or shape" } }
 
     at = desc
@@ -153,19 +162,22 @@ pub fn read_dna(b: [u8]) -> Dna fails { Err } {
     dna_u16s(b, mut at)?
     dna_u16s(b, mut at)?
     let parent = dna_u16s(b, mut at)?
-    let moved = dna_vecs(b, mut at)?.0
+    let set = dna_vecs(b, mut at)?
+    let moved = set.0
     let spun = dna_vecs(b, mut at)?.0
     let nb = names.len()
     if parent.len() != nb || moved.len() != nb || spun.len() != nb { fail Err { msg: "the bones of the DNA file do not belong together" } }
 
     // each bone is placed in the frame of its parent
     let bones: Vec<Bone> = []
+    let turns: Vec<Quat> = []
     let place: Vec<Vec3> = []
     let frame: Vec<[Vec3; 3]> = []
     for i in 0..nb {
         let up = parent[i].to_u64()
         let e = v_scale(spun[i], turn)
         let own: [Vec3; 3] = [rot_xyz(v3(1.0, 0.0, 0.0), e), rot_xyz(v3(0.0, 1.0, 0.0), e), rot_xyz(v3(0.0, 0.0, 1.0), e)]
+        turns.push(euler_quat(e))
         let p = moved[i]
         if up != i {
             if up > i { fail Err { msg: "a bone of the DNA file comes before its parent" } }
@@ -183,12 +195,11 @@ pub fn read_dna(b: [u8]) -> Dna fails { Err } {
     for i in 0..dna_len(b, mut at, 4)? {
         let size = dna_len(b, mut at, 1)?
         let next = at + size
-        if finest.contains(i.to_u32()) {
-            parts.push(dna_part(b, at, if i < meshes.len() { meshes[i].clone() } else { "mesh_$i" }, nb, shapes, axes, unit)?)
-        }
+        parts.push(dna_part(b, at, if i < meshes.len() { meshes[i].clone() } else { "mesh_$i" }, nb, shapes, axes, unit)?)
+        parts[i].fine = finest.contains(i.to_u32())
         at = next
     }
-    Dna { names, bones, parts, axes, unit }
+    Dna { names, bones, parts, moved, spun: turns, frames: frame, bone_at: set.1, axes, unit }
 }
 
 priv fn dna_part(b: [u8], from: u64, name: str, nb: u64, shapes: [str], axes: [Vec3; 3], unit: f32) -> DnaPart fails { Err } {
@@ -256,18 +267,20 @@ priv fn dna_part(b: [u8], from: u64, name: str, nb: u64, shapes: [str], axes: [V
         }
         morphs.push(one)
     }
-    DnaPart { name: name.clone(), mesh: m, held, morphs, spot, turn, spots: pos.0.len(), turns: nrm.0.len(), spot_at: pos.1, turn_at: nrm.1 }
+    DnaPart { name: name.clone(), mesh: m, held, morphs, fine: false, spot, turn, spots: pos.0.len(), turns: nrm.0.len(), spot_at: pos.1, turn_at: nrm.1 }
 }
 
 /// Clear shells over the eyes and in the mouth: they need Unreal's materials, and hide what is under them without.
 priv fn dna_clear(name: str) -> bool { name.contains("saliva") || name.contains("eyeshell") || name.contains("eyeEdge") || name.contains("cartilage") }
 
-/// The visible meshes as one, in the order of the file. `by_part` numbers materials by part instead of by kind.
+priv fn dna_shown(p: DnaPart) -> bool { p.fine && !dna_clear(p.name) }
+
+/// The visible meshes of the finest level as one, in the order of the file. `by_part` numbers materials by part instead of by kind.
 pub fn dna_mesh(d: Dna, by_part: bool) -> Mesh {
     let m = empty_mesh()
     let k: u32 = 0
     for p in d.parts {
-        if dna_clear(p.name) { continue }
+        if !dna_shown(p) { continue }
         let base = m.pos.len().to_u32()
         m.pos.append_cloned(p.mesh.pos)
         m.nrm.append_cloned(p.mesh.nrm)
@@ -285,7 +298,7 @@ pub fn write_dna_gltf(path: str, bin_name: str, bin_path: str, name: str, d: Dna
     let morphs: Vec<Morph> = []
     let base: u32 = 0
     for p in d.parts {
-        if dna_clear(p.name) { continue }
+        if !dna_shown(p) { continue }
         mats.push(GltfMaterial { name: p.name.clone(), r: 0.6, g: 0.45, b: 0.38, rough: 0.5, color: "", normal: "", cut: false })
         rig.held.append_cloned(p.held)
         for s in p.morphs {
@@ -297,7 +310,7 @@ pub fn write_dna_gltf(path: str, bin_name: str, bin_path: str, name: str, d: Dna
         }
         base += p.mesh.pos.len().to_u32()
     }
-    write_gltf_with(path, bin_name, bin_path, name, mats, dna_mesh(d, true), rig, morphs)?
+    write_gltf_with(path, bin_name, bin_path, name, mats, dna_mesh(d, true), rig, morphs, [])?
 }
 
 priv fn dna_put(mut b: Vec<u8>, at: u64, x: f32) {
@@ -312,12 +325,23 @@ priv fn dna_put(mut b: Vec<u8>, at: u64, x: f32) {
 /// Everything that did not move keeps its bytes. Returns how many points moved.
 pub fn reshape_dna(mut b: Vec<u8>, d: Dna, pos: [Vec3]) -> u64 fails { Err } {
     let all: u64 = 0
-    for p in d.parts { if !dna_clear(p.name) { all += p.spot.len() } }
+    for p in d.parts { if dna_shown(p) { all += p.spot.len() } }
     if pos.len() != all { fail Err { msg: "the shape has ${pos.len()} points, the DNA file $all" } }
+    let to: Vec<Vec3> = []
+    let base: u64 = 0
+    for p in d.parts {
+        if !dna_shown(p) { to.append_cloned(p.mesh.pos); continue }
+        for v in 0..p.spot.len() { to.push(pos[base + v]) }
+        base += p.spot.len()
+    }
+    reshape_all(mut b, d, to)
+}
+
+/// The same for every mesh of the file, one after the other.
+priv fn reshape_all(mut b: Vec<u8>, d: Dna, pos: [Vec3]) -> u64 {
     let count: u64 = 0
     let base: u64 = 0
     for p in d.parts {
-        if dna_clear(p.name) { continue }
         let moved: Vec<bool> = Vec.filled(p.spots, false)
         for v in 0..p.spot.len() {
             let s = p.spot[v].to_u64()
@@ -346,6 +370,19 @@ pub fn reshape_dna(mut b: Vec<u8>, d: Dna, pos: [Vec3]) -> u64 fails { Err } {
         base += p.spot.len()
     }
     count
+}
+
+/// Put the bones at new places (metres, the order of `d.bones`). They keep the way they are turned.
+pub fn move_dna_bones(mut b: Vec<u8>, d: Dna, to: [Vec3]) {
+    for i in 0..d.bones.len() {
+        let up = d.bones[i].parent
+        // unmoved bones keep their bytes
+        let was = if up < 0 { d.bones[i].rest } else { v_sub(d.bones[i].rest, d.bones[up.to_u64()].rest) }
+        let now = if up < 0 { to[i] } else { v_sub(to[i], to[up.to_u64()]) }
+        if v_len(v_sub(now, was)) < 1e-7 { continue }
+        let f = v3(v_dot(now, d.axes[0]) / d.unit, v_dot(now, d.axes[1]) / d.unit, v_dot(now, d.axes[2]) / d.unit)
+        for k in 0..3 { dna_put(mut b, d.bone_at[k] + i * 4, if up < 0 { [f.x, f.y, f.z][k] } else { v_dot(f, d.frames[up.to_u64()][k]) }) }
+    }
 }
 
 test "a DNA file is read, reshaped and read back" {
@@ -412,9 +449,13 @@ test "a DNA file is read, reshaped and read back" {
     let back = dna_mesh(read_dna(same)?, false)
     for i in 0..4 { assert v_len(v_sub(back.pos[i], to[i])) < 1e-6 && (v_len(back.nrm[i]) - 1.0).abs() < 1e-5 }
     assert back.nrm[1].z > 0.0 || back.nrm[1].x.abs() > 0.01
+    let far: Vec<Vec3> = [v3(0.0, 0.02, 1.0), v3(0.01, 0.0, 1.2)]
+    move_dna_bones(mut same, d, far)
+    let bent = read_dna(same)?
+    for i in 0..2 { assert v_len(v_sub(bent.bones[i].rest, far[i])) < 1e-6 }
     let cut = b[..(b.len() - 9)].to_vec()
     let broke = false
-    read_dna(cut) catch { _ => { broke = true; Dna { names: [], bones: [], parts: [], axes: d.axes, unit: 1.0 } } }
+    read_dna(cut) catch { _ => { broke = true; Dna { names: [], bones: [], parts: [], moved: [], spun: [], frames: [], bone_at: [0, 0, 0], axes: d.axes, unit: 1.0 } } }
     assert broke
 }
 

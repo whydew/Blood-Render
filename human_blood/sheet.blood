@@ -188,7 +188,7 @@ pub fn body_shots(o: Vec3) -> Vec<Shot> {
 }
 
 /// Photograph a sheet; `only` picks single figures ("" for all, else like "0,2").
-pub fn photograph(dir: str, who: str, look: PersonLook, body: bool, scale: f32, ss: u64, lights: u64, only: str, with_hair: bool) -> Image needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn photograph(dir: str, who: str, look: PersonLook, body: bool, scale: f32, ss: u64, lights: u64, only: str, with_hair: bool, paths: u64) -> Image needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let got = load_studio(dir, who, look, body, with_hair)?
     let s = got.0
     let o = got.1.o
@@ -201,7 +201,7 @@ pub fn photograph(dir: str, who: str, look: PersonLook, body: bool, scale: f32, 
     let want = only.split(",")
     for i in 0..shots.len() {
         if only.len() > 0 && !want.contains("$i") { continue }
-        shoot(mut img, s, shots[i], scale, ss, lights, half, center)
+        shoot(mut img, s, shots[i], scale, ss, lights, half, center, paths)
     }
     img
 }

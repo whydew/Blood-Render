@@ -216,6 +216,15 @@ priv fn lm_cell(l: Light, c: Vec3, half: f32, p: Vec3, jx: f32, jy: f32) -> u64 
     if x < 0.0 || y < 0.0 || x >= LM.to_f32() || y >= LM.to_f32() { LM * LM } else { y.to_u64() * LM + x.to_u64() }
 }
 
+/// Is this place of the body left out, or behind hair that should fall over it?
+priv fn cut_away(sh: Shot, v: View, p: Vec3) -> bool {
+    if sh.cut_y <= 0.0 { return false }
+    let q = v_sub(p, sh.focus)
+    let at = v_dot(q, v.r) * sh.px_cm
+    let y = sh.at_y - v_dot(q, v.u) * sh.px_cm
+    cut_off(sh, sh.at_x + at, y, 0.5) || (sh.drape && !of_face(q) && y > sh.cut_y && (at < sh.hair_l || at > sh.hair_r))
+}
+
 priv fn make_map(s: Studio, sh: Shot, v: View, l: Light, c: Vec3, half: f32) -> LightMap {
     let solid: Vec<f32> = Vec.filled(LM * LM, -1e9)
     let hair: Vec<f32> = Vec.filled(LM * LM, -1e9)
@@ -223,13 +232,7 @@ priv fn make_map(s: Studio, sh: Shot, v: View, l: Light, c: Vec3, half: f32) -> 
     let top = LM.to_f32() - 1.0
     for t in s.surf.tris {
         if t.kind == SURF_CARUNCLE { continue }
-        if sh.cut_y > 0.0 {
-            let q = v_sub(s.surf.verts[t.a.to_u64()].p, sh.focus)
-            let at = v_dot(q, v.r) * sh.px_cm
-            let y = sh.at_y - v_dot(q, v.u) * sh.px_cm
-            if cut_off(sh, sh.at_x + at, y, 0.5) { continue }
-            if sh.drape && !of_face(q) && y > sh.cut_y && (at < sh.hair_l || at > sh.hair_r) { continue }
-        }
+        if cut_away(sh, v, s.surf.verts[t.a.to_u64()].p) { continue }
         let pa = v_sub(s.surf.verts[t.a.to_u64()].p, c)
         let pb = v_sub(s.surf.verts[t.b.to_u64()].p, c)
         let pc = v_sub(s.surf.verts[t.c.to_u64()].p, c)
@@ -403,18 +406,36 @@ priv fn ggx(n: Vec3, v: Vec3, l: Vec3, ndl: f32, ndv: f32, rough: f32, f0: f32) 
     d * g * f * 0.25 * ndl * 3.14159
 }
 
-priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Lit {
+/// What a place on the figure is like, seen from direction `v`.
+@derive(Copy)
+pub struct Shown {
+    p: Vec3
+    ng: Vec3             // the shape's own direction, and with the picture's grain
+    n: Vec3
+    alb: Vec3
+    rough: f32
+    f0: f32
+    wrap: Vec3
+    fuzz: f32
+
+}
+
+priv fn surface_look(s: Studio, t: SurfTri, hb: f32, hc: f32, v: Vec3) -> Shown {
     let a = s.surf.verts[t.a.to_u64()]
     let b = s.surf.verts[t.b.to_u64()]
     let c = s.surf.verts[t.c.to_u64()]
-    let w0 = 1.0 - h.b - h.c
-    let p = bary(a.p, b.p, c.p, w0, h.b, h.c)
-    let ng = v_norm(bary(a.n, b.n, c.n, w0, h.b, h.c))
-    let u = a.u * w0 + b.u * h.b + c.u * h.c
-    let w = a.v * w0 + b.v * h.b + c.v * h.c
-    let v = st.v.d
+    let w0 = 1.0 - hb - hc
+    let p = bary(a.p, b.p, c.p, w0, hb, hc)
+    let ng = v_norm(bary(a.n, b.n, c.n, w0, hb, hc))
+    let u = a.u * w0 + b.u * hb + c.u * hc
+    let w = a.v * w0 + b.v * hb + c.v * hc
     if v_dot(ng, v) < -0.2 { ng = v_scale(ng, -1.0) }
-    if t.kind == SURF_EYE { return shade_eye(s, st, t.tex.to_u64(), p, u, w, seed) }
+    let none = v3(0.0, 0.0, 0.0)
+    if t.kind == SURF_EYE {
+        let q = v_norm(v_sub(p, s.eyes[t.tex.to_u64()].c))
+        let seen = eye_color(s, t.tex.to_u64(), p, v, u, w)
+        return Shown { p, ng: q, n: q, alb: seen.0, rough: 0.5, f0: 0.0, wrap: none, fuzz: seen.1 }
+    }
 
     let n = ng
     let alb = v3(0.09, 0.018, 0.014)
@@ -432,8 +453,8 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
         alb = if t.kind == SURF_SKIN { skin_color(s, t.tex, u, w) } else { v_mul(color_at(m.color, s.lin, u, w), m.gain) }
         let q = normal_at(m.normal, u, w)
         let k: f32 = if t.kind == SURF_SKIN { 0.9 } else { 1.0 }
-        let tt = bary(a.t, b.t, c.t, w0, h.b, h.c)
-        let bb = bary(a.b, b.b, c.b, w0, h.b, h.c)
+        let tt = bary(a.t, b.t, c.t, w0, hb, hc)
+        let bb = bary(a.b, b.b, c.b, w0, hb, hc)
         n = v_norm(v_add(v_add(v_scale(tt, q.x * k), v_scale(bb, q.y * k)), v_scale(ng, std.f32.max(0.2, q.z))))
         if t.kind == SURF_SKIN {
             let red = alb.y / std.f32.max(1e-4, alb.x)
@@ -445,6 +466,21 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
             fuzz = 0.35
         }
     }
+    Shown { p, ng, n, alb, rough, f0, wrap, fuzz }
+}
+
+priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Lit {
+    let v = st.v.d
+    let look = surface_look(s, t, h.b, h.c, v)
+    if t.kind == SURF_EYE { return shade_eye(s, st, t.tex.to_u64(), look, seed) }
+    let p = look.p
+    let ng = look.ng
+    let n = look.n
+    let alb = look.alb
+    let rough = look.rough
+    let f0 = look.f0
+    let wrap = look.wrap
+    let fuzz = look.fuzz
     let ndv = std.f32.max(0.05, v_dot(n, v))
     let irr = v3(0.0, 0.0, 0.0)
     let spec = v3(0.0, 0.0, 0.0)
@@ -973,16 +1009,11 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
 }
 
 /// Eyeball: white with fine veins, a sunken iris seen through the cornea, dark rim, lamps mirrored in the wet surface.
-priv fn shade_eye(s: Studio, st: Stage, which: u64, p: Vec3, u: f32, w: f32, seed: u64) -> Lit {
+priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64) -> Lit {
     let e = s.eyes[which]
-    let v = st.v.d
-    let q = v_sub(p, e.c)
-    let n = v_norm(q)
-    let flat = v_sub(n, v_scale(e.gaze, v_dot(n, e.gaze)))
-    let seen = eye_color(s, which, p, v, u, w)
-    let alb = seen.0
-    let rho = seen.1
-    let shine: f32 = if rho < 1.12 { 1.0 } else { 0.6 }
+    let p = look.p
+    let n = look.n
+    let alb = look.alb
     // the upper lid and its lashes keep light off the top of the eye
     alb = v_scale(alb, 1.0 - 0.45 * sstep(0.05, 0.42, n.z - e.gaze.z))
     let irr = v3(0.0, 0.0, 0.0)
@@ -996,13 +1027,21 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, p: Vec3, u: f32, w: f32, see
         let vis = lit(l, st.maps[i], st.c, st.half, o, jx, jy, 0.12, 2.6)
         irr = v_add(irr, v_scale(l.rad, vis * ndl))
     }
+    Lit { irr, alb, spec: eye_glint(e, st.v, n, look.fuzz) }
+}
+
+/// The lamps mirrored in an eye at `n`; `rho` is how far out of the iris that is.
+priv fn eye_glint(e: Eyeball, view: View, n: Vec3, rho: f32) -> Vec3 {
+    let v = view.d
+    let flat = v_sub(n, v_scale(e.gaze, v_dot(n, e.gaze)))
+    let shine: f32 = if rho < 1.12 { 1.0 } else { 0.6 }
     // the cornea is rounder than the ball: its normals lean further out, so the lamp is seen in it
     let bulge: f32 = if rho < 1.15 { 1.75 } else { 1.0 }
     let m = v_norm(v_add(e.gaze, v_scale(flat, bulge)))
     let r = v_sub(v_scale(m, 2.0 * v_dot(m, v)), v)
-    let rx = v_dot(r, st.v.r)
-    let ry = v_dot(r, st.v.u)
-    let rz = v_dot(r, st.v.d)
+    let rx = v_dot(r, view.r)
+    let ry = v_dot(r, view.u)
+    let rz = v_dot(r, view.d)
     let spec: f32 = 0.0
     if rz > 0.0 {
         let a = (rx + 0.30).abs()
@@ -1012,7 +1051,7 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, p: Vec3, u: f32, w: f32, see
     }
     let sky = 0.018 * unit01(ry + 0.4)
     let k = (spec + sky) * shine
-    Lit { irr, alb, spec: v3(k, k * 0.98, k * 0.95) }
+    v3(k, k * 0.98, k * 0.95)
 }
 
 /// Light on single hairs (see fiber.blood), each lamp dimmed by the skin, cloth and hair between.
@@ -1143,14 +1182,18 @@ priv fn paper(sh: Shot, x: f32, y: f32) -> Vec3 {
     v3(c.x * (1.0 - q), c.y * (1.0 - q * 1.05), c.z * (1.0 - q * 1.1))
 }
 
-/// Photograph one figure into its panel of `img`. `k` output pixels per sheet pixel, `ss` samples across a pixel.
-pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64, half: f32, center: Vec3) needs { std.tasks.Tasks } {
+/// Photograph one figure into its panel of `img`. `k` output pixels per sheet pixel, `ss` samples across a pixel. With `paths` light is
+/// followed that many ways from every sample instead.
+pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64, half: f32, center: Vec3, paths: u64) needs { std.tasks.Tasks } {
     let ox = (sh.x0 * k + 0.5).to_u64()
     let w = (sh.x1 * k + 0.5).to_u64() - ox
     let h = img.h
     let kk = k * ss.to_f32()
     let v = make_view(sh, kk, sh.x0)
-    let lights = make_lights(v, n_lights)
+    let shown: Vec<bool> = []
+    if paths > 0 { for t in s.surf.tris { shown.push(!cut_away(sh, v, s.surf.verts[t.a.to_u64()].p)) } }
+    let tracer: Option<Tracer> = if paths > 0 { .Some(make_tracer(s, shown)) } else { .None }
+    let lights = make_lights(v, if paths > 0 { 1 } else { n_lights })
     let maps = std.tasks.par_map_dynamic(lights, 1, { l => make_map(s, sh, v, l, center, half) })
     let verts: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
     for q in s.surf.verts { verts.push(q.p) }
@@ -1196,6 +1239,15 @@ pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64
                         out[at] = a
                         continue
                     }
+                }
+                if tracer is .Some(tr) {
+                    let strand: Option<(u64, bool)> = if hit.id & HAIR_BIT != 0 { .Some(((hit.id & 0x7FFFFFFF).to_u64(), false)) } else if hit.id & LASH_BIT != 0 { .Some(((hit.id & ID_MASK).to_u64(), true)) } else { .None }
+                    let unit = (seed * 7919 % 1009).to_f32() / 1009.0
+                    for q in 0..paths { a.spec = v_add(a.spec, v_scale(traced(tr, s, v, hit, strand, seed * 1024 + q, (q.to_f32() + unit) / paths.to_f32()), part / paths.to_f32())) }
+                    a.skin = a.skin + part
+                    a.z = a.z + 1e9
+                    out[at] = a
+                    continue
                 }
                 if hit.id & HAIR_BIT != 0 || hit.id & LASH_BIT != 0 {
                     let is_hair = hit.id & HAIR_BIT != 0

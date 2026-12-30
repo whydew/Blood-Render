@@ -1,6 +1,6 @@
 # Repos worth porting to Blood
 
-Checked on GitHub on 2026-12-30: licence files, activity and source layout. Sizes are of the source files named, before trimming. Ten, and two files of Unreal, are ported; [STATUS.md](STATUS.md) lists them.
+Checked on GitHub on 2026-12-30: licence files, activity and source layout. Sizes are of the source files named, before trimming. Fifteen, and two files of Unreal, are ported; [STATUS.md](STATUS.md) lists them.
 
 ## Port next
 
@@ -16,7 +16,7 @@ Tools and test data, not code to port.
 
 | What | For |
 |---|---|
-| [Unreal Engine Skills for Claude Code](https://github.com/EpicGames/unreal-engine-skills-for-claude-code-plugin), MIT, with the `ModelContextProtocol` and `AllToolsets` plugins that come with 5.9 | An agent can drive the editor and look at imported characters, which is still unchecked. The engine's `MetaHumanGenerator` toolset also makes and edits MetaHumans |
+| [Unreal Engine Skills for Claude Code](https://github.com/EpicGames/unreal-engine-skills-for-claude-code-plugin), MIT, with the `ModelContextProtocol` and `AllToolsets` plugins that come with 5.9 | An agent can drive the editor and look at imported characters, as was done for Maya. The engine's `MetaHumanGenerator` toolset also makes and edits MetaHumans |
 | [Unreal Groom Alembic Exporter](https://github.com/effectustasi/unreal-groom-alembic-exporter), MIT, made for 5.7 | Getting a Groom back out of Unreal to compare with what `abc.blood` wrote |
 | [Microsoft Rocketbox](https://github.com/microsoft/Microsoft-Rocketbox), MIT, and its [glTF copies](https://github.com/ch-bas/rocketbox-threejs) | 115 rigged people with face shapes, to test on someone other than Maya |
 
@@ -24,17 +24,10 @@ Tools and test data, not code to port.
 
 | Repo and licence | Take | When |
 |---|---|---|
-| [mesh-2-hair](https://github.com/vibegameengine/mesh-2-hair), MIT | flow field, lock analysis and strand tracing (21, 151 and 151 KB) | we want strands from a sculpted hair mesh |
-| [any-hair](https://github.com/baitouwuya/any-hair), Apache-2.0 | `geodesic_and_clumps.cpp`, `strand_rooting.cpp`, `facial_hair.cpp` (108 to 205 KB each) | the same job, or beards. Pick this or mesh-2-hair, not both |
+| [any-hair](https://github.com/baitouwuya/any-hair), Apache-2.0 | `geodesic_and_clumps.cpp`, `strand_rooting.cpp`, `facial_hair.cpp` (108 to 205 KB each) | beards. `shape_hair.blood` does the head with mesh-2-hair's method |
 | [blender-gpu-xpbd](https://github.com/baitouwuya/blender-gpu-xpbd), Apache-2.0 | `cloth_hair_module.cpp` (127 KB) | hair needs real physics. The XPBD solver is here, not in any-hair |
 | [HairDeck](https://github.com/hyz317/HairDeck), Apache-2.0 | `cards/topology.py` (11 KB) | little to gain: the rest is neural networks. GroomLab's cards look like the better source |
-| [Cycles](https://github.com/blender/cycles) and [pbrt-v4](https://github.com/mmp/pbrt-v4), Apache-2.0 | hair scattering (17 KB) and random-walk skin (21 KB) in Cycles; `bxdfs` in pbrt | sheets should look closer to a path tracer |
-| [tinybvh](https://github.com/jbikker/tinybvh), MIT | BVH build and traversal | before any path tracing, or for cloth against the body |
 | [Ten Minute Physics](https://github.com/matthias-research/pages) (the cloth demo's file is MIT) and [PositionBasedDynamics](https://github.com/InteractiveComputerGraphics/PositionBasedDynamics), MIT | XPBD cloth, self-collision | Open Cloth Sim is not enough, or cloth must not pass through itself |
-| [GarmentCode](https://github.com/maria-korosteleva/GarmentCode), MIT | parametric sewing patterns | we make new clothes instead of fitting old ones |
-| [MetaHuman Maker](https://github.com/TREE-Ind/MetahumanMaker), MIT | `mesh_ops.py`, `constrained_surface_fit.py` (70 and 53 KB): any head or body wrapped onto MetaHuman's mesh | GNM sculpts must become MetaHumans. `dna` only writes shapes that started from the same DNA file |
-| [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic), MIT | `src/riglogic/rbf` (76 KB): bones driven by the pose of others | GNM's twist joints must move |
-| [Anny](https://github.com/naver/anny), Apache-2.0 with CC0 MakeHuman data | `phenotype.py` (22 KB) | we want age, weight and muscle sliders. `target.blood` already reads the shapes |
 | [ufbx](https://github.com/ufbx/ufbx), MIT or public domain | FBX reading | characters must come in from FBX |
 | [xatlas](https://github.com/jpcy/xatlas), MIT | UV unwrapping | we make meshes that have no UVs |
 
