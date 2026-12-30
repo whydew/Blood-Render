@@ -40,7 +40,20 @@ priv fn to_srgb_u8(lin: f32) -> u8 {
     (g * 255.0 + 0.5).to_i32().to_u8()
 }
 
-/// Sample an RGB texture at wrapped U / clamped V (avoids hairline bleeding onto collarbone).
+/// Sample an RGB texture at wrapped U / clamped V and decode sRGB -> linear (for albedo).
+pub fn sample_image_srgb(tex: Image, u: f32, v: f32) -> Vec3 {
+    let uf = u - u.floor()
+    let vf = clamp01(v)
+    let ix = (uf * (tex.w - 1).to_f32()).to_i32().to_u64()
+    let iy = ((1.0 - vf) * (tex.h - 1).to_f32()).to_i32().to_u64()
+    let p = (iy * tex.w + ix) * 3
+    let r = powf(tex.data[p].to_f32() / 255.0, 2.2)
+    let g = powf(tex.data[p + 1].to_f32() / 255.0, 2.2)
+    let b = powf(tex.data[p + 2].to_f32() / 255.0, 2.2)
+    v3(r, g, b)
+}
+
+/// Sample an RGB texture linearly (for normal / roughness / mask maps).
 pub fn sample_image(tex: Image, u: f32, v: f32) -> Vec3 {
     let uf = u - u.floor()
     let vf = clamp01(v)
@@ -242,21 +255,21 @@ pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: M
 
                     if tri.mat == MAT_SKIN {
                         if tex.skin is .Some(st) {
-                            let s = sample_image(st, u, v)
+                            let s = sample_image_srgb(st, u, v)
                             mat.r = s.x; mat.g = s.y; mat.b = s.z
                         }
                         if tex.skin_nrm is .Some(sn) {
                             let nm = sample_image(sn, u, v)
-                            n_vec = v_norm(v3(n_vec.x + (nm.x - 0.5) * 0.45, n_vec.y + (nm.y - 0.5) * 0.45, n_vec.z))
+                            n_vec = v_norm(v3(n_vec.x + (nm.x - 0.5) * 0.55, n_vec.y + (nm.y - 0.5) * 0.55, n_vec.z))
                         }
                     } else if tri.mat == MAT_HAIR {
                         if tex.hair is .Some(ht) {
-                            let s = sample_image(ht, u, v)
+                            let s = sample_image_srgb(ht, u, v)
                             mat.r = s.x; mat.g = s.y; mat.b = s.z
                         }
                     } else if tri.mat == MAT_EYE {
                         if tex.eye is .Some(et) {
-                            let s = sample_image(et, u, v)
+                            let s = sample_image_srgb(et, u, v)
                             mat.r = s.x; mat.g = s.y; mat.b = s.z
                         }
                         mat.rough = 0.05
@@ -264,7 +277,7 @@ pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: M
                         mat.sss = 0.0
                     } else if tri.mat == MAT_SHIRT || tri.mat == MAT_TROUSERS {
                         if tex.clothes is .Some(ct) {
-                            let s = sample_image(ct, u, v)
+                            let s = sample_image_srgb(ct, u, v)
                             mat.r = mat.r * 0.55 + s.x * 0.45
                             mat.g = mat.g * 0.55 + s.y * 0.45
                             mat.b = mat.b * 0.55 + s.z * 0.45

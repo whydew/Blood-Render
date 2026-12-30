@@ -423,20 +423,34 @@ pub fn main() -> u8 {
             }
 
             if cmd == "render" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: render <file.json> [--out file.png] [--size PX] [--view NAME]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: render <file.json> [--out file.png] [--size PX] [--view NAME] [--tex-dir DIR] [--ssaa]" } }
                 let path = args[1]
                 let out_path = default_preview_path(path)
                 let size: u64 = 512
                 let view_name = "turnaround"
+                let tex_dir = ""
+                let ssaa = false
                 let i: u64 = 2
-                while i + 1 < args.len() {
-                    if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
-                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
-                    if args[i] == "--view" { view_name = args[i + 1].clone(); i += 2; continue }
+                while i < args.len() {
+                    if args[i] == "--ssaa" { ssaa = true; i += 1; continue }
+                    if i + 1 < args.len() {
+                        if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                        if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
+                        if args[i] == "--view" { view_name = args[i + 1].clone(); i += 2; continue }
+                        if args[i] == "--tex-dir" { tex_dir = args[i + 1].clone(); i += 2; continue }
+                    }
                     i += 1
                 }
                 let c = human_blood.load_any_character(resolve_person(path))?
-                do_render(c, out_path, view_name, size)?
+                if tex_dir.len() > 0 && view_name == "turnaround" {
+                    let m = human_blood.build_character(c)?
+                    let tex = human_blood.load_textures_from_dir(tex_dir, c.name)
+                    let img = human_blood.render_turnaround_tex(m, c, tex, size, ssaa)
+                    human_blood.write_png(out_path, img)?
+                    std.sys.Stdio.write_out("rendered textured $out_path (${img.w}x${img.h}, ssaa=$ssaa)\n")?
+                } else {
+                    do_render(c, out_path, view_name, size)?
+                }
                 return 0
             }
 
