@@ -103,7 +103,7 @@ void main() {
 }`,
 ]
 /** The backdrop of `render_panel`, one row of the picture at a time. */
-const wall = Array.from({ length: size }, (_, y) => {
+export const wall = Array.from({ length: size }, (_, y) => {
   const light = (0.2 - (0.08 * y) / size) * 0.72
   return [0.96, 0.99, 1.06].map((tint) => {
     const x = light * tint
