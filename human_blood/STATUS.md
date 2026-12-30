@@ -13,7 +13,7 @@
 - `abc.blood` also writes root UVs and guide hairs under Unreal's names. In the Unreal 5.9 editor all 1,017 guides of Maya's groom import, a material reads the root UVs, and a sculpted DNA attaches to a skeletal mesh.
 - Checked: all tests and all 13 checks of `carry` pass, 22 of Unreal's own DNA files read, and one written back unchanged is the same byte for byte.
 - Fixed: numbers with an exponent (`5e-05`) in `.obj` files and options were read as the fallback value.
-- Open: on a stride the longest thread of a skirt grows 1.3 to 1.7 times (bones alone: 4.6 to 8.4), ruffled ones 2.3 times with up to 4 points in the body. `studio --sheet bust` takes 10 s instead of 6. The bones of a DNA do not follow a new shape.
+- Open: on a stride the longest thread of a skirt grows 1.3 to 1.7 times (bones alone: 4.6 to 8.4), ruffled ones 2.3 times with up to 4 points in the body. `studio --sheet bust` takes 11 s instead of 6. The bones of a DNA do not follow a new shape.
 
 ## 2026-12-30: second survey of outside repos
 
