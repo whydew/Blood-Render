@@ -1,6 +1,6 @@
 # Ten integrations: live list
 
-Started 2026-12-30 03:30. Updated 04:00. All done by about **05:30 to 06:00** (rough: the last five ports took 42 minutes, and some of these are bigger).
+Started 2026-12-30 03:30. Updated 04:30. All ten are done.
 
 | # | What | State | Estimate |
 |---|---|---|---|
@@ -12,8 +12,8 @@ Started 2026-12-30 03:30. Updated 04:00. All done by about **05:30 to 06:00** (r
 | 6 | Pose-driven bones (OpenRigLogic, MIT) | **done** | 10 min |
 | 7 | Hair from a sculpted shape (mesh-2-hair 7024f03, MIT) | **done** | 20 min |
 | 8 | Age, weight and muscle sliders (Anny 8f35dc2) | **done** | 10 min |
-| 9 | Sewing patterns (GarmentCode 3b3c23c, MIT) | **working on it** | 15 min |
-| 10 | Fast ray tracing (tinybvh 58439ef, MIT), then Cycles hair and skin | to do | 15 min |
+| 9 | Sewing patterns (GarmentCode 3b3c23c, MIT) | **done** | 15 min |
+| 10 | Fast ray tracing (tinybvh 58439ef, MIT), then Cycles hair and skin | **done** | 15 min |
 
 ## Log
 
@@ -22,3 +22,5 @@ Started 2026-12-30 03:30. Updated 04:00. All done by about **05:30 to 06:00** (r
 - 03:49 `shape-hair` traces hairs along a sculpted shape (`shape_hair.blood`): 57,299 hairs in 3 s from mesh-2-hair's own example, waves and strands followed.
 - 03:52 `metahuman` now takes any rigged glTF: two Rocketbox people and two slider people became MetaHumans on the first try, skins 2.6 to 2.9 mm apart. Broke on them: guessed wrists (fixed, real joints are used); low-poly sources leave facets.
 - 04:00 Pose-driven bones: `dna_pose.blood`, `dna --bend`; same as OpenRigLogic compiled here within 0.06 mm over 12 poses.
+- 04:07 Clothes: `sewing.blood`, `person --wear pattern.json`; four GarmentCode patterns worn by four bodies (`test_run/next/sew/sheet.png`).
+- 04:30 Light followed through skin and hair: `bvh.blood`, `trace.blood`, `studio --trace 128` (3 minutes for one bust; the plain studio picture is unchanged). `import` tried in the Unreal editor. 30 of 30 tests and 13 of 13 `carry` checks pass.

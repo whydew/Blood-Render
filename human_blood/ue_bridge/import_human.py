@@ -4,7 +4,7 @@ Not Blood: it must run inside Unreal's own Python.
 
   UnrealEditor.exe MyProject.uproject -ExecCmds="py ue_bridge/import_human.py --who maya --carry export --metahuman metahuman"
 
---carry      folder of `carry`: rigged mesh with face shapes, materials with its maps, lighter copies, the hair as a Groom
+--carry      folder of `carry` (or of `export` and `import`): rigged mesh with face shapes, materials with its maps, lighter copies, the hair as a Groom
 --metahuman  folder of `metahuman`: <who>_face.dna and <who>_body.dna become a MetaHuman Character (plugin MetaHumanCharacter)
 Either may be left out. Everything lands in /Game/Humans/<who>.
 """
@@ -69,6 +69,8 @@ def bring_carried(folder, who, home):
         if not LIB.does_asset_exist(f"{home}/SP_Skin") else unreal.load_asset(f"{home}/SP_Skin")
     look = {}
     for slot, part in (("M_Skin", "face"), ("M_Body", "body")):
+        if f"{who}_{part}_c" not in maps:   # a project character keeps the materials of its glTF
+            continue
         look[slot] = done(material(
             home, f"M_{who}_{part}", unreal.MaterialShadingModel.MSM_SUBSURFACE_PROFILE,
             {P.MP_BASE_COLOR: maps[f"{who}_{part}_c"], P.MP_NORMAL: maps[f"{who}_{part}_n"]},

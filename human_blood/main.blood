@@ -6,7 +6,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  init --project X.uproject [--route metahuman|open] [--quality high|light]\n")?
     std.sys.Stdio.write_out("  new <who|file.json> [--preset P] [--name N] [--mesh file.obj] [--picture VIEW PATH ...]\n")?
     std.sys.Stdio.write_out("  check <who|file.py|file.json> [--json]\n")?
-    std.sys.Stdio.write_out("  import <who|file.py|file.json> [--project X.uproject] [--editor UE_CMD] [--json]\n")?
+    std.sys.Stdio.write_out("  import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]\n")?
     std.sys.Stdio.write_out("  presets\n")?
     std.sys.Stdio.write_out("agent/editor commands:\n")?
     std.sys.Stdio.write_out("  info <file.json>\n")?
@@ -28,7 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle|--weight|--height|--proportions|--african|--asian|--caucasian 0..1] [--out person.png]\n")?
     std.sys.Stdio.write_out("  shape-hair <hair.obj> <head.obj> [--count 60000] [--color r,g,b] [--out DIR]\n")?
     std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
-    std.sys.Stdio.write_out("  studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]\n")?
+    std.sys.Stdio.write_out("  studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]\n")?
     std.sys.Stdio.write_out("  pack-faces <FaceXModel-dir> <faces.bin>\n")?
     std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
@@ -315,7 +315,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "import" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: import <who|file.py|file.json> [--project X.uproject] [--editor UE_CMD] [--json]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]" } }
                 let as_json = false
                 let project = ""
                 let editor = ""
@@ -333,16 +333,18 @@ pub fn main() -> u8 {
                 let work = std.path.join("humans/_workshop", c.name)
                 provide { std.tasks.PoolTasks } { do_export(c, work, 512)? }
                 let man_p = std.path.join(work, "${c.name}_manifest.json")
-                let bridge = "ue_bridge/import_manifest.py"
-                let ue_cmd = "$editor \"$project\" -run=pythonscript -script=\"$bridge --manifest $man_p\""
+                let bridge = "ue_bridge/import_human.py"
+                // Unreal starts in a folder of its own
+                let ask = "${std.sys.Fs.resolve(bridge)?} --who ${c.name} --carry ${std.sys.Fs.resolve(work)?}".replace("\\", "/")
+                let ue_cmd = "$editor \"$project\" -ExecCmds=\"py $ask\""
                 if as_json {
-                    std.sys.Stdio.write_out("{\"ok\":true,\"name\":\"${c.name}\",\"manifest\":\"$man_p\",\"ue_command\":\"$bridge --manifest $man_p\"}\n")?
+                    std.sys.Stdio.write_out("{\"ok\":true,\"name\":\"${c.name}\",\"manifest\":\"$man_p\",\"ue_command\":\"$ask\"}\n")?
                 } else {
                     std.sys.Stdio.write_out("prepared import bundle for ${c.name}: $man_p\n")?
                     if editor.len() > 0 && project.len() > 0 {
                         std.sys.Stdio.write_out("run in Unreal: $ue_cmd\n")?
                     } else {
-                        std.sys.Stdio.write_out("next: pass $man_p to UnrealEditor-Cmd with $bridge\n")?
+                        std.sys.Stdio.write_out("next: run this in the editor: py $ask\n")?
                     }
                 }
                 return 0
@@ -872,7 +874,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "studio" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]" } }
                 let who = ""
                 let given = ""
                 let sheet = "bust"
@@ -882,6 +884,7 @@ pub fn main() -> u8 {
                 let ss: u64 = 3
                 let lights: u64 = 80
                 let hair = true
+                let paths: u64 = 0
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--bald" { hair = false; i += 1; continue }
@@ -895,6 +898,7 @@ pub fn main() -> u8 {
                     else if args[i] == "--scale" { scale = human_blood.parse_f32_or(val, 1.0) }
                     else if args[i] == "--ss" { ss = human_blood.parse_u64_or(val, 3) }
                     else if args[i] == "--lights" { lights = human_blood.parse_u64_or(val, 80) }
+                    else if args[i] == "--trace" { paths = human_blood.parse_u64_or(val, 8) }
                     else { fail human_blood.Err { msg: "studio: unknown option ${args[i]}" } }
                     i += 2
                 }
@@ -905,7 +909,7 @@ pub fn main() -> u8 {
                 let look = human_blood.load_look(at, sheet == "body")?
                 std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")?
                 open_review(out_path)
-                let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, look, sheet == "body", scale, ss, lights, only, hair)? }
+                let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, look, sheet == "body", scale, ss, lights, only, hair, paths)? }
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("photographed $who ($sheet) -> $out_path (${img.w}x${img.h})\n")?
                 return 0

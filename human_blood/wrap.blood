@@ -391,3 +391,21 @@ pub fn wrap_person(dir: str, who: str, face: str, body: str, out: str) -> str ne
     std.sys.Fs.write(std.path.join(out, "${who}_body.dna"), bb)?
     "her skin and MetaHuman's lie ${w.off * 1000.0} mm apart on average, ${w.folded} triangles turned over"
 }
+
+test "a turn takes one direction to the other, and what sits near skin goes along with it" {
+    provide { std.tasks.PoolTasks } {
+        let u = v_norm(v3(0.3, -0.5, 0.8))
+        let v = v_norm(v3(-0.6, 0.2, 0.4))
+        let r = turn_onto(u, v)
+        let got = v_add(v_scale(r[0], u.x), v_add(v_scale(r[1], u.y), v_scale(r[2], u.z)))
+        assert v_len(v_sub(got, v)) < 1e-5
+        for k in 0..3 { assert (v_len(r[k]) - 1.0).abs() < 1e-5 }
+
+        // one side stays, the other is lifted: the point near the lifted side goes up with it
+        let skin: [Vec3; 2] = [v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 0.0)]
+        let by: [Vec3; 2] = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)]
+        let pos: [Vec3; 3] = [v3(0.5, 0.0, 0.0), v3(9.5, 0.0, 0.0), v3(5.0, 0.0, 0.0)]
+        let m = moved_with(pos, skin, by)
+        assert m[0].z < 0.01 && m[1].z > 0.99 && (m[2].z - 0.5).abs() < 1e-3
+    }
+}

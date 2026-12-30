@@ -1,5 +1,21 @@
 # Status
 
+## 2026-12-30: ten integrations
+
+| Source, commit, licence | Now in | What it does here |
+|---|---|---|
+| [MetaHuman Maker](https://github.com/TREE-Ind/MetahumanMaker) dfd4c40, MIT | `wrap.blood` | `metahuman`: a fitted, slider or rigged person as a MetaHuman, bones included |
+| [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic) d3d329b, MIT | `dna_pose.blood` | `dna --bend`: small bones keep knees and elbows full |
+| [mesh-2-hair](https://github.com/vibegameengine/mesh-2-hair) 7024f03, MIT | `shape_hair.blood` | `shape-hair`: single hairs along a sculpted shape |
+| [Anny](https://github.com/naver/anny) 8f35dc2, Apache-2.0, CC0 shapes | `anny.blood` | `person`: age, sex, weight and muscle sliders |
+| [GarmentCode](https://github.com/maria-korosteleva/GarmentCode) 3b3c23c, MIT | `sewing.blood` | `person --wear`: clothes sewn from a pattern |
+| [tinybvh](https://github.com/jbikker/tinybvh) 58439ef, MIT | `bvh.blood` | What a ray hits first |
+| [Cycles](https://github.com/blender/cycles) 7c48cb7, Apache-2.0 | `trace.blood` | `studio --trace`: light followed through skin and hair |
+
+- `ue_bridge/import_human.py` replaces `import_manifest.py`. In the Unreal 5.9 editor Maya came in with rig, hair and as a MetaHuman Character, and a project character with rig, materials and walk. Exports carry a walk with the skirt hanging.
+- Checked: bends match compiled OpenRigLogic within 0.06 mm over 12 poses, sliders match Anny's data within 0.0002 mm, two Microsoft Rocketbox and two slider people became MetaHumans (skins 2.6 to 2.9 mm apart, Maya 0.95 mm).
+- Open: GarmentCode's programs that draw patterns are not ported, only its files are read. Traced hair is darker than in the plain studio. mesh-2-hair's beards are left out.
+
 ## 2026-12-30: three more repos and two Unreal files ported
 
 | Source, commit, licence | Now in | What it does here |

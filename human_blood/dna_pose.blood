@@ -385,11 +385,11 @@ pub fn parse_bends(s: str) -> Vec<(str, Vec3)> fails { Err } {
 test "a bent knee is told apart from the sculpted ones" {
     // the left knee of Epic's MetaHuman body, with what OpenRigLogic at d3d329b answers
     let goals = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, -0.866025, 0.5, 0.0, 0.0, -0.707107, 0.707107, 0.0, 0.0, -0.965926, 0.258819, 0.0, 0.0, -0.422618, 0.906308, 0.0, 0.0, -0.906308, 0.422618]
-    let s = make_sense([0, 1, 2, 3], [0, 1, 2, 3, 4, 5], goals, 50.0 * PI / 180.0, 0.001, [1, 1, 2, 0, 0, 0])?
+    let s = make_sense([0, 1, 2, 3], [0, 1, 2, 3, 4, 5], goals, 50.0 * PI / 180.0, 0.001, [1, 1, 2, 1, 0, 0])?
     let q = Quat { x: 0.1, y: 0.0, z: -0.5, w: 0.860233 }
     let w = sensed(s, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [q])
-    let said = [0.0f32, 0.002331, 0.242279, 0.0, 0.742511, 0.0]
-    for i in 0..6 { assert (w[i] - said[i]).abs() < 2e-3 }
+    let said = [0.0119f32, 0.002331, 0.242279, 0.0, 0.742511, 0.0]
+    for i in 0..6 { assert (w[i] - said[i]).abs() < 5e-4 }
 
     let twist = q_twist(q, 0)
     let half = q_mul(q_back(twist), q_less(q_back(q_mul(q, q_back(twist))), 0.5))

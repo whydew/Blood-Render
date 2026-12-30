@@ -210,3 +210,22 @@ pub fn sort_slots(r: Rigged) -> Mesh {
     }
     m
 }
+
+test "bones of other skeletons get Unreal's names, and extra ones hand on what they hold" {
+    assert mannequin_bone("Bip01 L UpperArm") == "upperarm_l" && mannequin_bone("mixamorig:RightUpLeg") == "thigh_r"
+    assert mannequin_bone("mixamorig:Hips") == "pelvis" && mannequin_bone("Bip01 R Calf") == "calf_r" && mannequin_bone("tail") == "tail"
+
+    // the 17 bones, with a twist bone between the left upper and lower arm
+    let rig = Rig { names: [], bones: [], held: [] }
+    let twist = BONE_LOWERARM_L
+    for k in 0..NUM_BONES {
+        if k == twist { rig.names.push("twist"); rig.bones.push(Bone { parent: BONE_UPPERARM_L.to_i32(), rest: v3(0.0, 0.0, 0.0) }) }
+        rig.names.push(bone_name(k))
+        rig.bones.push(Bone { parent: if k == twist { twist.to_i32() } else { k.to_i32() - 1 }, rest: v3(0.0, 0.0, 1.0) })
+    }
+    rig.held.push(held_by(twist, 0.75, twist + 1, 0.25))
+    let r = seventeen(rig)?
+    assert r.bones.len() == NUM_BONES && r.bones[twist].parent == BONE_UPPERARM_L.to_i32()
+    let h = r.held[0]
+    assert h.b[0].to_u64() == BONE_UPPERARM_L && (h.w[0] - 0.75).abs() < 1e-5 && h.b[1].to_u64() == twist
+}
