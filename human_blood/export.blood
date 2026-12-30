@@ -338,7 +338,7 @@ pub fn export_character(dir: str, who: str, look: PersonLook, out: str, size: u6
     let odd: u64 = 0
     for p in back.pos { if !(p.x.abs() < 3.0 && p.y.abs() < 3.0 && p.z.abs() < 3.0) { odd += 1 } }
     checks.push(MeasureResult { what: "reads back", ok: odd == 0 && back.tris.len() == m.tris.len(), says: "${back.tris.len()} of ${m.tris.len()} triangles, $odd points not finite" })
-    std.sys.Fs.write(std.path.join(out, "${who}_hair.abc"), groom_abc(s.hair, 24))?
+    std.sys.Fs.write(std.path.join(out, "${who}_hair.abc"), groom_abc(s.hair, 24, root_uvs(s.hair, m, [SLOT_FACE])))?
     std.sys.write_text(std.path.join(out, "measured.json"), measured_json(checks))?
     checks
 }

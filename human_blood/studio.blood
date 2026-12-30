@@ -6,6 +6,10 @@ namespace human_blood
 // so soft shadows, occlusion and light through hair all come from one sum. Skin light is spread under the
 // surface per colour, everything ends in the ACES film curve. Lengths are centimetres.
 
+const HAIR_ROUGH: f32 = 0.30         // along the hair, and round it
+const HAIR_ROUGH_ROUND: f32 = 0.20
+const HAIR_SHINE: f32 = 0.20
+
 /// Colour and normal picture of one material.
 pub struct Maps {
     pub gain: Vec3       // the picture is this much too dark
@@ -349,12 +353,18 @@ pub fn normal_at(t: Image, u: f32, v: f32) -> Vec3 {
 /// How much of a light reaches a point; hair in the way lets some through.
 @inline
 priv fn lit(l: Light, m: LightMap, c: Vec3, half: f32, p: Vec3, jx: f32, jy: f32, bias: f32, thick: f32) -> f32 {
+    let h = hair_before(l, m, c, half, p, jx, jy, bias)
+    if h < 0.0 { 0.0 } else { (-thick * h).exp() }
+}
+
+/// Centimetres of hair between a light and a point, -1 where something solid is in the way.
+@inline
+priv fn hair_before(l: Light, m: LightMap, c: Vec3, half: f32, p: Vec3, jx: f32, jy: f32, bias: f32) -> f32 {
     let q = lm_cell(l, c, half, p, jx, jy)
-    if q >= LM * LM { return 1.0 }
+    if q >= LM * LM { return 0.0 }
     let d = v_dot(v_sub(p, c), l.dir)
-    if m.solid[q] > d + bias { return 0.0 }
-    let h = m.hair[q] - d - bias
-    if h <= 0.0 { 1.0 } else { (-thick * std.f32.min(h, 2.2)).exp() }
+    if m.solid[q] > d + bias { return -1.0 }
+    std.f32.max(0.0, std.f32.min(2.2, m.hair[q] - d - bias))
 }
 
 @derive(Copy)
@@ -1005,48 +1015,30 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, p: Vec3, u: f32, w: f32, see
     Lit { irr, alb, spec: v3(k, k * 0.98, k * 0.95) }
 }
 
-/// Light on single hairs: a white mirror highlight, a coloured one through the hair, and scattered colour.
+/// Light on single hairs (see fiber.blood), each lamp dimmed by the skin, cloth and hair between.
 priv fn light_strands(s: Strands, st: Stage, thick: f32) -> Vec<Vec3> needs { std.tasks.Tasks } {
     let out: Vec<Vec3> = Vec.filled(s.pts.len(), v3(0.0, 0.0, 0.0))
     let k = s.k
     std.tasks.par_for_chunks_mut(mut out, k * 64, { c, mut run =>
         for j in 0..(run.len() / k) {
             let id = c * 64 + j
-            let col = s.tone[id]
-            let tint = v3(col.x.sqrt() * 1.0, col.y.sqrt() * 0.95, col.z.sqrt() * 0.9)
+            let f = fiber(s.tone[id], HAIR_ROUGH, HAIR_ROUGH_ROUND, HAIR_SHINE)
             for i in 0..k {
                 let p = s.pts[id * k + i]
                 let a = s.pts[id * k + (if i > 0 { i - 1 } else { i })]
                 let b = s.pts[id * k + (if i + 1 < k { i + 1 } else { i })]
                 let t = v_norm(v_sub(b, a))
-                let sr = v_dot(t, st.v.d)
-                let cr = std.f32.max(0.05, (1.0 - sr * sr).sqrt())
                 let sum = v3(0.0, 0.0, 0.0)
                 for q in 0..st.lights.len() {
                     let l = st.lights[q]
                     let jx = rnd(id * 64 + i, q.to_u32() * 2 + 500) * 2.0 - 1.0
                     let jy = rnd(id * 64 + i, q.to_u32() * 2 + 501) * 2.0 - 1.0
-                    let vis = lit(l, st.maps[q], st.c, st.half, p, jx, jy, 0.10, thick)
-                    if vis < 0.004 { continue }
-                    let si = v_dot(t, l.dir)
-                    let ci = std.f32.max(0.02, (1.0 - si * si).sqrt())
-                    let cphi = unit01(((v_dot(l.dir, st.v.d) - si * sr) / (ci * cr)) * 0.5 + 0.5)
-                    let hm = (si + sr) * 0.5
-                    // scales tilt the first highlight to the root, the second to the tip
-                    let r1 = hm + 0.07
-                    let r2 = hm - 0.10
-                    let m1 = (-r1 * r1 * 42.0).exp() * 0.30
-                    let m2 = (-r2 * r2 * 13.0).exp() * 0.42 * cphi * cphi
-                    let tt = (-hm * hm * 20.0).exp() * unit01(1.0 - cphi * 2.2) * 1.5
-                    let d = ci * (0.45 + 0.55 * cphi) + 0.10
-                    let m = m1 * (0.35 + 0.65 * cphi)
-                    sum = v3(
-                        sum.x + l.rad.x * vis * (col.x * (d + tt) + tint.x * m2 * 0.72 + m * 0.12),
-                        sum.y + l.rad.y * vis * (col.y * (d + tt) + tint.y * m2 * 0.72 + m * 0.115),
-                        sum.z + l.rad.z * vis * (col.z * (d + tt) + tint.z * m2 * 0.72 + m * 0.11),
-                    )
+                    let deep = hair_before(l, st.maps[q], st.c, st.half, p, jx, jy, 0.10)
+                    if deep < 0.0 { continue }
+                    sum = v_add(sum, v_mul(l.rad, fiber_light(f, t, l.dir, st.v.d, hairs_between(deep * thick))))
                 }
-                run[j * k + i] = sum
+                // `rad` is the light a white wall sends back: pi times less than it gets
+                run[j * k + i] = v_scale(sum, 3.14159265)
             }
         }
     })
@@ -1237,19 +1229,16 @@ pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64
         irr.push(Vec4 { x: a.irr.x / c, y: a.irr.y / c, z: a.irr.z / c, w: if a.skin > 0.0 { a.z / c } else { 1e9 } })
     }
     let px = sh.px_cm * k
-    let across = spread(irr, w, h, px, true)
-    let both = spread(across, w, h, px, false)
+    let soft = spread(irr, w, h, px)
 
     for y in 0..h {
         for x in 0..w {
             let a = acc[y * w + x]
             let c = a.rest
             if a.skin > 0.0 {
-                let g = both[y * w + x]
-                let o = irr[y * w + x]
+                let g = soft[y * w + x]
                 let m = 1.0 / a.skin
-                let li = v3(o.x * 0.15 + g.x * 0.85, o.y * 0.30 + g.y * 0.70, o.z * 0.45 + g.z * 0.55)
-                let lit = film3(v_scale(v_add(v_mul(li, a.alb), a.spec), m))
+                let lit = film3(v_scale(v_add(v_mul(v3(g.x, g.y, g.z), a.alb), a.spec), m))
                 c = v_add(c, v_scale(lit, a.skin))
             }
             let p = (y * img.w + ox + x) * 3
@@ -1273,45 +1262,81 @@ priv struct Vec4 {
     w: f32
 }
 
-/// One direction of the under-skin blur; `w` is depth, light does not jump between far apart places.
-priv fn spread(src: [Vec4], w: u64, h: u64, px: f32, flat: bool) -> Vec<Vec4> needs { std.tasks.Tasks } {
-    let sr = 0.13 * px
-    let sg = 0.07 * px
-    let sb = 0.05 * px
-    let reach = (sr * 2.4).to_u64() + 1
-    let kr: Vec<f32> = []
-    let kg: Vec<f32> = []
-    let kb: Vec<f32> = []
-    for i in 0..=reach {
-        let d = i.to_f32()
-        kr.push((-d * d / (2.0 * sr * sr + 1e-6)).exp())
-        kg.push((-d * d / (2.0 * sg * sg + 1e-6)).exp())
-        kb.push((-d * d / (2.0 * sb * sb + 1e-6)).exp())
+/// How far light travels under skin before it comes out again: red, green, blue, in centimetres (Jensen et al. 2001,
+/// "skin 1"), and how much of each skin sends back.
+const SKIN_PATH: [f32; 3] = [0.3673, 0.1367, 0.0683]
+const SKIN_BACK: [f32; 3] = [0.60, 0.35, 0.23]
+const SKIN_TAPS: u64 = 40
+
+/// Length of the falloff for a colour: Burley's fit for light from one spot.
+priv fn falloff(path: f32, back: f32) -> f32 {
+    let a = back - 0.33
+    path / (3.5 + 100.0 * a * a * a * a)
+}
+
+/// Share of the light that comes out within `x` falloffs of where it went in.
+priv fn out_within(x: f32) -> f32 { 1.0 - 0.25 * (-x).exp() - 0.75 * (-x / 3.0).exp() }
+
+/// The other way round: how many falloffs away the share `u` has come out.
+priv fn out_at(u: f32) -> f32 {
+    let q = 1.0 - u
+    let g = std.f32.pow(1.0 + 4.0 * q * (2.0 * q + (1.0 + 4.0 * q * q).sqrt()), 1.0 / 3.0)
+    3.0 * ((1.0 + 1.0 / g + g) / (4.0 * q)).ln()
+}
+
+/// Light that comes out `x` falloffs away, per area.
+priv fn comes_out(x: f32) -> f32 { ((-x).exp() + (-x / 3.0).exp()) / std.f32.max(1e-4, x) }
+
+/// Light spreads under the skin after Burley's profile, sampled where most of it comes out. `w` is depth: what lies
+/// deeper is further away. `px` is pixels to a centimetre.
+///
+/// Ported from Unreal Engine 5.9 (Unreal Engine EULA): BurleyNormalizedSSSCommon.ush and
+/// SubsurfaceBurleyNormalized.ush. Change: every colour has samples of its own, so none needs weighting by another's.
+priv fn spread(src: [Vec4], w: u64, h: u64, px: f32) -> Vec<Vec4> needs { std.tasks.Tasks } {
+    // for every colour and sample: how far, and the falloff; the pixel itself keeps what comes out inside it
+    let far: Vec<f32> = []
+    let own: Vec<f32> = []
+    let d: Vec<f32> = []
+    for c in 0..3 {
+        d.push(falloff(SKIN_PATH[c], SKIN_BACK[c]) * px)
+        own.push(out_within(0.5 / d[c]))
+        for i in 0..SKIN_TAPS { far.push(out_at(own[c] + (1.0 - own[c]) * (i.to_f32() + 0.5) / SKIN_TAPS.to_f32())) }
     }
     let out: Vec<Vec4> = Vec.filled(w * h, Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1e9 })
     std.tasks.par_for_chunks_mut(mut out, w, { y, mut row =>
         for x in 0..w {
-            let c = src[y * w + x]
-            if c.w > 1e8 { continue }
-            let sum = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: c.w }
-            let nr: f32 = 0.0
-            let ng: f32 = 0.0
-            let nb: f32 = 0.0
-            for i in 0..(2 * reach + 1) {
-                let at = if flat { x + i } else { y + i }
-                if at < reach || at - reach >= (if flat { w } else { h }) { continue }
-                let q = if flat { src[y * w + at - reach] } else { src[(at - reach) * w + x] }
-                if (q.w - c.w).abs() > 0.7 { continue }
-                let d = if i > reach { i - reach } else { reach - i }
-                sum.x = sum.x + q.x * kr[d]
-                sum.y = sum.y + q.y * kg[d]
-                sum.z = sum.z + q.z * kb[d]
-                nr = nr + kr[d]
-                ng = ng + kg[d]
-                nb = nb + kb[d]
+            let me = src[y * w + x]
+            if me.w > 1e8 { continue }
+            let turn = 6.2831853 * rnd(y * w + x, 611)
+            let got: [f32; 3] = [me.x, me.y, me.z]
+            for c in 0..3 {
+                let sum: f32 = 0.0
+                let all: f32 = 0.0
+                for i in 0..SKIN_TAPS {
+                    let r = far[c * SKIN_TAPS + i]
+                    let a = turn + i.to_f32() * 2.3999632
+                    let sx = x.to_f32() + 0.5 + a.cos() * r * d[c]
+                    let sy = y.to_f32() + 0.5 + a.sin() * r * d[c]
+                    if sx < 0.0 || sy < 0.0 || sx >= w.to_f32() || sy >= h.to_f32() { continue }
+                    let q = src[sy.to_u64() * w + sx.to_u64()]
+                    if q.w > 1e8 { continue }
+                    let deep = (q.w - me.w) * px / d[c]
+                    let k = comes_out((r * r + deep * deep).sqrt()) / comes_out(r)
+                    sum += k * (if c == 0 { q.x } else if c == 1 { q.y } else { q.z })
+                    all += k
+                }
+                if all > 0.0 { got[c] = got[c] * own[c] + sum / all * (1.0 - own[c]) }
             }
-            row[x] = Vec4 { x: sum.x / nr, y: sum.y / ng, z: sum.z / nb, w: c.w }
+            row[x] = Vec4 { x: got[0], y: got[1], z: got[2], w: me.w }
         }
     })
     out
+}
+
+test "light under skin comes out as Burley says" {
+    for u in [0.1f32, 0.5, 0.9, 0.99] { assert (out_within(out_at(u)) - u).abs() < 1e-3 }
+    // all of it comes out somewhere: the profile summed over rings
+    let sum: f32 = 0.0
+    for i in 0..4000 { let x = (i.to_f32() + 0.5) * 0.01; sum += comes_out(x) * x * 0.01 / 4.0 }
+    assert (sum - 1.0).abs() < 1e-3
 }

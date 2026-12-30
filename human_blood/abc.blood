@@ -4,6 +4,8 @@ namespace human_blood
 //
 // Ported from mesh-2-hair, github.com/vibegameengine/mesh-2-hair at 7024f03, MIT licence:
 // packages/plugin-mesh2hair/src/mesh2hair/alembicExporter.ts (Ogawa container and groom layout).
+// Root UVs, closest guides and their weights are laid out as Unreal Engine 5.9 reads them: GroomBuilder.cpp and
+// AlembicHairTranslator.cpp (Unreal Engine EULA).
 
 const OG_DATA: u64 = 1 << 63        // a pointer to data, not to a group
 const POD_BOOL: u32 = 0
@@ -129,8 +131,66 @@ priv fn groom_meta(scope: str, extent: u32, pod: str) -> str {
 /// Where the glTF importer of Unreal puts a point of ours: hair and body land on each other.
 priv fn to_unreal(p: Vec3) -> Vec3 { v3(p.x, -p.y, p.z) }
 
-/// The chosen hairs as one curve object, each `rows` points long.
-priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], rows: u64, guide: bool) -> Node {
+/// The three guides a hair moves with, and how much of each.
+@derive(Copy)
+priv struct Follow {
+    who: [u32; 3]
+    much: [f32; 3]
+}
+
+/// For every hair the guides whose root, middle and tip lie closest. Nearer guides pull more, by distance squared.
+priv fn follows(s: Strands, lead: [u32]) -> Vec<Follow> needs { std.tasks.Tasks } {
+    let out: Vec<Follow> = Vec.filled(s.tone.len(), Follow { who: [lead[0]; 3], much: [1.0, 0.0, 0.0] })
+    let at: Vec<[f32; 9]> = []
+    for g in lead { at.push(shape_of(s, g.to_u64())) }
+    std.tasks.par_for_chunks_mut(mut out, 512, { c, mut run =>
+        for q in 0..run.len() {
+            let me = shape_of(s, c * 512 + q)
+            let near: [f32; 3] = [1e18; 3]
+            for g in 0..lead.len() {
+                let d: f32 = 0.0
+                for a in 0..9 { let e = at[g][a] - me[a]; d += e * e }
+                if d >= near[2] { continue }
+                let j: u64 = 2
+                while j > 0 && d < near[j - 1] { near[j] = near[j - 1]; run[q].who[j] = run[q].who[j - 1]; j -= 1 }
+                near[j] = d
+                run[q].who[j] = lead[g]
+            }
+            let sum: f32 = 0.0
+            for j in 0..3 { run[q].much[j] = 1.0 / (near[j] + 1e-4); sum += run[q].much[j] }
+            for j in 0..3 { run[q].much[j] = run[q].much[j] / sum }
+        }
+    })
+    out
+}
+
+priv fn shape_of(s: Strands, i: u64) -> [f32; 9] {
+    let out: [f32; 9] = [0.0; 9]
+    for a in 0..9 { out[a] = spread_of(s, s.k, i, a) }
+    out
+}
+
+/// Where each hair (centimetres) grows on the picture of the skin (`m`, metres): the nearest place on the triangles
+/// of the slots `on`. Counted from the picture's lower left corner, as groom files do.
+pub fn root_uvs(s: Strands, m: Mesh, on: [u32]) -> Vec<(f32, f32)> {
+    let tris: Vec<Tri> = []
+    for t in m.tris { if one_of(on, t.mat) { tris.push(t) } }
+    let skin = nearby(m.pos, tris, 0.004)
+    let out: Vec<(f32, f32)> = Vec.with_capacity(s.tone.len())
+    for i in 0..s.tone.len() {
+        let hit = nearest_spot(skin, v_scale(s.pts[i * s.k], 0.01), 0.1)
+        if hit is .Some(h) {
+            let a = m.uv[h.tri.a.to_u64()]
+            let b = m.uv[h.tri.b.to_u64()]
+            let c = m.uv[h.tri.c.to_u64()]
+            out.push((a.0 * h.w.x + b.0 * h.w.y + c.0 * h.w.z, a.1 * h.w.x + b.1 * h.w.y + c.1 * h.w.z))
+        } else { out.push((0.0, 0.0)) }
+    }
+    out
+}
+
+/// The chosen hairs as one curve object, each `rows` points long. `follow` is empty for guides.
+priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], rows: u64, guide: bool, uvs: [(f32, f32)], follow: [Follow]) -> Node {
     let n = pick.len()
     let pos = std.bytes.Bytes.with_capacity(n * rows * 12)
     let wide = std.bytes.Bytes.with_capacity(n * rows * 4)
@@ -139,6 +199,9 @@ priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], ro
     let ids = std.bytes.Bytes.with_capacity(n * 4)
     let flag = std.bytes.Bytes.with_capacity(n * 4)
     let group = std.bytes.Bytes.with_capacity(n * 4)
+    let root = std.bytes.Bytes.with_capacity(n * 8)
+    let led = std.bytes.Bytes.with_capacity(n * 12)
+    let much = std.bytes.Bytes.with_capacity(n * 12)
     let lo = v3(1e9, 1e9, 1e9)
     let hi = v3(-1e9, -1e9, -1e9)
     for id in pick {
@@ -161,6 +224,8 @@ priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], ro
         ids.push_u32_le(id)
         flag.push_u32_le(if guide { 1 } else { 0 })
         group.push_u32_le(0)
+        if uvs.len() > 0 { put_f32(mut root, uvs[i].0); put_f32(mut root, uvs[i].1) }
+        if follow.len() > 0 { for j in 0..3 { led.push_u32_le(follow[i].who[j]); put_f32(mut much, follow[i].much[j]) } }
     }
     let bounds = std.bytes.Bytes.with_capacity(48)
     for x in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] { bounds.push_u64_le(x.to_f64().to_bits()) }
@@ -180,7 +245,13 @@ priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], ro
     let gr = og_leaf(mut f, "groom_group_id", POD_I32, 1, move group, true, whole)
     let gi = og_leaf(mut f, "groom_id", POD_I32, 1, move ids, true, whole)
     let gc = og_leaf(mut f, "groom_color", POD_F32, 3, move tone, true, groom_meta("vtx", 3, "float32_t"))
-    let extra = og_compound(mut f, ".arbGeomParams", [gg, gr, gi, gw, gc], "")
+    let more: Vec<Node> = [gg, gr, gi, gw, gc]
+    if uvs.len() > 0 { more.push(og_leaf(mut f, "groom_root_uv", POD_F32, 2, move root, true, groom_meta("uni", 2, "float32_t"))) }
+    if follow.len() > 0 {
+        more.push(og_leaf(mut f, "groom_closest_guides", POD_I32, 3, move led, true, groom_meta("uni", 3, "int32_t")))
+        more.push(og_leaf(mut f, "groom_guide_weights", POD_F32, 3, move much, true, groom_meta("uni", 3, "float32_t")))
+    }
+    let extra = og_compound(mut f, ".arbGeomParams", more, "")
     let schema = "schema=AbcGeom_Curve_v2;schemaBaseType=AbcGeom_GeomBase_v1"
     let geom = og_compound(mut f, ".geom", [nb, np, nc, nk, nw, extra], schema)
     let props = og_compound(mut f, "", [geom], "")
@@ -188,8 +259,9 @@ priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], ro
 }
 
 /// The hair as the bytes of an Alembic groom, `rows` points to a hair, in Unreal's centimetres. About one hair
-/// in a hundred is also given as a guide for the hair to move with.
-pub fn groom_abc(s: Strands, rows: u64) -> Vec<u8> {
+/// in a hundred is also given as a guide, and every hair names the three it moves with. `uvs` are `root_uvs`, or
+/// nothing.
+pub fn groom_abc(s: Strands, rows: u64, uvs: [(f32, f32)]) -> Vec<u8> needs { std.tasks.Tasks } {
     let f = std.bytes.Bytes.with_capacity(s.tone.len() * rows * 30 + 4096)
     f.push_str("Ogawa")
     f.push_byte(0xff)
@@ -201,8 +273,8 @@ pub fn groom_abc(s: Strands, rows: u64) -> Vec<u8> {
     for i in 0..s.tone.len() { all.push(i.to_u32()) }
     let lead: Vec<u32> = []
     for c in clumps(s, 100) { lead.push(c[0]) }
-    let guides = og_curves(mut f, "Guides", s, lead, rows, true)
-    let hairs = og_curves(mut f, "RenderStrands", s, all, rows, false)
+    let guides = og_curves(mut f, "Guides", s, lead, rows, true, uvs, [])
+    let hairs = og_curves(mut f, "RenderStrands", s, all, rows, false, uvs, follows(s, lead))
 
     let one = std.bytes.Bytes.with_capacity(2)
     one.push_u16_le(1)
@@ -244,10 +316,33 @@ pub fn groom_abc(s: Strands, rows: u64) -> Vec<u8> {
 
 test "an archive opens with its mark and points at its last group" {
     let s = Strands { k: 3, pts: [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 2.0)], tone: [v3(0.1, 0.1, 0.1)], wide: [0.01], taper: 0.3 }
-    let b = groom_abc(s, 3)
+    let b = provide { std.tasks.PoolTasks } { groom_abc(s, 3, [(0.5, 0.25)]) }
     assert b[0] == 79 && b[5] == 0xff && b[7] == 1
     let at: u64 = 0
     for i in 0..8 { at = at | (b[8 + i].to_u64() << (i * 8)) }
     assert at + 56 == b.len()           // a group of six entries
     assert b[at] == 6
+}
+
+test "a hair follows the guides next to it" {
+    let s = Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3 }
+    for i in 0..6 {
+        s.pts.push(v3(i.to_f32(), 0.0, 0.0))
+        s.pts.push(v3(i.to_f32(), 0.0, 1.0))
+        s.tone.push(v3(0.1, 0.1, 0.1))
+        s.wide.push(0.01)
+    }
+    let f = provide { std.tasks.PoolTasks } { follows(s, [5, 0, 3, 2]) }
+    assert f[1].who[2] == 3 && f[1].who[0] + f[1].who[1] == 2       // hairs 0 and 2 are equally near
+    assert f[3].who[0] == 3 && f[3].much[0] > 0.99
+    assert (f[4].much[0] + f[4].much[1] + f[4].much[2] - 1.0).abs() < 1e-5
+}
+
+test "a root finds its place on the picture" {
+    let m = empty_mesh()
+    for p in [(0.0f32, 0.0f32), (0.1, 0.0), (0.0, 0.1)] { m.pos.push(v3(p.0, p.1, 0.0)); m.nrm.push(v3(0.0, 0.0, 1.0)); m.uv.push((p.0 * 10.0, p.1 * 10.0)) }
+    m.tris.push(Tri { a: 0, b: 1, c: 2, mat: 4 })
+    let s = Strands { k: 2, pts: [v3(2.0, 3.0, 0.1), v3(2.0, 3.0, 5.0)], tone: [v3(0.1, 0.1, 0.1)], wide: [0.01], taper: 0.3 }
+    let q = root_uvs(s, m, [4])[0]
+    assert (q.0 - 0.2).abs() < 1e-4 && (q.1 - 0.3).abs() < 1e-4
 }
