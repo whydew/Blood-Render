@@ -419,6 +419,12 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
         let r = v_dot(c, c)
         if r < 1.0 && p.y > 9.0 { out[i] = v3(p.x, p.y, p.z + 0.16 * (1.0 - r)) }
     }
+    // the wings come down further at the back, so that the opening is as short as the profile shows it
+    for i in 0..out.len() {
+        let p = out[i]
+        let w = v3(0.0, (p.y - 10.20) / 0.62, (p.z - 149.24) / 0.75)
+        out[i] = v3(p.x, p.y, p.z - 0.24 * sstep(1.0, 0.15, v_len(w)) * sstep(1.15, 1.6, (p.x + 0.15).abs()) * sstep(2.8, 2.3, (p.x + 0.15).abs()))
+    }
     throat_apple(mut out, 139.8)
     // his left ear hangs as low as the right one
     let ear: Vec<bool> = Vec.filled(out.len(), false)
@@ -475,6 +481,9 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
 priv fn face_hairs(face: Part) -> Strands { let l = short_lashes(face); add_strands(mut l, felix_stubble(face)); l }
 
 /// Lashes of a man; the lash cards of the mesh crumple when the face is moulded.
+/// How far below the edge of his jaw a place is, as the profile shows that edge (above it: less than nothing).
+pub fn under_jaw(p: Vec3) -> f32 { table_at([(-0.11, 148.83), (0.43, 147.75), (1.05, 146.49), (1.67, 145.72), (2.72, 144.95), (4.00, 144.33), (5.16, 143.82), (6.32, 143.38), (7.89, 142.84), (9.27, 142.63), (10.17, 142.71)], p.y) - p.z }
+
 /// How close his stubble stands, by the place on the moulded head: moustache, chin, jaw, a little on the throat.
 pub fn beard_at(p: Vec3) -> f32 {
     if p.y < 1.0 || p.z < 139.5 || p.z > 150.5 { return 0.0 }
@@ -525,9 +534,9 @@ priv fn hair_sights() -> [Sight; 4] {
 /// His fair hair as the four portraits show it. No drawing shows his left: there the right one is mirrored.
 priv fn drawn_hair(h: Head, work: str) -> Strands needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let s = hair_sights()
-    let face: Vec<(f32, f32)> = [(470.0, 640.0), (464.0, 560.0), (446.0, 420.0), (448.0, 330.0), (470.0, 230.0), (560.0, 185.0), (640.0, 197.0), (760.0, 205.0), (830.0, 260.0), (858.0, 330.0), (872.0, 430.0), (888.0, 590.0), (868.0, 690.0), (842.0, 790.0), (838.0, 960.0), (434.0, 960.0), (424.0, 800.0), (376.0, 670.0), (376.0, 622.0)]
+    let face: Vec<(f32, f32)> = [(470.0, 640.0), (464.0, 560.0), (446.0, 420.0), (448.0, 330.0), (460.0, 240.0), (513.0, 203.0), (585.0, 183.0), (624.0, 191.0), (660.0, 206.0), (691.0, 184.0), (769.0, 205.0), (824.0, 244.0), (852.0, 289.0), (863.0, 339.0), (874.0, 411.0), (884.0, 490.0), (890.0, 590.0), (868.0, 690.0), (842.0, 790.0), (838.0, 960.0), (434.0, 960.0), (424.0, 800.0), (376.0, 670.0), (376.0, 622.0)]
     let coat: Vec<(f32, f32)> = [(0.0, 952.0), (1254.0, 952.0), (1254.0, 1254.0), (0.0, 1254.0)]
-    let turned: Vec<(f32, f32)> = [(602.0, 300.0), (640.0, 240.0), (719.0, 218.0), (810.0, 224.0), (885.0, 250.0), (950.0, 320.0), (972.0, 400.0), (962.0, 520.0), (953.0, 760.0), (936.0, 905.0), (880.0, 960.0), (880.0, 1254.0), (420.0, 1254.0), (440.0, 1010.0), (462.0, 880.0), (440.0, 760.0), (470.0, 700.0), (560.0, 672.0), (690.0, 640.0), (640.0, 540.0), (604.0, 440.0)]
+    let turned: Vec<(f32, f32)> = [(602.0, 300.0), (663.0, 244.0), (702.0, 217.0), (747.0, 203.0), (791.0, 211.0), (824.0, 234.0), (858.0, 222.0), (897.0, 250.0), (924.0, 305.0), (952.0, 361.0), (972.0, 422.0), (962.0, 520.0), (953.0, 760.0), (936.0, 905.0), (880.0, 960.0), (880.0, 1254.0), (420.0, 1254.0), (440.0, 1010.0), (462.0, 880.0), (440.0, 760.0), (470.0, 700.0), (560.0, 672.0), (690.0, 640.0), (640.0, 540.0), (604.0, 440.0)]
     let profile: Vec<(f32, f32)> = [(1062.0, 150.0), (1040.0, 230.0), (1004.0, 280.0), (975.0, 370.0), (960.0, 470.0), (972.0, 620.0), (780.0, 665.0), (680.0, 640.0), (610.0, 615.0), (612.0, 700.0), (622.0, 760.0), (606.0, 850.0), (575.0, 950.0), (520.0, 1030.0), (520.0, 1254.0), (1254.0, 1254.0), (1254.0, 150.0)]
     let nape: Vec<(f32, f32)> = [(0.0, 936.0), (1254.0, 936.0), (1254.0, 1254.0), (0.0, 1254.0)]
     // on his left no lock hangs before the brow
@@ -754,7 +763,7 @@ priv fn cut_scalp(face: Part, h: Head, c: Cut) -> Vec<f32> {
     let out: Vec<f32> = []
     for t in texels(face, 8, 0.0, SCALP_N, face.pos, face.nrm) {
         let q = v_sub(t.p, h.o)
-        out.push(if !t.on { 0.0 } else { sstep(0.8, 2.6, q.z - table_at(c.line, std.f32.atan2(q.x.abs(), q.y - 1.0) * 57.29578)) })
+        out.push(if !t.on { 0.0 } else { sstep(-0.1, 1.0, q.z - table_at(c.line, std.f32.atan2(q.x.abs(), q.y - 1.0) * 57.29578)) })
     }
     out
 }

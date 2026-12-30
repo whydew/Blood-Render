@@ -370,6 +370,14 @@ priv fn into_wisps(mut all: Vec<DrawnHair>) {
 
 const DRAWN_STEP: f32 = 0.22
 
+/// Every hair has its own hairline: a few begin on the skin before the drawn one, more and more the further behind it.
+/// Where to look on the drawings instead of at `p`: that far towards the middle of the face.
+priv fn own_line(id: u64, p: Vec3) -> Vec3 {
+    let far = 0.95 * std.f32.pow(rnd(id, 918), 0.36) + 0.02
+    let to = v_sub(v3(-0.15, 9.5, 1.5), p)
+    v_add(p, v_scale(v_norm(v3(to.x, 0.35 * to.y, to.z)), far * sstep(2.0, 4.5, p.y) * sstep(-3.5, -1.0, p.z)))
+}
+
 priv fn grow_one(h: Head, views: [HairView], s: HairShell, part: Parting, id: u64, bright: f32) -> Option<DrawnHair> {
     // a place on the shell, as many to every square centimetre
     let z = 2.0 * rnd(id, 901) - 1.0
@@ -379,22 +387,17 @@ priv fn grow_one(h: Head, views: [HairView], s: HairShell, part: Parting, id: u6
     if rnd(id, 903) > r * r / 240.0 { return .None }
     let p = v_add(CORE, v_scale(e, r))
     let first = told_at(views, s, h.o, p, falls(part, p))
-    if first.hair < 0.5 { return .None }
+    if first.hair < 0.5 || told_at(views, s, h.o, shell_place(s, own_line(id, p)), first.way).hair < 0.5 { return .None }
     // up to where it starts
     let up: Vec<(Vec3, Vec3)> = []
     let q = p
     let dir = v_scale(first.way, -1.0)
     let long = 1.0 + 27.0 * rnd(id, 904)
-    let late: u64 = 0
     while up.len().to_f32() * DRAWN_STEP < long {
         let t = told_at(views, s, h.o, q, dir)
-        if t.hair < 0.5 {
-            // no two hairs of the hairline start on one line
-            late = (6.0 * rnd(id, 918) * rnd(id, 919)).to_u64()
-            break
-        }
-        dir = v_norm(v_mix(dir, t.way, 0.6))
-        up.push((q, t.color))
+        if told_at(views, s, h.o, shell_place(s, own_line(id, q)), dir).hair < 0.5 { break }
+        if t.hair >= 0.5 { dir = v_norm(v_mix(dir, t.way, 0.6)) }
+        up.push((q, if t.hair < 0.5 && up.len() > 0 { up[up.len() - 1].1 } else if t.hair < 0.5 { first.color } else { t.color }))
         let next = shell_place(s, v_add(q, v_scale(dir, DRAWN_STEP)))
         // over the parting it does not go
         if next.z > 5.0 && next.y > part.behind && (next.x - part.x) * (q.x - part.x) <= 0.0 { break }
@@ -410,13 +413,15 @@ priv fn grow_one(h: Head, views: [HairView], s: HairShell, part: Parting, id: u6
     while down.len().to_f32() * DRAWN_STEP < most {
         let next = shell_place(s, v_add(q, v_scale(dir, DRAWN_STEP)))
         let t = told_at(views, s, h.o, next, dir)
-        if t.hair < 0.45 { out += DRAWN_STEP; if out > 0.35 * rnd(id, 907) { rim = true; break } } else { out = 0.0 }
+        // beside the face each hair keeps to its own line too, or all of them would follow one edge
+        let off = t.hair < 0.45 || told_at(views, s, h.o, shell_place(s, own_line(id, next)), dir).hair < 0.45
+        if off { out += DRAWN_STEP; if out > 0.35 * rnd(id, 907) { rim = true; break } } else { out = 0.0 }
         dir = v_norm(v_mix(dir, t.way, if t.hair < 0.45 { 0.0 } else { 0.6 }))
         q = next
         down.push((q, if t.hair < 0.45 && down.len() > 0 { down[down.len() - 1].1 } else { t.color }))
     }
     let line: Vec<(Vec3, Vec3)> = []
-    for i in std.num.min(late, up.len())..up.len() { line.push(up[up.len() - 1 - i]) }
+    for i in 0..up.len() { line.push(up[up.len() - 1 - i]) }
     for x in down { line.push(x) }
     if line.len() < 10 { return .None }
     let total = (line.len() - 1).to_f32() * DRAWN_STEP
@@ -451,7 +456,7 @@ priv fn grow_one(h: Head, views: [HairView], s: HairShell, part: Parting, id: u6
         // ends turn off the head a little
         let tip = sstep(3.0, 0.0, to) * sstep(5.0, 2.0, p.z)
         off += tip * tip * (0.15 + 0.55 * rnd(id, 912))
-        if loose { off += 0.7 * t * rnd(id, 913); p = v_add(p, v_scale(v_norm(v_cross(e, falls(part, p))), 0.6 * t * wander(id, 914, t * 4.0))) }
+        if loose { off += 0.45 * t * rnd(id, 913); p = v_add(p, v_scale(v_norm(v_cross(e, falls(part, p))), 0.4 * t * wander(id, 914, t * 2.0))) }
         else { p = v_add(p, v_scale(v3(wander(id, 915, t * 6.0), wander(id, 916, t * 6.0), 0.0), 0.035)) }
         pts[i] = v_add(CORE, v_scale(v_norm(v_sub(p, CORE)), skin + off))
         // seen among its own kind fair hair turns redder than its picture
@@ -461,10 +466,12 @@ priv fn grow_one(h: Head, views: [HairView], s: HairShell, part: Parting, id: u6
         tint[i] = v_add(tint[i], v3(1.62 * low, low, 0.56 * low))
         // brighter than hair gets here it would only lose its colour
         tint[i] = v_scale(tint[i], std.f32.min(1.0, 0.72 / std.f32.max(0.01, tint[i].x)))
+        // what the pen shades black at the roots is brown hair
+        tint[i] = v3(std.f32.max(0.076, tint[i].x), std.f32.max(0.047, tint[i].y), std.f32.max(0.028, tint[i].z))
         let c = v3(dyed(tint[i].x * (1.0 - 0.05 * fair)), dyed(tint[i].y * (1.0 + 0.09 * fair)), dyed(tint[i].z * (1.0 + 0.13 * fair)))
         tint[i] = v_scale(c, std.f32.min(own, 0.85 / std.f32.max(0.01, c.x)))
     }
-    .Some(DrawnHair { pts, tint, rim, wide: 0.0085 + 0.0045 * rnd(id, 917) })
+    .Some(DrawnHair { pts, tint, rim, wide: (0.0085 + 0.0045 * rnd(id, 917)) * (if p.y > 3.0 && p.z > -1.0 { std.f32.lerp(0.55, 1.0, sstep(0.25, 0.6, rnd(id, 918))) } else { 1.0 }) })
 }
 
 /// Hair under a cap: what lies above its rim (`line`, by degrees round from the forehead) is pressed to the skull.

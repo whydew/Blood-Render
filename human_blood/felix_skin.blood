@@ -258,7 +258,7 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
             // the hole of the nose
             let hole = soft_at(shut, SHUT_N, x.to_f32() / SKIN_N.to_f32(), y.to_f32() / SKIN_N.to_f32())
             let fold = 1.25 * hole * ear * sstep(147.7, 148.6, t.p.z)
-            hole = if t.p.y > 6.5 && t.p.z > 147.9 { hole * sstep(1.75, 1.45, (t.p.x + 0.15).abs()) * sstep(147.9, 148.35, t.p.z) } else { 0.0 }
+            hole = if t.p.y > 6.5 && t.p.z > 147.9 { hole * sstep(1.60, 1.25, (t.p.x + 0.15).abs()) * sstep(148.85, 149.35, t.p.z) } else { 0.0 }
             let deep = sstep(0.12, 0.45, hole) * std.f32.lerp(1.0, 0.45, sstep(-0.2, 0.5, t.n.z))
             let under = sstep(0.08, 0.30, hole)
             // ears keep the picture made for this mesh: their folds are finer than the fit
@@ -270,7 +270,9 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
             let seen: [(Vec3, f32); 5] = [(tone, 0.0), (tone, 0.0), (tone, 0.0), (tone, 0.0), (tone, 0.0)]
             let best: f32 = 1e-6
             // the drawn edge of the jaw and its shadow would lie beside the real ones
-            let shaded = std.f32.max(sstep(-0.05, -0.40, t.n.z) * sstep(-2.0, 1.0, t.p.y) * sstep(137.0, 139.5, t.p.z) * sstep(146.5, 144.8, t.p.z), sstep(8.6, 7.8, t.p.y) * sstep(0.0, 2.0, t.p.y) * sstep(137.6, 139.4, t.p.z) * sstep(143.2, 142.3, t.p.z) * sstep(7.4, 5.8, t.p.x.abs()))
+            let jaw = under_jaw(t.p)
+            // the drawn shade of the edge lies a little above the real one
+            let shaded = std.f32.max(sstep(-0.25, 0.05, jaw), 0.9 * sstep(-1.3, -0.6, jaw) * sstep(8.6, 6.8, t.p.y)) * sstep(4.2, 2.6, jaw) * sstep(-2.0, 0.5, t.p.y)
             for q in 0..5 { seen[q] = painted(list[q], t, lin, if q == 0 { std.f32.lerp(list[0].from, 0.02, front) } else { list[q].from }, if q == 0 { eye } else { 0.0 }, if q == 0 { front } else { 0.0 }); seen[q].1 = seen[q].1 * sstep(130.5, 138.5, t.p.z) * (1.0 - under) * (if q == 0 { 1.0 - rim } else { 1.0 - front }) * (if q == 1 || q >= 3 { sstep(140.0, 143.5, t.p.z) } else { 1.0 }) * (1.0 - by_ear) * (1.0 - 0.7 * beard * sstep(145.4, 144.2, t.p.z) * sstep(0.25, -0.1, t.n.z)); best = std.f32.max(best, seen[q].1) }
             for got in seen {
                 let g = got.1 * (got.1 / best) * (got.1 / best) * (got.1 / best)
@@ -280,7 +282,7 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
                 mix = v_add(mix, v_scale(v_mix(v3(got.0.x, warm, if got.0.z < pale { std.f32.lerp(got.0.z, pale, sstep(7.5, 5.5, t.p.y)) } else { got.0.z }), tone, 0.35 * sstep(143.5, 138.0, t.p.z)), g))
                 w += g
             }
-            mix = v_mix(mix, v_scale(v_mul(tone, v3(0.76, 0.76, 0.76)), w * (1.0 + 0.06 * noise3(v_scale(t.p, 9.0), 84))), 0.92 * shaded)
+            mix = v_mix(mix, v_scale(v_mul(tone, v_mix(v3(0.94, 0.94, 0.95), v3(0.84, 0.86, 0.86), std.f32.min(1.0, beard * 1.6) * sstep(0.6, -0.2, jaw))), w * (1.0 + 0.06 * noise3(v_scale(t.p, 9.0), 84))), 0.92 * shaded)
             mix = v_mix(mix, v3(0.060 * w, 0.026 * w, 0.019 * w), deep * 0.96)
             mix = v_scale(mix, 1.0 - 0.30 * sstep(0.03, 0.22, hole))
             mix = v_mul(mix, v3(1.0 - 0.62 * std.f32.min(1.0, fold), 1.0 - 0.76 * std.f32.min(1.0, fold), 1.0 - 0.80 * std.f32.min(1.0, fold)))
@@ -306,10 +308,10 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
             mix = v_mix(mix, v_scale(tone, lum * 1.05), 0.55 * bag)
             // the stubble's shade, which the light taken out of the drawings took with it
             let shade = sstep(147.6, 145.0, t.p.z) * sstep(140.5, 142.0, t.p.z) * sstep(4.0, 7.5, t.p.y)
-            mix = v_mul(mix, v3(1.0 - 0.17 * shade, 1.0 - 0.14 * shade, 1.0 - 0.09 * shade))
-            // the chin shades the throat under it, more than soft lamps show
-            let throat = sstep(138.2, 141.6, t.p.z) * sstep(144.5, 143.0, t.p.z) * sstep(9.6, 8.4, t.p.y) * sstep(0.5, 3.5, t.p.y) * sstep(7.0, 3.5, t.p.x.abs())
-            mix = v_mul(mix, v3(1.0 - 0.12 * throat, 1.0 - 0.16 * throat, 1.0 - 0.18 * throat))
+            mix = v_mul(mix, v3(1.0 - 0.10 * shade, 1.0 - 0.06 * shade, 1.0 - 0.02 * shade))
+            // the jaw shades the neck under its edge, more than soft lamps show: that is what draws the edge
+            let cast = sstep(-0.12, 0.22, jaw) * std.f32.lerp(0.25, 1.0, sstep(2.6, 0.2, jaw)) * sstep(3.8, 1.6, jaw) * sstep(-1.6, 1.5, t.p.y) * sstep(138.0, 139.5, t.p.z)
+            mix = v_mul(mix, v3(1.0 - 0.36 * cast, 1.0 - 0.38 * cast, 1.0 - 0.38 * cast))
             // living skin: pores, a little unevenness, freckles, redder nose and cheeks, the grey of a shaved scalp
             let bare = (1.0 - eye) * (1.0 - mouth) * (1.0 - rim) * sstep(12.0, 9.0, t.p.x.abs()) * sstep(134.0, 140.0, t.p.z)
             let face_on = sstep(3.0, 6.0, t.p.y)
