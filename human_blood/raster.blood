@@ -66,32 +66,35 @@ pub fn sample_image(tex: Image, u: f32, v: f32) -> Vec3 {
     v3(r, g, b)
 }
 
-/// Optional albedo + normal texture overrides per material slot.
+/// Optional albedo + normal + specular texture overrides per material slot.
 pub struct TextureSet {
     pub skin: Option<Image>
     pub skin_nrm: Option<Image>
+    pub skin_spec: Option<Image>
     pub hair: Option<Image>
     pub eye: Option<Image>
     pub clothes: Option<Image>
 }
 
 pub fn empty_textures() -> TextureSet {
-    TextureSet { skin: .None, skin_nrm: .None, hair: .None, eye: .None, clothes: .None }
+    TextureSet { skin: .None, skin_nrm: .None, skin_spec: .None, hair: .None, eye: .None, clothes: .None }
 }
 
 /// Auto-load baked or supplied PBR PNG textures (`<dir>/<name>_skin_colour.png`, etc.).
 pub fn load_textures_from_dir(dir: str, who: str) -> TextureSet needs { std.sys.Fs } {
     let sp = std.path.join(dir, "${who}_skin_colour.png")
     let snp = std.path.join(dir, "${who}_skin_normal.png")
+    let ssp = std.path.join(dir, "${who}_skin_spec.png")
     let hp = std.path.join(dir, "${who}_hair_colour.png")
     let ep = std.path.join(dir, "${who}_eye_colour.png")
     let cp = std.path.join(dir, "${who}_clothes_colour.png")
     let skin: Option<Image> = try { .Some(read_png(sp)?) } catch { _ => .None }
     let skin_nrm: Option<Image> = try { .Some(read_png(snp)?) } catch { _ => .None }
+    let skin_spec: Option<Image> = try { .Some(read_png(ssp)?) } catch { _ => .None }
     let hair: Option<Image> = try { .Some(read_png(hp)?) } catch { _ => .None }
     let eye: Option<Image> = try { .Some(read_png(ep)?) } catch { _ => .None }
     let clothes: Option<Image> = try { .Some(read_png(cp)?) } catch { _ => .None }
-    TextureSet { skin, skin_nrm, hair, eye, clothes }
+    TextureSet { skin, skin_nrm, skin_spec, hair, eye, clothes }
 }
 
 /// Box-downsample an RGB image by 2x (for 2x2 SSAA antialiasing).
@@ -261,6 +264,12 @@ pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: M
                         if tex.skin_nrm is .Some(sn) {
                             let nm = sample_image(sn, u, v)
                             n_vec = v_norm(v3(n_vec.x + (nm.x - 0.5) * 0.55, n_vec.y + (nm.y - 0.5) * 0.55, n_vec.z))
+                        }
+                        if tex.skin_spec is .Some(sp) {
+                            let sv = sample_image(sp, u, v)
+                            let lum = sv.x * 0.299 + sv.y * 0.587 + sv.z * 0.114
+                            mat.rough = std.f32.max(0.22, std.f32.min(0.88, 0.24 + (1.0 - lum) * 0.58))
+                            mat.spec = 0.12 + lum * 0.72
                         }
                     } else if tri.mat == MAT_HAIR {
                         if tex.hair is .Some(ht) {
