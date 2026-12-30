@@ -1,20 +1,6 @@
 # Repos worth porting to Blood
 
-Checked on GitHub on 2026-12-30: licence files, activity and source layout. Sizes are of the source files named, before trimming. Nothing below is ported yet.
-
-`hair_suite.blood` only borrows ideas from the first four hair repos. Its curls are simplified, its "FTL-XPBD" step is follow-the-leader with no XPBD, and its cards are one strip per strand.
-
-## Port, in this order
-
-| # | Repo and licence | Take | What it gives us |
-|---|---|---|---|
-| 1 | [mesh-2-hair](https://github.com/vibegameengine/mesh-2-hair), MIT | `alembicExporter.ts` (26 KB), `strandFrameMath.ts` (7 KB) | Writes Unreal Groom `.abc` files with no libraries, so the single hairs from `groom.blood` can reach Unreal. The frame maths stops cards from flipping where `perp_basis` switches axis |
-| 2 | [GroomLab](https://github.com/thekesslereffect/groomlab), Apache-2.0 | `curl_op.cpp` (39 KB), `shape_ops.cpp` (50 KB), `extra_ops.cpp` (23 KB) and the parts of the look kernels they call; then `cards.cpp` (125 KB) | Real curls, length and width profiles for softer ends, twist and smoothing; then better cards |
-| 3 | [google/GNM](https://github.com/google/GNM), Apache-2.0 | `gnm_deformation_rig.py` (35 KB), plus the weights, joints and UVs already in the model file | The model's own body joints and skin weights in place of our automatic ones |
-| 4 | [RobustSkinWeightsTransferCode](https://github.com/rin-23/RobustSkinWeightsTransferCode), MIT | `main.cpp` (14 KB), plus a sparse solver, which it gets from libigl and Eigen | Clothes that take their weights cleanly from the body |
-| 5 | [Humanoit](https://github.com/azakhary/humanoit), MIT for its own code only | hand, nail and skin files in `src/extremities`; `cornea.js`, `iris.js`, `brow-fibers.js` in `src/portrait` (13 to 19 KB each) | Sharper hands and better eyes and brows. Most of its models, artwork and data are excluded from the MIT licence |
-| 6 | [ICT-FaceKit](https://github.com/USC-ICT/ICT-FaceKit), MIT | expression shapes, with [deformation transfer](https://github.com/vasiliskatr/deformation_transfer_ARkit_blendshapes) (MIT) | Faces that move by ARKit names. Needs morph targets in `gltf.blood` first |
-| 7 | [meshoptimizer](https://github.com/zeux/meshoptimizer), MIT | the simplifier | Levels of detail. Maya exports 348,340 triangles, 188,864 of them hair |
+Checked on GitHub on 2026-12-30: licence files, activity and source layout. Sizes are of the source files named, before trimming. The first seven are ported; [STATUS.md](STATUS.md) lists them.
 
 ## Port when needed
 

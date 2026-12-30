@@ -1,5 +1,7 @@
 """Thin Unreal Engine 5 importer bridge for human_blood manifests.
 
+Not Blood: it must run inside Unreal's own Python.
+
 Called inside UnrealEditor-Cmd:
   UnrealEditor-Cmd.exe MyProject.uproject -run=pythonscript \
     -script="ue_bridge/import_manifest.py --manifest path/to/who_manifest.json"

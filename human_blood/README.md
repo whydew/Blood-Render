@@ -10,8 +10,8 @@ A character creator, editor, sculptor, rigger, texture baker and renderer in **B
 | Way | Start from | Looks like | Commands |
 |---|---|---|---|
 | **Project** | a JSON file and a preset | a simple mannequin, for proportions, colours and pipeline tests; or your own `.obj`/`.gltf` as `base_mesh` | `new`, `apply`, `export` |
-| **Sculpt** | a GNM head or body pack | real anatomy, painted skin, simple hair | `sculpt`, `hair` |
-| **Fitted** | a folder of fitted parts and painted maps | the best quality here: single hairs, lit skin, drawn muscle form | `studio`, `carry` |
+| **Sculpt** | a GNM head or body pack | real anatomy, painted skin, simple hair, 64 joints with fingers | `sculpt`, `hair` |
+| **Fitted** | a folder of fitted parts and painted maps | the best quality here: single hairs, lit skin, drawn muscle form, expressions | `studio`, `carry` |
 
 ## Build (Windows)
 
@@ -23,7 +23,7 @@ blood check --all-errors
 blood build human_blood.cli.main -o human_blood.exe
 ```
 
-There is no test suite. `blood check`, `validate`, `measure` and the checks printed by `carry` are the tests. `human_blood.exe help` lists every command and option.
+`blood test` runs the tests inside the modules. `validate`, `measure` and the checks printed by `carry` test the characters themselves. `human_blood.exe help` lists every command and option.
 
 ## Project characters
 
@@ -65,13 +65,14 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 ## Sculpting GNM heads and bodies
 
 ```powershell
-.\human_blood.exe sculpt gnm_pack_v2.bin --id 0:2.5,1:-2.0,3:1.8 --expr 0:1.2,4:1.0 --hair bob --out sculpted.png --size 480
-.\human_blood.exe hair gnm_pack_v2.bin --style wavy --out hair_out
+.\human_blood.exe pack-gnm gnm_body.npz gnm_body.bin
+.\human_blood.exe sculpt gnm_body.bin --id 0:2.5,1:-2.0,3:1.8 --expr 0:1.2,4:1.0 --hair bob --out sculpted.png --size 480
+.\human_blood.exe hair gnm_body.bin --style wavy --out hair_out
 ```
 
-- Packs are made from [google/GNM](https://github.com/google/GNM) (Apache-2.0) data. Neither the packs nor a script that makes them is in this repository; `gnm.blood` describes the `GNM2` layout.
-- `sculpt` writes a picture, an `.obj` and maps, not a rigged glTF. GNM's own joints, weights and UVs are not used yet.
-- `hair` writes strands (`.obj`, `.json`) and hair cards (`.obj`).
+- `pack-gnm` turns the `gnm_body.npz` or `gnm_head.npz` of [google/GNM](https://github.com/google/GNM) (Apache-2.0) into a pack. Neither is in this repository. Older `GNM1` and `GNM2` packs still load, without joints.
+- `sculpt` writes a picture, an `.obj`, maps and, from a new pack, a rigged `.gltf` with GNM's own joints and weights.
+- `hair` writes the single hairs as an Unreal Groom (`hair_<style>.abc`) and hair cards (`.obj`).
 
 ## Fitted characters
 
@@ -80,17 +81,35 @@ Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`), their paint
 ```powershell
 .\human_blood.exe studio fit --who maya --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
 .\human_blood.exe studio fit --who maya --sheet bust --out bust.png --scale 2 --ss 3 --lights 80   # three heads
-.\human_blood.exe carry fit --who maya --out export --size 2048                                    # rigged glTF, maps and 10 checks
+.\human_blood.exe carry fit --who maya --out export --size 2048                                    # rigged glTF, maps and checks
 ```
 
 For a quick look use `--scale 0.5 --ss 2 --lights 24`. Many corrections in `sheet.blood` and the half-up hair in `groom.blood` were made for Maya, so another person needs their own.
 
+`carry` writes into `--out`:
+
+| File | What |
+|---|---|
+| `<who>.gltf` | The full character: 17 bones, up to 4 a point, hair as cards |
+| `<who>_lod1.gltf`, `<who>_lod2.gltf` | Lighter copies, about 36% and 9% of the triangles, for further away. Import them as LODs 1 and 2 |
+| `<who>_hair.abc` | The single hairs as an Unreal Groom, in place of the cards |
+| `*.png`, `measured.json` | Maps, and the result of the checks |
+
+For expressions, make a pack once from the `FaceXModel` folder of [ICT-FaceKit](https://github.com/USC-ICT/ICT-FaceKit) (MIT) and hand it to `carry`:
+
+```powershell
+.\human_blood.exe pack-faces ICT-FaceKit\FaceXModel faces.bin
+.\human_blood.exe carry fit --who maya --out export --faces faces.bin
+```
+
+The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, `mouthSmileRight`, ...), in LOD 1 too. It needs a face with open eyes and a closed mouth, and has only been tried on Maya.
+
 ## Limits
 
-- Exported hair is cards. The single hairs seen in `studio` cannot be exported as an Unreal Groom yet.
-- The rig has 17 bones: no fingers, no face.
-- The glTF has no expression shapes, levels of detail or cloth physics.
-- Skirt cloth settles on simple springs and does not collide with the body.
+- Fitted characters have 17 bones: no fingers. Only GNM characters have them.
+- `lod2` has no expressions and no eyelashes.
+- A closed eyelid shows the dark lash line painted into the skin map, stretched.
+- There is no cloth physics. Skirt cloth settles on simple springs and does not collide with the body.
 - `load_mh_target` (MakeHuman shapes) works in code but no command uses it.
 
 ## Modules
@@ -102,16 +121,20 @@ For a quick look use `--scale 0.5 --ss 2 --lights 24`. Many corrections in `shee
 | `kit.blood` | Reads `humans/<who>.py`, preset names, `humans/settings.json` |
 | `scene.blood` | The project file, presets, colours, landmarks, manifest |
 | `mesh.blood` | The mannequin, landmark deformation, `.obj` in and out |
-| `rig.blood` | 17-bone skeleton with Unreal mannequin names, automatic weights, poses |
-| `gltf.blood` | Rigged glTF 2.0 out, glTF in |
+| `rig.blood` | Skeletons of any size, up to 4 bones a point; the 17-bone one with Unreal mannequin names, automatic weights, poses |
+| `gltf.blood` | Rigged glTF 2.0 with face shapes out, glTF in |
+| `abc.blood` | Unreal Groom (Alembic) out |
+| `npz.blood` | NumPy `.npz` in |
+| `nearest.blood` | Nearest place on a surface, and a surface seen from in front |
 | `png.blood` | PNG in and out |
 | `raster.blood` | Preview renderer: GGX, skin scattering, ACES, turnarounds, filmstrips |
 | `paint.blood` | Procedural skin, face, eye, hair and cloth maps |
-| `gnm.blood` | Loads and shapes `GNM1`/`GNM2` packs |
+| `gnm.blood` | Makes, loads and shapes GNM packs, with their joints and weights |
 | `target.blood` | Loads and applies MakeHuman `.target` shapes |
 | `wardrobe.blood` | Skirts, hair cards, hat, glasses, simple hair for `sculpt` |
 | `cloth.blood` | Spring solver for skirts |
-| `hair_suite.blood` | Strands for `hair`: curls, settling on the skull, cards. Inspired by the repos in PORTS.md, not ported from them |
+| `hair_suite.blood` | The five styles of `hair`: roots, falling, settling on the skull |
+| `strand.blood` | Work on any single hairs: locks, curls, thin ends, cards |
 | `measure.blood` | Mesh and weight checks |
 | `figure.blood` | Girths from front and side outlines |
 | `likeness.blood` | Face proportions, similarity score, fitting step |
@@ -119,5 +142,9 @@ For a quick look use `--scale 0.5 --ss 2 --lights 24`. Many corrections in `shee
 | `groom.blood` | Half-up hair in locks and single hairs, wisps, eyelashes |
 | `studio.blood` | Renderer for `studio`: area lights, shadows, skin, eyes, hair, cloth, nails |
 | `sheet.blood` | The body and portrait sheets: parts, corrections, cameras |
-| `export.blood` | `carry`: fitted parts and hair cards on the rig, maps, checks |
+| `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
+| `transfer.blood` | Clothes take their weights from the skin under them |
+| `expression.blood` | Face shapes carried over from another face |
+| `simplify.blood` | Fewer triangles for lighter copies |
+| `export.blood` | `carry`: fitted parts and hair cards on the rig, maps, lighter copies, checks |
 | `ue_bridge/import_manifest.py` | Imports a manifest inside Unreal |

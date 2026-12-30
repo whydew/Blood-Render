@@ -1098,13 +1098,13 @@ pub struct NailCorner {
     pub facing: f32
 }
 
-/// Her body has no nails: find the skin they belong on, three corners a triangle. Call before anything is moved.
-pub fn nail_spots(p: Part) -> Vec<NailCorner> {
+/// The ends of her right fingers, thumb first, then of her toes (on the fitted body, before anything is moved).
+priv fn finger_tips() -> Vec<Tip> {
     let toe = v3(0.13, 0.95, -0.25)
     let sky = v3(0.0, 0.0, 1.0)
     // fingers curl about the line of the knuckles, so a nail faces across that and the finger
     let f: fn(Vec3, Vec3, f32, f32, f32) -> Tip = { at, way, side, wide, long => Tip { at, way, up: v3(-way.z, 0.0, way.x), side, wide, long } }
-    let tips: Vec<Tip> = [
+    [
         Tip { at: v3(24.27, 26.45, 75.76), way: v3(-0.29, 0.52, -0.80), up: v3(0.35, 1.0, 0.2), side: 0.18, wide: 1.25, long: 1.35 },
         f(v3(25.47, 26.23, 70.57), v3(-0.70, 0.29, -0.66), 0.10, 1.05, 1.20),
         f(v3(25.07, 24.69, 69.51), v3(-0.81, 0.33, -0.48), -0.06, 1.08, 1.25),
@@ -1116,6 +1116,11 @@ pub fn nail_spots(p: Part) -> Vec<NailCorner> {
         Tip { at: v3(19.12, 15.34, 0.42), way: toe, up: sky, side: -0.25, wide: 0.62, long: 0.62 },
         Tip { at: v3(19.77, 13.60, 0.42), way: toe, up: sky, side: -0.15, wide: 0.55, long: 0.52 },
     ]
+}
+
+/// Her body has no nails: find the skin they belong on, three corners a triangle. Call before anything is moved.
+pub fn nail_spots(p: Part) -> Vec<NailCorner> {
+    let tips = finger_tips()
     let out: Vec<NailCorner> = []
     for tip in tips {
         let way = v_norm(tip.way)

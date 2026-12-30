@@ -1,0 +1,253 @@
+namespace human_blood
+
+// Groom export: single hairs as an Alembic (.abc) file that Unreal imports as a Groom and Blender as curves.
+//
+// Ported from mesh-2-hair, github.com/vibegameengine/mesh-2-hair at 7024f03, MIT licence:
+// packages/plugin-mesh2hair/src/mesh2hair/alembicExporter.ts (Ogawa container and groom layout).
+
+const OG_DATA: u64 = 1 << 63        // a pointer to data, not to a group
+const POD_BOOL: u32 = 0
+const POD_U8: u32 = 1
+const POD_I16: u32 = 4
+const POD_I32: u32 = 6
+const POD_F32: u32 = 10
+const POD_F64: u32 = 11
+
+/// A written property or object: how its parent lists it, where it is, and a key made from its content.
+priv struct Node {
+    head: Vec<u8>
+    at: u64
+    key: Vec<u8>
+}
+
+@overflow(wrap)
+priv fn content_key(blocks: [Vec<u8>]) -> Vec<u8> {
+    let a: u64 = 0x6c62272e07bb0142
+    let b: u64 = 0x62b821756295c58d
+    for block in blocks {
+        for q in block {
+            a = (a ^ q.to_u64()) * 0x00000100000001b3
+            b = (b ^ (q.to_u64() + (a >> 57))) * 0x00000100000001b3
+        }
+        a = (a ^ block.len()) * 0x00000100000001b3
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_le(a)
+    out.push_u64_le(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn og_data(mut f: std.bytes.Bytes, blocks: [Vec<u8>]) -> u64 {
+    let size: u64 = 0
+    for b in blocks { size += b.len() }
+    if size == 0 { return OG_DATA }
+    let at = f.len()
+    f.push_u64_le(size)
+    for b in blocks { f.push_bytes(b) }
+    at | OG_DATA
+}
+
+priv fn og_group(mut f: std.bytes.Bytes, entries: [u64]) -> u64 {
+    if entries.len() == 0 { return 0 }
+    let at = f.len()
+    f.push_u64_le(entries.len())
+    for e in entries { f.push_u64_le(e) }
+    at
+}
+
+priv fn og_text(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// How a property is listed by its parent.
+priv fn prop_head(name: str, flags: u32, meta: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(name.len() + meta.len() + 8)
+    b.push_u32_le(if meta.len() > 0 { flags | (0xff << 20) } else { flags })
+    if flags != 0 { b.push_byte(1) }
+    b.push_byte(name.len().to_u8())
+    b.push_str(name)
+    if meta.len() > 0 { b.push_byte(meta.len().to_u8()); b.push_str(meta) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// One value (`list` false) or a list of them, `extent` numbers to a value.
+priv fn og_leaf(mut f: std.bytes.Bytes, name: str, pod: u32, extent: u32, move raw: std.bytes.Bytes, list: bool, meta: str) -> Node {
+    let body = std.bytes.Bytes.into_vec(move raw)
+    let key = content_key([body.clone()])
+    let sample = og_data(mut f, [key.clone(), body])
+    let at = if list { og_group(mut f, [sample, OG_DATA]) } else { og_group(mut f, [sample]) }
+    Node { head: prop_head(name, (extent << 12) | (pod << 4) | 0x0c00 | (if list { 2 } else { 1 }), meta), at, key }
+}
+
+priv fn og_compound(mut f: std.bytes.Bytes, name: str, kids: [Node], meta: str) -> Node {
+    let heads: Vec<u8> = []
+    let entries: Vec<u64> = []
+    let keys: Vec<Vec<u8>> = []
+    for k in kids {
+        for b in k.head { heads.push(b) }
+        entries.push(k.at)
+        keys.push(k.key.clone())
+    }
+    keys.push(heads.clone())
+    if kids.len() > 0 { entries.push(og_data(mut f, [heads])) }
+    Node { head: prop_head(name, 0, meta), at: og_group(mut f, entries), key: content_key(keys) }
+}
+
+priv fn og_object(mut f: std.bytes.Bytes, name: str, meta: str, props: Node, kids: [Node]) -> Node {
+    let heads: Vec<u8> = []
+    let entries: Vec<u64> = [props.at]
+    let keys: Vec<Vec<u8>> = []
+    for k in kids {
+        for b in k.head { heads.push(b) }
+        entries.push(k.at)
+        keys.push(k.key.clone())
+    }
+    keys.push(heads.clone())
+    let below = content_key(keys)
+    entries.push(og_data(mut f, [heads, props.key.clone(), below.clone()]))
+    let at = og_group(mut f, entries)
+    let h = std.bytes.Bytes.with_capacity(name.len() + meta.len() + 9)
+    h.push_u32_le(name.len().to_u32())
+    h.push_str(name)
+    if meta.len() > 0 {
+        h.push_byte(0xff)
+        h.push_u32_le(meta.len().to_u32())
+        h.push_str(meta)
+    } else { h.push_byte(0) }
+    Node { head: std.bytes.Bytes.into_vec(move h), at, key: content_key([props.key.clone(), below]) }
+}
+
+priv fn put_f32(mut b: std.bytes.Bytes, x: f32) { b.push_u32_le(x.to_bits()) }
+
+/// What Unreal reads as a groom attribute: one value a hair (`uni`) or a point (`vtx`).
+priv fn groom_meta(scope: str, extent: u32, pod: str) -> str {
+    "arrayExtent=1;geoScope=$scope;${if extent > 1 { "interpretation=vector;" } else { "" }}isGeomParam=true;podExtent=$extent;podName=$pod"
+}
+
+/// Where the glTF importer of Unreal puts a point of ours: hair and body land on each other.
+priv fn to_unreal(p: Vec3) -> Vec3 { v3(p.x, -p.y, p.z) }
+
+/// The chosen hairs as one curve object, each `rows` points long.
+priv fn og_curves(mut f: std.bytes.Bytes, name: str, s: Strands, pick: [u32], rows: u64, guide: bool) -> Node {
+    let n = pick.len()
+    let pos = std.bytes.Bytes.with_capacity(n * rows * 12)
+    let wide = std.bytes.Bytes.with_capacity(n * rows * 4)
+    let tone = std.bytes.Bytes.with_capacity(n * rows * 12)
+    let count = std.bytes.Bytes.with_capacity(n * 4)
+    let ids = std.bytes.Bytes.with_capacity(n * 4)
+    let flag = std.bytes.Bytes.with_capacity(n * 4)
+    let group = std.bytes.Bytes.with_capacity(n * 4)
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    for id in pick {
+        let i = id.to_u64()
+        for j in 0..rows {
+            let x = j.to_f32() * (s.k - 1).to_f32() / (rows - 1).to_f32()
+            let a = std.num.min(x.to_u64(), s.k - 2)
+            let p = to_unreal(v_mix(s.pts[i * s.k + a], s.pts[i * s.k + a + 1], x - a.to_f32()))
+            lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+            hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+            put_f32(mut pos, p.x)
+            put_f32(mut pos, p.y)
+            put_f32(mut pos, p.z)
+            put_f32(mut wide, width_along(s, i, j.to_f32() / (rows - 1).to_f32()))
+            put_f32(mut tone, s.tone[i].x)
+            put_f32(mut tone, s.tone[i].y)
+            put_f32(mut tone, s.tone[i].z)
+        }
+        count.push_u32_le(rows.to_u32())
+        ids.push_u32_le(id)
+        flag.push_u32_le(if guide { 1 } else { 0 })
+        group.push_u32_le(0)
+    }
+    let bounds = std.bytes.Bytes.with_capacity(48)
+    for x in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] { bounds.push_u64_le(x.to_f64().to_bits()) }
+    let basis = std.bytes.Bytes.with_capacity(4)
+    for x in [1u8, 0, 0, 0] { basis.push_byte(x) }       // straight pieces between points, open ends
+
+    let nb = og_leaf(mut f, ".selfBnds", POD_F64, 6, move bounds, false, "interpretation=box")
+    let np = og_leaf(mut f, "P", POD_F32, 3, move pos, true, "geoScope=vtx;interpretation=point")
+    let nc = og_leaf(mut f, "nVertices", POD_I32, 1, move count, true, "")
+    let nk = og_leaf(mut f, "curveBasisAndType", POD_U8, 4, move basis, false, "")
+    let wm = groom_meta("vtx", 1, "float32_t")
+    let gw = og_leaf(mut f, "groom_width", POD_F32, 1, move wide, true, wm)
+    // the curve's own width is the same list once more
+    let nw = Node { head: prop_head("width", (1 << 12) | (POD_F32 << 4) | 0x0c00 | 2, wm), at: gw.at, key: gw.key.clone() }
+    let whole = groom_meta("uni", 1, "int32_t")
+    let gg = og_leaf(mut f, "groom_guide", POD_I32, 1, move flag, true, whole)
+    let gr = og_leaf(mut f, "groom_group_id", POD_I32, 1, move group, true, whole)
+    let gi = og_leaf(mut f, "groom_id", POD_I32, 1, move ids, true, whole)
+    let gc = og_leaf(mut f, "groom_color", POD_F32, 3, move tone, true, groom_meta("vtx", 3, "float32_t"))
+    let extra = og_compound(mut f, ".arbGeomParams", [gg, gr, gi, gw, gc], "")
+    let schema = "schema=AbcGeom_Curve_v2;schemaBaseType=AbcGeom_GeomBase_v1"
+    let geom = og_compound(mut f, ".geom", [nb, np, nc, nk, nw, extra], schema)
+    let props = og_compound(mut f, "", [geom], "")
+    og_object(mut f, name, "$schema;schemaObjTitle=AbcGeom_Curve_v2:.geom", props, [])
+}
+
+/// The hair as the bytes of an Alembic groom, `rows` points to a hair, in Unreal's centimetres. About one hair
+/// in a hundred is also given as a guide for the hair to move with.
+pub fn groom_abc(s: Strands, rows: u64) -> Vec<u8> {
+    let f = std.bytes.Bytes.with_capacity(s.tone.len() * rows * 30 + 4096)
+    f.push_str("Ogawa")
+    f.push_byte(0xff)
+    f.push_byte(0)
+    f.push_byte(1)
+    f.push_u64_le(0)            // where the archive is, known at the end
+
+    let all: Vec<u32> = []
+    for i in 0..s.tone.len() { all.push(i.to_u32()) }
+    let lead: Vec<u32> = []
+    for c in clumps(s, 100) { lead.push(c[0]) }
+    let guides = og_curves(mut f, "Guides", s, lead, rows, true)
+    let hairs = og_curves(mut f, "RenderStrands", s, all, rows, false)
+
+    let one = std.bytes.Bytes.with_capacity(2)
+    one.push_u16_le(1)
+    let five = std.bytes.Bytes.with_capacity(2)
+    five.push_u16_le(5)
+    let v1 = og_leaf(mut f, "groom_version_major", POD_I16, 1, move one, false, "")
+    let v2 = og_leaf(mut f, "groom_version_minor", POD_I16, 1, move five, false, "")
+    let user = og_compound(mut f, ".userProperties", [v1, v2], "")
+    let yes = std.bytes.Bytes.with_capacity(1)
+    yes.push_byte(1)
+    let ops = std.bytes.Bytes.with_capacity(1)
+    ops.push_byte(0x30)
+    let unit = std.bytes.Bytes.with_capacity(128)
+    for i in 0..16 { unit.push_u64_le((if i % 5 == 0 { 1.0f64 } else { 0.0 }).to_bits()) }
+    let x1 = og_leaf(mut f, ".inherits", POD_BOOL, 1, move yes, false, "")
+    let x2 = og_leaf(mut f, ".ops", POD_U8, 1, move ops, false, "")
+    let x3 = og_leaf(mut f, ".vals", POD_F64, 16, move unit, false, "")
+    let schema = "schema=AbcGeom_Xform_v3"
+    let xf = og_compound(mut f, ".xform", [x1, x2, x3, user], schema)
+    let xp = og_compound(mut f, "", [xf], "")
+    let groom = og_object(mut f, "Groom", "$schema;schemaObjTitle=AbcGeom_Xform_v3:.xform", xp, [guides, hairs])
+    let none = og_compound(mut f, "", [], "")
+    let top = og_object(mut f, "", "", none, [groom])
+
+    let zero = og_data(mut f, [[0, 0, 0, 0]])
+    let version = og_data(mut f, [[0x39, 0x2a, 0, 0]])      // 10809: as Alembic 1.8.9 writes it
+    let info = og_data(mut f, [og_text("_ai_Application=human_blood;_ai_Description=hair in centimetres, z up, laid out for Unreal")])
+    let times = std.bytes.Bytes.with_capacity(24)
+    times.push_u32_le(1)
+    times.push_u64_le((1.0f64).to_bits())
+    times.push_u32_le(1)
+    times.push_u64_le((0.0f64).to_bits())
+    let clock = og_data(mut f, [std.bytes.Bytes.into_vec(move times)])
+    let root = og_group(mut f, [zero, version, top.at, info, clock, OG_DATA])
+    let out = std.bytes.Bytes.into_vec(move f)
+    for i in 0..8 { out[8 + i] = ((root >> (i * 8)) & 0xff).to_u8() }
+    out
+}
+
+test "an archive opens with its mark and points at its last group" {
+    let s = Strands { k: 3, pts: [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 2.0)], tone: [v3(0.1, 0.1, 0.1)], wide: [0.01], taper: 0.3 }
+    let b = groom_abc(s, 3)
+    assert b[0] == 79 && b[5] == 0xff && b[7] == 1
+    let at: u64 = 0
+    for i in 0..8 { at = at | (b[8 + i].to_u64() << (i * 8)) }
+    assert at + 56 == b.len()           // a group of six entries
+    assert b[at] == 6
+}

@@ -22,9 +22,11 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  measure <who|file> [--json]\n")?
     std.sys.Stdio.write_out("  bake <who|file> --out DIR [--size 256]\n")?
     std.sys.Stdio.write_out("  sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--hair short|bob|long|wavy|curly] [--out sculpt.png] [--size 480]\n")?
+    std.sys.Stdio.write_out("  pack-gnm <gnm_body.npz|gnm_head.npz> <pack.bin>\n")?
     std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
     std.sys.Stdio.write_out("  studio <parts-dir> [--who NAME] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]\n")?
-    std.sys.Stdio.write_out("  carry <parts-dir> [--who NAME] [--out dir] [--size 2048]\n")?
+    std.sys.Stdio.write_out("  pack-faces <FaceXModel-dir> <faces.bin>\n")?
+    std.sys.Stdio.write_out("  carry <parts-dir> [--who NAME] [--out dir] [--size 2048] [--faces faces.bin]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -584,6 +586,23 @@ pub fn main() -> u8 {
                 return 0
             }
 
+            if cmd == "pack-faces" {
+                if args.len() != 3 { fail human_blood.Err { msg: "usage: pack-faces <FaceXModel-dir> <faces.bin>" } }
+                std.sys.Fs.write(args[2], human_blood.pack_faces(args[1])?)?
+                std.sys.Stdio.write_out("packed ${args[1]} -> ${args[2]}\n")?
+                return 0
+            }
+
+            if cmd == "pack-gnm" {
+                if args.len() != 3 { fail human_blood.Err { msg: "usage: pack-gnm <gnm_body.npz|gnm_head.npz> <pack.bin>" } }
+                std.sys.Fs.write(args[2], human_blood.pack_gnm(human_blood.open_npz(args[1])?)?)?
+                let p = human_blood.load_gnm_pack(args[2])?
+                std.sys.Stdio.write_out("packed ${p.n_verts} vertices, ${p.n_tris} triangles, ${p.joint_pos.len()} joints -> ${args[2]}\n")?
+                for i in 0..p.n_id { std.sys.Stdio.write_out("  --id $i  ${p.id_names[i]}\n")? }
+                for i in 0..p.n_expr { std.sys.Stdio.write_out("  --expr $i  ${p.expr_names[i]}\n")? }
+                return 0
+            }
+
             if cmd == "sculpt" {
                 if args.len() < 2 { fail human_blood.Err { msg: "usage: sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--out sculpt.png] [--size 480]" } }
                 let pack_path = args[1]
@@ -649,7 +668,17 @@ pub fn main() -> u8 {
                 human_blood.write_png(out_path, img)?
                 let obj_out = std.path.join(tex_dir, "${c.name}.obj")
                 human_blood.write_obj(obj_out, m)?
-                std.sys.Stdio.write_out("sculpted GNM1 (${pack.n_verts} verts, ${pack.n_tris} tris) -> $out_path (${img.w}x${img.h}) + $obj_out\n")?
+                std.sys.Stdio.write_out("sculpted ${pack.n_verts} vertices, ${pack.n_tris} triangles -> $out_path (${img.w}x${img.h}) + $obj_out\n")?
+                if pack.joint_pos.len() > 0 {
+                    let rig = human_blood.gnm_rig(pack, id_w)
+                    // hair goes with the head
+                    let top: u64 = 0
+                    for j in 0..rig.names.len() { if rig.names[j] == "head" { top = j } }
+                    while rig.held.len() < m.pos.len() { rig.held.push(human_blood.held_by(top, 1.0, top, 0.0)) }
+                    let gltf_out = std.path.join(tex_dir, "${c.name}.gltf")
+                    human_blood.write_gltf(gltf_out, "${c.name}.bin", std.path.join(tex_dir, "${c.name}.bin"), c, m, rig)?
+                    std.sys.Stdio.write_out("  rigged with its own ${rig.bones.len()} joints: $gltf_out\n")?
+                }
                 return 0
             }
 
@@ -672,12 +701,10 @@ pub fn main() -> u8 {
                 let ex_w: Vec<f32> = Vec.filled(pack.n_expr, 0.0)
                 let m = human_blood.eval_gnm_mesh(pack, id_w.view_of(), ex_w.view_of())
                 let cfg = human_blood.hair_preset(style)
-                let strands = human_blood.generate_hair_strands(m, cfg)
-                let obj_strands = std.path.join(out_dir, "strands_${style}.obj")
-                let json_strands = std.path.join(out_dir, "strands_${style}.json")
-                human_blood.write_strands_obj(obj_strands, strands.view_of())?
-                human_blood.write_strands_json(json_strands, strands.view_of())?
-                human_blood.strands_to_hair_cards(mut m, strands.view_of(), 0.022)
+                let grown = human_blood.generate_hair_strands(m, cfg)
+                let abc_out = std.path.join(out_dir, "hair_${style}.abc")
+                std.sys.Fs.write(abc_out, human_blood.groom_abc(grown.hair, 48))?
+                human_blood.add_cards(mut m, grown.hair, grown.locks, grown.centre, cfg.rows, 2.2, 1, human_blood.MAT_HAIR)
                 let c = human_blood.make_preset("default", "hair_${style}")
                 c.base_mesh = pack_path.clone()
                 c.hair.r = 0.24; c.hair.g = 0.14; c.hair.b = 0.08
@@ -691,10 +718,9 @@ pub fn main() -> u8 {
                 let cards_obj = std.path.join(out_dir, "hair_${style}_cards.obj")
                 human_blood.write_png(png_out, img)?
                 human_blood.write_obj(cards_obj, m)?
-                std.sys.Stdio.write_out("generated ${strands.len()} $style strands (GroomLab curl + FTL-XPBD + HairDeck cards) -> $png_out\n")?
-                std.sys.Stdio.write_out("  strands_obj:  $obj_strands\n")?
-                std.sys.Stdio.write_out("  strands_json: $json_strands\n")?
-                std.sys.Stdio.write_out("  cards_obj:    $cards_obj\n")?
+                std.sys.Stdio.write_out("grew ${grown.hair.tone.len()} $style hairs in ${grown.locks.len()} locks -> $png_out\n")?
+                std.sys.Stdio.write_out("  groom:     $abc_out\n")?
+                std.sys.Stdio.write_out("  cards_obj: $cards_obj\n")?
                 return 0
             }
 
@@ -732,21 +758,23 @@ pub fn main() -> u8 {
             }
 
             if cmd == "carry" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: carry <parts-dir> [--who NAME] [--out dir] [--size 2048]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: carry <parts-dir> [--who NAME] [--out dir] [--size 2048] [--faces faces.bin]" } }
                 let who = "maya"
                 let out = "out"
                 let size: u64 = 2048
+                let faces = ""
                 let i: u64 = 2
                 while i < args.len() {
                     if i + 1 >= args.len() { fail human_blood.Err { msg: "carry: ${args[i]} needs a value" } }
                     if args[i] == "--who" { who = args[i + 1].clone() }
                     else if args[i] == "--out" { out = args[i + 1].clone() }
                     else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 2048) }
+                    else if args[i] == "--faces" { faces = args[i + 1].clone() }
                     else { fail human_blood.Err { msg: "carry: unknown option ${args[i]}" } }
                     i += 2
                 }
                 if size == 0 { fail human_blood.Err { msg: "carry: --size must be above zero" } }
-                let checks = provide { std.tasks.PoolTasks } { human_blood.export_character(args[1], who, out, size)? }
+                let checks = provide { std.tasks.PoolTasks } { human_blood.export_character(args[1], who, out, size, faces)? }
                 let failed: u8 = 0
                 for r in checks {
                     std.sys.Stdio.write_out("  ${if r.ok { "PASS" } else { "FAIL" }}  ${r.what}: ${r.says}\n")?
