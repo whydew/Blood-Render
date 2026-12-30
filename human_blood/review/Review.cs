@@ -48,6 +48,10 @@ sealed class Source {
         if (data.TryGetValue("name", out value) && !String.IsNullOrWhiteSpace(value as string)) source.Name = (string)value;
         if (data.TryGetValue("base_mesh", out value) && !String.IsNullOrEmpty(value as string))
             source.Mesh = System.IO.Path.Combine(work, (string)value);
+        object parts, who;
+        var studio = data.TryGetValue("studio", out value) ? value as Dictionary<string,object> : null;
+        if (studio != null && studio.TryGetValue("parts", out parts) && studio.TryGetValue("who", out who))
+            source.Mesh = System.IO.Path.Combine(work, Convert.ToString(parts), who + "_face_v.bin");
         source.MeshStamp = source.MeshNow;
         return source;
     }
@@ -102,7 +106,9 @@ sealed class OrbitRenderer {
     readonly string renderer;
     readonly Stopwatch idle = new Stopwatch();
     Process worker;
+    long patience = 5000;               // a mesh that takes long to load stays longer
     string project, revision, says = "";
+    Stopwatch loading;
     int posed;
     Dictionary<string,string> pictures;
     object poses;
@@ -110,7 +116,7 @@ sealed class OrbitRenderer {
 
     public void ReleaseIdle() {
         if (!Monitor.TryEnter(this)) return;
-        try { if (worker != null && idle.ElapsedMilliseconds > 5000) Stop(); }
+        try { if (worker != null && idle.ElapsedMilliseconds > patience) Stop(); }
         finally { Monitor.Exit(this); }
     }
     void Stop() {
@@ -124,6 +130,7 @@ sealed class OrbitRenderer {
         lock (this) {
             if (worker == null || worker.HasExited || project != source.Path || revision != source.Revision) {
                 Stop();
+                loading = Stopwatch.StartNew();
                 worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures --poses") {
                     WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardInput = true, RedirectStandardOutput = true
@@ -154,6 +161,7 @@ sealed class OrbitRenderer {
                 if (n == 0) { Stop(); throw new IOException("Blood stopped before returning a frame"); }
                 offset += n;
             }
+            if (loading != null) { patience = loading.ElapsedMilliseconds > 4000 ? 600000 : 5000; loading = null; }
             idle.Restart();
             return Tuple.Create(pixels, says);
         }
@@ -177,6 +185,8 @@ sealed class Review : Form {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 50 };
     // Feedback on disk by id. A sent file never changes, so each one is read once.
     readonly Dictionary<string,Note> notes = new Dictionary<string,Note>();
+    // One maker at a time for each model.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string,object> living = new System.Collections.Concurrent.ConcurrentDictionary<string,object>();
     // Notes being saved. Their files arrive first, so the JSON never lists one that is missing.
     readonly HashSet<string> saving = new HashSet<string>();
     HashSet<string> pictures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -302,6 +312,15 @@ sealed class Review : Form {
                         dirty = true;
                         break;
                     }
+                    case "/live": {
+                        var source = sources[query["source"]];
+                        string made = source.Revision;
+                        type = "application/octet-stream";
+                        var live = await Task.Run(() => Live(source, made, query["kept"] == "1"));
+                        body = live.Item1;
+                        headers = "\nX-Revision: " + live.Item2;
+                        break;
+                    }
                     case "/still": {
                         var source = sources[query["source"]];
                         type = "image/png";
@@ -384,6 +403,32 @@ sealed class Review : Form {
             if (IsDisposed) return;
             e.Response = web.CoreWebView2.Environment.CreateWebResourceResponse(new MemoryStream(body), status,
                 status == 200 ? "OK" : "Failed", "Content-Type: " + type + "\nCache-Control: no-store" + headers);
+        }
+    }
+    // The model for the graphics card, kept on disk so it opens at once next time. A note beside it names the revision and the build it came from.
+    Tuple<byte[],string> Live(Source source, string revision, bool kept) {
+        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BloodReview", "live"), name;
+        using (var hash = System.Security.Cryptography.SHA256.Create())
+            name = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(source.Path.ToLowerInvariant())), 0, 12).Replace("-", "");
+        string file = Path.Combine(folder, name + ".live"), notes = Path.Combine(folder, name + ".txt"), renderer = Path.Combine(work, "human_blood.exe");
+        string tag = revision + " " + File.GetLastWriteTimeUtc(renderer).Ticks;
+        lock (living.GetOrAdd(name, _ => new object())) {
+            string had = File.Exists(notes) && File.Exists(file) ? File.ReadAllText(notes) : "";
+            if (had == tag) return Tuple.Create(File.ReadAllBytes(file), revision);
+            if (kept) return Tuple.Create(had == "" ? new byte[0] : File.ReadAllBytes(file), "older");
+            Directory.CreateDirectory(folder);
+            string fresh = file + ".new";
+            File.WriteAllBytes(fresh, new byte[0]);
+            using (var p = Process.Start(new ProcessStartInfo(renderer, "live \"" + source.Path + "\" \"" + fresh + "\"") {
+                WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true })) {
+                p.WaitForExit();
+                if (p.ExitCode != 0) throw new IOException("Blood could not make the model");
+            }
+            File.Delete(notes);
+            File.Delete(file);
+            File.Move(fresh, file);
+            File.WriteAllText(notes, tag);
+            return Tuple.Create(File.ReadAllBytes(file), revision);
         }
     }
     static string Stamp(Source source) {

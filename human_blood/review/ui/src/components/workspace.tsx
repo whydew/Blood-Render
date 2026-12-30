@@ -693,6 +693,16 @@ export function Workspace({ item }: { item: Item }) {
                   </PanelHeader>
                   <div className="viewport studio relative min-h-0 flex-1 overflow-hidden">
                     {item.image && <Stage item={item as Shown} />}
+                    {item.liveAsked && item.liveRevision !== null && (
+                      <p className="absolute bottom-3 left-3 rounded-md bg-raised px-2 py-1 text-[12px] text-muted">
+                        Updating to the newest version…
+                      </p>
+                    )}
+                    {!item.image && item.liveAsked && (
+                      <p className="absolute inset-0 grid place-items-center text-[13px] text-muted">
+                        Preparing the 3D model. This is saved for next time.
+                      </p>
+                    )}
                     {view && item.compare === "wipe" && (
                       <Wipe item={item as Shown} view={view} />
                     )}

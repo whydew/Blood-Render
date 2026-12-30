@@ -262,7 +262,12 @@ pub fn main() -> u8 {
             }
 
             if cmd == "review-stream" && args.len() >= 2 {
-                stream_review(args[1], args.contains("--pictures"), args.contains("--poses"))?
+                provide { std.tasks.PoolTasks } { stream_review(args[1], args.contains("--pictures"), args.contains("--poses"))? }
+                return 0
+            }
+
+            if cmd == "live" && args.len() == 3 {
+                provide { std.tasks.PoolTasks } { write_live(args[1], args[2])? }
                 return 0
             }
 

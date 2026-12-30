@@ -116,6 +116,16 @@ export const host = {
     }
     return { image: await createImageBitmap(image), ...stamps(reply) }
   },
+  /**
+   * The character for the graphics card. `kept` answers at once with what was
+   * saved last time, which can be older than the project. Without it the answer is up to date and can take a while.
+   */
+  async live(source: string, kept: boolean) {
+    const reply = await ask(
+      `/live?${new URLSearchParams({ source, kept: kept ? "1" : "" })}`
+    )
+    return { data: await reply.arrayBuffer(), ...stamps(reply) }
+  },
   async still(source: string): Promise<Rendered> {
     const reply = await ask(`/still?${new URLSearchParams({ source })}`)
     return {
