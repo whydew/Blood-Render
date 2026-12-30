@@ -1,0 +1,59 @@
+namespace human_blood
+
+// A few days of beard: short hairs over jaw, chin, lip and throat, thick where `thick` says.
+
+/// Hairs of `b` after those of `a`; both of the same number of points.
+pub fn add_strands(mut a: Strands, b: Strands) {
+    for p in b.pts { a.pts.push(p) }
+    for t in b.tone { a.tone.push(t) }
+    for w in b.wide { a.wide.push(w) }
+}
+
+/// `thick` tells for a place how close the hairs stand, 0 to 1; `n` hairs are tried.
+pub fn grow_stubble(face: Part, n: u64, long: f32, tone: Vec3, thick: Vec3 -> f32) -> Strands {
+    let k: u64 = 12        // as lashes have, to be drawn with them
+    let out = Strands { k, pts: [], tone: [], wide: [], taper: 0.7, root: v3(1.0, 1.0, 1.0), grown: [] }
+    // triangles by the skin they cover, bare ones left out
+    let upto: Vec<f32> = []
+    let which: Vec<u64> = []
+    let sum: f32 = 0.0
+    for t in 0..face.slot.len() {
+        if face.slot[t] != 8 { continue }
+        let a = face.pos[face.tri[t * 3].to_u64()]
+        let b = face.pos[face.tri[t * 3 + 1].to_u64()]
+        let c = face.pos[face.tri[t * 3 + 2].to_u64()]
+        if thick(v_scale(v_add(a, v_add(b, c)), 0.333333)) <= 0.0 { continue }
+        sum += v_len(v_cross(v_sub(b, a), v_sub(c, a)))
+        upto.push(sum)
+        which.push(t)
+    }
+    if which.len() == 0 { return out }
+    for i in 0..n {
+        let want = rnd(i, 401) * sum
+        let lo: u64 = 0
+        let hi: u64 = which.len() - 1
+        while lo < hi { let m = (lo + hi) / 2; if upto[m] < want { lo = m + 1 } else { hi = m } }
+        let t = which[lo]
+        let u = rnd(i, 402)
+        let v = rnd(i, 403)
+        if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v }
+        let ia = face.tri[t * 3].to_u64()
+        let ib = face.tri[t * 3 + 1].to_u64()
+        let ic = face.tri[t * 3 + 2].to_u64()
+        let p = bary(face.pos[ia], face.pos[ib], face.pos[ic], 1.0 - u - v, u, v)
+        if rnd(i, 404) > thick(p) { continue }
+        let nrm = v_norm(bary(face.nrm[ia], face.nrm[ib], face.nrm[ic], 1.0 - u - v, u, v))
+        // down the face, close to the skin, no two quite alike
+        let down = v3(p.x * 0.05 + 0.45 * rnd_n(i, 405), 0.35 * rnd_n(i, 406), -1.0)
+        let along = v_norm(v_sub(down, v_scale(nrm, v_dot(down, nrm))))
+        let way = v_norm(v_add(along, v_scale(nrm, 0.45 + 0.35 * rnd(i, 407))))
+        let far = long * (0.55 + 0.75 * rnd(i, 408))
+        for j in 0..k {
+            let s = j.to_f32() / (k - 1).to_f32()
+            out.pts.push(v_add(p, v_add(v_scale(way, far * s), v_scale(nrm, -0.25 * far * s * s))))
+        }
+        out.tone.push(v_scale(tone, 0.7 + 0.8 * rnd(i, 409)))
+        out.wide.push(0.0042 + 0.0022 * rnd(i, 410))
+    }
+    out
+}

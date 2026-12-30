@@ -408,6 +408,7 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
     let f0: f32 = 0.028
     let wrap = v3(0.0, 0.0, 0.0)
     let fuzz: f32 = 0.0
+    let shine = v3(0.0, 0.0, 0.0)
     if t.kind == SURF_CARUNCLE {
         // wet pink rim; under the upper lashes it is dark
         let top = sstep(0.10, 0.30, p.z - s.eyes[0].c.z)
@@ -416,6 +417,13 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
     } else if t.kind == SURF_METAL || t.kind == SURF_RUBBER {
         alb = color_at(s.maps[t.tex.to_u64()].color, s.lin, 0.5, 0.5)
         rough = if t.kind == SURF_METAL { 0.34 } else { 0.62 }
+        if t.kind == SURF_METAL {
+            // metal shows the room: a bright ceiling, a dark band under it, the paper's floor
+            let r = v_sub(v_scale(n, 2.0 * v_dot(n, v)), v)
+            let e = 0.12 + 0.95 * sstep(0.10, 0.75, r.z) + 0.40 * sstep(-0.15, -0.75, r.z) + 0.55 * sstep(0.35, 0.10, (r.x + 0.35).abs()) * sstep(-0.35, 0.10, r.z)
+            shine = v_scale(alb, e)
+            alb = v_scale(alb, 0.16)
+        }
         f0 = if t.kind == SURF_METAL { 0.62 } else { 0.045 }
     } else if t.kind == SURF_SKIN || t.kind == SURF_CLOTH {
         let m = s.maps[t.tex.to_u64()]
@@ -447,6 +455,8 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
         let jx = rnd(seed, i.to_u32() * 2 + 300) * 2.4 - 1.2
         let jy = rnd(seed, i.to_u32() * 2 + 301) * 2.4 - 1.2
         let vis = lit(l, st.maps[i], st.c, st.half, o, jx, jy, 0.10 + 0.12 * (1.0 - unit01(g)), 2.6)
+        // a lamp that only grazes hard things would speckle them
+        if t.kind == SURF_METAL || t.kind == SURF_RUBBER { vis = vis * sstep(0.04, 0.32, g) }
         if vis <= 0.0 { continue }
         irr = v3(
             irr.x + l.rad.x * vis * std.f32.max(0.0, (ndl + wrap.x) / (1.0 + wrap.x)),
@@ -454,7 +464,7 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
             irr.z + l.rad.z * vis * std.f32.max(0.0, (ndl + wrap.z) / (1.0 + wrap.z)),
         )
         if ndl > 0.0 {
-            let k = ggx(n, v, l.dir, ndl, ndv, rough, f0) * vis * (if t.kind == SURF_SKIN { 0.5 } else { 1.0 })
+            let k = ggx(n, v, l.dir, ndl, ndv, rough, f0) * vis * (if t.kind == SURF_SKIN { 0.5 } else if t.kind == SURF_METAL { 0.2 } else { 1.0 })
             spec = v_add(spec, v_scale(l.rad, k))
         }
     }
@@ -463,6 +473,7 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
         let f = st.fill * std.f32.max(0.0, 1.0 - irr.y)
         irr = v3(irr.x + f * 0.92, irr.y + f, irr.z + f * 1.10)
     }
+    spec = v_add(spec, shine)
     if fuzz > 0.0 {
         let e = std.f32.pow(1.0 - ndv, 3.0) * fuzz
         spec = v_add(spec, v_scale(v_mul(irr, v3(alb.x + 0.02, alb.y + 0.02, alb.z + 0.02)), e))

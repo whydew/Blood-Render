@@ -165,10 +165,10 @@ priv fn fall(mut row: [Vec3], k: u64, p0: Vec3, side: f32, h: Head, st: Cut, id:
         o = off_head(h, p)
         // pressed under a cap, else lying at its own height
         let sides = sstep(5.0, -1.0, p.z)
-        let puff = st.lift * (if st.fringe { 0.75 + 0.75 * sides } else { 0.30 + 1.25 * sides }) * lay
+        let puff = st.lift * (if st.fringe { (1.3 + 1.2 * sstep(9.0, 2.0, p.z)) * (0.12 + 0.88 * sstep(-8.5, -2.5, p.z)) * (1.0 - 0.35 * sstep(3.0, 6.5, p.y)) } else { 0.30 + 1.25 * sides }) * lay
         if st.cap.len() > 0 { puff = puff * (1.0 - 0.93 * sstep(-2.6, -0.4, p.z - table_at(st.cap, around(p)))) }
         let rest = 0.08 + (0.06 + puff) * sstep(0.0, if st.fringe { 3.5 } else { 1.7 - 0.9 * front }, gone)
-        if o.0 < rest { p = v_add(p, v_scale(o.1, rest - o.0)) } else if p.z > -2.0 { p = v_add(p, v_scale(o.1, (rest - o.0) * 0.25)) }
+        if o.0 < rest { p = v_add(p, v_scale(o.1, rest - o.0)) } else if p.z > -2.0 || st.fringe { p = v_add(p, v_scale(o.1, (rest - o.0) * 0.25)) }
         // the forehead stays free; hair from the front falls beside the face
         if !st.fringe && p.y > 1.5 && p.z < 7.6 {
             let least = open * sstep(8.2, 5.4, p.z) + 0.5 * sstep(3.0, -2.0, p.z)
