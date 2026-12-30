@@ -43,6 +43,20 @@ Select Low, Normal, High or Urgent and send. Each submission saves a JSON note a
 
 Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`.
 
+### Compare against pictures or drawings
+
+Rotate to the angle shown in your picture and choose **+ Reference**. Pick a PNG or JPEG. Repeat for other angles. Each tab shows the closest available reference alongside the live render. **Hide reference** gives the render the full width again. Feedback records the visible reference's local path.
+
+Agents can also place images in a folder beside the source file. For `hero.json`, use `hero.json.refs/`. The viewer checks the active folder about once a second. These local copies are ignored by Git.
+
+| Filename stem | View |
+|---|---|
+| `front`, `right`, `back`, `left` | Yaw 0°, 90°, 180°, 270° at level pitch |
+| `top`, `bottom` | Pitch 90°, −90° |
+| `45_20`, `315_-15` | Yaw and pitch in whole degrees, separated by an underscore |
+
+Use one picture per direction. Replace or remove the file in that folder to update a reference. The viewer selects an existing image by camera direction and leaves the original drawing unchanged.
+
 ## Project characters
 
 ```powershell
