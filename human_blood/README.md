@@ -9,7 +9,7 @@ A character creator, editor, sculptor, rigger, texture baker and renderer in **B
 
 | Way | Start from | Looks like | Commands |
 |---|---|---|---|
-| **Project** | a JSON file and a preset | a simple mannequin, for proportions, colours and pipeline tests; or your own `.obj`/`.gltf` as `base_mesh` | `new`, `apply`, `export` |
+| **Project** | a JSON file and a preset | a simple mannequin, for proportions, colours and pipeline tests; or your own `.obj`, `.gltf` or MetaHuman `.dna` as `base_mesh` | `new`, `apply`, `export` |
 | **Sculpt** | a GNM head or body pack | real anatomy, painted skin, simple hair, 64 joints with fingers | `sculpt`, `hair` |
 | **Fitted** | a folder of fitted parts and painted maps | the best quality here: single hairs, lit skin, drawn muscle form, expressions | `studio`, `carry` |
 
@@ -92,6 +92,18 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 - `sculpt` writes a picture, an `.obj`, maps and, from a new pack, a rigged `.gltf` with GNM's own joints and weights.
 - `hair` writes the single hairs as an Unreal Groom (`hair_<style>.abc`) and hair cards (`.obj`).
 
+## MetaHuman DNA
+
+```powershell
+.\human_blood.exe dna SKM_Face.dna                                      # bones and meshes
+.\human_blood.exe dna SKM_Face.dna --out face.gltf                      # with its own bones, weights and blend shapes; or .obj
+.\human_blood.exe dna SKM_Face.dna --shape edited.obj --out new.dna      # the new shape in the same file
+```
+
+- `--shape` takes an `.obj` that `dna` wrote and you edited, with its points in the same order, or a project whose `base_mesh` is that `.dna`, with landmarks to sculpt it.
+- Only the finest level of detail is read and changed. Files of version 2.2 and later work; older ones are refused.
+- In Unreal, attach the new file with `unreal.DNAImporterLibrary.import_and_attach_dna(file, skeletal_mesh, True)`. The engine's own files are in `Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA`.
+
 ## Fitted characters
 
 Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`), their painted maps and the approved body drawing (`<who>_body_sheet.png`). The folder can be anywhere and is not in this repository.
@@ -110,7 +122,7 @@ For a quick look use `--scale 0.5 --ss 2 --lights 24`. Many corrections in `shee
 |---|---|
 | `<who>.gltf` | The full character: 17 bones, up to 4 a point, hair as cards |
 | `<who>_lod1.gltf`, `<who>_lod2.gltf` | Lighter copies, about 36% and 9% of the triangles, for further away. Import them as LODs 1 and 2 |
-| `<who>_hair.abc` | The single hairs as an Unreal Groom, in place of the cards |
+| `<who>_hair.abc` | The single hairs as an Unreal Groom, in place of the cards. Set its guide type to Imported to use the guides it brings |
 | `*.png`, `measured.json` | Maps, and the result of the checks |
 
 For expressions, make a pack once from the `FaceXModel` folder of [ICT-FaceKit](https://github.com/USC-ICT/ICT-FaceKit) (MIT) and hand it to `carry`:
@@ -127,7 +139,8 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 - Fitted characters have 17 bones: no fingers. Only GNM characters have them.
 - `lod2` has no expressions and no eyelashes.
 - A closed eyelid shows the dark lash line painted into the skin map, stretched.
-- There is no cloth physics. Skirt cloth settles on simple springs and does not collide with the body.
+- Skirts are the only cloth that hangs, and only in `pose` and `frames`: exports have them on the bones. Ruffled ones can sink a few points into the body on a long stride.
+- `dna` moves the skin but not the bones, so keep to changes that leave eyes, mouth and joints where they are.
 - `load_mh_target` (MakeHuman shapes) works in code but no command uses it.
 
 ## Modules
@@ -141,7 +154,8 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `mesh.blood` | The mannequin, landmark deformation, `.obj` in and out |
 | `rig.blood` | Skeletons of any size, up to 4 bones a point; the 17-bone one with Unreal mannequin names, automatic weights, poses |
 | `gltf.blood` | Rigged glTF 2.0 with face shapes out, glTF in |
-| `abc.blood` | Unreal Groom (Alembic) out |
+| `abc.blood` | Unreal Groom (Alembic) out, with root UVs and guide hairs |
+| `dna.blood` | MetaHuman DNA in, new shapes back into it |
 | `npz.blood` | NumPy `.npz` in |
 | `nearest.blood` | Nearest place on a surface, and a surface seen from in front |
 | `png.blood` | PNG in and out |
@@ -150,7 +164,8 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `gnm.blood` | Makes, loads and shapes GNM packs, with their joints and weights |
 | `target.blood` | Loads and applies MakeHuman `.target` shapes |
 | `wardrobe.blood` | Skirts, hair cards, hat, glasses, simple hair for `sculpt` |
-| `cloth.blood` | Spring solver for skirts |
+| `cloth.blood` | Cloth that hangs and lies on the skin, for skirts |
+| `bind.blood` | Weights by distance through the body |
 | `hair_suite.blood` | The five styles of `hair`: roots, falling, settling on the skull |
 | `strand.blood` | Work on any single hairs: locks, curls, thin ends, cards |
 | `measure.blood` | Mesh and weight checks |
@@ -158,6 +173,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `likeness.blood` | Face proportions, similarity score, fitting step |
 | `surf.blood` | Fitted parts: loading, normals, and shaping of body and clothes |
 | `groom.blood` | Half-up hair in locks and single hairs, wisps, eyelashes |
+| `fiber.blood` | How hair scatters light |
 | `studio.blood` | Renderer for `studio`: area lights, shadows, skin, eyes, hair, cloth, nails |
 | `sheet.blood` | The body and portrait sheets: parts, corrections, cameras |
 | `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
