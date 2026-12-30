@@ -749,12 +749,6 @@ pub fn felix_dressed(mut p: Sitter, model: FaceModel, work: str, outfit: u64) ->
     if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
     let k: f32 = 2.0
     let img = make_image((1900.0 * k).to_u64(), (828.0 * k).to_u64(), 0, 0, 0)
-    for c in felix_shots() { let e = c; e.at_y = e.at_y - 3.0; e.floor_y = e.at_y + 9.0; shoot(mut img, s, e, k, 3, 48, 100.0, v3(0.0, 0.0, 90.0), s.paths) }
-    write_png(std.path.join(work, "out_0$outfit.png"), img)?
-    // the feet, and him from the hips up
-    let feet = make_image(1500, 500, 0, 0, 0)
-    for i in 0..4 { let e = felix_shots()[i]; shoot(mut feet, s, Shot { x0: 375.0 * i.to_f32(), x1: 375.0 * (i + 1).to_f32(), at_x: 187.0 + 375.0 * i.to_f32() - (if i == 2 { 60.0 } else { 0.0 }), at_y: 440.0, px_cm: 8.0, floor_y: 0.0, ..e }, 1.0, 2, 48, 100.0, v3(0.0, 0.0, 90.0), s.paths) }
-    write_png(std.path.join(work, "feet_0$outfit.png"), feet)?
     // from this far a hair of the beard is far finer than a point of the picture: fewer, and nearly as light as skin
     let n = d.beard.tone.len()
     let far = Strands { k: lashes.k, pts: [], tone: [], wide: [], taper: lashes.taper, root: lashes.root, grown: [], tint: [] }
@@ -765,12 +759,25 @@ pub fn felix_dressed(mut p: Sitter, model: FaceModel, work: str, outfit: u64) ->
         far.tone.push(if hair { v3(0.40, 0.24, 0.17) } else { lashes.tone[i] })
         far.wide.push(lashes.wide[i])
     }
-    s.lashes = far
+    // the feet, and him from the hips up
+    let feet = make_image(1500, 500, 0, 0, 0)
     let big = make_image(1500, 1000, 0, 0, 0)
-    for i in 0..2 {
+    let middle = v3(0.0, 0.0, 90.0)
+    for i in 0..4 {
         let e = felix_shots()[i]
-        shoot(mut big, s, Shot { x0: 750.0 * i.to_f32(), x1: 750.0 * i.to_f32() + 750.0, at_x: 375.0 + 750.0 * i.to_f32(), at_y: 1560.0, px_cm: 8.4, floor_y: 0.0, ..e }, 1.0, 4, 48, 100.0, v3(0.0, 0.0, 90.0), s.paths)
+        let x = i.to_f32()
+        let lamps = light_up(s, e, 48, 100.0, middle, s.paths)
+        shoot_under(mut img, s, mut lamps, Shot { at_y: e.at_y - 3.0, floor_y: e.at_y + 6.0, ..e }, k, 3, s.paths)
+        shoot_under(mut feet, s, mut lamps, Shot { x0: 375.0 * x, x1: 375.0 * (x + 1.0), at_x: 187.0 + 375.0 * x - (if i == 2 { 60.0 } else { 0.0 }), at_y: 440.0, px_cm: 8.0, floor_y: 0.0, ..e }, 1.0, 2, s.paths)
+        if i < 2 {
+            // only here is he near enough for lashes and beard, which cast no shadow
+            let bare = std.mem.replace(mut s.lashes, far.clone_strands())
+            shoot_under(mut big, s, mut lamps, Shot { x0: 750.0 * x, x1: 750.0 * x + 750.0, at_x: 375.0 + 750.0 * x, at_y: 1560.0, px_cm: 8.4, floor_y: 0.0, ..e }, 1.0, 4, s.paths)
+            s.lashes = bare
+        }
     }
+    write_png(std.path.join(work, "out_0$outfit.png"), img)?
+    write_png(std.path.join(work, "feet_0$outfit.png"), feet)?
     write_png(std.path.join(work, "near_0$outfit.png"), big)?
     "outfit $outfit: ${s.surf.tris.len()} triangles"
 }
