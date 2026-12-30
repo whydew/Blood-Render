@@ -39,6 +39,8 @@ function shortcut(e: KeyboardEvent) {
   else if (key === "p") store.setMode("pan")
   else if (key === "d") store.setMode("draw")
   else if (key === "f") store.fit(item)
+  else if (key === "g" && item.source.project && item.views.length)
+    store.toggleGrid(item)
   else if (key === "home") store.face(item, 0)
   else if (
     (key === "arrowleft" || key === "arrowright") &&

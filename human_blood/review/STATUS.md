@@ -48,6 +48,12 @@
 - A row under the render picks a pose, which streams live and orbits. Pictures with a `human_blood.poses/v1` file beside them step through their panels. Notes gained a `pose`.
 - Checked in the real window: picking, stepping, orbiting, a draft kept over tab changes and over an edit in a pose, notes from a project and from a picture, returning to a sent note's pose, a note from before poses, stills and turntable strips. Dragging is as fast in a pose as at rest, and the rest view still matches the CLI pixel for pixel.
 
+## Millimetre grid
+
+- Added a **Grid** switch that shows Blood's `grid` picture for the nearest reference. The page only draws it and passes on clicks and zoom.
+- Checked in the real window on three projects: opening, a click and zoom to 1 mm lines, turning to the 39 degree picture, a picture without a camera, and Draw closing the grid.
+- Open: marks are still drawn on the render, not on the grid.
+
 ## Many tabs
 
 - Tabs scroll with the wheel and fade where there are more, **All** opens a grid of every picture, arrows and Ctrl+Tab cycle, and plain pictures keep a thumbnail of the whole picture instead of a blank corner.

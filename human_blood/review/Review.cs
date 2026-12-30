@@ -125,45 +125,67 @@ sealed class OrbitRenderer {
         worker.Dispose();
         worker = null;
     }
+    // Starts a worker for this project unless one is ready.
+    void Ready(Source source) {
+        if (worker == null || worker.HasExited || project != source.Path || revision != source.Revision) {
+            Stop();
+            loading = Stopwatch.StartNew();
+            worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures --poses") {
+                WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true
+            });
+            project = source.Path; revision = source.Revision;
+            // Blood sends the model's picture list and its poses once, before any binary frames.
+            string header = worker.StandardOutput.ReadLine(), list = worker.StandardOutput.ReadLine();
+            if (list == null) { Stop(); throw new IOException("Blood could not load this project"); }
+            pictures = new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(header);
+            poses = new JavaScriptSerializer().DeserializeObject(list);
+            posed = 0; says = "";
+        }
+        source.Pictures = pictures;
+        source.Poses = poses;
+    }
+    byte[] Read(int length) {
+        var bytes = new byte[length];
+        for (int offset = 0; offset < length;) {
+            int n = worker.StandardOutput.BaseStream.Read(bytes, offset, length - offset);
+            if (n == 0) { Stop(); throw new IOException("Blood stopped before returning a frame"); }
+            offset += n;
+        }
+        if (loading != null) { patience = loading.ElapsedMilliseconds > 4000 ? 600000 : 5000; loading = null; }
+        idle.Restart();
+        return bytes;
+    }
+    void Ask(string line) {
+        // Blood reads UTF-8, and picture paths can hold any letter.
+        var bytes = new UTF8Encoding(false).GetBytes(line + "\n");
+        worker.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+        worker.StandardInput.BaseStream.Flush();
+    }
     // Returns size * size BGR24 pixels, exactly as Blood streams them, and what stretches in the pose.
     public Tuple<byte[],string> Frame(Source source, int yaw, int pitch, string pace, int pose) {
         lock (this) {
-            if (worker == null || worker.HasExited || project != source.Path || revision != source.Revision) {
-                Stop();
-                loading = Stopwatch.StartNew();
-                worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures --poses") {
-                    WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardInput = true, RedirectStandardOutput = true
-                });
-                project = source.Path; revision = source.Revision;
-                // Blood sends the model's picture list and its poses once, before any binary frames.
-                string header = worker.StandardOutput.ReadLine(), list = worker.StandardOutput.ReadLine();
-                if (list == null) { Stop(); throw new IOException("Blood could not load this project"); }
-                pictures = new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(header);
-                poses = new JavaScriptSerializer().DeserializeObject(list);
-                posed = 0; says = "";
-            }
-            source.Pictures = pictures;
-            source.Poses = poses;
+            Ready(source);
             if (pose != posed) {
-                worker.StandardInput.WriteLine("says pose:" + pose);
-                worker.StandardInput.Flush();
+                Ask("says pose:" + pose);
                 says = worker.StandardOutput.ReadLine();
                 if (says == null) { Stop(); throw new IOException("Blood stopped before finishing the pose"); }
                 posed = pose;
             }
             int size = pace == "drag" ? 384 : pace == "play" ? 640 : 1280;
-            var pixels = new byte[size * size * 3];
-            worker.StandardInput.WriteLine("yaw:" + yaw + ":" + pitch + (size == 1280 ? "" : ":" + pace) + " pose:" + pose);
-            worker.StandardInput.Flush();
-            for (int offset = 0; offset < pixels.Length;) {
-                int n = worker.StandardOutput.BaseStream.Read(pixels, offset, pixels.Length - offset);
-                if (n == 0) { Stop(); throw new IOException("Blood stopped before returning a frame"); }
-                offset += n;
-            }
-            if (loading != null) { patience = loading.ElapsedMilliseconds > 4000 ? 600000 : 5000; loading = null; }
-            idle.Restart();
-            return Tuple.Create(pixels, says);
+            Ask("yaw:" + yaw + ":" + pitch + (size == 1280 ? "" : ":" + pace) + " pose:" + pose);
+            return Tuple.Create(Read(size * size * 3), says);
+        }
+    }
+    // A picture's millimetre grid: Blood's description of it as JSON, and its BGR24 pixels.
+    public byte[] Grid(Source source, string request, out string about) {
+        lock (this) {
+            Ready(source);
+            Ask("grid\t" + request);
+            about = Encoding.UTF8.GetString(Read(BitConverter.ToInt32(Read(4), 0)));
+            var head = new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(about);
+            if (head.ContainsKey("error")) throw new InvalidDataException((string)head["error"]);
+            return Read((int)head["width"] * (int)head["height"] * 3);
         }
     }
 }
@@ -319,6 +341,16 @@ sealed class Review : Form {
                         var live = await Task.Run(() => Live(source, made, query["kept"] == "1"));
                         body = live.Item1;
                         headers = "\nX-Revision: " + live.Item2;
+                        break;
+                    }
+                    case "/grid": {
+                        var source = sources[query["source"]];
+                        string path = query["path"], about = null;
+                        if (!pictures.Contains(path)) throw new FileNotFoundException("Not a reference picture");
+                        string request = String.Join("\t", query["view"], path, query["width"], query["height"], query["zoom"], query["right"], query["up"], query["at"]);
+                        type = "application/octet-stream";
+                        body = await Task.Run(() => orbit.Grid(source, request, out about));
+                        headers = "\nX-Grid: " + about;
                         break;
                     }
                     case "/still": {

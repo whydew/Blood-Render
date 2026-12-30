@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Grid3x3,
   Hand,
   ImagePlus,
   Images,
@@ -44,10 +45,11 @@ import {
   type Mode,
   type Shown,
 } from "@/lib/store"
-import { closestView } from "@/lib/views"
+import { closestView, type View } from "@/lib/views"
 import { Cube } from "./brand"
 import { Feedback } from "./feedback"
 import { Gizmo } from "./gizmo"
+import { GridView } from "./grid"
 import { Pictures, Wipe } from "./reference"
 import { Ring } from "./ring"
 import { SeekBar } from "./seek-bar"
@@ -379,6 +381,16 @@ function Toolbar({ item }: { item: Item }) {
       </div>
       <span className="flex-1" />
       <div className={group}>
+        {item.source.project && item.views.length > 0 && (
+          <Tool
+            aria-pressed={item.grid}
+            className="text-muted aria-pressed:bg-raised aria-pressed:text-text"
+            hint="Measure the picture and the model under one millimetre grid (G)"
+            icon={Grid3x3}
+            label="Grid"
+            onClick={() => store.toggleGrid(item)}
+          />
+        )}
         {item.views.length > 0 ? (
           <Tool
             aria-pressed={item.compare !== "off"}
@@ -414,23 +426,28 @@ function Toolbar({ item }: { item: Item }) {
   )
 }
 
+/** Switches between a face and a body picture of the same direction. */
+function OtherPicture({ item, view }: { item: Item; view: View }) {
+  if (closestView(item.views, yawOf(item), item.pitch, !view.body) === view)
+    return null
+  return (
+    <button
+      className="quiet-btn"
+      onClick={() => store.set(item, { preferBody: !view.body })}
+      type="button"
+    >
+      Show {view.body ? "face" : "body"}
+    </button>
+  )
+}
+
 /** How to compare, which picture, add another, and close. Used by whichever panel shows it. */
 function ReferenceTools({ item }: { item: Item }) {
   const view = store.reference(item)
   if (!view) return null
-  const other =
-    closestView(item.views, yawOf(item), item.pitch, !view.body) !== view
   return (
     <>
-      {other && (
-        <button
-          className="quiet-btn"
-          onClick={() => store.set(item, { preferBody: !view.body })}
-          type="button"
-        >
-          Show {view.body ? "face" : "body"}
-        </button>
-      )}
+      <OtherPicture item={item} view={view} />
       <Small
         aria-pressed={item.compare === "beside"}
         icon={Columns2}
@@ -635,8 +652,17 @@ function Status({ item }: { item: Item }) {
         </p>
       ) : (
         <>
-          {turns && <span>Drag to orbit</span>}
-          <span>Right-drag to pan</span>
+          {item.grid ? (
+            <span>
+              Click a spot to put the zero there. Turn with the timeline for
+              other pictures
+            </span>
+          ) : (
+            <>
+              {turns && <span>Drag to orbit</span>}
+              <span>Right-drag to pan</span>
+            </>
+          )}
           <span>Scroll to zoom</span>
           {items.length > 1 && <span>← → for the next picture</span>}
           {item.marks.length > 0 &&
@@ -660,8 +686,12 @@ function Status({ item }: { item: Item }) {
 export function Workspace({ item }: { item: Item }) {
   const { feedback } = useStore()
   const view = item.image ? store.reference(item) : null
-  const beside = view && item.compare === "beside"
-  const name = view && `${view.body ? "Body, " : ""}${view.label.toLowerCase()}`
+  const measured = item.grid
+    ? closestView(item.views, yawOf(item), item.pitch, item.preferBody)
+    : null
+  const beside = view && !measured && item.compare === "beside"
+  const named = (v: View) => `${v.body ? "Body, " : ""}${v.label.toLowerCase()}`
+  const name = view && named(view)
   return (
     <div className="flex h-svh flex-col">
       <Header />
@@ -677,38 +707,57 @@ export function Workspace({ item }: { item: Item }) {
               orientation="horizontal"
             >
               <ResizablePanel id="render" minSize="25%">
-                <section aria-label="Render" className={panel}>
-                  <PanelHeader
-                    detail={
-                      <>
-                        {view && item.compare === "wipe" && (
-                          <>with reference, {name} </>
-                        )}
-                        <Strain item={item} />
-                      </>
-                    }
-                    title="Render"
-                  >
-                    {item.compare === "wipe" && <ReferenceTools item={item} />}
-                  </PanelHeader>
-                  <div className="viewport studio relative min-h-0 flex-1 overflow-hidden">
-                    {item.image && <Stage item={item as Shown} />}
-                    {item.liveAsked && item.liveRevision !== null && (
-                      <p className="absolute bottom-3 left-3 rounded-md bg-raised px-2 py-1 text-[12px] text-muted">
-                        Updating to the newest version…
-                      </p>
-                    )}
-                    {!item.image && item.liveAsked && (
-                      <p className="absolute inset-0 grid place-items-center text-[13px] text-muted">
-                        Preparing the 3D model. This is saved for next time.
-                      </p>
-                    )}
-                    {view && item.compare === "wipe" && (
-                      <Wipe item={item as Shown} view={view} />
-                    )}
-                    {item.source.project && <Gizmo item={item} />}
-                  </div>
-                </section>
+                {measured ? (
+                  <section aria-label="Grid" className={panel}>
+                    <PanelHeader
+                      detail={`${named(measured)} picture, model, outlines of both`}
+                      title="Grid"
+                    >
+                      <OtherPicture item={item} view={measured} />
+                      <Small
+                        icon={X}
+                        label="Close grid"
+                        onClick={() => store.toggleGrid(item)}
+                      />
+                    </PanelHeader>
+                    <div className="viewport studio relative min-h-0 flex-1 overflow-hidden">
+                      <GridView item={item} view={measured} />
+                    </div>
+                  </section>
+                ) : (
+                  <section aria-label="Render" className={panel}>
+                    <PanelHeader
+                      detail={
+                        <>
+                          {view && item.compare === "wipe" && (
+                            <>with reference, {name} </>
+                          )}
+                          <Strain item={item} />
+                        </>
+                      }
+                      title="Render"
+                    >
+                      {item.compare === "wipe" && <ReferenceTools item={item} />}
+                    </PanelHeader>
+                    <div className="viewport studio relative min-h-0 flex-1 overflow-hidden">
+                      {item.image && <Stage item={item as Shown} />}
+                      {item.liveAsked && item.liveRevision !== null && (
+                        <p className="absolute bottom-3 left-3 rounded-md bg-raised px-2 py-1 text-[12px] text-muted">
+                          Updating to the newest version…
+                        </p>
+                      )}
+                      {!item.image && item.liveAsked && (
+                        <p className="absolute inset-0 grid place-items-center text-[13px] text-muted">
+                          Preparing the 3D model. This is saved for next time.
+                        </p>
+                      )}
+                      {view && item.compare === "wipe" && (
+                        <Wipe item={item as Shown} view={view} />
+                      )}
+                      {item.source.project && <Gizmo item={item} />}
+                    </div>
+                  </section>
+                )}
               </ResizablePanel>
               {beside && (
                 <>

@@ -98,6 +98,32 @@ For extra local images, rotate to the matching angle and choose **Add a picture 
 
 Use one picture per direction. Replace or remove the file in that folder to update a reference. The viewer selects an existing image by camera direction and leaves the original drawing unchanged.
 
+### Measure against a picture in millimetres
+
+```powershell
+.\human_blood.exe grid hero.json                                             # every picture, zero in the middle of the first
+.\human_blood.exe grid hero.json --view front,39_0 --at 0,0.109,1.492 --across 48 --size 640 --out nose.png
+```
+
+Every preview does this too: `render`, `set` and `apply` write `<name>_grid.png` beside the picture they render, for any project with `pictures`, and print how each scale is known (`grid` and `scales` with `--json`). `--no-render` skips it. Look at that file after each change, then use `grid` to go close to one spot.
+
+`grid` puts the picture, the model from the same camera, and the outlines of both (picture blue, model red) side by side under one grid, a row per picture. All panels have the same scale, and zero is the same point of the model in every row. The outlines are each figure's edge and its dark shapes. Lines go down to 1 mm as you zoom in.
+
+- `--at` takes a point of the model in metres or a landmark's name. `--move 12,-5` moves it 12 mm right and 5 mm down as the first picture sees it, onto the model's surface.
+- `--across` is the width of a panel in millimetres. `--dark 95` sets how dark a shape must be to get an outline.
+
+In Blood Review press **Grid** or **G**. Click a spot to put the zero there, scroll to zoom, turn with the timeline to get the other pictures, and press **F** to start over.
+
+**How true is it?** The model's grid is always exact. A picture's is as good as its camera, so record that where you know it:
+
+```json
+{"set":{"picture_cameras":{"front":{"px_per_cm":37.73,"x":621.5,"y":426.9,"at":[0,0.02,1.53],"yaw":1.5,"pitch":-1.0}}}}
+```
+
+The model's point `at` (metres) shows at pixel `x`, `y` from the picture's top left corner, and a centimetre is `px_per_cm` pixels. `yaw` and `pitch` may be left out when the picture's name has them. Without a camera, Blood fits the model's outline to the picture's figure. The grid then turns amber and says **approximate**, with how much of the two outlines agrees. Use that for shapes, not for millimetres. It needs a plain background. Cameras have no perspective, so on a photo taken from nearby the scale holds only at the depth it was measured at.
+
+PNG (8-bit) and JPEG pictures work.
+
 ## Project characters
 
 ```powershell

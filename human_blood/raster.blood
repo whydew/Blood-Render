@@ -169,6 +169,11 @@ priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 }
 
 pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, tex: TextureSet, cam: Camera) {
+    let _ = render_panel_depth(mut img, ox, oy, pw, ph, m, c, tex, cam)
+}
+
+/// The same, and how far from the eye each pixel's surface is; 1e9 where there is none.
+pub fn render_panel_depth(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, tex: TextureSet, cam: Camera) -> Vec<f32> {
     let fwd = v_norm(v_sub(cam.target, cam.eye))
     // Keep the camera's horizontal axis defined even when looking straight down or up.
     let right = match cam.orbit_yaw {
@@ -307,6 +312,7 @@ pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: M
             }
         }
     }
+    zbuf
 }
 
 pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, cam: Camera) {
