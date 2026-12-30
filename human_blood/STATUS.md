@@ -1,5 +1,10 @@
 # Status
 
+## 2026-12-30: README and port list
+
+- Rewrote both READMEs after running the commands, and added `PORTS.md`, the outside repos to port and in which order. No port has started.
+- Fixed `sculpt`, which failed when `--out` had no folder in it (its own default too).
+
 ## 2026-12-30: Maya (approved 2026-12-26) in Blood
 
 - Added `studio` (body and portrait sheets) and `carry` (rigged glTF, 10 checks). Input is the final fit, converted once into the ignored `test_run/maya26/`.
