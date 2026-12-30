@@ -45,9 +45,21 @@ Agents should read the note and matching image, check the revision against the c
 
 ### Compare against pictures or drawings
 
-Rotate to the angle shown in your picture and choose **+ Reference**. Pick a PNG or JPEG. Repeat for other angles. Each tab shows the closest available reference alongside the live render. **Hide reference** gives the render the full width again. Feedback records the visible reference's local path.
+The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. **Hide reference** gives the render the full width again. Feedback records the visible picture's local path.
 
-Agents can also place images in a folder beside the source file. For `hero.json`, use `hero.json.refs/`. The viewer checks the active folder about once a second. These local copies are ignored by Git.
+```powershell
+.\human_blood.exe new hero.json --picture front pictures/portrait.png --picture three pictures/angle.jpg --picture side pictures/profile.png
+```
+
+For an existing project, update its `pictures` object or pass a patch like this to `apply`. The patch replaces the entire map. An empty map clears it.
+
+```json
+{"set":{"pictures":{"front":"pictures/portrait.png","45_20":"pictures/looking-down.jpg","back":"pictures/rear.png"}}}
+```
+
+Kit person files with literal `pictures = dict(front="...", three="...", side="...", body="...", body_side="...")` paths work directly. `three` means 45° and `side` means 90°. Use `left` or a numeric angle for the other side. When face and body views share a direction, use **Body** or **Face** to switch.
+
+For extra local images, rotate to the matching angle and choose **+ Reference**. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
 
 | Filename stem | View |
 |---|---|

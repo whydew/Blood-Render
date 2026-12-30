@@ -17,3 +17,4 @@
 
 - No existing reference format was present. Adding per-object image folders, a side-by-side viewer and nearest camera-direction matching in the desktop host.
 - Verified 17 Windows interaction checks including all six named views, wrapped yaw, pitch past vertical, JPEG and PNG, tab changes, live replacement and feedback metadata. Local Sample Nora uses seven ignored Sample Omar renders for demonstration.
+- Replaced the sample references with model-driven loading. Blood projects and kit files now send their pictures map once per worker. All 12 Blood tests passed and 13 Windows checks verified input changes, face/body selection and missing-file recovery.

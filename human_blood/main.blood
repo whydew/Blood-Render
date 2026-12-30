@@ -4,7 +4,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("human_blood — standalone Blood character creator/editor (ue5-human-kit compatible)\n")?
     std.sys.Stdio.write_out("ue5-human-kit drop-in commands:\n")?
     std.sys.Stdio.write_out("  init --project X.uproject [--route metahuman|open] [--quality high|light]\n")?
-    std.sys.Stdio.write_out("  new <who|file.json> [--preset P] [--name N] [--mesh file.obj]   (omit --preset with no args to list 29)\n")?
+    std.sys.Stdio.write_out("  new <who|file.json> [--preset P] [--name N] [--mesh file.obj] [--picture VIEW PATH ...]\n")?
     std.sys.Stdio.write_out("  check <who|file.py|file.json> [--json]\n")?
     std.sys.Stdio.write_out("  import <who|file.py|file.json> [--project X.uproject] [--editor UE_CMD] [--json]\n")?
     std.sys.Stdio.write_out("  presets\n")?
@@ -255,8 +255,8 @@ pub fn main() -> u8 {
                 return 0
             }
 
-            if cmd == "review-stream" && args.len() == 2 {
-                stream_review(args[1])?
+            if cmd == "review-stream" && args.len() >= 2 {
+                stream_review(args[1], args.len() == 3 && args[2] == "--pictures")?
                 return 0
             }
 
@@ -361,11 +361,19 @@ pub fn main() -> u8 {
                 let preset = "default"
                 let name = if is_who { path.clone() } else { human_blood.path_stem(path) }
                 let mesh_p = ""
+                let pictures: Vec<(str, str)> = []
                 let i: u64 = 2
-                while i + 1 < args.len() {
+                while i < args.len() {
+                    if i + 1 >= args.len() { fail human_blood.Err { msg: "new: missing value for ${args[i]}" } }
                     if args[i] == "--preset" { preset = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--name" { name = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--mesh" { mesh_p = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--picture" {
+                        if i + 2 >= args.len() { fail human_blood.Err { msg: "--picture needs VIEW PATH" } }
+                        pictures.push((args[i+1].clone(), args[i+2].clone()))
+                        i += 3
+                        continue
+                    }
                     i += 1
                 }
                 let out_path = if is_who {
@@ -376,6 +384,7 @@ pub fn main() -> u8 {
                 }
                 let c = human_blood.make_preset(preset, name)
                 c.base_mesh = mesh_p
+                c.pictures = pictures
                 human_blood.save_character(out_path, c)?
                 open_review(out_path)
                 std.sys.Stdio.write_out("created $out_path (preset=${c.preset}, name=${c.name})\n")?
