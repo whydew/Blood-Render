@@ -1,3 +1,5 @@
+import { wall } from "./live"
+
 export type Point = [number, number]
 export type Box = { x: number; y: number; w: number; h: number }
 /** A turntable strip holds several columns, one per angle. Every other picture has one. */
@@ -61,7 +63,12 @@ export function drawShot(
   }
 }
 
-/** Continues Blood's studio backdrop to the edges of the stage. The saved frame is not changed. */
+const probe = document.createElement("canvas").getContext("2d", {
+  willReadFrequently: true,
+})!
+
+/** Continues Blood's studio backdrop to the edges of the stage. The saved frame is not changed.
+    A character may reach the sides of the picture, so only its top corner is taken from it. */
 export function drawBackdrop(
   g: CanvasRenderingContext2D,
   image: ImageBitmap,
@@ -69,13 +76,20 @@ export function drawBackdrop(
   w: number,
   h: number
 ) {
-  const { height } = image
-  g.imageSmoothingEnabled = false
-  if (box.y > 0) g.drawImage(image, 0, 0, 1, 1, 0, 0, w, Math.ceil(box.y))
-  if (box.y + box.h < h)
-    g.drawImage(image, 0, height - 1, 1, 1, 0, Math.floor(box.y + box.h), w, h)
-  g.drawImage(image, 0, 0, 1, height, 0, box.y, w, box.h)
-  g.imageSmoothingEnabled = true
+  probe.drawImage(image, 0, 0, 1, 1, 0, 0, 1, 1)
+  const corner = [...probe.getImageData(0, 0, 1, 1).data].slice(0, 3)
+  const css = (c: number[]) => `rgb(${c.map(Math.round).join()})`
+  const bytes = (row: number) => wall[row].map((c) => c * 255)
+  if (bytes(0).every((c, i) => Math.abs(c - corner[i]) < 4)) {
+    const shade = g.createLinearGradient(0, box.y, 0, box.y + box.h)
+    for (let i = 0; i <= 8; i++)
+      shade.addColorStop(
+        i / 8,
+        css(bytes(Math.round(((wall.length - 1) * i) / 8)))
+      )
+    g.fillStyle = shade
+  } else g.fillStyle = css(corner)
+  g.fillRect(0, 0, w, h)
 }
 
 export function toPng(shot: Shot) {
@@ -94,6 +108,18 @@ export function toPng(shot: Shot) {
     canvas.height / 640
   )
   return canvas.toDataURL("image/png").split(",")[1]
+}
+
+/** The whole picture, small. */
+export function thumbnail(image: ImageBitmap): string {
+  const scale = Math.min(1, 256 / Math.max(image.width, image.height))
+  const out = document.createElement("canvas")
+  out.width = Math.max(1, Math.round(image.width * scale))
+  out.height = Math.max(1, Math.round(image.height * scale))
+  const g = out.getContext("2d")!
+  g.imageSmoothingQuality = "high"
+  g.drawImage(image, 0, 0, out.width, out.height)
+  return out.toDataURL("image/jpeg", 0.85)
 }
 
 /** Finds the character against the plain backdrop: a square around the head, and how wide a

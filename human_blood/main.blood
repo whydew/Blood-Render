@@ -20,6 +20,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]\n")?
     std.sys.Stdio.write_out("  dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--out new.dna|model.gltf|model.obj]\n")?
     std.sys.Stdio.write_out("  pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\n")?
+    std.sys.Stdio.write_out("  trials <who|file|rigged.gltf> [--pose NAME] [--out trials.png] [--size PX]   (eight poses, and what stretches in each)\n")?
     std.sys.Stdio.write_out("  frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  measure <who|file> [--json]\n")?
     std.sys.Stdio.write_out("  bake <who|file> --out DIR [--size 256]\n")?
@@ -261,7 +262,12 @@ pub fn main() -> u8 {
             }
 
             if cmd == "review-stream" && args.len() >= 2 {
-                stream_review(args[1], args.len() == 3 && args[2] == "--pictures")?
+                provide { std.tasks.PoolTasks } { stream_review(args[1], args.contains("--pictures"), args.contains("--poses"))? }
+                return 0
+            }
+
+            if cmd == "live" && args.len() == 3 {
+                provide { std.tasks.PoolTasks } { write_live(args[1], args[2])? }
                 return 0
             }
 
@@ -585,6 +591,36 @@ pub fn main() -> u8 {
                 let img = human_blood.render_turnaround(posed, c, size)
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("rendered pose $pose_name (phase=$phase) -> $out_path (${img.w}x${img.h})\n")?
+                return 0
+            }
+
+            if cmd == "trials" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: trials <who|file|rigged.gltf> [--pose NAME] [--out trials.png] [--size PX]" } }
+                let gltf = args[1].ends_with(".gltf")
+                let only = ""
+                let out_path = "trials.png"
+                let size: u64 = 640
+                let i: u64 = 2
+                while i < args.len() {
+                    if i + 1 == args.len() { fail human_blood.Err { msg: "trials: ${args[i]} needs a value" } }
+                    if args[i] == "--pose" { only = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 640); i += 2; continue }
+                    fail human_blood.Err { msg: "trials does not know ${args[i]}" }
+                }
+                let who = if gltf { human_blood.poser_from_gltf(args[1])? } else {
+                    let c = human_blood.load_any_character(resolve_person(args[1]))?
+                    (human_blood.poser_of(c, human_blood.build_character(c)?), c)
+                }
+                let trials = human_blood.trial_poses(who.0.rig)
+                if only.len() > 0 { trials = [trials[human_blood.trial_named(trials, only)?].clone()] }
+                let made = human_blood.render_trials(who.0, who.1, trials, size)
+                human_blood.write_trial_notes(out_path, "${who.1.name}, poses", made.1)?
+                human_blood.write_png(out_path, made.0)?
+                for t in made.1 { if t.1.len() > 0 { std.sys.Stdio.write_out("${t.0}: ${t.1}\n")? } }
+                std.sys.Stdio.write_out("rendered ${made.1.len()} poses -> $out_path (${made.0.w}x${made.0.h})\n")?
+                // a project's own tab can take every pose; a glTF is only seen in this picture
+                open_review(if gltf { out_path } else { resolve_person(args[1]) })
                 return 0
             }
 

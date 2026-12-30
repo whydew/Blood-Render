@@ -18,13 +18,13 @@ import { isDraft, store, useStore } from "@/lib/store"
 function shortcut(e: KeyboardEvent) {
   const item = store.current
   const target = e.target as HTMLElement
-  if (
-    !item ||
-    store.closing ||
-    target.isContentEditable ||
-    target.closest("[role=menu]")
-  )
-    return
+  if (!item || store.closing || e.defaultPrevented) return
+  if (e.ctrlKey && e.key === "Tab") {
+    // Works from the note too, where the arrows move the caret.
+    e.preventDefault()
+    return store.cycle(e.shiftKey ? -1 : 1)
+  }
+  if (target.isContentEditable || target.closest("[role=menu]")) return
   const key = e.key.toLowerCase()
   if (e.ctrlKey && key === "z") {
     // Otherwise the browser also undoes typing in the note, even without focus there.
@@ -40,6 +40,16 @@ function shortcut(e: KeyboardEvent) {
   else if (key === "d") store.setMode("draw")
   else if (key === "f") store.fit(item)
   else if (key === "home") store.face(item, 0)
+  else if (
+    (key === "arrowleft" || key === "arrowright") &&
+    !target.closest(
+      "[role=dialog], [role=slider], [role=separator], [data-slot=toggle-group]"
+    )
+  ) {
+    e.preventDefault()
+    store.cycle(key === "arrowleft" ? -1 : 1)
+  } else if (key === "[") store.strike(item, item.wantedPose - 1)
+  else if (key === "]") store.strike(item, item.wantedPose + 1)
 }
 
 /** A file dropped outside Feedback would open in place of the page. */

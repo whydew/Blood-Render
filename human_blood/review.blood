@@ -37,10 +37,24 @@ pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env }
 /// Keep one mesh hot while orbiting. Each input line requests a square BGR24 frame.
 /// Small frames keep up with a drag or a spin. The view at rest is large enough to
 /// stay sharp on a big window, and is what the reviewer marks and sends.
-pub fn stream_review(path: str, with_pictures: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+/// `yaw:45:30:drag pose:4` asks for the fifth trial pose; without a pose the character rests.
+/// `says pose:4` is answered with a line of text, what stretches in that pose. A hanging skirt makes a pose take
+/// a moment, so each is worked out when it is first asked for.
+pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, human_blood.Err } {
     let c = human_blood.load_any_character(path)?
     if with_pictures { std.sys.Stdio.write_out("${human_blood.pictures_json(c)}\n")? }
-    let mesh = human_blood.build_character(c)?
+    let figure = human_blood.studio_project(path)?
+    // a studio figure is dressed for one stance, so there is nothing to pick from
+    if with_poses && figure.is_some() { std.sys.Stdio.write_out("[]\n")? }
+    let p = human_blood.poser_of(c, human_blood.build_character(c)?)
+    let trials = human_blood.trial_poses(p.rig)
+    if with_poses && figure.is_none() {
+        let names: Vec<(str, str)> = []
+        for t in trials { names.push((t.name.clone(), "")) }
+        std.sys.Stdio.write_out("${human_blood.trials_json(names)}\n")?
+    }
+    let now: u64 = 0
+    let posed = human_blood.try_pose(p, c, trials[0])
     let reader = std.io.StdinLineReader.new(.{})
     while true {
         let request = reader.next_line() catch {
@@ -48,9 +62,16 @@ pub fn stream_review(path: str, with_pictures: bool) needs { std.sys.Fs, std.sys
             std.Malformed { .. } => return
             std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
         }
-        let line = match request { .Some(s) => s.trim(), .None => return }
+        let asked = match request { .Some(s) => s.trim().split(" pose:"), .None => return }
+        let line = asked[0]
+        let pose = if asked.len() > 1 { human_blood.parse_u64_or(asked[1], 0) } else { 0 }
+        if pose != now && pose < trials.len() {
+            posed = human_blood.try_pose(p, c, trials[pose])
+            now = pose
+        }
+        if line == "says" { std.sys.Stdio.write_out("${posed.1}\n")?; continue }
         let size: u64 = if line.ends_with(":drag") { 384 } else if line.ends_with(":play") { 640 } else { 1280 }
-        let img = human_blood.render_single(mesh, c, line, size)
+        let img = if figure is .Some(f) { f.picture(line, size) } else { human_blood.render_single(posed.0, c, line, size) }
         for i in 0..(size * size) {
             let p = i * 3
             let r = img.data[p]
@@ -59,4 +80,16 @@ pub fn stream_review(path: str, with_pictures: bool) needs { std.sys.Fs, std.sys
         }
         std.sys.Stdio.write_out(img.data.view_of())?
     }
+}
+
+/// Write the character for the page to turn on the graphics card.
+pub fn write_live(path: str, out: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, human_blood.Err } {
+    let model = match human_blood.studio_project(path)? {
+        .Some(v) => human_blood.live_model(v.stage, v.stage.hair, v.stage.lashes, v.at)
+        .None => {
+            let c = human_blood.load_any_character(path)?
+            human_blood.live_mesh(human_blood.build_character(c)?, c)
+        }
+    }
+    std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move model))?
 }
