@@ -2,6 +2,65 @@ namespace human_blood
 
 priv const W_PI: f32 = 3.14159265359
 
+const SKIRT_RINGS: u64 = 10
+const SKIRT_SEGS: u64 = 28
+
+/// How many points at the end of the character's mesh are her skirt.
+pub fn skirt_points(c: Character) -> u64 {
+    if c.has_clothes && c.skirt != "none" && c.skirt.len() > 0 && c.base_mesh == "" { (SKIRT_RINGS + 1) * SKIRT_SEGS } else { 0 }
+}
+
+priv fn skirt_held() -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..((SKIRT_RINGS + 1) * SKIRT_SEGS) { out.push(i < SKIRT_SEGS) }      // the waistband
+    out
+}
+
+priv fn skirt_edges() -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for r in 0..=SKIRT_RINGS { for s in 0..SKIRT_SEGS {
+        let i = r * SKIRT_SEGS + s
+        out.push((i.to_u32(), (r * SKIRT_SEGS + (s + 1) % SKIRT_SEGS).to_u32()))
+        if r < SKIRT_RINGS { out.push((i.to_u32(), (i + SKIRT_SEGS).to_u32())) }
+    } }
+    out
+}
+
+/// What a skirt can lie on, at the places `pos`: trunk and legs. `m` is the character at rest, `base` the first
+/// point of the skirt. Hands hang beside the skirt and pass through a wide one.
+pub fn skirt_skin(pos: [Vec3], m: Mesh, base: u32, c: Character) -> Nearby {
+    let s = c.height_m / 1.76
+    let side = (0.088 * c.hip_scale + 0.10 * c.shoulder_scale) * s      // between hip and hand
+    let tris: Vec<Tri> = []
+    for t in m.tris {
+        if t.a >= base { continue }
+        let p = m.pos[t.a.to_u64()]
+        if p.z < 1.15 * s && p.x.abs() < side { tris.push(t) }
+    }
+    nearby(pos, tris, 0.03 * s)
+}
+
+/// `apply_pose` with the skirt hanging on her as she stands then, instead of bent by her bones.
+pub fn pose_dressed(m: Mesh, rig: Rig, c: Character, pose: str, phase: f32) -> Mesh {
+    let out = apply_pose(m, rig, pose, phase)
+    let n = skirt_points(c)
+    if n == 0 || pose == "rest" || pose == "turntable" { return out }
+    let base = m.pos.len() - n
+    let held = skirt_held()
+    let edges = skirt_edges()
+    let cut = m.pos[base..]
+    let hung = cut.to_vec()
+    // her legs step into the pose and take the cloth along, so that it stays round both
+    let part: Vec<Vec3> = m.pos.clone()
+    for step in 1..=12 {
+        for i in 0..part.len() { part[i] = v_mix(m.pos[i], out.pos[i], step.to_f32() / 12.0) }
+        hung = hang_cloth(hung, cut, part[base..], held, edges, skirt_skin(part, m, base.to_u32(), c), if step < 12 { 0.05 } else { 0.5 })
+    }
+    for i in 0..n { out.pos[base + i] = hung[i] }
+    recompute_normals(mut out)
+    out
+}
+
 /// Append a procedural flared skirt around the waist/hips (`pencil_skirt`, `straight_skirt`,
 /// `skater_skirt`, `midi_skirt`, `ruffled_skirt`, `tiered_skirt`), replacing `scripts/engine/skirts.py`.
 pub fn add_skirt(mut m: Mesh, style: str, c: Character) {
@@ -15,9 +74,10 @@ pub fn add_skirt(mut m: Mesh, style: str, c: Character) {
         else if style == "tiered_skirt" { 1.48 }
         else { 1.15 }
     let ruff_amp = if style == "ruffled_skirt" || style == "tiered_skirt" { 0.018 * s } else { 0.0 }
-    let rings: u64 = 10
-    let segs: u64 = 28
+    let rings = SKIRT_RINGS
+    let segs = SKIRT_SEGS
     let base = m.pos.len().to_u32()
+    let skin = skirt_skin(m.pos, m, base, c)
 
     for r in 0..=rings {
         let t = r.to_f32() / rings.to_f32()
@@ -34,32 +94,10 @@ pub fn add_skirt(mut m: Mesh, style: str, c: Character) {
             m.uv.push((sg.to_f32() / segs.to_f32(), t))
         }
     }
-    // Settle the skirt mesh under gravity using the Blood cloth spring solver.
-    let n_skirt = (rings + 1) * segs
-    let rest_pos: Vec<Vec3> = []
-    let held: Vec<f32> = []
-    let springs: Vec<Spring> = []
-    for i in 0..n_skirt {
-        rest_pos.push(m.pos[base.to_u64() + i])
-        held.push(if i < segs { 1.0 } else { 0.0 }) // pin top waistband ring
-    }
-    for r in 0..=rings {
-        for sg in 0..segs {
-            let i = (r * segs + sg).to_u32()
-            let next_sg = (r * segs + ((sg + 1) % segs)).to_u32()
-            let d_ring = v_len(v_sub(rest_pos[next_sg.to_u64()], rest_pos[i.to_u64()]))
-            springs.push(Spring { a: i, b: next_sg, rest: d_ring, stiff: CLOTH_PULL })
-            if r < rings {
-                let down = ((r + 1) * segs + sg).to_u32()
-                let d_down = v_len(v_sub(rest_pos[down.to_u64()], rest_pos[i.to_u64()]))
-                springs.push(Spring { a: i, b: down, rest: d_down, stiff: CLOTH_PULL })
-            }
-        }
-    }
-    let settled = settle_cloth(rest_pos.view_of(), held.view_of(), springs.view_of(), 24, 0.02)
-    for i in 0..n_skirt {
-        m.pos[base.to_u64() + i] = settled[i]
-    }
+    // cut to go round her, then let it fall
+    let cut = fit_on(m.pos[base.to_u64()..], skin)
+    let hung = hang_cloth(cut, cut, cut, skirt_held(), skirt_edges(), skin, 0.7)
+    for i in 0..hung.len() { m.pos[base.to_u64() + i] = hung[i] }
 
     let su = segs.to_u32()
     for r in 0..rings {
@@ -200,5 +238,40 @@ pub fn add_accessory(mut m: Mesh, kind: str, c: Character) {
         add_ellipsoid(mut m, v3(0.0, -0.008 * hs, head_z + 0.095 * hs), 0.092 * hs, 0.106 * hs, 0.068 * hs, 8, 20, MAT_SHOES, false, 1.0)
     } else if kind == "glasses" {
         add_tube(mut m, v3(-0.048 * hs, 0.090 * hs, head_z + 0.018 * hs), v3(0.048 * hs, 0.090 * hs, head_z + 0.018 * hs), 0.004 * hs, 0.004 * hs, 0.004 * hs, 0.004 * hs, 1, 6, MAT_SHOES)
+    }
+}
+
+/// Points of a posed skirt more than 3 mm inside her, and the longest any thread has become (1 = as cut).
+priv fn skirt_faults(m: Mesh, posed: Mesh, c: Character) -> (u64, f32) {
+    let base = m.pos.len() - skirt_points(c)
+    let skin = skirt_skin(posed.pos, m, base.to_u32(), c)
+    let sunk: u64 = 0
+    for i in (base + SKIRT_SEGS)..m.pos.len() {
+        if nearest_spot(skin, posed.pos[i], 0.06) is .Some(h) {
+            let a = posed.pos[h.tri.a.to_u64()]
+            let n = v_norm(v_cross(v_sub(posed.pos[h.tri.b.to_u64()], a), v_sub(posed.pos[h.tri.c.to_u64()], a)))
+            if h.far > 0.003 && v_dot(v_sub(posed.pos[i], h.p), n) < -0.5 * h.far { sunk += 1 }
+        }
+    }
+    let long: f32 = 0.0
+    for e in skirt_edges() {
+        if e.1.to_u64() < SKIRT_SEGS { continue }       // the waistband goes with the bones
+        let a = base + e.0.to_u64()
+        let b = base + e.1.to_u64()
+        long = std.f32.max(long, v_len(v_sub(posed.pos[a], posed.pos[b])) / std.f32.max(1e-6, v_len(v_sub(m.pos[a], m.pos[b]))))
+    }
+    (sunk, long)
+}
+
+test "a skirt goes along with a stride without tearing or letting the legs through" {
+    provide { std.sys.Host } {
+        let c = make_preset("nora", "nora")
+        c.skirt = "midi_skirt"
+        let m = build_character(c) catch { _ => empty_mesh() }
+        assert m.pos.len() > 0
+        let rig = build_rig(c, m)
+        let now = skirt_faults(m, pose_dressed(m, rig, c, "walk", 0.25), c)
+        // the longest are the short ones between the legs; bent by bones alone it is 8 times
+        assert now.0 == 0 && now.1 < 1.6
     }
 }

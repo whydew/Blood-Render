@@ -536,7 +536,7 @@ pub fn main() -> u8 {
                 let c = human_blood.load_any_character(target)?
                 let m = human_blood.build_character(c)?
                 let rig = human_blood.build_rig(c, m)
-                let posed = human_blood.apply_pose(m, rig, pose_name, phase)
+                let posed = human_blood.pose_dressed(m, rig, c, pose_name, phase)
                 let img = human_blood.render_turnaround(posed, c, size)
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("rendered pose $pose_name (phase=$phase) -> $out_path (${img.w}x${img.h})\n")?
