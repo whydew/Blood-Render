@@ -72,6 +72,8 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
         iron(mut top, v3(13.5, 1.0, 117.5), v3(4.0, 11.0, 4.5), 12, 0.0)
         iron(mut top, v3(8.7, 6.0, 133.0), v3(5.0, 11.0, 9.0), 8, 0.0)
         calm_edges(mut top, 105.0)
+        // the fit pressed a groove into her under the straps
+        iron(mut face, v3(8.6, 6.8, 133.8), v3(4.5, 7.0, 4.6), 25, 0.0)
         extend_edges(mut face, 2.6, 8, 9.5)
         relax_arms(mut skin, mut face, 13.3)
         keep_apart(mut skin, top, top.pos.len(), 93.0, 128.0)
@@ -115,6 +117,8 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
     names.push("${who}_iris")
     names.push("${who}_sclera")
     let pics = load_maps(dir, names)?
+    let drawn = if body { load_maps(dir, ["${who}_body_sheet"])? } else { [] }
+    let views = body_shots(o)
     let maps: Vec<Maps> = []
     let iris = Image { w: 0, h: 0, data: [] }
     let sclera = Image { w: 0, h: 0, data: [] }
@@ -126,9 +130,17 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
             if hold.len() == 2 {
                 let normal = hold.pop() catch { std.NotFound => fail Err { msg: "pictures" } }
                 let color = hold.pop() catch { std.NotFound => fail Err { msg: "pictures" } }
-                if maps.len() == 0 { even_grain(mut color, 1400, 880, 300) }
-                if maps.len() == 1 { paint_nails(mut color, nails, 1.0) }
-                maps.push(Maps { gain: if !body || maps.len() < 2 { v3(1.0, 1.0, 1.0) } else if maps.len() == 2 { v3(3.7, 4.0, 4.3) } else { v3(3.25, 3.25, 3.35) }, color, normal })
+                if maps.len() == 0 { even_grain(mut color, 1400, 880, 300); if body { fade_neck(mut color, 0.76, 0.90); paint_form(mut color, face, 0.0, drawn[0], views[0], views[2], views[3], 142.0) } }
+                if maps.len() == 1 {
+                    one_tone(mut color)
+                    if body {
+                        paint_form(mut color, skin, 1.0, drawn[0], views[0], views[2], views[3], 200.0)
+                    }
+                    paint_nails(mut color, nails, 1.0)
+                }
+                if body && maps.len() == 3 { same_halves(mut color) }
+                if body && maps.len() >= 2 { even_light(mut color, 0.8) }
+                maps.push(Maps { gain: if !body || maps.len() < 2 { v3(1.0, 1.0, 1.0) } else if maps.len() == 2 { v3(2.85, 3.2, 3.75) } else { v3(5.8, 5.4, 5.8) }, color, normal })
             }
         }
         i += 1

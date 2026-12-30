@@ -45,7 +45,7 @@ blood build human_blood.cli.main -o human_blood.exe
 
 ## Fitted characters: `studio` and `carry`
 
-Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their painted maps. The folder is not in this repository.
+Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`), their painted maps and the approved body drawing (`<who>_body_sheet.png`, whose creases and muscle shading go onto the skin). The folder is not in this repository.
 
 ```powershell
 .\human_blood.exe studio fit --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
@@ -74,7 +74,7 @@ Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their pa
 | `agent.blood` | Self-describing `schema_json()` and atomic `apply_patch_file()` |
 | `surf.blood` | Fitted parts: loading, normals, welding, and the shaping of seat, legs, feet, hems, straps, jaw and nose |
 | `groom.blood` | Half-up hair in locks and single strands, temple wisps, eyelashes |
-| `studio.blood` | Strand and skin renderer for the sheets: area lights, shadow maps, skin, eyes, cloth, nails |
+| `studio.blood` | Strand and skin renderer for the sheets: area lights, shadow maps, skin, eyes, cloth, nails; lays the drawn form onto the skin map |
 | `sheet.blood` | The body and portrait sheets: which parts, which corrections, which cameras |
 | `export.blood` | `carry`: fitted parts and hair cards onto the 17-bone rig, glTF and maps |
 | `png.blood` | Pure-Blood 8-bit PNG encoder & decoder (CRC + zlib + all 5 filters) |

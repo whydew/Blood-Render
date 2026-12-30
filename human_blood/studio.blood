@@ -566,12 +566,321 @@ pub fn paint_nails(mut img: Image, spots: [NailCorner], off_u: f32) {
 }
 
 /// Colour of her skin at a place of the head's (0) or body's (1) picture.
+/// Smooth noise 0..1 with one value per unit square.
+priv fn soft_noise(x: f32, y: f32) -> f32 {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let fx = sstep(0.0, 1.0, x - i.to_f32())
+    let fy = sstep(0.0, 1.0, y - j.to_f32())
+    let a = rnd(j * 8192 + i, 301) * (1.0 - fx) + rnd(j * 8192 + i + 1, 301) * fx
+    let b = rnd(j * 8192 + 8192 + i, 301) * (1.0 - fx) + rnd(j * 8192 + 8193 + i, 301) * fx
+    a * (1.0 - fy) + b * fy
+}
+
+/// Take broad light and shade out of a picture of cloth, `much` of it; weave, seams and creases stay.
+pub fn even_light(mut img: Image, much: f32) {
+    let bw = img.w / 32
+    let bh = img.h / 32
+    let tone: Vec<f32> = Vec.with_capacity(bw * bh)
+    let all: f32 = 0.0
+    for by in 0..bh { for bx in 0..bw {
+        let m: f32 = 0.0
+        for j in 0..8 { for i in 0..8 { m += luma(img.data, ((by * 32 + j * 4) * img.w + bx * 32 + i * 4) * 3) } }
+        tone.push(std.f32.max(1.0, m / 64.0).ln())
+        all += tone[tone.len() - 1] / (bw * bh).to_f32()
+    } }
+    for _ in 0..6 {
+        let old = tone.clone()
+        for by in 0..bh { for bx in 0..bw {
+            let l = old[by * bw + (if bx > 0 { bx - 1 } else { bx })]
+            let r = old[by * bw + std.num.min(bx + 1, bw - 1)]
+            let a = old[(if by > 0 { by - 1 } else { by }) * bw + bx]
+            let b = old[std.num.min(by + 1, bh - 1) * bw + bx]
+            tone[by * bw + bx] = (old[by * bw + bx] * 2.0 + l + r + a + b) / 6.0
+        } }
+    }
+    for y in 0..img.h { for x in 0..img.w {
+        let fx = std.f32.max(0.0, (x.to_f32() - 16.0) / 32.0)
+        let fy = std.f32.max(0.0, (y.to_f32() - 16.0) / 32.0)
+        let ix = std.num.min(fx.to_u64(), bw - 2)
+        let iy = std.num.min(fy.to_u64(), bh - 2)
+        let tx = std.f32.min(1.0, fx - ix.to_f32())
+        let ty = std.f32.min(1.0, fy - iy.to_f32())
+        let i = iy * bw + ix
+        let t = (tone[i] * (1.0 - tx) + tone[i + 1] * tx) * (1.0 - ty) + (tone[i + bw] * (1.0 - tx) + tone[i + bw + 1] * tx) * ty
+        let k = ((all - t) * much).exp()
+        for c in 0..3 { let q = (y * img.w + x) * 3 + c; img.data[q] = std.f32.min(255.0, img.data[q].to_f32() * k).to_u8() }
+    } }
+}
+
+/// Light and shade painted on the body's picture come out blotchy: the lamps make both. She has one tone.
+pub fn one_tone(mut img: Image) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut img.data, img.w * 3, { _, mut row =>
+        for i in 0..row.len() { row[i] = (row[i].to_f32() * 0.06 + 0.94 * (if i % 3 == 0 { 214.6 } else if i % 3 == 1 { 162.0 } else { 130.0 })).to_u8() }
+    })
+}
+
+/// Lay the clean right half of a picture over the left, mirrored.
+pub fn same_halves(mut img: Image) {
+    for y in 0..img.h { for x in 0..(img.w / 2) { for c in 0..3 {
+        img.data[(y * img.w + x) * 3 + c] = img.data[(y * img.w + img.w - 1 - x) * 3 + c]
+    } } }
+}
+
+/// Mean over a square of `r` to every side, `times` times.
+priv fn box_mean(mut a: Vec<f32>, w: u64, h: u64, r: u64, times: u64) {
+    for _ in 0..times {
+        for turn in 0..2 {
+            let n = if turn == 0 { w } else { h }
+            let step = if turn == 0 { 1 } else { w }
+            let line: Vec<f32> = Vec.filled(n, 0.0)
+            for q in 0..(if turn == 0 { h } else { w }) {
+                let at = if turn == 0 { q * w } else { q }
+                for i in 0..n { line[i] = a[at + i * step] }
+                let sum: f32 = 0.0
+                for i in 0..=r { sum += line[i] }
+                for i in 0..n {
+                    a[at + i * step] = sum / (2 * r + 1).to_f32()
+                    if i + r + 1 < n { sum += line[i + r + 1] }
+                    if i >= r { sum -= line[i - r] }
+                }
+            }
+        }
+    }
+}
+
+/// Muscles and creases as drawn on her body sheet: how much darker or lighter than the skin about it (ln), and
+/// where that is known (0 off her skin and at its outline), and where her skin is.
+pub fn drawn_form(sheet: Image) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let n = sheet.w * sheet.h
+    let on: Vec<f32> = Vec.with_capacity(n)
+    let fine: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = sheet.data[i * 3].to_f32()
+        let k: f32 = if r > 115.0 && r - sheet.data[i * 3 + 2].to_f32() > 60.0 { 1.0 } else { 0.0 }
+        on.push(k)
+        fine.push(k * std.f32.max(1.0, luma(sheet.data, i * 3)).ln())
+    }
+    let wide = fine.clone()
+    let wide_on = on.clone()
+    box_mean(mut wide, sheet.w, sheet.h, 24, 3)
+    box_mean(mut wide_on, sheet.w, sheet.h, 24, 3)
+    let near = on.clone()
+    box_mean(mut fine, sheet.w, sheet.h, 1, 1)
+    box_mean(mut near, sheet.w, sheet.h, 1, 1)
+    let edge = on.clone()
+    box_mean(mut edge, sheet.w, sheet.h, 4, 2)
+    let form: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        form.push(if near[i] > 0.05 && wide_on[i] > 0.01 { fine[i] / near[i] - wide[i] / wide_on[i] } else { 0.0 })
+        edge[i] = near[i] * sstep(0.60, 1.0, edge[i])
+    }
+    (form, edge, on)
+}
+
+/// Drawn form at a place on the sheet, times how far it is known there, and that.
+priv fn form_at(form: (Vec<f32>, Vec<f32>, Vec<f32>), sheet: Image, f: Vec3) -> (f32, f32) {
+    let x = f.x - 0.5
+    let y = f.y - 0.5
+    if x < 0.0 || y < 0.0 || x >= sheet.w.to_f32() - 1.0 || y >= sheet.h.to_f32() - 1.0 { return (0.0, 0.0) }
+    let i = y.to_u64() * sheet.w + x.to_u64()
+    let tx = x - x.floor()
+    let ty = y - y.floor()
+    let sum: f32 = 0.0
+    let all: f32 = 0.0
+    for c in 0..4 {
+        let j = i + (c % 2) + (c / 2) * sheet.w
+        let k = (if c % 2 == 1 { tx } else { 1.0 - tx }) * (if c / 2 == 1 { ty } else { 1.0 - ty }) * form.1[j]
+        sum += k * form.0[j]
+        all += k
+    }
+    (sum, all)
+}
+
+const ARM_ROWS: u64 = 40       // centimetres of height, from 78
+
+/// Her arms do not hang quite as drawn. For every view (3), arm (2) and row of `ARM_ROWS`: left and right edge of
+/// the arm on the film as it is, then as drawn.
+priv fn match_arms(p: Part, sheet: Image, on: [f32], views: [View]) -> Vec<f32> {
+    let e: Vec<f32> = Vec.filled(3 * 2 * ARM_ROWS * 4, 0.0)
+    for v in 0..3 { for side in 0..2 {
+        let at = (v * 2 + side) * ARM_ROWS * 4
+        if v == 1 && side == 1 { continue }
+        for r in 0..ARM_ROWS { e[at + r * 4] = 1e9; e[at + r * 4 + 1] = -1e9 }
+        for t in 0..(p.tri.len() / 3) { for c in 0..3 {
+            let a = p.pos[p.tri[t * 3 + c].to_u64()]
+            let b = p.pos[p.tri[t * 3 + (c + 1) % 3].to_u64()]
+            if a.z >= b.z || b.z < 78.0 || a.x.abs() < 13.0 || b.x.abs() < 13.0 || (a.x > 0.0) != (side == 0) { continue }
+            for r in 0..ARM_ROWS {
+                let z = 78.5 + r.to_f32()
+                if z < a.z || z >= b.z { continue }
+                let x = on_film(views[v], v_mix(a, b, (z - a.z) / (b.z - a.z))).x
+                e[at + r * 4] = std.f32.min(e[at + r * 4], x)
+                e[at + r * 4 + 1] = std.f32.max(e[at + r * 4 + 1], x)
+            }
+        } }
+        for r in 0..ARM_ROWS {
+            let lo = e[at + r * 4]
+            let hi = e[at + r * 4 + 1]
+            e[at + r * 4 + 2] = lo
+            e[at + r * 4 + 3] = hi
+            if hi < lo { continue }
+            let y = on_film(views[v], v3(0.0, 0.0, 78.5 + r.to_f32())).y.to_u64() * sheet.w
+            let mid = ((lo + hi) * 0.5).to_u64()
+            if on[y + mid] < 0.5 { continue }
+            let l = mid
+            let h = mid
+            while l > 1 && on[y + l - 1] > 0.5 { l -= 1 }
+            while h + 1 < sheet.w && on[y + h + 1] > 0.5 { h += 1 }
+            // where arm and body run together the drawing has no edge
+            if (h - l).to_f32() > (hi - lo) * 1.5 || (h - l).to_f32() < (hi - lo) * 0.6 { continue }
+            e[at + r * 4 + 2] = l.to_f32()
+            e[at + r * 4 + 3] = h.to_f32() + 1.0
+        }
+        // even over the height: shift of both edges
+        for _ in 0..4 {
+            let old = e.clone()
+            for r in 0..ARM_ROWS { for c in 0..2 {
+                let d: f32 = 0.0
+                for k in 0..5 {
+                    let q = at + std.num.min(ARM_ROWS - 1, std.num.max(2, r + k) - 2) * 4 + c
+                    d += (old[q + 2] - old[q]) * 0.2
+                }
+                e[at + r * 4 + c + 2] = old[at + r * 4 + c] + d
+            } }
+        }
+    } }
+    e
+}
+
+/// Place on the drawing for a point `q` of her skin that lies at `f` on the film of view `v`.
+priv fn on_drawing(arms: [f32], v: u64, q: Vec3, f: Vec3) -> Vec3 {
+    if q.z < 78.0 || q.x.abs() < 13.0 { return f }
+    let r = std.f32.min(ARM_ROWS.to_f32() - 6.0, q.z - 78.0).to_u64()
+    let at = ((v * 2 + (if q.x > 0.0 { 0 } else { 1 })) * ARM_ROWS + r) * 4
+    let wide = arms[at + 1] - arms[at]
+    if wide <= 1.0 { return f }
+    let t = (f.x - arms[at]) / wide
+    let x = arms[at + 2] + t * (arms[at + 3] - arms[at + 2])
+    v3(f.x + (x - f.x) * sstep(128.0, 114.0, q.z), f.y, f.z)
+}
+
+/// Lay the drawn form (see `drawn_form`) over the picture of her skin from in front, the side and behind,
+/// up to the height `top`.
+pub fn paint_form(mut img: Image, p: Part, off_u: f32, sheet: Image, front: Shot, side: Shot, back: Shot, top: f32) {
+    let form = drawn_form(sheet)
+    let views: Vec<View> = [make_view(front, 1.0, 0.0), make_view(side, 1.0, 0.0), make_view(back, 1.0, 0.0)]
+    let arms = match_arms(p, sheet, form.2, views)
+    let w = img.w.to_f32()
+    let h = img.h.to_f32()
+    // every limb is drawn darker towards its outline: that goes with the view, not with her. How much, by how far
+    // the skin is turned (17 steps; legs, then arms)
+    let round: Vec<f32> = Vec.filled(34, 0.0)
+    let seen: Vec<f32> = Vec.filled(34, 0.001)
+    for i in 0..p.pos.len() {
+        let q = p.pos[i]
+        let arm = q.x.abs() > 13.0 && q.z > 78.0
+        if q.z < (if arm { 86.0 } else { 11.0 }) || q.z > top || (!arm && q.x.abs() > 21.0) { continue }
+        for v in 0..3 {
+            if v == 1 && (q.x < 0.0 || (!arm && q.z > 62.0)) { continue }
+            let c = v_dot(p.nrm[i], views[v].d)
+            if c <= 0.0 { continue }
+            let got = form_at(form, sheet, on_drawing(arms, v, q, on_film(views[v], q)))
+            let b = (if arm { 17 } else { 0 }) + (c * 16.0 + 0.5).to_u64()
+            round[b] = round[b] + got.0
+            seen[b] = seen[b] + got.1
+        }
+    }
+    for b in 0..34 { round[b] = round[b] / seen[b] }
+    let shade: Vec<f32> = Vec.filled(img.w * img.h, 0.0)
+    for t in 0..(p.tri.len() / 3) {
+        let ax = (p.uv[t * 6] - off_u) * w
+        let ay = p.uv[t * 6 + 1] * h
+        let bx = (p.uv[t * 6 + 2] - off_u) * w - ax
+        let by = p.uv[t * 6 + 3] * h - ay
+        let cx = (p.uv[t * 6 + 4] - off_u) * w - ax
+        let cy = p.uv[t * 6 + 5] * h - ay
+        let det = bx * cy - cx * by
+        if det.abs() < 1e-6 { continue }
+        let i0 = p.tri[t * 3].to_u64()
+        let i1 = p.tri[t * 3 + 1].to_u64()
+        let i2 = p.tri[t * 3 + 2].to_u64()
+        let slack = 1.5 / det.abs().sqrt()
+        let x0 = std.f32.max(0.0, ax + std.f32.min(0.0, std.f32.min(bx, cx)) - 1.0).to_u64()
+        let x1 = std.f32.max(0.0, std.f32.min(w - 1.0, ax + std.f32.max(0.0, std.f32.max(bx, cx)) + 1.0)).to_u64()
+        let y0 = std.f32.max(0.0, ay + std.f32.min(0.0, std.f32.min(by, cy)) - 1.0).to_u64()
+        let y1 = std.f32.max(0.0, std.f32.min(h - 1.0, ay + std.f32.max(0.0, std.f32.max(by, cy)) + 1.0)).to_u64()
+        for y in y0..=y1 { for x in x0..=x1 {
+            let px = x.to_f32() + 0.5 - ax
+            let py = y.to_f32() + 0.5 - ay
+            let k1 = (px * cy - cx * py) / det
+            let k2 = (bx * py - px * by) / det
+            if k1 < -slack || k2 < -slack || k1 + k2 > 1.0 + slack { continue }
+            let q = bary(p.pos[i0], p.pos[i1], p.pos[i2], 1.0 - k1 - k2, k1, k2)
+            let n = v_norm(bary(p.nrm[i0], p.nrm[i1], p.nrm[i2], 1.0 - k1 - k2, k1, k2))
+            let arm = q.x.abs() > 13.0 && q.z > 78.0
+            // hands and feet are not held quite as drawn
+            let known = if arm { sstep(79.0, 86.0, q.z) } else { sstep(6.0, 11.0, q.z) * sstep(top, top - 5.0, q.z) }
+            if known <= 0.0 || (!arm && q.x.abs() > 21.0) { continue }
+            // no hard step where the shoulder passes into the arm
+            let limb = if q.z > 78.0 { sstep(10.5, 15.5, q.x.abs()) } else { 0.0 }
+            // skin turned to the body is drawn nowhere: only the fold's own line falls there
+            let inner = if q.x > 0.0 { -n.x } else { n.x }
+            known = known * (1.0 - limb * sstep(-0.35, 0.15, inner) * sstep(127.0, 122.0, q.z))
+            let sum: f32 = 0.0
+            let all: f32 = 0.0
+            for v in 0..3 {
+                // the side is drawn from her right only; there the hand hides the top of the thigh
+                let turn = v == 1 && q.x < 0.0
+                let at = if turn { v3(-q.x, q.y, q.z) } else { q }
+                let m = if turn { v3(-n.x, n.y, n.z) } else { n }
+                let facing = sstep(0.45 + 0.21 * limb, 0.95 + 0.03 * limb, v_dot(m, views[v].d))
+                // round the shoulder the side view shows the fold to the chest: that is seen better from in front
+                if v == 1 {
+                    let of_arm = 1.0 - sstep(106.0, 113.0, q.z) * sstep(0.10, 0.40, m.y)
+                    let of_leg = sstep(66.0, 62.0, q.z) * sstep(0.5, 3.0, q.x.abs())
+                    facing = facing * (of_leg + (of_arm - of_leg) * limb)
+                }
+                if facing <= 0.0 { continue }
+                let got = form_at(form, sheet, on_drawing(arms, v, at, on_film(views[v], at)))
+                let turned = std.f32.max(0.0, std.f32.min(0.999, v_dot(m, views[v].d))) * 16.0
+                let b = turned.to_u64()
+                let part = turned - turned.floor()
+                let of_leg = round[b] + (round[b + 1] - round[b]) * part
+                let of_arm = round[b + 17] + (round[b + 18] - round[b + 17]) * part
+                let usual = of_leg + (of_arm - of_leg) * limb
+                sum += facing * (got.0 - usual * sstep(130.0, 120.0, q.z) * got.1)
+                all += facing * got.1
+            }
+            shade[y * img.w + x] = known * std.f32.max(-0.28 + 0.08 * limb, std.f32.min(0.14, sum / std.f32.max(0.6, all)))
+        } }
+    }
+    for i in 0..shade.len() {
+        if shade[i] == 0.0 { continue }
+        // shade on skin is warm: red falls least
+        for c in 0..3 { img.data[i * 3 + c] = std.f32.min(255.0, img.data[i * 3 + c].to_f32() * (shade[i] * (0.80 + 0.20 * c.to_f32())).exp()).to_u8() }
+    }
+}
+
+/// Fade the lower end of the neck's picture into the tone of the body, from height `a` to `b` of it.
+pub fn fade_neck(mut img: Image, a: f32, b: f32) {
+    let tone: [f32; 3] = [214.6, 162.0, 130.0]
+    for y in 0..img.h {
+        let k = 0.92 * sstep(a, b, y.to_f32() / img.h.to_f32())
+        if k <= 0.0 { continue }
+        for x in 0..img.w { for c in 0..3 {
+            let i = (y * img.w + x) * 3 + c
+            img.data[i] = (img.data[i].to_f32() * (1.0 - k) + tone[c] * k).to_u8()
+        } }
+    }
+}
+
 pub fn skin_color(s: Studio, tex: u32, u: f32, w: f32) -> Vec3 {
     let a = color_at(s.maps[tex.to_u64()].color, s.lin, u, w)
     if tex == 0 { a = head_paint(a, u, w) } else {
-        // dark seams and painted shade on the body's picture: the lamps make the shade
-        // (nails are rosier than skin and stay)
-        a = v_mix(a, v3(0.655, 0.308, 0.164), (0.25 + 0.70 * sstep(0.66, 0.48, a.x)) * sstep(0.41, 0.34, a.z / std.f32.max(1e-4, a.x)))
+        let g = 1.0 + 0.10 * (soft_noise(u * 1500.0, w * 1500.0) - 0.5) + 0.07 * (soft_noise(u * 560.0, w * 560.0) - 0.5)
+        let r = 0.05 * (soft_noise(u * 75.0, w * 75.0) - 0.5)
+        a = v3(a.x * g, a.y * g * (1.0 - r), a.z * g * (1.0 - r))
     }
     v3(a.x * 0.96, a.y * 0.88, a.z * 0.90)
 }

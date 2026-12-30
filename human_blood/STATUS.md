@@ -5,4 +5,5 @@
 - Added `studio` (body and portrait sheets) and `carry` (rigged glTF, 10 checks). Input is the final fit, converted once into the ignored `test_run/maya26/`.
 - Review corrections built in: seat and thigh curve, hems, ankles, nails, jaw, nostrils, nose bridge, uneven locks and temple wisps, straps resting on the skin.
 - Result: `test_run/maya26/out/{body,bust}.png`, `test_run/maya26/export/`. All 10 checks pass, and preset `nora` exports byte for byte as before.
-- Open: patches of slightly different skin tone show where neck and shoulders meet; the exported hair is cards, plainer than the strands on the sheets.
+- Skin is one tone now; creases and muscle shading come from the approved body drawing (`<who>_body_sheet.png` in the fit folder), laid on by `paint_form` in `studio.blood`.
+- Open: arm and hand detail is softer than drawn, the face is a little more orange than the body, hair ends are blunter than drawn, and the exported hair is cards, plainer than the strands on the sheets.
