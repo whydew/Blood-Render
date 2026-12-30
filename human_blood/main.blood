@@ -604,11 +604,28 @@ pub fn main() -> u8 {
                     }
                 }
                 let m = human_blood.eval_gnm_mesh(pack, id_w.view_of(), ex_w.view_of())
+                // Assign cylindrical face UVs so regional lips/brows/blush/pores align accurately.
+                for vi in 0..m.pos.len() {
+                    let p = m.pos[vi]
+                    let u = (p.x.atan2(p.y) / (2.0 * 3.14159265)) + 0.5
+                    let vv = (p.z - 0.065) / 0.34
+                    m.uv[vi] = (u, vv)
+                }
                 let c = human_blood.make_preset("default", "sculpt")
                 c.base_mesh = pack_path.clone()
-                let img = human_blood.render_turnaround_tex(m, c, human_blood.empty_textures(), size, true)
+                c.hair.r = 0.22; c.hair.g = 0.14; c.hair.b = 0.09
+                let tex_dir = std.path.parent_in(.Windows, out_path) catch {
+                    std.NotFound => std.path.parent(out_path) catch { std.NotFound => "." }
+                }
+                std.sys.Fs.make_dir_all(tex_dir)?
+                human_blood.bake_face_maps(tex_dir, c.name, c.skin, c.hair, 512)?
+                human_blood.bake_eye_map(tex_dir, c.name, c.eye, 256)?
+                let tex = human_blood.load_textures_from_dir(tex_dir, c.name)
+                let img = human_blood.render_turnaround_tex(m, c, tex, size, true)
                 human_blood.write_png(out_path, img)?
-                std.sys.Stdio.write_out("sculpted GNM1 (${pack.n_verts} verts, ${pack.n_tris} tris) -> $out_path (${img.w}x${img.h})\n")?
+                let obj_out = std.path.join(tex_dir, "${c.name}.obj")
+                human_blood.write_obj(obj_out, m)?
+                std.sys.Stdio.write_out("sculpted GNM1 (${pack.n_verts} verts, ${pack.n_tris} tris) -> $out_path (${img.w}x${img.h}) + $obj_out\n")?
                 return 0
             }
 
