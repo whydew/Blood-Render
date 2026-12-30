@@ -1,5 +1,9 @@
 # Status
 
+## 2026-12-30: Blood Render repository rename
+
+- Updated the README and PR image links. AGENTS.md now requires an explicit user request for each merge or auto-merge.
+
 ## 2026-12-30: seven repos ported to Blood
 
 | Repo, commit, licence | Now in | What it does here |
