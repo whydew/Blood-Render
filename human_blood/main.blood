@@ -633,6 +633,7 @@ pub fn main() -> u8 {
                 let tex_dir = std.path.parent_in(.Windows, out_path) catch {
                     std.NotFound => std.path.parent(out_path) catch { std.NotFound => "." }
                 }
+                if tex_dir.len() == 0 { tex_dir = "." }
                 std.sys.Fs.make_dir_all(tex_dir)?
                 let b = human_blood.mesh_bounds(m)
                 let mesh_h = b.1.z - b.0.z
