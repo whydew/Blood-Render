@@ -1,9 +1,14 @@
 namespace human_blood.cli
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("human_blood — standalone Blood character creator/editor\n")?
-    std.sys.Stdio.write_out("commands:\n")?
-    std.sys.Stdio.write_out("  new <file.json> [--preset P] [--name N] [--mesh file.obj]\n")?
+    std.sys.Stdio.write_out("human_blood — standalone Blood character creator/editor (ue5-human-kit compatible)\n")?
+    std.sys.Stdio.write_out("ue5-human-kit drop-in commands:\n")?
+    std.sys.Stdio.write_out("  init --project X.uproject [--route metahuman|open] [--quality high|light]\n")?
+    std.sys.Stdio.write_out("  new <who|file.json> [--preset P] [--name N] [--mesh file.obj]   (omit --preset with no args to list 29)\n")?
+    std.sys.Stdio.write_out("  check <who|file.py|file.json> [--json]\n")?
+    std.sys.Stdio.write_out("  import <who|file.py|file.json> [--project X.uproject] [--editor UE_CMD] [--json]\n")?
+    std.sys.Stdio.write_out("  presets\n")?
+    std.sys.Stdio.write_out("agent/editor commands:\n")?
     std.sys.Stdio.write_out("  info <file.json>\n")?
     std.sys.Stdio.write_out("  set <file.json> <key> <value> [--no-render]\n")?
     std.sys.Stdio.write_out("  lm list <file.json>\n")?
@@ -74,6 +79,17 @@ priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std
     std.sys.Stdio.write_out("  obj:      $obj_path\n")?
     std.sys.Stdio.write_out("  preview:  $png_path (${img.w}x${img.h})\n")?
     std.sys.Stdio.write_out("  manifest: $json_path\n")?
+}
+
+priv fn resolve_person(who_or_path: str) -> str needs { std.sys.Fs } {
+    if who_or_path.ends_with(".py") || who_or_path.ends_with(".json") {
+        return who_or_path.clone()
+    }
+    let py = std.path.join("humans", "${who_or_path}.py")
+    if (std.sys.Fs.stat(py) catch { std.sys.IoError { .. } => return std.path.join("humans", "${who_or_path}.json") }).kind is .File {
+        return py
+    }
+    std.path.join("humans", "${who_or_path}.json")
 }
 
 priv fn run_validate(c: human_blood.Character, as_json: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
@@ -213,11 +229,99 @@ pub fn main() -> u8 {
                 return 0
             }
 
+            if cmd == "presets" {
+                let ps = human_blood.kit_presets()
+                for p in ps {
+                    std.sys.Stdio.write_out("$p\n")?
+                }
+                return 0
+            }
+
+            if cmd == "init" {
+                let project = ""
+                let route = "metahuman"
+                let quality = "high"
+                let i: u64 = 1
+                while i + 1 < args.len() {
+                    if args[i] == "--project" { project = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--route" { route = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--quality" { quality = args[i + 1].clone(); i += 2; continue }
+                    i += 1
+                }
+                if project.len() == 0 {
+                    fail human_blood.Err { msg: "usage: init --project X.uproject [--route metahuman|open] [--quality high|light]" }
+                }
+                std.sys.Fs.make_dir_all("humans")?
+                let sp = std.path.join("humans", "settings.json")
+                human_blood.write_settings_json(sp, project, route, quality)?
+                std.sys.Stdio.write_out("initialized $sp (project=$project, route=$route, quality=$quality)\n")?
+                return 0
+            }
+
+            if cmd == "check" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: check <who|file.py|file.json> [--json]" } }
+                let as_json = args.len() >= 3 && args[2] == "--json"
+                let target = resolve_person(args[1])
+                let c = human_blood.load_any_character(target)?
+                let work = std.path.join("humans/_workshop", c.name)
+                std.sys.Fs.make_dir_all(work)?
+                let ok = run_validate(c, as_json)?
+                if !as_json {
+                    do_export(c, work, 512)?
+                } else {
+                    let m = human_blood.build_character(c)?
+                    let obj_p = std.path.join(work, "${c.name}.obj")
+                    let man_p = std.path.join(work, "${c.name}_manifest.json")
+                    human_blood.write_obj(obj_p, m)?
+                    std.sys.write_text(man_p, human_blood.to_manifest_json(c, m.pos.len(), m.tris.len()))?
+                }
+                return if ok { 0 } else { 1 }
+            }
+
+            if cmd == "import" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: import <who|file.py|file.json> [--project X.uproject] [--editor UE_CMD] [--json]" } }
+                let as_json = false
+                let project = ""
+                let editor = ""
+                let i: u64 = 2
+                while i < args.len() {
+                    if args[i] == "--json" { as_json = true; i += 1; continue }
+                    if i + 1 < args.len() {
+                        if args[i] == "--project" { project = args[i + 1].clone(); i += 2; continue }
+                        if args[i] == "--editor" { editor = args[i + 1].clone(); i += 2; continue }
+                    }
+                    i += 1
+                }
+                let target = resolve_person(args[1])
+                let c = human_blood.load_any_character(target)?
+                let work = std.path.join("humans/_workshop", c.name)
+                do_export(c, work, 512)?
+                let man_p = std.path.join(work, "${c.name}_manifest.json")
+                let bridge = "ue_bridge/import_manifest.py"
+                let ue_cmd = "$editor \"$project\" -run=pythonscript -script=\"$bridge --manifest $man_p\""
+                if as_json {
+                    std.sys.Stdio.write_out("{\"ok\":true,\"name\":\"${c.name}\",\"manifest\":\"$man_p\",\"ue_command\":\"$bridge --manifest $man_p\"}\n")?
+                } else {
+                    std.sys.Stdio.write_out("prepared import bundle for ${c.name}: $man_p\n")?
+                    if editor.len() > 0 && project.len() > 0 {
+                        std.sys.Stdio.write_out("run in Unreal: $ue_cmd\n")?
+                    } else {
+                        std.sys.Stdio.write_out("next: pass $man_p to UnrealEditor-Cmd with $bridge\n")?
+                    }
+                }
+                return 0
+            }
+
             if cmd == "new" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: new <file.json> [--preset P] [--name N] [--mesh file.obj]" } }
+                if args.len() < 2 {
+                    let ps = human_blood.kit_presets()
+                    for p in ps { std.sys.Stdio.write_out("$p\n")? }
+                    return 0
+                }
                 let path = args[1]
+                let is_who = !path.ends_with(".json") && !path.ends_with(".py")
                 let preset = "default"
-                let name = "hero"
+                let name = if is_who { path.clone() } else { human_blood.path_stem(path) }
                 let mesh_p = ""
                 let i: u64 = 2
                 while i + 1 < args.len() {
@@ -226,16 +330,22 @@ pub fn main() -> u8 {
                     if args[i] == "--mesh" { mesh_p = args[i + 1].clone(); i += 2; continue }
                     i += 1
                 }
+                let out_path = if is_who {
+                    std.sys.Fs.make_dir_all("humans")?
+                    std.path.join("humans", "$path.json")
+                } else {
+                    path.clone()
+                }
                 let c = human_blood.make_preset(preset, name)
                 c.base_mesh = mesh_p
-                human_blood.save_character(path, c)?
-                std.sys.Stdio.write_out("created $path (preset=${c.preset}, name=${c.name})\n")?
+                human_blood.save_character(out_path, c)?
+                std.sys.Stdio.write_out("created $out_path (preset=${c.preset}, name=${c.name})\n")?
                 return 0
             }
 
             if cmd == "info" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: info <file.json>" } }
-                let c = human_blood.load_character(args[1])?
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: info <file.py|file.json>" } }
+                let c = human_blood.load_any_character(resolve_person(args[1]))?
                 print_info(c)?
                 return 0
             }
@@ -304,7 +414,7 @@ pub fn main() -> u8 {
                     if args[i] == "--view" { view_name = args[i + 1].clone(); i += 2; continue }
                     i += 1
                 }
-                let c = human_blood.load_character(path)?
+                let c = human_blood.load_any_character(resolve_person(path))?
                 do_render(c, out_path, view_name, size)?
                 return 0
             }
@@ -320,7 +430,7 @@ pub fn main() -> u8 {
                     if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
                     i += 1
                 }
-                let c = human_blood.load_character(path)?
+                let c = human_blood.load_any_character(resolve_person(path))?
                 do_export(c, out_dir, size)?
                 return 0
             }
@@ -335,8 +445,8 @@ pub fn main() -> u8 {
                     if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512); i += 2; continue }
                     i += 1
                 }
-                let ca = human_blood.load_character(args[1])?
-                let cb = human_blood.load_character(args[2])?
+                let ca = human_blood.load_any_character(resolve_person(args[1]))?
+                let cb = human_blood.load_any_character(resolve_person(args[2]))?
                 let ma = human_blood.build_character(ca)?
                 let mb = human_blood.build_character(cb)?
                 let img = human_blood.render_compare(ma, ca, mb, cb, size)
