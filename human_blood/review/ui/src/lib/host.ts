@@ -1,10 +1,14 @@
 // The page talks to Review.cs through these requests and a few pushed messages.
 export type Reference = { view: string; path: string; stamp: string }
+/** `says` is what stretches in it. A project's poses are measured when shown, so theirs is empty here. */
+export type Pose = { name: string; says: string }
 export type Source = {
   path: string
   name: string
   project: boolean
   strip: boolean
+  /** Poses to step through, the first at rest. A picture has one panel for each. */
+  poses: Pose[]
   revision: string
   changedUtc: string
   references: Reference[]
@@ -19,6 +23,8 @@ export type Note = {
   createdUtc: string
   degrees: number
   pitch: number
+  /** The pose on show. Null in notes from before there were poses, and for plain pictures. */
+  pose: string | null
   marks: number
   /** Left, top, right and bottom of the marks, in picture pixels. */
   around: [number, number, number, number] | null
@@ -48,6 +54,8 @@ export type Rendered = {
   image: ImageBitmap
   revision: string
   revisionUtc: string
+  /** What stretches in the pose. */
+  says: string
 }
 
 type Webview = {
@@ -75,6 +83,7 @@ async function ask(url: string, body?: unknown) {
 const stamps = (reply: Response) => ({
   revision: reply.headers.get("X-Revision") ?? "",
   revisionUtc: reply.headers.get("X-Revision-Utc") ?? "",
+  says: decodeURIComponent(reply.headers.get("X-Says") ?? ""),
 })
 
 export const host = {
@@ -88,10 +97,11 @@ export const host = {
     source: string,
     yaw: number,
     pitch: number,
+    pose: number,
     pace: Pace
   ): Promise<Rendered> {
     const reply = await ask(
-      `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, pace })}`
+      `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, pose: `${pose}`, pace })}`
     )
     const bgr = new Uint8Array(await reply.arrayBuffer())
     const size = Math.sqrt(bgr.length / 3)

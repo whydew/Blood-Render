@@ -42,3 +42,8 @@
 
 - The note field is now a small Tiptap editor, as in T3 Code, so a file can sit in the sentence as a chip. Pictures keep a thumbnail above the text and other files get one quiet line. Repeated names are numbered.
 - Checked in the real window in dark and light: pasting mid-sentence, dropping, undo and redo, removing a thumbnail, switching characters, and sending. The saved note names each placed file in square brackets.
+
+## Trial poses
+
+- A row under the render picks a pose, which streams live and orbits. Pictures with a `human_blood.poses/v1` file beside them step through their panels. Notes gained a `pose`.
+- Checked in the real window: picking, stepping, orbiting, a draft kept over tab changes and over an edit in a pose, notes from a project and from a picture, returning to a sent note's pose, a note from before poses, stills and turntable strips. Dragging is as fast in a pose as at rest, and the rest view still matches the CLI pixel for pixel.

@@ -71,6 +71,9 @@ function Attached({ item }: { item: Shown }) {
   const yaw = item.snapshot
     ? (item.snapshot.frame * 360) / item.count
     : yawOf(item)
+  const pose = item.snapshot
+    ? item.snapshot.pose
+    : item.source.poses[item.pose]?.name
   const marks = shot.marks.length
   return (
     <div className="flex items-center gap-3">
@@ -84,11 +87,10 @@ function Attached({ item }: { item: Shown }) {
           {item.snapshot
             ? "Goes with the earlier render"
             : "Goes with this view"}
-          {item.count > 1 && (
-            <span className="text-muted tabular-nums">
-              , {Math.round(yaw)}°
-            </span>
-          )}
+          <span className="text-muted tabular-nums">
+            {item.count > 1 && `, ${Math.round(yaw)}°`}
+            {pose && pose !== "rest" && `, ${pose}`}
+          </span>
         </p>
         <p className="flex items-center gap-1.5 text-muted">
           {marks > 0 && <Ring className="size-3 text-mark" />}
@@ -229,7 +231,7 @@ function Sent({ note, item, now }: { note: Note; item: Item; now: number }) {
       <button
         aria-label="Turn to this view"
         className="group/shot relative size-14 shrink-0 overflow-hidden rounded-md bg-video"
-        onClick={() => store.face(item, note.degrees, note.pitch)}
+        onClick={() => store.revisit(item, note)}
         title="Turn to this view"
         type="button"
       >
@@ -292,6 +294,7 @@ function Sent({ note, item, now }: { note: Note; item: Item; now: number }) {
           {note.priority !== "Normal" && (
             <span className={cn(tone[note.priority])}>{note.priority}</span>
           )}
+          {note.pose && note.pose !== "rest" && <span>{note.pose}</span>}
           <span>{ago(note.createdUtc, now)}</span>
         </p>
       </div>

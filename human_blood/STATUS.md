@@ -1,5 +1,11 @@
 # Status
 
+## 2026-12-30: trial poses
+
+- `trials.blood` holds eight poses for any rig with Unreal's bone names, and reports how far each part stretches and where. `trials` renders them for projects, kit people and rigged glTFs. Blood Review has a pose row, live for projects and as panels for pictures, and notes record the pose.
+- Checked on the 17-bone mannequin with and without a skirt, a fitted person's glTF and a 342-bone MetaHuman's glTF, and in the real Blood Review window.
+- Open: the report compares lengths, so cloth that sinks into skin is not found. glTFs are shown without textures and do not orbit in the viewer.
+
 ## 2026-12-30: ten integrations
 
 | Source, commit, licence | Now in | What it does here |

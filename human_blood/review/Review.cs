@@ -23,6 +23,8 @@ sealed class Source {
     public bool Project, Strip;
     public DateTime Stamp, MeshStamp;
     public Dictionary<string,string> Pictures;
+    // The poses the character can be shown in, as Blood lists them: { name, says }. The first is the one it rests in.
+    public object Poses = new object[0];
     public string Revision { get { return Stamp.Ticks + "-" + MeshStamp.Ticks; } }
     DateTime MeshNow { get { return Mesh == null ? DateTime.MinValue : File.GetLastWriteTimeUtc(Mesh); } }
     public bool Stale { get { return File.GetLastWriteTimeUtc(Path) != Stamp || MeshNow != MeshStamp; } }
@@ -35,6 +37,7 @@ sealed class Source {
             const string suffix = "_turntable_strip";
             source.Strip = source.Name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
             if (source.Strip) source.Name = source.Name.Substring(0, source.Name.Length - suffix.Length);
+            source.ReadPoses(System.IO.Path.ChangeExtension(file.FullName, ".json"));
             return source;
         }
         source.Project = true;
@@ -47,6 +50,17 @@ sealed class Source {
             source.Mesh = System.IO.Path.Combine(work, (string)value);
         source.MeshStamp = source.MeshNow;
         return source;
+    }
+    // A picture with one panel per pose has its notes beside it. They count as part of its revision, like a mesh.
+    void ReadPoses(string notes) {
+        if (!File.Exists(notes)) return;
+        var data = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(notes)) as Dictionary<string,object>;
+        object value;
+        if (data == null || !data.TryGetValue("schema", out value) || value as string != "human_blood.poses/v1") return;
+        Poses = data["poses"];
+        Name = (string)data["name"];
+        Mesh = notes;
+        MeshStamp = MeshNow;
     }
     // Left, top, right and bottom of everything drawn, in picture pixels, or null.
     public static double[] Around(System.Collections.IEnumerable strokes) {
@@ -88,8 +102,10 @@ sealed class OrbitRenderer {
     readonly string renderer;
     readonly Stopwatch idle = new Stopwatch();
     Process worker;
-    string project, revision;
+    string project, revision, says = "";
+    int posed;
     Dictionary<string,string> pictures;
+    object poses;
     public OrbitRenderer(string renderer) { this.renderer = renderer; }
 
     public void ReleaseIdle() {
@@ -103,25 +119,35 @@ sealed class OrbitRenderer {
         worker.Dispose();
         worker = null;
     }
-    // Returns size * size BGR24 pixels, exactly as Blood streams them.
-    public byte[] Frame(Source source, int yaw, int pitch, string pace) {
+    // Returns size * size BGR24 pixels, exactly as Blood streams them, and what stretches in the pose.
+    public Tuple<byte[],string> Frame(Source source, int yaw, int pitch, string pace, int pose) {
         lock (this) {
             if (worker == null || worker.HasExited || project != source.Path || revision != source.Revision) {
                 Stop();
-                worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures") {
+                worker = Process.Start(new ProcessStartInfo(renderer, "review-stream \"" + source.Path + "\" --pictures --poses") {
                     WorkingDirectory = source.Work, UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardInput = true, RedirectStandardOutput = true
                 });
                 project = source.Path; revision = source.Revision;
-                // Blood sends the model's picture list once, before any binary frames.
-                string header = worker.StandardOutput.ReadLine();
-                if (header == null) { Stop(); throw new IOException("Blood could not load this project"); }
+                // Blood sends the model's picture list and its poses once, before any binary frames.
+                string header = worker.StandardOutput.ReadLine(), list = worker.StandardOutput.ReadLine();
+                if (list == null) { Stop(); throw new IOException("Blood could not load this project"); }
                 pictures = new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(header);
+                poses = new JavaScriptSerializer().DeserializeObject(list);
+                posed = 0; says = "";
             }
             source.Pictures = pictures;
+            source.Poses = poses;
+            if (pose != posed) {
+                worker.StandardInput.WriteLine("says pose:" + pose);
+                worker.StandardInput.Flush();
+                says = worker.StandardOutput.ReadLine();
+                if (says == null) { Stop(); throw new IOException("Blood stopped before finishing the pose"); }
+                posed = pose;
+            }
             int size = pace == "drag" ? 384 : pace == "play" ? 640 : 1280;
             var pixels = new byte[size * size * 3];
-            worker.StandardInput.WriteLine("yaw:" + yaw + ":" + pitch + (size == 1280 ? "" : ":" + pace));
+            worker.StandardInput.WriteLine("yaw:" + yaw + ":" + pitch + (size == 1280 ? "" : ":" + pace) + " pose:" + pose);
             worker.StandardInput.Flush();
             for (int offset = 0; offset < pixels.Length;) {
                 int n = worker.StandardOutput.BaseStream.Read(pixels, offset, pixels.Length - offset);
@@ -129,7 +155,7 @@ sealed class OrbitRenderer {
                 offset += n;
             }
             idle.Restart();
-            return pixels;
+            return Tuple.Create(pixels, says);
         }
     }
 }
@@ -259,10 +285,13 @@ sealed class Review : Form {
                     case "/frame": {
                         var source = sources[query["source"]];
                         int yaw = Int32.Parse(query["yaw"]), pitch = Int32.Parse(query["pitch"]);
+                        int pose = Int32.Parse(query["pose"]);
                         string pace = query["pace"];
                         type = "application/octet-stream";
                         headers = Stamp(source);
-                        body = await Task.Run(() => orbit.Frame(source, yaw, pitch, pace));
+                        var frame = await Task.Run(() => orbit.Frame(source, yaw, pitch, pace, pose));
+                        body = frame.Item1;
+                        headers += "\nX-Says: " + Uri.EscapeDataString(frame.Item2);
                         dirty = true;
                         break;
                     }
@@ -381,6 +410,7 @@ sealed class Review : Form {
                     var next = Source.Read(file, follow ? opened[file.FullName] : work);
                     if (next == null) { ignored[file.FullName] = file.LastWriteTimeUtc; sources.Remove(file.FullName); continue; }
                     if (old != null) next.Pictures = old.Pictures;
+                    if (old != null && next.Project) next.Poses = old.Poses;
                     sources[file.FullName] = next;
                 } catch (Exception ex) {
                     if (!(ex is IOException || ex is ArgumentException || ex is InvalidOperationException ||
@@ -394,7 +424,7 @@ sealed class Review : Form {
             var items = sources.Values.OrderBy(s => Path.GetFileName(s.Path), StringComparer.OrdinalIgnoreCase).Select(s => {
                 var references = s.References();
                 foreach (dynamic r in references) seen.Add((string)r.path);
-                return new { path = s.Path, name = s.Name, project = s.Project, strip = s.Strip, revision = s.Revision,
+                return new { path = s.Path, name = s.Name, project = s.Project, strip = s.Strip, poses = s.Poses, revision = s.Revision,
                     changedUtc = s.Stamp.ToString("o"), references };
             }).ToArray();
             pictures = seen;
@@ -433,7 +463,7 @@ sealed class Review : Form {
                 Func<string,object> get = key => { object value; note.Data.TryGetValue(key, out value); return value; };
                 var strokes = get("strokes") as System.Collections.ICollection;
                 found[id] = new { id, done, source = get("source"), priority = get("priority"), text = get("note"),
-                    createdUtc = get("createdUtc"), degrees = get("degrees"), pitch = get("pitch"),
+                    createdUtc = get("createdUtc"), degrees = get("degrees"), pitch = get("pitch"), pose = get("pose"),
                     marks = strokes == null ? 0 : strokes.Count, around = note.Around,
                     files = note.Files.Select(name => new { name, picture = Picture(name) != null }) };
             }
@@ -505,7 +535,7 @@ sealed class Review : Form {
         File.WriteAllBytes(root + ".png", Convert.FromBase64String((string)f["png"]));
         File.WriteAllText(root + ".tmp", json.Serialize(new { name = f["name"], source = f["source"], revisionUtc = f["revisionUtc"],
             createdUtc = DateTime.UtcNow.ToString("o"), priority = f["priority"], thread, note = f["note"],
-            frame = f["frame"], frames = f["frames"], degrees = f["degrees"], pitch = f["pitch"], reference = f["reference"],
+            frame = f["frame"], frames = f["frames"], degrees = f["degrees"], pitch = f["pitch"], pose = f["pose"], reference = f["reference"],
             strokes = f["strokes"], image = id + ".png",
             attachments = ((System.Collections.IEnumerable)f["attachments"]).Cast<string>().Select(name => id + ".files/" + Path.GetFileName(name)) }));
         File.Move(root + ".tmp", root + ".json");

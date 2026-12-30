@@ -40,6 +40,8 @@ function shortcut(e: KeyboardEvent) {
   else if (key === "d") store.setMode("draw")
   else if (key === "f") store.fit(item)
   else if (key === "home") store.face(item, 0)
+  else if (key === "[") store.strike(item, item.wantedPose - 1)
+  else if (key === "]") store.strike(item, item.wantedPose + 1)
 }
 
 /** A file dropped outside Feedback would open in place of the page. */

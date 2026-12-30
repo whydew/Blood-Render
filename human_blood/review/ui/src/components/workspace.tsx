@@ -2,6 +2,8 @@
 // readout underneath, feedback on the right. Panels dock and resize like a 3D app's.
 import { useEffect, useRef } from "react"
 import {
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Hand,
   ImagePlus,
@@ -30,6 +32,7 @@ import {
 } from "@/components/ui/resizable"
 import { cell, sheet } from "@/lib/draw"
 import {
+  canPose,
   canTurn,
   isDraft,
   store,
@@ -449,6 +452,66 @@ function Timeline({ item }: { item: Item }) {
   )
 }
 
+/** What stretches in the pose. The places are for agents, so they stay in the tooltip. */
+function Strain({ item }: { item: Item }) {
+  const pose = item.source.poses[item.pose]
+  if (!pose || !item.says) return null
+  return (
+    <span title={item.says}>
+      {pose.name}:{" "}
+      <span className="text-text">{item.says.replace(/ \([^)]*\)/g, "")}</span>
+    </span>
+  )
+}
+
+/** Trial poses, which show where skin or cloth gives. */
+function Poses({ item }: { item: Item }) {
+  const free = canPose(item)
+  const row = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    row.current
+      ?.querySelector("[aria-pressed=true]")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [item.wantedPose])
+  return (
+    <div
+      aria-label="Pose"
+      className="mt-1.5 flex h-10 shrink-0 items-center gap-0.5 rounded-lg bg-panel px-1.5"
+      role="group"
+    >
+      <Small
+        disabled={!free}
+        icon={ChevronLeft}
+        label="Previous pose ([)"
+        onClick={() => store.strike(item, item.wantedPose - 1)}
+      />
+      <Small
+        disabled={!free}
+        icon={ChevronRight}
+        label="Next pose (])"
+        onClick={() => store.strike(item, item.wantedPose + 1)}
+      />
+      <div
+        className="ml-1 flex min-w-0 flex-1 [scrollbar-width:none] gap-0.5 overflow-x-auto"
+        ref={row}
+      >
+        {item.source.poses.map((p, n) => (
+          <button
+            aria-pressed={n === item.wantedPose}
+            className="h-7 shrink-0 rounded-md px-2.5 text-xs whitespace-nowrap text-muted first-letter:uppercase hover:bg-hover hover:text-text disabled:hover:bg-transparent aria-pressed:bg-accent-surface aria-pressed:text-focus"
+            disabled={!free}
+            key={p.name}
+            onClick={() => store.strike(item, n)}
+            type="button"
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function Status({ item }: { item: Item }) {
   const { linked, problem } = useStore()
   const turns = canTurn(item)
@@ -469,9 +532,13 @@ function Status({ item }: { item: Item }) {
           {turns && <span>Drag to orbit</span>}
           <span>Right-drag to pan</span>
           <span>Scroll to zoom</span>
-          {!turns && item.count > 1 && (
-            <span>Send or undo your marks to turn again</span>
-          )}
+          {item.marks.length > 0 &&
+            (item.count > 1 || item.source.poses.length > 1) && (
+              <span>
+                Send or undo your marks to{" "}
+                {item.count > 1 ? "turn" : "change pose"} again
+              </span>
+            )}
         </>
       )}
       <span className="ml-auto shrink-0">
@@ -506,9 +573,12 @@ export function Workspace({ item }: { item: Item }) {
                 <section aria-label="Render" className={panel}>
                   <PanelHeader
                     detail={
-                      view && item.compare === "wipe"
-                        ? `with reference, ${name}`
-                        : undefined
+                      <>
+                        {view && item.compare === "wipe" && (
+                          <>with reference, {name} </>
+                        )}
+                        <Strain item={item} />
+                      </>
                     }
                     title="Render"
                   >
@@ -539,6 +609,7 @@ export function Workspace({ item }: { item: Item }) {
                 </>
               )}
             </ResizablePanelGroup>
+            {item.source.poses.length > 1 && <Poses item={item} />}
             {item.count > 1 && <Timeline item={item} />}
           </div>
         </ResizablePanel>

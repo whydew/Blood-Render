@@ -31,6 +31,7 @@ type Snapshot = Shot & {
   revisionUtc: string
   frame: number
   pitch: number
+  pose: string | null
   reference: string | null
 }
 
@@ -49,6 +50,13 @@ export type Item = {
   pitch: number
   wantedFrame: number
   wantedPitch: number
+  /** The pose on show, counted in `source.poses`. */
+  pose: number
+  wantedPose: number
+  /** What stretches in that pose. */
+  says: string
+  /** Panels in a picture of poses, otherwise 1. */
+  panels: number
   zoom: number
   x: number
   y: number
@@ -84,11 +92,13 @@ export const yawOf = (i: Item) => (i.frame * 360) / i.count
 export const shotOf = (i: Shown): Shot => ({
   image: i.image,
   marks: i.marks,
-  column: i.source.project ? 0 : i.frame,
-  columns: i.source.project ? 1 : i.count,
+  column: i.source.project ? 0 : i.panels > 1 ? i.pose : i.frame,
+  columns: i.source.project ? 1 : i.panels > 1 ? i.panels : i.count,
 })
 export const canTurn = (i: Item) => i.count > 1 && i.marks.length === 0
-const previewKey = (i: Item) => `${i.source.revision} ${i.pitch}`
+export const canPose = (i: Item) =>
+  i.source.poses.length > 1 && i.marks.length === 0
+const previewKey = (i: Item) => `${i.source.revision} ${i.pitch} ${i.pose}`
 
 class Store {
   items: Item[] = []
@@ -173,6 +183,10 @@ class Store {
         pitch: 0,
         wantedFrame: 0,
         wantedPitch: 0,
+        pose: 0,
+        wantedPose: 0,
+        says: "",
+        panels: 1,
         zoom: 1,
         x: 0,
         y: 0,
@@ -213,6 +227,7 @@ class Store {
       i.source.project &&
       (i.wantedFrame !== i.frame ||
         i.wantedPitch !== i.pitch ||
+        i.wantedPose !== i.pose ||
         (!this.turning && !this.spinning && i.image.width !== restWidth))
     )
   }
@@ -239,7 +254,7 @@ class Store {
   }
 
   private async renderFrame(i: Item) {
-    const { wantedFrame, wantedPitch } = i
+    const { wantedFrame, wantedPitch, wantedPose } = i
     const { path, project } = i.source
     let next: Rendered
     try {
@@ -248,6 +263,7 @@ class Store {
             path,
             wantedFrame,
             wantedPitch,
+            wantedPose,
             this.turning ? "drag" : this.spinning ? "play" : "rest"
           )
         : await host.still(path)
@@ -261,7 +277,7 @@ class Store {
     }
     // A stroke that began meanwhile belongs to the picture under it.
     if (this.drawing || !this.items.includes(i)) next.image.close()
-    else this.show(i, next, wantedFrame, wantedPitch)
+    else this.show(i, next, wantedFrame, wantedPitch, wantedPose)
   }
 
   private async renderExtra() {
@@ -277,6 +293,7 @@ class Store {
             i.source.path,
             (previews.done * 360) / sheet.frames,
             i.pitch,
+            i.pose,
             "drag"
           )
           drawCell(previews.canvas, previews.done, image)
@@ -294,12 +311,24 @@ class Store {
       (o) => o.faceRevision !== o.source.revision
     )
     if (!faceless) return false
-    const { path, project, revision } = faceless.source
+    const { path, project, revision, poses } = faceless.source
     try {
       const { image } = project
-        ? await host.frame(path, 0, 0, "play")
+        ? await host.frame(path, 0, 0, 0, "play")
         : await host.still(path)
-      Object.assign(faceless, portrait(image))
+      // Each panel of a picture of poses holds the view from ahead, then the one from the side.
+      const front =
+        !project && poses.length > 1
+          ? await createImageBitmap(
+              image,
+              0,
+              0,
+              image.width / poses.length / 2,
+              image.height
+            )
+          : image
+      Object.assign(faceless, portrait(front))
+      front.close()
       image.close()
     } catch {
       // The list falls back to an initial.
@@ -309,7 +338,13 @@ class Store {
     return true
   }
 
-  private show(i: Item, next: Rendered, frame: number, pitch: number) {
+  private show(
+    i: Item,
+    next: Rendered,
+    frame: number,
+    pitch: number,
+    pose: number
+  ) {
     if (i.image) {
       if (isDraft(i) && !i.snapshot && next.revision !== i.revision) {
         i.snapshot = this.capture(i as Shown)
@@ -318,14 +353,23 @@ class Store {
       } else i.image.close()
     }
     let count = i.count
-    if (!i.source.project) {
+    const { project, poses } = i.source
+    const panels = project ? 1 : Math.max(1, poses.length)
+    if (panels > 1) {
+      // Fewer poses than before, or a picture made anew, can leave the old choice behind.
+      if (pose >= panels) i.wantedPose = pose = 0
+      next.says = poses[pose].says
+      count = 1
+      frame = 0
+    } else if (!project) {
+      pose = i.wantedPose = 0
       const width = i.source.strip
         ? Math.floor((next.image.height * 5) / 8)
         : next.image.width
       count = next.image.width % width === 0 ? next.image.width / width : 1
       frame = Math.round((i.frame * count) / i.count) % count
     }
-    Object.assign(i, next, { count, frame, pitch })
+    Object.assign(i, next, { count, frame, pitch, pose, panels })
     if (!i.source.project) i.wantedFrame = frame
     this.changed()
   }
@@ -335,6 +379,7 @@ class Store {
     revisionUtc: i.revisionUtc,
     frame: i.frame,
     pitch: i.pitch,
+    pose: i.source.poses[i.pose]?.name ?? null,
     reference: this.reference(i)?.path ?? null,
   })
 
@@ -378,6 +423,27 @@ class Store {
       : 0
     if (!i.source.project) i.frame = i.wantedFrame
     this.changed()
+  }
+  /** Puts the character in a pose, or steps to its panel in a picture of poses. */
+  strike(i: Item, pose: number) {
+    if (!canPose(i)) return
+    i.wantedPose = wrap(pose, i.source.poses.length)
+    if (i.panels > 1) {
+      i.pose = i.wantedPose
+      i.says = i.source.poses[i.pose].says
+    }
+    this.changed()
+  }
+  /** Goes back to what a sent note was about. */
+  revisit(i: Item, { degrees, pitch, pose }: Note) {
+    this.strike(
+      i,
+      Math.max(
+        0,
+        i.source.poses.findIndex((p) => p.name === pose)
+      )
+    )
+    this.face(i, degrees, pitch)
   }
   /** Turns to an angle in degrees and stops any spin. */
   face(i: Item, yaw: number, pitch = 0) {
@@ -550,6 +616,7 @@ class Store {
         frames: i.count,
         degrees: (shot.frame * 360) / i.count,
         pitch: shot.pitch,
+        pose: shot.pose,
         reference:
           shot.reference && !this.broken.has(shot.reference)
             ? shot.reference
