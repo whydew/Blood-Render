@@ -22,6 +22,23 @@ pub struct Studio {
     pub hair: Strands
     pub lashes: Strands
     pub lin: Vec<f32>        // sRGB byte -> linear
+    pub paint: HeadPaint
+}
+
+/// A head picture with a cap painted where the hair grows, grey against the skin: the cap becomes `scalp`, its
+/// blurred rim `skin` (linear).
+@derive(Copy)
+pub struct ScalpCap {
+    pub skin: Vec3
+    pub scalp: Vec3
+}
+
+/// What is painted into a head's picture and has to come out of it again.
+@derive(Copy)
+pub struct HeadPaint {
+    pub cap: Option<ScalpCap>
+    pub lid: Option<Vec3>    // lashes painted on the closed lid: this linear colour goes over them
+    pub band: Option<f32>    // a dark band under the jaw: lift it to this linear red
 }
 
 @derive(Copy)
@@ -455,8 +472,9 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
 
 /// The painted face has skin grain in the middle only; jaw, ears and neck are smooth. Carry the grain of a square of
 /// `n` pixels at (`x0`, `y0`) to every place that has none.
-pub fn even_grain(mut img: Image, x0: u64, y0: u64, n: u64) needs { std.tasks.Tasks } {
+pub fn even_grain(mut img: Image, x0: u64, y0: u64, n: u64) needs { std.tasks.Tasks } fails { Err } {
     let w = img.w
+    if x0 < 12 || y0 < 12 || x0 + n + 12 > w || y0 + n + 12 > img.h { fail Err { msg: "the grain at $x0, $y0 does not lie inside the face's picture (${w}x${img.h})" } }
     // the grain itself: a pixel against the mean around it
     let grain: Vec<f32> = Vec.with_capacity(n * n)
     for y in 0..n { for x in 0..n {
@@ -613,10 +631,10 @@ pub fn even_light(mut img: Image, much: f32) {
     } }
 }
 
-/// Light and shade painted on the body's picture come out blotchy: the lamps make both. She has one tone.
-pub fn one_tone(mut img: Image) needs { std.tasks.Tasks } {
+/// Light and shade painted on the body's picture come out blotchy: the lamps make both. Give it one `tone` (sRGB).
+pub fn one_tone(mut img: Image, tone: Vec3) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut img.data, img.w * 3, { _, mut row =>
-        for i in 0..row.len() { row[i] = (row[i].to_f32() * 0.06 + 0.94 * (if i % 3 == 0 { 214.6 } else if i % 3 == 1 { 162.0 } else { 130.0 })).to_u8() }
+        for i in 0..row.len() { row[i] = (row[i].to_f32() * 0.06 + 0.94 * (if i % 3 == 0 { tone.x } else if i % 3 == 1 { tone.y } else { tone.z })).to_u8() }
     })
 }
 
@@ -863,8 +881,8 @@ pub fn paint_form(mut img: Image, p: Part, off_u: f32, sheet: Image, front: Shot
 }
 
 /// Fade the lower end of the neck's picture into the tone of the body, from height `a` to `b` of it.
-pub fn fade_neck(mut img: Image, a: f32, b: f32) {
-    let tone: [f32; 3] = [214.6, 162.0, 130.0]
+pub fn fade_neck(mut img: Image, a: f32, b: f32, to: Vec3) {
+    let tone: [f32; 3] = [to.x, to.y, to.z]
     for y in 0..img.h {
         let k = 0.92 * sstep(a, b, y.to_f32() / img.h.to_f32())
         if k <= 0.0 { continue }
@@ -877,7 +895,7 @@ pub fn fade_neck(mut img: Image, a: f32, b: f32) {
 
 pub fn skin_color(s: Studio, tex: u32, u: f32, w: f32) -> Vec3 {
     let a = color_at(s.maps[tex.to_u64()].color, s.lin, u, w)
-    if tex == 0 { a = head_paint(a, u, w) } else {
+    if tex == 0 { a = head_paint(s.paint, a, u, w) } else {
         let g = 1.0 + 0.10 * (soft_noise(u * 1500.0, w * 1500.0) - 0.5) + 0.07 * (soft_noise(u * 560.0, w * 560.0) - 0.5)
         let r = 0.05 * (soft_noise(u * 75.0, w * 75.0) - 0.5)
         a = v3(a.x * g, a.y * g * (1.0 - r), a.z * g * (1.0 - r))
@@ -885,24 +903,24 @@ pub fn skin_color(s: Studio, tex: u32, u: f32, w: f32) -> Vec3 {
     v3(a.x * 0.96, a.y * 0.88, a.z * 0.90)
 }
 
-/// The head's picture has a grey cap for hair and a dark band painted under the jaw: here the scalp gets the
-/// colour of skin under brown hair, and the band is lifted because the lamps already make that shadow.
-priv fn head_paint(a: Vec3, u: f32, w: f32) -> Vec3 {
+/// Take out of the head's picture what `HeadPaint` names. The band under the jaw is lifted because the lamps already
+/// make that shadow.
+priv fn head_paint(p: HeadPaint, a: Vec3, u: f32, w: f32) -> Vec3 {
     let c = a
     let side = (u - 0.5).abs()
-    if w < 0.60 && !(side < 0.24 && w > 0.27) {
+    if p.cap is .Some(cap) && w < 0.60 && !(side < 0.24 && w > 0.27) {
         let grey = sstep(0.73, 0.42, (a.x - a.z) / std.f32.max(1e-4, a.x))
         // the blurred rim of the cap becomes skin, the cap itself scalp
-        c = v_mix(v_mix(c, v3(0.60, 0.315, 0.185), sstep(0.0, 0.3, grey)), v3(0.190, 0.092, 0.052), sstep(0.45, 0.95, grey))
+        c = v_mix(v_mix(c, cap.skin, sstep(0.0, 0.3, grey)), cap.scalp, sstep(0.45, 0.95, grey))
     }
-    // lashes painted on the closed lid: hers are real hairs, only the dark rim stays
-    if side > 0.07 && side < 0.225 && w > 0.325 && w < 0.366 {
+    // the lashes are real hairs, only the dark rim stays
+    if p.lid is .Some(lid) && side > 0.07 && side < 0.225 && w > 0.325 && w < 0.366 {
         let dark = sstep(0.26, 0.10, a.x) * sstep(0.325, 0.332, w) * sstep(0.369, 0.360, w)
-        c = v_mix(c, v3(0.44, 0.21, 0.13), dark * 0.6)
+        c = v_mix(c, lid, dark * 0.6)
     }
     let band = sstep(0.62, 0.68, w) * sstep(0.90, 0.80, w)
-    if band > 0.0 {
-        let up = std.f32.max(1.0, std.f32.min(1.9, 0.52 / std.f32.max(0.05, a.x)))
+    if p.band is .Some(level) && band > 0.0 {
+        let up = std.f32.max(1.0, std.f32.min(1.9, level / std.f32.max(0.05, a.x)))
         c = v_mix(c, v3(a.x * up, a.y * up * 1.06, a.z * up * 1.10), band * 0.75)
     }
     c

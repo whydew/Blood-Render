@@ -1,5 +1,11 @@
 # Status
 
+## 2026-12-30: fitted characters are no longer only Maya
+
+- `studio` and `carry` had Maya's skin tone, eyes, hair colour, jaw, legs, seat and fingertips built in. They are now in `looks/maya.json`, read by `look.blood`; everyone else starts neutral.
+- With that file Maya's sheets and export are the same byte for byte. Carla, Darlene, Loretta and Maria were rendered as a check. `--who` is now required.
+- Open: half-up is the only hairstyle. The test exports of Carla and Maria pass every check but `clothes bend with the body`, which they miss by 2 and 5 points of cloth (346 of 344 allowed, 550 of 545). Before, Carla failed 3 checks.
+
 ## 2026-12-30: Blood Render repository rename
 
 - Updated the README and PR image links. AGENTS.md now requires an explicit user request for each merge or auto-merge.

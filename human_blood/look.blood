@@ -1,0 +1,302 @@
+namespace human_blood
+
+// Look: what is particular to one fitted person, read from `<who>_look.json`.
+//
+// Everything is optional. What is left out is neutral: the fitted parts and pictures are used as they come.
+// Heights and lengths are centimetres, colours are sRGB 0..255 unless a name says linear (0..1).
+
+/// Styling of the half-up hair. What is left out keeps the value of `half_up_style`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HairFile {
+    linear: Option<Vec<f32>>
+    fringe_linear: Option<Vec<f32>>
+    hairline: Option<Vec<Vec<f32>>>
+    tie: Option<Vec<f32>>
+    puff: Option<f32>
+    ends: Option<f32>
+    tail: Option<f32>
+    taper: Option<f32>
+    forward: Option<f32>
+    gain: Option<f32>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HeadFile {
+    cap_linear: Option<Vec<Vec<f32>>>
+    lid_linear: Option<Vec<f32>>
+    band: Option<f32>
+    grain: Option<Vec<u64>>
+    nostrils: Option<f32>
+    bridge: Option<f32>
+    jaw: Option<Vec<Vec<f32>>>
+    jaw_out: Option<f32>
+    jaw_in: Option<f32>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SmoothFile { part: str, at: Vec<f32>, size: Vec<f32>, passes: u64, plump: Option<f32> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ThighFile { part: str, ahead: f32, line: Vec<Vec<f32>> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TipFile { at: Vec<f32>, way: Vec<f32>, up: Vec<f32>, side: f32, wide: f32, long: f32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShortsFile { lower: f32, close: f32, hollow: f32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BodyFile {
+    drawing: Option<bool>
+    arms_back: Option<f32>
+    smooth: Option<Vec<SmoothFile>>
+    shorts: Option<ShortsFile>
+    legs: Option<Vec<Vec<f32>>>
+    thighs: Option<Vec<ThighFile>>
+    knees: Option<bool>
+    feet: Option<bool>
+    hips: Option<Vec<Vec<f32>>>
+    seat: Option<Vec<Vec<f32>>>
+    tips: Option<Vec<TipFile>>
+    top_gain: Option<Vec<f32>>
+    legs_gain: Option<Vec<f32>>
+    mirror_legs: Option<bool>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LookFile {
+    iris: Option<Vec<f32>>
+    skin: Option<Vec<f32>>
+    brows_linear: Option<Vec<f32>>
+    hair: Option<HairFile>
+    bust_hair: Option<HairFile>
+    body_hair: Option<HairFile>
+    head: Option<HeadFile>
+    body: Option<BodyFile>
+}
+
+/// The jaw's outline from the side, and how far the face comes out to it and the neck goes in behind it.
+pub struct JawFix {
+    pub edge: Vec<(f32, f32)>
+    pub out: f32
+    pub in: f32
+}
+
+/// Relax the mesh of one part round a place, see `iron`.
+pub struct SmoothFix {
+    pub part: str
+    pub at: Vec3
+    pub size: Vec3
+    pub passes: u64
+    pub plump: f32
+}
+
+/// Fill the thighs of the skin or the legs' cloth in one direction, see `fill_thighs`.
+pub struct ThighFix {
+    pub part: str
+    pub ahead: f32
+    pub line: Vec<(f32, f32)>
+}
+
+/// The legs' cloth is a pair of shorts: lower its hem by `lower`, close the gap between its legs up to the height
+/// `close`, and hollow it in front from the height `hollow` down.
+@derive(Copy)
+pub struct Shorts {
+    pub lower: f32
+    pub close: f32
+    pub hollow: f32
+}
+
+pub struct PersonLook {
+    pub iris: Vec3
+    pub skin: Option<Vec3>           // none: measured from the body's picture
+    pub brows: Vec3
+    pub hair: HalfUp                 // for the sheet asked for
+    pub card: Vec3                   // hair colour of the cards, without the sheet's gain
+    pub cap: Option<ScalpCap>
+    pub lid: Option<Vec3>
+    pub band: Option<f32>
+    pub grain: (u64, u64)
+    pub nostrils: f32
+    pub bridge: f32
+    pub jaw: Option<JawFix>
+    pub drawing: bool                // lay the creases of `<who>_body_sheet.png` over the skin
+    pub arms_back: f32
+    pub smooth: Vec<SmoothFix>
+    pub shorts: Option<Shorts>
+    pub legs: Vec<LegRow>
+    pub thighs: Vec<ThighFix>
+    pub knees: bool
+    pub feet: bool
+    pub hips: Vec<(f32, f32)>
+    pub seat: Vec<(f32, f32)>
+    pub tips: Vec<Tip>               // right fingers, thumb first, then toes
+    pub top_gain: Vec3
+    pub legs_gain: Vec3
+    pub mirror_legs: bool
+}
+
+priv fn triple(what: str, v: [f32]) -> Vec3 fails { Err } {
+    if v.len() != 3 { fail Err { msg: "look: $what needs 3 numbers, has ${v.len()}" } }
+    v3(v[0], v[1], v[2])
+}
+
+priv fn triple_or(what: str, v: Option<Vec<f32>>, other: Vec3) -> Vec3 fails { Err } {
+    if v is .Some(x) { triple(what, x)? } else { other }
+}
+
+/// Rows of `wide` numbers; `rising` rows must climb in their first number, as looking a place up needs.
+priv fn check_rows(what: str, rows: [Vec<f32>], wide: u64, rising: bool) fails { Err } {
+    if rows.len() < 2 { fail Err { msg: "look: $what needs at least 2 rows" } }
+    for i in 0..rows.len() {
+        if rows[i].len() != wide { fail Err { msg: "look: row $i of $what needs $wide numbers, has ${rows[i].len()}" } }
+        if rising && i > 0 && rows[i][0] <= rows[i - 1][0] { fail Err { msg: "look: rows of $what must rise in their first number, row $i does not" } }
+    }
+}
+
+priv fn pairs(what: str, rows: Option<Vec<Vec<f32>>>, rising: bool) -> Vec<(f32, f32)> fails { Err } {
+    let out: Vec<(f32, f32)> = []
+    if rows is .Some(r) {
+        check_rows(what, r, 2, rising)?
+        for q in r { out.push((q[0], q[1])) }
+    }
+    out
+}
+
+priv fn known_part(what: str, part: str, parts: [str]) fails { Err } {
+    for p in parts { if p == part { return } }
+    fail Err { msg: "look: $what has the unknown part \"$part\"" }
+}
+
+priv fn dress_hair(mut st: HalfUp, f: Option<HairFile>) fails { Err } {
+    if f is .Some(h) {
+        if h.linear is .Some(c) {
+            st.base = triple("hair linear", c)?
+            st.fringe = v_scale(st.base, 1.5)
+        }
+        st.fringe = triple_or("hair fringe_linear", h.fringe_linear, st.fringe)?
+        if h.hairline.is_some() { st.line = pairs("hairline", h.hairline, true)? }
+        st.tie = triple_or("hair tie", h.tie, st.tie)?
+        st.puff = h.puff ?? st.puff
+        st.ends = h.ends ?? st.ends
+        st.tail = h.tail ?? st.tail
+        st.taper = h.taper ?? st.taper
+        st.forward = h.forward ?? st.forward
+        st.base = v_scale(st.base, h.gain ?? 1.0)
+    }
+}
+
+/// Read a look for the body sheet or the portrait. `text` "{}" is the neutral one.
+pub fn parse_look(text: str, body_sheet: bool) -> PersonLook fails { Err } {
+    let f = std.json.decode<LookFile>(text) catch { b => fail Err { msg: "look: ${b.format_in(std.bytes.of_str(text))}" } }
+    let hair = half_up_style()
+    // the portrait's cameras cut the shoulder off where hair falls in front of it
+    if !body_sheet { hair.forward = 4.6 }
+    dress_hair(mut hair, f.hair)?
+    let card = hair.base
+    dress_hair(mut hair, if body_sheet { f.body_hair } else { f.bust_hair })?
+    let one = v3(1.0, 1.0, 1.0)
+    let look = PersonLook {
+        iris: triple_or("iris", f.iris, v3(66.0, 36.0, 20.0))?,
+        skin: if f.skin is .Some(s) { .Some(triple("skin", s)?) } else { .None },
+        brows: triple_or("brows_linear", f.brows_linear, v3(0.022, 0.0115, 0.0075))?,
+        hair, card,
+        cap: .None, lid: .None, band: .None, grain: (1400, 880), nostrils: 0.0, bridge: 0.0, jaw: .None,
+        drawing: false, arms_back: 0.0, smooth: [], shorts: .None, legs: [], thighs: [], knees: false, feet: false,
+        hips: [], seat: [], tips: [], top_gain: one, legs_gain: one, mirror_legs: false,
+    }
+    if f.head is .Some(h) {
+        if h.cap_linear is .Some(c) {
+            if c.len() != 2 { fail Err { msg: "look: cap_linear needs 2 colours, skin and scalp" } }
+            look.cap = .Some(ScalpCap { skin: triple("cap_linear skin", c[0])?, scalp: triple("cap_linear scalp", c[1])? })
+        }
+        if h.lid_linear is .Some(c) { look.lid = .Some(triple("lid_linear", c)?) }
+        look.band = h.band
+        if h.grain is .Some(g) {
+            if g.len() != 2 { fail Err { msg: "look: grain needs 2 numbers" } }
+            look.grain = (g[0], g[1])
+        }
+        look.nostrils = h.nostrils ?? 0.0
+        look.bridge = h.bridge ?? 0.0
+        if h.jaw.is_some() { look.jaw = .Some(JawFix { edge: pairs("jaw", h.jaw, false)?, out: h.jaw_out ?? 0.0, in: h.jaw_in ?? 0.0 }) }
+    }
+    if f.body is .Some(b) {
+        look.drawing = b.drawing ?? false
+        look.arms_back = b.arms_back ?? 0.0
+        if b.smooth is .Some(list) { for s in list {
+            known_part("smooth", s.part, ["face", "skin", "top"])?
+            look.smooth.push(SmoothFix { part: s.part.clone(), at: triple("smooth at", s.at)?, size: triple("smooth size", s.size)?, passes: s.passes, plump: s.plump ?? 0.0 })
+        } }
+        if b.shorts is .Some(s) { look.shorts = .Some(Shorts { lower: s.lower, close: s.close, hollow: s.hollow }) }
+        if b.legs is .Some(rows) {
+            check_rows("legs", rows, 5, true)?
+            for r in rows { look.legs.push(LegRow { z: r[0], outer: r[1], inner: r[2], front: r[3], back: r[4] }) }
+        }
+        if b.thighs is .Some(list) { for t in list {
+            known_part("thighs", t.part, ["skin", "legs"])?
+            check_rows("thighs", t.line, 2, true)?
+            let line: Vec<(f32, f32)> = []
+            for q in t.line { line.push((q[0], q[1])) }
+            look.thighs.push(ThighFix { part: t.part.clone(), ahead: t.ahead, line })
+        } }
+        look.knees = b.knees ?? false
+        look.feet = b.feet ?? false
+        look.hips = pairs("hips", b.hips, true)?
+        look.seat = pairs("seat", b.seat, true)?
+        if b.tips is .Some(list) { for n in list {
+            look.tips.push(Tip { at: triple("tips at", n.at)?, way: triple("tips way", n.way)?, up: triple("tips up", n.up)?, side: n.side, wide: n.wide, long: n.long })
+        } }
+        look.top_gain = triple_or("top_gain", b.top_gain, one)?
+        look.legs_gain = triple_or("legs_gain", b.legs_gain, one)?
+        look.mirror_legs = b.mirror_legs ?? false
+    }
+    look
+}
+
+/// Where the look of `who` is: `given`, or else `<who>_look.json` beside the fitted parts. "" when there is none.
+pub fn find_look(dir: str, who: str, given: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if given != "" { return given.clone() }
+    let beside = std.path.join(dir, "${who}_look.json")
+    if std.sys.Fs.exists(beside)? { beside } else { "" }
+}
+
+pub fn load_look(path: str, body_sheet: bool) -> PersonLook needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    if path == "" { return parse_look("{}", body_sheet)? }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in $path" }
+    }
+    parse_look(strip_bom(raw), body_sheet)?
+}
+
+test "a look left empty changes nobody" {
+    let l = parse_look("{}", true) catch { Err { msg } => { assert msg == ""; return } }
+    assert l.skin.is_none() && l.cap.is_none() && l.jaw.is_none() && l.shorts.is_none() && l.band.is_none()
+    assert !l.drawing && !l.knees && !l.feet && !l.mirror_legs
+    assert l.smooth.len() + l.legs.len() + l.thighs.len() + l.hips.len() + l.seat.len() + l.tips.len() == 0
+    assert l.arms_back == 0.0 && l.nostrils == 0.0 && l.bridge == 0.0
+}
+
+test "hair takes the sheet's own values over the person's" {
+    let text = "{\"hair\":{\"linear\":[0.5,0.25,0.125],\"ends\":-20},\"body_hair\":{\"ends\":-30,\"gain\":2}}"
+    let body = parse_look(text, true) catch { Err { msg } => { assert msg == ""; return } }
+    let bust = parse_look(text, false) catch { Err { msg } => { assert msg == ""; return } }
+    assert body.hair.ends == -30.0 && body.hair.base.x == 1.0 && body.card.x == 0.5
+    assert bust.hair.ends == -20.0 && bust.hair.base.x == 0.5
+}
+
+test "a look with a mistake in it is refused" {
+    for bad in ["{\"irris\":[1,2,3]}", "{\"iris\":[1,2]}", "{\"body\":{\"hips\":[[70,1],[69,1]]}}", "{\"body\":{\"smooth\":[{\"part\":\"hat\",\"at\":[0,0,0],\"size\":[1,1,1],\"passes\":1}]}}"] {
+        let refused = false
+        let _ = parse_look(bad, true) catch { Err { .. } => { refused = true; continue } }
+        assert refused
+    }
+}

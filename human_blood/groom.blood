@@ -24,8 +24,9 @@ pub struct HalfUp {
     pub ends: f32                  // height at which the hair ends
     pub tail: f32                  // half width of the tied hair as it falls
     pub taper: f32                 // how much shorter the outermost hair is than that down the middle
-    pub forward: f32               // how far the hanging hair on her left lies ahead of that on her right
+    pub forward: f32               // how far the hanging hair on the left lies ahead of that on the right
     pub base: Vec3                 // hair colour, linear
+    pub fringe: Vec3               // light added where it leaves the skin of the forehead, linear
 }
 
 pub fn half_up_style() -> HalfUp {
@@ -41,6 +42,7 @@ pub fn half_up_style() -> HalfUp {
         taper: 0.0,
         forward: 0.0,
         base: v3(0.060, 0.0262, 0.0146),
+        fringe: v3(0.085, 0.042, 0.024),
     }
 }
 
@@ -580,7 +582,7 @@ pub fn grow_half_up(face: Part, h: Head, st: HalfUp) -> Strands needs { std.task
         // fine and light where it leaves the skin of the forehead
         if roots[i].up && roots[i].p.y > 1.0 {
             let e = 0.5 * sstep(1.5, 0.0, roots[i].edge)
-            tone[i] = v_add(tone[i], v3(0.085 * e, 0.042 * e, 0.024 * e))
+            tone[i] = v_add(tone[i], v3(st.fringe.x * e, st.fringe.y * e, st.fringe.z * e))
         }
         wide.push(0.007)
     }
