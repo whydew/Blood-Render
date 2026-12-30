@@ -2,6 +2,7 @@
 .blood/
 *.exe
 *.dll
+!human_blood/review/webview2/*.dll
 *.lib
 *.obj
 *.pdb

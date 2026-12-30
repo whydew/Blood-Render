@@ -30,7 +30,7 @@ blood build human_blood.cli.main -o human_blood.exe
 
 ## Live review on Windows
 
-Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the desktop host with the Windows .NET Framework compiler. Set `BLOOD_REVIEW=0` for unattended builds.
+Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the small desktop host with the Windows .NET Framework compiler. It shows its page in Microsoft Edge WebView2, which Windows 11 includes. The window follows the Windows light or dark setting. Set `BLOOD_REVIEW=0` for unattended builds.
 
 ```powershell
 New-Item -ItemType Directory -Force review/live
@@ -40,15 +40,33 @@ New-Item -ItemType Directory -Force review/live
 
 For manual folder monitoring, run `.\review\Review.cmd .\review\live` with the directory you want to watch. Each saved Blood project gets a named tab. The viewer invokes Blood for the current angle on project or base mesh changes. Relative mesh paths resolve from `human_blood`. Use `--no-render` on edits to skip redundant preview sheets. Other pipelines can overwrite a PNG in the same folder. A `*_turntable_strip.png` from `frames --anim turntable` rotates through its panels. A single PNG supports pan, zoom and markup.
 
-Drag horizontally and vertically to orbit a project through 360° on both axes. **Front** resets orientation. Right-drag to pan, scroll to zoom, and use **Fit** to reset framing. Blood streams 384 px frames while dragging and restores 640 px on release. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch. Choose **Draw** to trace freehand and **Undo** to remove the last stroke. If a render changes mid-review, the old view appears as a draft inset. Send it or drop the snapshot before drawing on the new view.
+Drag to orbit a project through 360° on both axes, or drag the timeline under the render. Hover the timeline to preview an angle. Its yellow ticks are angles with a reference picture. Drag the X/Y/Z compass to orbit, or click one of its ends to look from that side. Right-drag to pan, scroll to zoom, and press **F** to fit. **R**, **P** and **D** pick Rotate, Pan and Draw, and **Space** turns the character all the way round. Drag the gaps between panels to resize them. Blood streams 384 px frames while dragging, 640 px while spinning and 1280 px at rest. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch.
 
-Select Low, Normal, High or Urgent and send. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
+Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, your note keeps the earlier picture, shown under the note field. Send it, or press **×** there to use the new render.
 
-Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`.
+Drop files anywhere on the Feedback panel to send them with a note, paste a picture into the note, or use the paperclip. Any type works, up to 50 MB each. Folders do not. Once the note has words, a file also joins the sentence at the caret. Deleting it there keeps it attached.
+
+Select Low, Normal, High or Urgent and send with the button or **Ctrl+Enter**. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
+
+Attached files are saved beside the note in `<note id>.files/`, and the JSON lists them under `attachments` as paths relative to itself. In the note text, a file name in square brackets, such as `[pose side.png]`, marks where the reviewer placed that file.
+
+Agents should read the note, matching image and attachments, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs, with their `.files` folder, to `inbox/addressed/`. The viewer lists sent notes under the note field and marks a note **Handled** once its pair is moved.
+
+### Change how it looks
+
+The page in `review/ui` is React with [shadcn/ui](https://ui.shadcn.com) components. Its greys, type and seek bar come from StreamBridge. `review/Review.cs` only watches files, runs Blood, saves feedback and notifies T3. Attachments are adapted from [T3 Code](https://github.com/pingdotgg/t3code), with its MIT license in `review/ui/src/t3code`. Keep the greys untinted, so they cannot shift how skin and cloth look, and keep red for what the reviewer drew.
+
+```powershell
+cd review/ui
+npm install
+npm run build      # writes dist/index.html. Commit it, so nobody needs Node to open the viewer
+```
+
+`review/webview2` holds three files from Microsoft's `Microsoft.Web.WebView2` package, version 1.0.4402.50, with its license.
 
 ### Compare against pictures or drawings
 
-The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. **Hide reference** gives the render the full width again. Feedback records the visible picture's local path.
+The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. The reference panel can sit beside the render or wipe across it, and **×** closes it. Feedback records the visible picture's local path.
 
 ```powershell
 .\human_blood.exe new hero.json --picture front pictures/portrait.png --picture three pictures/angle.jpg --picture side pictures/profile.png
@@ -62,7 +80,7 @@ For an existing project, update its `pictures` object or pass a patch like this 
 
 Kit person files with literal `pictures = dict(front="...", three="...", side="...", body="...", body_side="...")` paths work directly. `three` means 45° and `side` means 90°. Use `left` or a numeric angle for the other side. When face and body views share a direction, use **Body** or **Face** to switch.
 
-For extra local images, rotate to the matching angle and choose **+ Reference**. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
+For extra local images, rotate to the matching angle and choose **Add a picture for this angle** in the reference panel, or **Add reference** in the toolbar when there is none yet. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
 
 | Filename stem | View |
 |---|---|
