@@ -427,7 +427,7 @@ pub fn render_anim_strip(m: Mesh, rig: Rig, c: Character, anim: str, count: u64,
     let two_pi: f32 = 6.28318530718
     for i in 0..n {
         let phase = i.to_f32() / n.to_f32()
-        let posed = apply_pose(m, rig, anim, phase)
+        let posed = pose_dressed(m, rig, c, anim, phase)
         let angle = if anim == "turntable" { phase * two_pi } else { 0.85 } // 3/4 view shows stride & arms
         let eye = v_add(center, v3(dist * angle.sin(), dist * angle.cos(), 0.0))
         render_panel(mut img, pw * i, 0, pw, ph, posed, c, Camera { eye, target: center, half_h })
