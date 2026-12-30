@@ -1,0 +1,426 @@
+namespace human_blood
+
+// Hands: tendons, knuckles, creases, veins and the flush over the joints, painted onto a body's pictures.
+//
+// Ported from Humanoit, github.com/azakhary/humanoit at c4ebe88, MIT licence: src/extremities/hand-landmarks.js
+// (backProfile, fingerProfile), hand-detail.js (how the fields are mixed), hand-skin.js, hand-color.js and
+// hand-veins.js. Changes: the joints are found on the body itself by walking up from the fingertips, and height
+// goes into the normal picture instead of moving points.
+
+/// Where a finger's joints are, and which way its back faces. Centimetres.
+@derive(Copy)
+priv struct Finger {
+    base: Vec3
+    middle: Vec3
+    tip: Vec3       // the last joint, not the end of the finger
+    end: Vec3
+    top: Vec3       // out of the back at the last joints
+    x: f32          // place of the knuckle on the back of the hand (millimetres)
+    y: f32
+}
+
+@derive(Copy)
+priv struct HandCorner {
+    u: f32
+    v: f32
+    p: Vec3
+    left: bool
+}
+
+/// Her hands as they were found; the pictures can be painted later, when the body has moved.
+pub struct Hands {
+    corners: Vec<HandCorner>        // three a triangle, the left hand mirrored onto the right
+    fingers: Vec<Finger>            // thumb first
+    wrist: Vec3
+    across: Vec3                    // from forefinger to little finger
+    forward: Vec3
+    up: Vec3                        // out of the back of the hand
+    sx: f32
+    sy: f32
+}
+
+/// The middle of a finger at every half centimetre from its tip, by distance over the skin.
+priv fn finger_line(pos: [Vec3], near: [Vec<u32>], start: u64, far: f32) -> Vec<Vec3> {
+    let d: Vec<f32> = Vec.filled(pos.len(), 1e9)
+    d[start] = 0.0
+    let now: Vec<u32> = [start.to_u32()]
+    while now.len() > 0 {
+        let next: Vec<u32> = []
+        for i in now {
+            let a = i.to_u64()
+            for j in near[a] {
+                let b = j.to_u64()
+                let e = d[a] + v_len(v_sub(pos[a], pos[b]))
+                if e < d[b] - 1e-5 && e < far { d[b] = e; next.push(j) }
+            }
+        }
+        now = move next
+    }
+    let steps = (far * 2.0).to_u64()
+    let sum: Vec<Vec3> = Vec.filled(steps, v3(0.0, 0.0, 0.0))
+    let n: Vec<f32> = Vec.filled(steps, 0.0)
+    for i in 0..pos.len() {
+        if d[i] >= far { continue }
+        for k in 0..steps {
+            if (d[i] - (k.to_f32() + 1.0) * 0.5).abs() < 0.4 { sum[k] = v_add(sum[k], pos[i]); n[k] += 1.0 }
+        }
+    }
+    let out: Vec<Vec3> = []
+    for k in 0..steps { if n[k] > 0.0 { out.push(v_scale(sum[k], 1.0 / n[k])) } }
+    out
+}
+
+/// Point `s` centimetres up a finger from its tip; past `sure` the finger is taken to go on as it did.
+priv fn up_finger(l: [Vec3], s: f32, sure: f32) -> Vec3 {
+    let at: fn([Vec3], f32) -> Vec3 = { l, s =>
+        let x = std.f32.max(0.0, std.f32.min((l.len() - 1).to_f32() - 0.001, s * 2.0 - 1.0))
+        let i = x.to_u64()
+        v_mix(l[i], l[i + 1], x - i.to_f32())
+    }
+    if s <= sure { return at(l, s) }
+    let a = at(l, sure)
+    v_add(a, v_scale(v_norm(v_sub(a, at(l, sure - 1.5))), s - sure))
+}
+
+/// Find both hands of a standing body, hands hanging. Call before anything is moved. No hands: none found.
+pub fn find_hands(p: Part) -> Option<Hands> {
+    let w = weld_of(p)
+    let nv = p.pos.len()
+    let near: Vec<Vec<u32>> = []
+    for _ in 0..nv { near.push([]) }
+    for t in 0..(p.tri.len() / 3) {
+        for c in 0..3 {
+            let a = w[p.tri[t * 3 + c].to_u64()]
+            let b = w[p.tri[t * 3 + (c + 1) % 3].to_u64()]
+            if a != b && p.pos[a.to_u64()].x > 15.0 { near[a.to_u64()].push(b); near[b.to_u64()].push(a) }
+        }
+    }
+    // how far up from its tip each finger bends: last joint, middle joint, knuckle, and where the web begins
+    let reach: Vec<(f32, f32, f32, f32)> = [(2.9, 6.2, 8.8, 4.6), (2.4, 4.7, 8.8, 6.4), (2.5, 5.1, 9.5, 7.2), (2.5, 5.0, 9.0, 6.6), (2.1, 4.0, 7.4, 5.4)]
+    let tips = finger_tips()
+    let fingers: Vec<Finger> = []
+    for f in 0..5 {
+        let best: f32 = 1.0
+        let start = nv
+        for i in 0..nv {
+            let d = v_len(v_sub(p.pos[i], tips[f].at))
+            if d < best && near[i].len() > 0 { best = d; start = i }
+        }
+        if start == nv { return .None }
+        let line = finger_line(p.pos, near, start, 8.0)
+        if line.len() < 8 { return .None }
+        let r = reach[f]
+        let tip = up_finger(line, r.0, r.3)
+        let middle = up_finger(line, r.1, r.3)
+        let base = up_finger(line, r.2, r.3)
+        fingers.push(Finger { base, middle, tip, end: line[0], top: v_norm(carry_normal(tips[f].up, v_norm(v_sub(tip, line[0])))), x: 0.0, y: 0.0 })
+    }
+    let mid = v_mix(fingers[1].base, fingers[4].base, 0.5)
+    // the wrist: the middle of the arm a palm's length above the knuckles
+    let sum = v3(0.0, 0.0, 0.0)
+    let n: f32 = 0.0
+    for q in p.pos { if q.x > 18.0 && (q.z - mid.z - 7.6).abs() < 0.6 { sum = v_add(sum, q); n += 1.0 } }
+    if n == 0.0 { return .None }
+    let wrist = v_scale(sum, 1.0 / n)
+    let forward = v_norm(v_sub(mid, wrist))
+    let across = v_norm(v_sub(fingers[4].base, fingers[1].base))
+    let up = v_norm(v_cross(forward, across))
+    if v_dot(up, fingers[2].top) < 0.0 { up = v_scale(up, -1.0) }
+    across = v_norm(v_sub(across, v_scale(forward, v_dot(across, forward))))
+    let h = Hands { corners: [], fingers, wrist, across, forward, up, sx: 60.0 / v_dot(v_sub(fingers[4].base, fingers[1].base), across), sy: 75.0 / v_dot(v_sub(mid, wrist), forward) }
+    for f in 0..5 {
+        let c = chart(h, h.fingers[f].base)
+        h.fingers[f].x = c.x
+        h.fingers[f].y = c.y
+    }
+    for t in 0..(p.tri.len() / 3) {
+        let left = p.pos[p.tri[t * 3].to_u64()].x < 0.0
+        let c: [HandCorner; 3] = [HandCorner { u: 0.0, v: 0.0, p: wrist, left }; 3]
+        let close = true
+        for k in 0..3 {
+            let q = p.pos[p.tri[t * 3 + k].to_u64()]
+            c[k] = HandCorner { u: p.uv[t * 6 + k * 2], v: p.uv[t * 6 + k * 2 + 1], p: v3(q.x.abs(), q.y, q.z), left }
+            if v_len(v_sub(c[k].p, wrist)) > 24.0 || chart(h, c[k].p).y < -78.0 { close = false }
+        }
+        if close { for q in c { h.corners.push(q) } }
+    }
+    .Some(h)
+}
+
+/// On the back of the hand, in millimetres of a standard one: x from forefinger (-30) to little finger (30),
+/// y from wrist (0) to knuckles (75), z out of the back.
+@inline
+priv fn chart(h: Hands, p: Vec3) -> Vec3 {
+    let d = v_sub(p, h.wrist)
+    let mid = v_dot(v_sub(v_mix(h.fingers[1].base, h.fingers[4].base, 0.5), h.wrist), h.across)
+    v3((v_dot(d, h.across) - mid) * h.sx, v_dot(d, h.forward) * h.sy, v_dot(d, h.up) * 10.0)
+}
+
+@inline
+priv fn bell(x: f32) -> f32 { (-x * x).exp() }
+
+/// What a place on the hand looks like.
+@derive(Copy)
+priv struct Look {
+    warm: f32       // blood under the skin
+    light: f32      // in stops
+    vein: Vec3      // colour the veins take away
+    high: f32       // millimetres
+    dark: f32       // creases, 0..1
+}
+
+priv fn hand_look(h: Hands, p: Vec3, left: bool) -> Look {
+    let c = chart(h, p)
+    let x = c.x
+    let y = c.y
+    let z = c.z
+    let mask = sstep(-74.0, -15.0, y)
+    let dorsal = sstep(-1.5, 10.0, z + 0.003 * x * x) * sstep(49.0, 30.0, x.abs())
+    let tendon: f32 = 0.0
+    let contour: f32 = 0.0
+    let mcp: f32 = 0.0
+    let cap: f32 = 0.0
+    let shoulder: f32 = 0.0
+    let radial: f32 = 0.0
+    let blanch: f32 = 0.0
+    let peak: f32 = 0.0
+    let outer_head: f32 = 0.0
+    let cleft: f32 = 0.0
+    let web: f32 = 0.0
+    for k in 1..5 {
+        let j = h.fingers[k]
+        let kf = k.to_f32()
+        let t = unit01(y / j.y)
+        let dx = x - j.x
+        let dy = y - j.y
+        let axis = j.x * (0.38 + 0.62 * t) + 1.65 * (t * 3.14159 + 0.4 * kf).sin() * (1.0 - t)
+        let radius = 4.8 - 1.55 * t + 0.35 * (kf * 2.0).sin()
+        tendon = std.f32.max(tendon, sstep(-18.0 + 8.0 * kf, 36.0 + 4.0 * kf, y) * sstep(19.0, -8.0, dy) * bell((x - axis) / radius) * dorsal)
+        if dy.abs() > 48.0 || dx.abs() > 42.0 { continue }
+        let wide: f32 = if k == 4 { 7.5 } else { 9.3 }
+        let mound = bell(dx / (wide * 1.27)) * bell((dy - 3.0) / 13.0) * dorsal
+        let crown = bell(dx / 4.5) * bell((dy - 3.1) / 2.4) * dorsal
+        let flank = bell((dx.abs() - 4.0) / 3.0) * bell((dy - 1.0) / 7.0) * dorsal
+        let head = bell(dx / wide) * bell((dy - 4.5) / 10.4) * dorsal
+        let crest = bell((dx + 1.6) / 3.45) * bell((dy - 1.0) / 2.9) * dorsal
+        let outer = sstep(1.0, 4.0, kf)
+        let inner = 1.0 - sstep(1.0, 3.0, kf)
+        contour += mound * (0.8 - 0.16 * outer) + crown * (0.73 - 0.11 * sstep(2.0, 4.0, kf)) + 0.12 * flank - 0.22 * bell((dx.abs() - 10.0) / 4.7) * bell((dy + 3.0) / 11.0) * dorsal
+        let flush = bell(dx / (wide * 1.11)) * bell((dy - 2.0) / 11.6) * (0.46 + 0.54 * dorsal)
+        mcp = std.f32.max(mcp, flush * (1.0 - 0.35 * mound) + 0.35 * (mound - outer * head))
+        blanch = std.f32.max(blanch, crest * (0.23 + 0.77 * inner))
+        peak = std.f32.max(peak, crest)
+        outer_head = std.f32.max(outer_head, outer * head)
+        cap = std.f32.max(cap, crown * (0.4 + 0.6 * inner))
+        shoulder = std.f32.max(shoulder, mound)
+        radial = std.f32.max(radial, head * (if k == 1 { 1.0 } else if k == 2 { 0.22 } else { 0.0 }))
+        if k == 4 { continue }
+        // the skin between two knuckles is thin and full of blood
+        let nx = h.fingers[k + 1]
+        let a = x - 0.5 * (j.x + nx.x)
+        let b = y - 0.5 * (j.y + nx.y)
+        let top = z + 0.002 * x * x
+        let bridge = bell(a / 7.0) * bell((b - 15.0) / 14.5)
+        contour += 0.67 * bridge * sstep(5.0, 12.0, top)
+        cleft += bridge * sstep(-4.0, 8.0, top) * (1.0 + 0.2 * inner)
+        web += bell(a / 3.4) * bell((b - 18.0) / 6.8) * sstep(-5.0, 4.0, top)
+    }
+    tendon *= 1.0 - 0.34 * sstep(46.0, 74.0, y)
+
+    // the finger this place belongs to
+    let own: u64 = 0
+    let gap: f32 = 1e9
+    for k in 0..5 {
+        let f = h.fingers[k]
+        for s in [(f.end, f.tip), (f.tip, f.middle), (f.middle, if k == 0 { f.middle } else { f.base })] {
+            let d = seg_dist(p, s.0, s.1)
+            if d < gap { gap = d; own = k }
+        }
+    }
+    let f = h.fingers[own]
+    let thumb = own == 0
+    let out_of_palm = if thumb { 1.0 } else { sstep(-6.0, 10.0, y - f.y) }
+    let on = mask * out_of_palm * sstep(1.9, 1.3, gap)
+    let warm = 0.42 * (mcp - 0.28 * cap) - 0.28 * blanch + 0.25 * (1.7 * web - 0.4 * cleft)
+    let light = 0.05 * cap + 0.115 * cleft + 0.28 * (0.24 * peak - 0.34 * blanch) - 0.035 * (0.32 * shoulder + 1.15 * outer_head) + 0.05 * (radial - 0.45 * shoulder)
+    let high = 0.95 * contour + 0.85 * tendon
+    let dark: f32 = 0.0
+    if on > 0.0 {
+        // along the finger from its middle joint, from its last joint, and around it (millimetres)
+        let t1 = v_norm(v_sub(f.tip, f.middle))
+        let t2 = v_norm(v_sub(f.end, f.tip))
+        let hinge = v_dot(v_sub(p, f.middle), v_norm(v_add(t1, if thumb { t1 } else { v_norm(v_sub(f.middle, f.base)) }))) * 10.0
+        let end = v_dot(v_sub(p, f.tip), v_norm(v_add(t1, t2))) * 10.0
+        let top = v_norm(carry_normal(f.top, t1))
+        let lateral = v_cross(t1, top)
+        let u = v_dot(v_sub(p, f.tip), lateral) * 10.0
+        let above = v_dot(v_sub(p, if end > -8.0 { f.tip } else { f.middle }), top) * 10.0
+        let back = sstep(-2.4, 5.4, above)
+        let side = sstep(1.2, 6.2, u.abs())
+        let pip = bell((hinge - 1.05) / (if thumb { 10.7 } else { 5.9 })) * (0.45 + 0.55 * back) * (0.85 + 0.25 * side)
+        let dip = bell(end / (if thumb { 6.8 } else { 8.4 })) * (0.52 + 0.48 * sstep(4.0, -3.0, above)) * (0.93 + 0.11 * side)
+        let n = v_dot(v_sub(p, f.tip), t2) * 10.0
+        let pad = sstep(2.0, 21.0, n)
+        warm += on * (0.34 * pip * (if thumb { 0.34 } else { 1.0 }) + 0.40 * dip * (if thumb { 0.52 } else { 1.0 }) + 0.28 * pad)
+        // folds over the bent joints, three lines of different depth
+        let arc = 0.01 * u * u - 0.035 * u
+        let wave = 0.35 * (u * 0.9 + own.to_f32() * 2.0).sin() + 0.2 * (u * 2.3 + own.to_f32()).sin()
+        let folds: f32 = 0.0
+        if !thumb { for q in [(0.0f32, 1.0f32), (2.65, 0.6), (-2.4, 0.55), (4.7, 0.3), (-4.5, 0.25)] { folds += q.1 * bell((hinge + arc * 1.3 - q.0 + wave) / 0.62) } }
+        for q in [(0.0f32, 0.8f32), (2.1, 0.5), (-2.0, 0.35)] { folds += q.1 * bell((end + arc - q.0 + wave) / 0.55) }
+        dark = on * back * std.f32.min(1.2, folds) * sstep(8.5, 5.0, u.abs())
+        high += on * back * (0.35 * bell(u / 7.7) * bell((hinge + 1.45) / 5.4) + 0.12 * bell(u / 6.5) * bell((end + 7.45) / 11.5))
+        high -= 0.16 * dark
+    }
+
+    // veins over the back of the hand
+    let vein = v3(0.0, 0.0, 0.0)
+    let shown = mask * dorsal * sstep(-46.0, -23.0, y) * sstep(75.0, 55.0, y)
+    if shown > 0.0 {
+        let sd: f32 = if left { 1.0 } else { -1.0 }
+        let q = (x + 1.85 * (0.047 * y + 0.028 * x + sd * 1.3).sin(), y + 1.43 * (0.047 * x + 0.028 * y + sd * 2.3).sin())
+        q = (q.0 + 0.61 * (0.141 * q.1 - 0.061 * q.0 - sd).sin(), q.1 + 0.55 * (0.141 * q.0 - 0.061 * q.1 - sd).sin())
+        let r = vein_field(q)
+        let crest = 0.80 + 0.17 * (0.090 * y + 0.074 * x + sd).sin() + 0.09 * (0.164 * y - 0.051 * x).sin()
+        let cover = bell((y - 38.0) / 17.0) * bell((x - 6.0) / 15.0)
+        let absorb = shown * 0.38 * r.0 * (0.55 + 0.5 * crest)
+        let e = v_mix(v3(0.32, 0.110, 0.066), v3(0.285, 0.146, 0.117), crest)
+        vein = v3(e.x * (1.0 + cover * 0.40) * absorb, e.y * (1.0 + cover * 1.15) * absorb, e.z * (1.0 + cover * 0.72) * absorb)
+        let ridge = shown * 0.30 * r.1 * crest * crest
+        high += 0.65 * ridge / (1.0 + 0.45 * ridge)
+    }
+    Look { warm: warm * mask, light: light * mask, vein, high: high * mask, dark }
+}
+
+/// How much vein runs at a place of the chart: its colour, and how far it stands out.
+priv fn vein_field(q: (f32, f32)) -> (f32, f32) {
+    // each run: weight, then x, y, radius, how near the surface
+    let runs: Vec<(f32, Vec<[f32; 4]>)> = [
+        (0.93, [[4.0, -46.0, 1.45, 0.0], [4.0, -22.0, 1.58, 0.81], [8.0, 0.0, 1.45, 0.66], [7.0, 16.0, 1.58, 0.85], [0.5, 36.0, 1.21, 0.70], [-1.0, 51.0, 1.03, 0.52], [1.0, 74.0, 0.65, 0.0]]),
+        (0.93, [[7.0, 16.0, 1.14, 0.31], [15.0, 33.0, 1.27, 0.62], [19.0, 47.0, 0.94, 0.34], [20.0, 70.0, 0.64, 0.0]]),
+        (0.62, [[-25.0, -42.0, 1.45, 0.0], [-24.0, -4.0, 1.34, 0.25], [-17.0, 23.0, 1.13, 0.32], [-21.0, 48.0, 0.95, 0.43], [-19.0, 75.0, 0.62, 0.0]]),
+        (0.62, [[-17.0, 23.0, 0.91, 0.16], [-9.0, 32.0, 1.0, 0.26], [0.5, 36.0, 0.88, 0.17]]),
+        (0.93, [[8.0, 0.0, 1.0, 0.21], [17.0, -13.0, 0.98, 0.29], [19.0, -38.0, 0.72, 0.0]]),
+        (0.62, [[15.0, 33.0, 0.89, 0.18], [26.0, 25.0, 1.18, 0.26], [30.0, 8.0, 0.86, 0.0]]),
+    ]
+    let ink: f32 = 0.0
+    let high: f32 = 0.0
+    for r in runs {
+        let w = 0.0f32
+        let g = 0.0f32
+        for i in 1..r.1.len() {
+            let a = r.1[i - 1]
+            let b = r.1[i]
+            let dx = b[0] - a[0]
+            let dy = b[1] - a[1]
+            let t = unit01(((q.0 - a[0]) * dx + (q.1 - a[1]) * dy) / (dx * dx + dy * dy))
+            let ex = q.0 - a[0] - dx * t
+            let ey = q.1 - a[1] - dy * t
+            let d = (ex * ex + ey * ey).sqrt()
+            let s = t * t * (3.0 - 2.0 * t)
+            let rad = a[2] + (b[2] - a[2]) * s
+            let see = a[3] + (b[3] - a[3]) * s
+            // a buried vein shows as a wider, paler band
+            w = std.f32.max(w, (0.35 + 0.65 * see) * bell(d / (rad * (2.3 - 0.8 * see))))
+            g = std.f32.max(g, see * bell(d / (rad * 1.25)))
+        }
+        // a fourth-power maximum: one crest where runs meet
+        ink += std.f32.pow(w * r.0, 4.0)
+        high += std.f32.pow(g * r.0, 4.0)
+    }
+    (std.f32.pow(ink, 0.25), std.f32.pow(high, 0.25))
+}
+
+/// Paint what `find_hands` found onto the body's colour and normal pictures (its u starts at `off_u`).
+pub fn paint_hands(mut color: Image, mut normal: Image, h: Hands, off_u: f32, lin: [f32]) needs { std.tasks.Tasks } {
+    let w = color.w
+    let hh = color.h
+    if normal.w != w || normal.h != hh { return }
+    let nt = h.corners.len() / 3
+    let ids: Vec<u32> = []
+    for t in 0..nt { ids.push(t.to_u32()) }
+    // every triangle's texels, worked out side by side, then written in order
+    let got = std.tasks.par_map(ids, { t => hand_texels(h, t.to_u64(), w, hh, off_u) })
+    let high: Vec<f32> = Vec.filled(w * hh, -99.0)
+    for l in got {
+        for q in l {
+            let at = q.0.to_u64()
+            if high[at] > -90.0 { continue }
+            let k = q.1
+            high[at] = k.high
+            let tone = v3((0.012 * k.warm).exp(), (-0.351 * k.warm).exp(), (-0.334 * k.warm).exp())
+            let f = std.f32.pow(2.0, k.light) * (1.0 - 0.26 * std.f32.min(1.0, k.dark))
+            let c = v3(lin[color.data[at * 3].to_u64()], lin[color.data[at * 3 + 1].to_u64()], lin[color.data[at * 3 + 2].to_u64()])
+            color.data[at * 3] = srgb_byte(c.x * tone.x * f * (-k.vein.x).exp())
+            color.data[at * 3 + 1] = srgb_byte(c.y * tone.y * f * (-k.vein.y).exp())
+            color.data[at * 3 + 2] = srgb_byte(c.z * tone.z * f * (-k.vein.z).exp())
+        }
+    }
+    let bent: Vec<bool> = Vec.filled(w * hh, false)
+    for t in 0..nt {
+        let a = h.corners[t * 3]
+        let b = h.corners[t * 3 + 1]
+        let c = h.corners[t * 3 + 2]
+        // how far a step of one texel goes on the skin, in millimetres
+        let x1 = (b.u - a.u) * w.to_f32()
+        let y1 = (b.v - a.v) * hh.to_f32()
+        let x2 = (c.u - a.u) * w.to_f32()
+        let y2 = (c.v - a.v) * hh.to_f32()
+        let det = x1 * y2 - x2 * y1
+        if det.abs() < 1e-6 { continue }
+        let e1 = v_sub(b.p, a.p)
+        let e2 = v_sub(c.p, a.p)
+        let px = v_len(v_scale(v_sub(v_scale(e1, y2), v_scale(e2, y1)), 10.0 / det))
+        let py = v_len(v_scale(v_sub(v_scale(e2, x1), v_scale(e1, x2)), 10.0 / det))
+        for q in got[t] {
+            let at = q.0.to_u64()
+            if bent[at] || high[at] < -90.0 || at < w || at + w >= high.len() { continue }
+            let l = high[at - 1]
+            let r = high[at + 1]
+            let u = high[at - w]
+            let d = high[at + w]
+            if l < -90.0 || r < -90.0 || u < -90.0 || d < -90.0 { continue }
+            let nx = normal.data[at * 3].to_f32() / 127.5 - 1.0 - (r - l) / (2.0 * std.f32.max(px, 1e-3))
+            let ny = normal.data[at * 3 + 1].to_f32() / 127.5 - 1.0 - (d - u) / (2.0 * std.f32.max(py, 1e-3))
+            let n = v_norm(v3(nx, ny, std.f32.max(0.2, normal.data[at * 3 + 2].to_f32() / 127.5 - 1.0)))
+            normal.data[at * 3] = (n.x * 127.5 + 127.5).to_u8()
+            normal.data[at * 3 + 1] = (n.y * 127.5 + 127.5).to_u8()
+            normal.data[at * 3 + 2] = (n.z * 127.5 + 127.5).to_u8()
+            bent[at] = true
+        }
+    }
+}
+
+priv fn hand_texels(h: Hands, t: u64, w: u64, hh: u64, off_u: f32) -> Vec<(u32, Look)> {
+    let out: Vec<(u32, Look)> = []
+    let a = h.corners[t * 3]
+    let b = h.corners[t * 3 + 1]
+    let c = h.corners[t * 3 + 2]
+    let ax = (a.u - off_u) * w.to_f32()
+    let ay = a.v * hh.to_f32()
+    let bx = (b.u - off_u) * w.to_f32() - ax
+    let by = b.v * hh.to_f32() - ay
+    let cx = (c.u - off_u) * w.to_f32() - ax
+    let cy = c.v * hh.to_f32() - ay
+    let det = bx * cy - cx * by
+    if det.abs() < 1e-6 { return out }
+    let x0 = std.f32.max(0.0, ax + std.f32.min(0.0, std.f32.min(bx, cx)) - 1.0).to_u64()
+    let x1 = std.f32.min(w.to_f32() - 1.0, ax + std.f32.max(0.0, std.f32.max(bx, cx)) + 1.0).to_u64()
+    let y0 = std.f32.max(0.0, ay + std.f32.min(0.0, std.f32.min(by, cy)) - 1.0).to_u64()
+    let y1 = std.f32.min(hh.to_f32() - 1.0, ay + std.f32.max(0.0, std.f32.max(by, cy)) + 1.0).to_u64()
+    for y in y0..=y1 { for x in x0..=x1 {
+        let px = x.to_f32() + 0.5 - ax
+        let py = y.to_f32() + 0.5 - ay
+        let k1 = (px * cy - cx * py) / det
+        let k2 = (bx * py - px * by) / det
+        if k1 < -0.02 || k2 < -0.02 || k1 + k2 > 1.02 { continue }
+        let p = v_add(v_scale(a.p, 1.0 - k1 - k2), v_add(v_scale(b.p, k1), v_scale(c.p, k2)))
+        out.push(((y * w + x).to_u32(), hand_look(h, p, a.left)))
+    } }
+    out
+}
+
+test "a vein runs where it is drawn and nowhere else" {
+    assert vein_field((8.0, 0.0)).0 > 0.7
+    assert vein_field((-60.0, 40.0)).0 < 0.01
+}

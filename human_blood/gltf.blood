@@ -58,159 +58,178 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
         let s = mat_slot_spec(c, i.to_u32())
         mats.push(GltfMaterial { name: mat_slot_name(i.to_u32()), r: s.r, g: s.g, b: s.b, rough: s.rough, color: "", normal: "", cut: false })
     }
-    write_gltf_with(gltf_path, bin_name, bin_path, c.name, mats, m, rig)?
+    write_gltf_with(gltf_path, bin_name, bin_path, c.name, mats, m, rig, [])?
 }
 
-/// The same with any materials: `Tri.mat` counts into `mats`.
-pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, mats: [GltfMaterial], m: Mesh, rig: Rig) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let nv = m.pos.len()
-    let bin = std.bytes.Bytes.with_capacity(nv * 56 + m.tris.len() * 12 + NUM_BONES * 64 + 128)
+/// A shape a face can take: how far some of the mesh's vertices move (metres).
+pub struct Morph {
+    pub name: str
+    pub at: Vec<u32>        // vertices of the mesh, growing
+    pub by: Vec<Vec3>
+}
 
-    // 0: POSITION (float3, Z-up -> glTF Y-up: (x, z, -y))
-    let pos_off = bin.len()
-    let min_x: f32 = 1e9
-    let min_y: f32 = 1e9
-    let min_z: f32 = 1e9
-    let max_x: f32 = -1e9
-    let max_y: f32 = -1e9
-    let max_z: f32 = -1e9
-    for p in m.pos {
-        let gx = p.x
-        let gy = p.z
-        let gz = -p.y
-        if gx < min_x { min_x = gx }
-        if gy < min_y { min_y = gy }
-        if gz < min_z { min_z = gz }
-        if gx > max_x { max_x = gx }
-        if gy > max_y { max_y = gy }
-        if gz > max_z { max_z = gz }
-        push_f32_le(mut bin, gx)
-        push_f32_le(mut bin, gy)
-        push_f32_le(mut bin, gz)
+/// The parts of the binary file as glTF names them, one accessor per view.
+priv struct Parts {
+    bin: std.bytes.Bytes
+    views: str
+    accessors: str
+    n_views: u64
+    n_acc: u64
+}
+
+/// Close the view that began at `from`; gives its number.
+priv fn end_view(mut p: Parts, from: u64, target: u64) -> u64 {
+    let t = if target > 0 { ", \"target\": $target" } else { "" }
+    p.views.push("${if p.n_views > 0 { ",\n" } else { "" }}    { \"buffer\": 0, \"byteOffset\": $from, \"byteLength\": ${p.bin.len() - from}$t }")
+    p.n_views += 1
+    p.n_views - 1
+}
+
+priv fn add_accessor(mut p: Parts, body: str) -> u64 {
+    p.accessors.push("${if p.n_acc > 0 { ",\n" } else { "" }}    { $body }")
+    p.n_acc += 1
+    p.n_acc - 1
+}
+
+/// Points or directions, turned from Z-up into glTF's Y-up, with the box round them that glTF asks for.
+priv fn put_points(mut p: Parts, v: [Vec3]) -> u64 {
+    let from = p.bin.len()
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    for q in v {
+        let g = v3(q.x, q.z, -q.y)
+        lo = v3(std.f32.min(lo.x, g.x), std.f32.min(lo.y, g.y), std.f32.min(lo.z, g.z))
+        hi = v3(std.f32.max(hi.x, g.x), std.f32.max(hi.y, g.y), std.f32.max(hi.z, g.z))
+        push_f32_le(mut p.bin, g.x)
+        push_f32_le(mut p.bin, g.y)
+        push_f32_le(mut p.bin, g.z)
     }
-    let pos_len = bin.len() - pos_off
+    let view = end_view(mut p, from, 34962)
+    add_accessor(mut p, "\"bufferView\": $view, \"componentType\": 5126, \"count\": ${v.len()}, \"type\": \"VEC3\", \"min\": [${lo.x}, ${lo.y}, ${lo.z}], \"max\": [${hi.x}, ${hi.y}, ${hi.z}]")
+}
 
-    // 1: NORMAL (float3, Z-up -> glTF Y-up)
-    let nrm_off = bin.len()
-    for n in m.nrm {
-        push_f32_le(mut bin, n.x)
-        push_f32_le(mut bin, n.z)
-        push_f32_le(mut bin, -n.y)
+/// Any number of points that stay where they are: a sparse accessor with one entry of zero.
+priv fn put_still(mut p: Parts, n: u64) -> u64 {
+    let from = p.bin.len()
+    p.bin.push_u32_le(0)
+    let iv = end_view(mut p, from, 0)
+    let from2 = p.bin.len()
+    for _ in 0..3 { push_f32_le(mut p.bin, 0.0) }
+    let vv = end_view(mut p, from2, 0)
+    add_accessor(mut p, "\"componentType\": 5126, \"count\": $n, \"type\": \"VEC3\", \"min\": [0, 0, 0], \"max\": [0, 0, 0], \"sparse\": { \"count\": 1, \"indices\": { \"bufferView\": $iv, \"componentType\": 5125 }, \"values\": { \"bufferView\": $vv } }")
+}
+
+/// The same with any materials (`Tri.mat` counts into `mats`) and shapes (none is fine). Every material gets
+/// vertices of its own; vertices that no triangle uses are left out.
+pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, mats: [GltfMaterial], m: Mesh, rig: Rig, morphs: [Morph]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nb = rig.bones.len()
+    let p = Parts { bin: std.bytes.Bytes.with_capacity(m.pos.len() * 56 + m.tris.len() * 12 + nb * 64 + 128), views: "", accessors: "", n_views: 0, n_acc: 0 }
+
+    // inverseBindMatrices: bones do not turn at rest, so each only moves back
+    let ibm_off = p.bin.len()
+    for b in rig.bones {
+        for x in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -b.rest.x, -b.rest.z, b.rest.y, 1.0] { push_f32_le(mut p.bin, x) }
     }
-    let nrm_len = bin.len() - nrm_off
+    let ibm_view = end_view(mut p, ibm_off, 0)
+    let ibm = add_accessor(mut p, "\"bufferView\": $ibm_view, \"componentType\": 5126, \"count\": $nb, \"type\": \"MAT4\"")
 
-    // 2: TEXCOORD_0 (float2, flip V for glTF standard)
-    let uv_off = bin.len()
-    for u in m.uv {
-        push_f32_le(mut bin, u.0)
-        push_f32_le(mut bin, 1.0 - u.1)
-    }
-    let uv_len = bin.len() - uv_off
-
-    // 3: JOINTS_0 (UNSIGNED_BYTE VEC4)
-    let jnt_off = bin.len()
-    for i in 0..nv {
-        bin.push_byte(rig.b0[i].to_u8())
-        bin.push_byte(rig.b1[i].to_u8())
-        bin.push_byte(0)
-        bin.push_byte(0)
-    }
-    let jnt_len = bin.len() - jnt_off
-
-    // 4: WEIGHTS_0 (FLOAT VEC4)
-    let wgt_off = bin.len()
-    for i in 0..nv {
-        push_f32_le(mut bin, rig.w0[i])
-        push_f32_le(mut bin, rig.w1[i])
-        push_f32_le(mut bin, 0.0)
-        push_f32_le(mut bin, 0.0)
-    }
-    let wgt_len = bin.len() - wgt_off
-
-    // 5: inverseBindMatrices (MAT4 column-major per bone, Z-up -> Y-up)
-    let ibm_off = bin.len()
-    for i in 0..NUM_BONES {
-        let r = rig.bones[i].rest
-        let tx = -r.x
-        let ty = -r.z
-        let tz = r.y
-        // Column 0
-        push_f32_le(mut bin, 1.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0)
-        // Column 1
-        push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 1.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0)
-        // Column 2
-        push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 0.0); push_f32_le(mut bin, 1.0); push_f32_le(mut bin, 0.0)
-        // Column 3 (inverse translation)
-        push_f32_le(mut bin, tx); push_f32_le(mut bin, ty); push_f32_le(mut bin, tz); push_f32_le(mut bin, 1.0)
-    }
-    let ibm_len = bin.len() - ibm_off
-
-    // 6..11: index buffers grouped by material slot
-    let prim_offs: Vec<u64> = []
-    let prim_lens: Vec<u64> = []
-    let prim_cnts: Vec<u64> = []
-    let prim_mats: Vec<u32> = []
+    let prims = ""
+    let n_prims: u64 = 0
     for mid in 0..mats.len() {
-        let off = bin.len()
+        // the vertices of this material, in the mesh's order
+        let mine: Vec<u32> = Vec.filled(m.pos.len(), 0)
+        for t in m.tris {
+            if t.mat != mid.to_u32() { continue }
+            mine[t.a.to_u64()] = 1
+            mine[t.b.to_u64()] = 1
+            mine[t.c.to_u64()] = 1
+        }
+        let pos: Vec<Vec3> = []
+        let nrm: Vec<Vec3> = []
+        let from: Vec<u32> = []
+        for i in 0..mine.len() {
+            if mine[i] == 0 { continue }
+            from.push(i.to_u32())
+            pos.push(m.pos[i])
+            nrm.push(m.nrm[i])
+            mine[i] = from.len().to_u32()       // new number + 1
+        }
+        if from.len() == 0 { continue }
+        let a_pos = put_points(mut p, pos)
+        let a_nrm = put_points(mut p, nrm)
+        let off = p.bin.len()
+        for i in from {
+            let u = m.uv[i.to_u64()]
+            push_f32_le(mut p.bin, u.0)
+            push_f32_le(mut p.bin, 1.0 - u.1)
+        }
+        let uv_view = end_view(mut p, off, 34962)
+        let a_uv = add_accessor(mut p, "\"bufferView\": $uv_view, \"componentType\": 5126, \"count\": ${from.len()}, \"type\": \"VEC2\"")
+        off = p.bin.len()
+        for i in from { for k in 0..4 { p.bin.push_byte(rig.held[i.to_u64()].b[k].to_u8()) } }
+        let j_view = end_view(mut p, off, 34962)
+        let a_jnt = add_accessor(mut p, "\"bufferView\": $j_view, \"componentType\": 5121, \"count\": ${from.len()}, \"type\": \"VEC4\"")
+        off = p.bin.len()
+        for i in from { for k in 0..4 { push_f32_le(mut p.bin, rig.held[i.to_u64()].w[k]) } }
+        let w_view = end_view(mut p, off, 34962)
+        let a_wgt = add_accessor(mut p, "\"bufferView\": $w_view, \"componentType\": 5126, \"count\": ${from.len()}, \"type\": \"VEC4\"")
+        off = p.bin.len()
         let cnt: u64 = 0
         for t in m.tris {
-            if t.mat == mid.to_u32() {
-                bin.push_u32_le(t.a)
-                bin.push_u32_le(t.b)
-                bin.push_u32_le(t.c)
-                cnt += 3
-            }
+            if t.mat != mid.to_u32() { continue }
+            p.bin.push_u32_le(mine[t.a.to_u64()] - 1)
+            p.bin.push_u32_le(mine[t.b.to_u64()] - 1)
+            p.bin.push_u32_le(mine[t.c.to_u64()] - 1)
+            cnt += 3
         }
-        if cnt > 0 {
-            prim_offs.push(off)
-            prim_lens.push(bin.len() - off)
-            prim_cnts.push(cnt)
-            prim_mats.push(mid.to_u32())
-        }
-    }
-    let total_bin = bin.len()
-    let bin_vec = std.bytes.Bytes.into_vec(move bin)
-    std.sys.Fs.write(bin_path, bin_vec)?
+        let i_view = end_view(mut p, off, 34963)
+        let a_idx = add_accessor(mut p, "\"bufferView\": $i_view, \"componentType\": 5125, \"count\": $cnt, \"type\": \"SCALAR\"")
 
-    // Build glTF 2.0 JSON with full skin hierarchy
+        let targets = ""
+        let still: Option<u64> = .None
+        for mo in morphs {
+            let by: Vec<Vec3> = Vec.filled(from.len(), v3(0.0, 0.0, 0.0))
+            let any = false
+            for q in 0..mo.at.len() {
+                let i = mine[mo.at[q].to_u64()]
+                if i > 0 { by[(i - 1).to_u64()] = mo.by[q]; any = true }
+            }
+            let a = if any { put_points(mut p, by) } else {
+                if still is .None { still = .Some(put_still(mut p, from.len())) }
+                still ?? 0
+            }
+            targets.push("${if targets.len() > 0 { ", " } else { "" }}{ \"POSITION\": $a }")
+        }
+        let shapes = if targets.len() > 0 { ", \"targets\": [$targets]" } else { "" }
+        prims.push("${if n_prims > 0 { ",\n" } else { "" }}    { \"attributes\": { \"POSITION\": $a_pos, \"NORMAL\": $a_nrm, \"TEXCOORD_0\": $a_uv, \"JOINTS_0\": $a_jnt, \"WEIGHTS_0\": $a_wgt }, \"indices\": $a_idx, \"material\": $mid$shapes }")
+        n_prims += 1
+    }
+
+    // glTF 2.0 JSON with the full skin hierarchy
     let sb = "{\n"
     sb.push("  \"asset\": { \"version\": \"2.0\", \"generator\": \"human_blood\" },\n")
     sb.push("  \"scene\": 0,\n")
     sb.push("  \"scenes\": [{ \"nodes\": [0, 1] }],\n")
 
-    // Nodes: 0 = skinned mesh, 1..NUM_BONES = skeleton joints
+    // Nodes: 0 = skinned mesh, then the joints
     sb.push("  \"nodes\": [\n")
     sb.push("    { \"name\": \"$name\", \"mesh\": 0, \"skin\": 0 },\n")
-    for i in 0..NUM_BONES {
+    let jlist = ""
+    for i in 0..nb {
         let bp = rig.bones[i].parent
         let r = rig.bones[i].rest
         let rel = if bp < 0 { r } else { v_sub(r, rig.bones[bp.to_u64()].rest) }
-        let tx = rel.x
-        let ty = rel.z
-        let tz = -rel.y
-        // Collect direct child node indices (node index = bone index + 1)
         let children = ""
-        let first_c = true
-        for ci in 0..NUM_BONES {
-            if rig.bones[ci].parent == i.to_i32() {
-                let cnode = ci + 1
-                if first_c { children = "$cnode"; first_c = false }
-                else { children.push(", $cnode") }
-            }
+        for ci in 0..nb {
+            if rig.bones[ci].parent == i.to_i32() { children.push("${if children.len() > 0 { ", " } else { "" }}${ci + 1}") }
         }
         let ch_part = if children.len() > 0 { ", \"children\": [$children]" } else { "" }
-        let comma = if i + 1 < NUM_BONES { "," } else { "" }
-        sb.push("    { \"name\": \"${rig.names[i]}\", \"translation\": [$tx, $ty, $tz]$ch_part }$comma\n")
+        let comma = if i + 1 < nb { "," } else { "" }
+        sb.push("    { \"name\": \"${rig.names[i]}\", \"translation\": [${rel.x}, ${rel.z}, ${-rel.y}]$ch_part }$comma\n")
+        jlist.push("${if i > 0 { ", " } else { "" }}${i + 1}")
     }
     sb.push("  ],\n")
-
-    // Skin referencing joints 1..NUM_BONES and accessor 5 (inverseBindMatrices)
-    let jlist = ""
-    for i in 0..NUM_BONES {
-        let nidx = i + 1
-        if i == 0 { jlist = "$nidx" } else { jlist.push(", $nidx") }
-    }
-    sb.push("  \"skins\": [{ \"name\": \"${name}_Skeleton\", \"skeleton\": 1, \"inverseBindMatrices\": 5, \"joints\": [$jlist] }],\n")
+    sb.push("  \"skins\": [{ \"name\": \"${name}_Skeleton\", \"skeleton\": 1, \"inverseBindMatrices\": $ibm, \"joints\": [$jlist] }],\n")
 
     // Materials (PBR Metallic/Roughness)
     sb.push("  \"materials\": [\n")
@@ -235,44 +254,23 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
         sb.push("],\n")
     }
 
-    // Mesh primitives (one per non-empty material slot)
-    sb.push("  \"meshes\": [{ \"name\": \"$name\", \"primitives\": [\n")
-    for pi in 0..prim_mats.len() {
-        let acc_idx = 6 + pi
-        let comma = if pi + 1 < prim_mats.len() { "," } else { "" }
-        sb.push("    { \"attributes\": { \"POSITION\": 0, \"NORMAL\": 1, \"TEXCOORD_0\": 2, \"JOINTS_0\": 3, \"WEIGHTS_0\": 4 }, \"indices\": $acc_idx, \"material\": ${prim_mats[pi]} }$comma\n")
+    let extras = ""
+    if morphs.len() > 0 {
+        let names = ""
+        let zeros = ""
+        for i in 0..morphs.len() {
+            names.push("${if i > 0 { ", " } else { "" }}\"${morphs[i].name}\"")
+            zeros.push("${if i > 0 { ", " } else { "" }}0")
+        }
+        extras = ", \"weights\": [$zeros], \"extras\": { \"targetNames\": [$names] }"
     }
-    sb.push("  ] }],\n")
+    sb.push("  \"meshes\": [{ \"name\": \"$name\", \"primitives\": [\n$prims\n  ]$extras }],\n")
+    sb.push("  \"buffers\": [{ \"uri\": \"$bin_name\", \"byteLength\": ${p.bin.len()} }],\n")
+    sb.push("  \"bufferViews\": [\n${p.views}\n  ],\n")
+    sb.push("  \"accessors\": [\n${p.accessors}\n  ]\n}\n")
 
-    // Buffers & BufferViews
-    sb.push("  \"buffers\": [{ \"uri\": \"$bin_name\", \"byteLength\": $total_bin }],\n")
-    sb.push("  \"bufferViews\": [\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $pos_off, \"byteLength\": $pos_len, \"target\": 34962 },\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $nrm_off, \"byteLength\": $nrm_len, \"target\": 34962 },\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $uv_off, \"byteLength\": $uv_len, \"target\": 34962 },\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $jnt_off, \"byteLength\": $jnt_len, \"target\": 34962 },\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $wgt_off, \"byteLength\": $wgt_len, \"target\": 34962 },\n")
-    sb.push("    { \"buffer\": 0, \"byteOffset\": $ibm_off, \"byteLength\": $ibm_len }")
-    for pi in 0..prim_mats.len() {
-        sb.push(",\n    { \"buffer\": 0, \"byteOffset\": ${prim_offs[pi]}, \"byteLength\": ${prim_lens[pi]}, \"target\": 34963 }")
-    }
-    sb.push("\n  ],\n")
-
-    // Accessors
-    sb.push("  \"accessors\": [\n")
-    sb.push("    { \"bufferView\": 0, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC3\", \"min\": [$min_x, $min_y, $min_z], \"max\": [$max_x, $max_y, $max_z] },\n")
-    sb.push("    { \"bufferView\": 1, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC3\" },\n")
-    sb.push("    { \"bufferView\": 2, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC2\" },\n")
-    sb.push("    { \"bufferView\": 3, \"componentType\": 5121, \"count\": $nv, \"type\": \"VEC4\" },\n")
-    sb.push("    { \"bufferView\": 4, \"componentType\": 5126, \"count\": $nv, \"type\": \"VEC4\" },\n")
-    sb.push("    { \"bufferView\": 5, \"componentType\": 5126, \"count\": $NUM_BONES, \"type\": \"MAT4\" }")
-    for pi in 0..prim_mats.len() {
-        let bv_idx = 6 + pi
-        sb.push(",\n    { \"bufferView\": $bv_idx, \"componentType\": 5125, \"count\": ${prim_cnts[pi]}, \"type\": \"SCALAR\" }")
-    }
-    sb.push("\n  ]\n")
-    sb.push("}\n")
-
+    let bin = p.bin
+    std.sys.Fs.write(bin_path, std.bytes.Bytes.into_vec(move bin))?
     std.sys.write_text(gltf_path, sb)?
 }
 

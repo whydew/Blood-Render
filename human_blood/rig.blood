@@ -28,12 +28,36 @@ pub struct Bone {
 
 pub struct Rig {
     pub names: Vec<str>
-    pub bones: Vec<Bone>
-    // Top-2 bone influences per vertex for lightweight LBS skinning.
-    pub b0: Vec<u32>
-    pub b1: Vec<u32>
-    pub w0: Vec<f32>
-    pub w1: Vec<f32>
+    pub bones: Vec<Bone>        // a parent always comes before its children
+    pub held: Vec<Held>         // one per vertex
+}
+
+/// The (at most four) bones that hold a vertex; the weights add up to 1, places not used weigh 0.
+@derive(Copy)
+pub struct Held {
+    pub b: [u32; 4]
+    pub w: [f32; 4]
+}
+
+pub fn held_by(a: u64, wa: f32, b: u64, wb: f32) -> Held {
+    Held { b: [a.to_u32(), b.to_u32(), 0, 0], w: [wa, wb, 0.0, 0.0] }
+}
+
+/// The four strongest of `w` (one weight per bone), made to add up to 1.
+pub fn held_strongest(w: [f32]) -> Held {
+    let b: [u32; 4] = [0, 0, 0, 0]
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..w.len() {
+        if w[i] <= v[3] { continue }
+        let k: u64 = 3
+        while k > 0 && w[i] > v[k - 1] { v[k] = v[k - 1]; b[k] = b[k - 1]; k -= 1 }
+        v[k] = w[i]
+        b[k] = i.to_u32()
+    }
+    let sum = v[0] + v[1] + v[2] + v[3]
+    if sum <= 0.0 { return held_by(0, 1.0, 0, 0.0) }
+    for k in 0..4 { v[k] = v[k] / sum }
+    Held { b, w: v }
 }
 
 pub fn bone_name(idx: u64) -> str {
@@ -142,10 +166,7 @@ pub fn build_rig(c: Character, m: Mesh) -> Rig {
         v3(0.086 * hi * s, 0.14 * s, 0.03 * s),
     ]
 
-    let b0: Vec<u32> = Vec.filled(m.pos.len(), 0)
-    let b1: Vec<u32> = Vec.filled(m.pos.len(), 0)
-    let w0: Vec<f32> = Vec.filled(m.pos.len(), 1.0)
-    let w1: Vec<f32> = Vec.filled(m.pos.len(), 0.0)
+    let held: Vec<Held> = Vec.with_capacity(m.pos.len())
 
     for vi in 0..m.pos.len() {
         let p = m.pos[vi]
@@ -189,13 +210,10 @@ pub fn build_rig(c: Character, m: Mesh) -> Rig {
         let wa = 1.0 / ((best_d + 0.012) * (best_d + 0.012))
         let wb = if sec_d < best_d + 0.08 { 1.0 / ((sec_d + 0.012) * (sec_d + 0.012)) } else { 0.0 }
         let sum = wa + wb
-        b0[vi] = best_i
-        b1[vi] = sec_i
-        w0[vi] = wa / sum
-        w1[vi] = wb / sum
+        held.push(held_by(best_i.to_u64(), wa / sum, sec_i.to_u64(), wb / sum))
     }
 
-    Rig { names, bones, b0, b1, w0, w1 }
+    Rig { names, bones, held }
 }
 
 priv const TWO_PI: f32 = 6.28318530718
@@ -262,14 +280,19 @@ pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
         return Mesh { pos, nrm, uv, tris }
     }
 
+    // poses are written for the 17 bones; a richer skeleton takes them by name, its other bones follow along
     let pr = pose_local_rots(pose_name, phase)
-    let local_rot = pr.0
     let root_off = pr.1
+    let nb = rig.bones.len()
+    let local_rot: Vec<Vec3> = Vec.filled(nb, v3(0.0, 0.0, 0.0))
+    for i in 0..nb {
+        for k in 0..NUM_BONES { if rig.names[i] == bone_name(k) { local_rot[i] = pr.0[k] } }
+    }
 
-    let world_rot: Vec<Vec3> = Vec.filled(NUM_BONES, v3(0.0, 0.0, 0.0))
-    let world_pos: Vec<Vec3> = Vec.filled(NUM_BONES, v3(0.0, 0.0, 0.0))
+    let world_rot: Vec<Vec3> = Vec.filled(nb, v3(0.0, 0.0, 0.0))
+    let world_pos: Vec<Vec3> = Vec.filled(nb, v3(0.0, 0.0, 0.0))
 
-    for i in 0..NUM_BONES {
+    for i in 0..nb {
         let p = rig.bones[i].parent
         if p < 0 {
             world_rot[i] = local_rot[i]
@@ -291,13 +314,14 @@ pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
 
     for vi in 0..m.pos.len() {
         let vp = m.pos[vi]
-        let i0 = rig.b0[vi].to_u64()
-        let i1 = rig.b1[vi].to_u64()
-        let wa = rig.w0[vi]
-        let wb = rig.w1[vi]
-        let p0 = v_add(world_pos[i0], rot_xyz(v_sub(vp, rig.bones[i0].rest), world_rot[i0]))
-        let p1 = v_add(world_pos[i1], rot_xyz(v_sub(vp, rig.bones[i1].rest), world_rot[i1]))
-        pos[vi] = v_add(v_scale(p0, wa), v_scale(p1, wb))
+        let h = rig.held[vi]
+        let q = v3(0.0, 0.0, 0.0)
+        for k in 0..4 {
+            if h.w[k] <= 0.0 { continue }
+            let i = h.b[k].to_u64()
+            q = v_add(q, v_scale(v_add(world_pos[i], rot_xyz(v_sub(vp, rig.bones[i].rest), world_rot[i])), h.w[k]))
+        }
+        pos[vi] = q
     }
 
     let out = Mesh { pos, nrm, uv, tris }

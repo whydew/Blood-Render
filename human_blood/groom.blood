@@ -10,6 +10,7 @@ pub struct Strands {
     pub pts: Vec<Vec3>
     pub tone: Vec<Vec3>     // colour of each strand
     pub wide: Vec<f32>      // width at the root
+    pub taper: f32          // share of its length over which a hair thins to its tip
 }
 
 /// The half-up style: where hair starts, where it is tied, how it falls.
@@ -495,7 +496,7 @@ pub fn grow_half_up(face: Part, h: Head, st: HalfUp) -> Strands needs { std.task
             let baby = r.up && r.p.y > -1.0 && r.edge < 1.1 && rnd(id, 52) < 0.28
             let len: f32 = 0.0
             for i in 1..k { len = len + v_len(v_sub(src[id * k + i], src[id * k + i - 1])) }
-            let cut = if baby { 1.0 - (1.6 + 5.0 * rnd(id, 53)) / len } else { 0.10 * rnd(id, 54) * rnd(id, 54) }
+            let cut = if baby { 1.0 - (1.6 + 5.0 * rnd(id, 53)) / len } else { 0.0 }
             let lift = (rnd(a, 60) - 0.32) * 1.35
             let sway = 0.15 + 0.30 * rnd(a, 61)
             let s: f32 = 0.0
@@ -583,7 +584,8 @@ pub fn grow_half_up(face: Part, h: Head, st: HalfUp) -> Strands needs { std.task
         }
         wide.push(0.007)
     }
-    let out = Strands { k, pts, tone, wide }
+    let out = Strands { k, pts, tone, wide, taper: 0.3 }
+    uneven_ends(mut out, 0.9, 0.42)
     if st.strands > 1 { add_knot(mut out, h, st) }
     add_wisps(mut out, roots, h, st)
     out
@@ -698,7 +700,7 @@ pub fn grow_lashes(face: Part) -> Strands {
         if at == groups.len() { groups.push([]); gid.insert(g, at) }
         groups[at].push(t)
     }
-    let s = Strands { k, pts: [], tone: [], wide: [] }
+    let s = Strands { k, pts: [], tone: [], wide: [], taper: 1.0 }
     let n: u64 = 0
     for l in groups {
         n += 1

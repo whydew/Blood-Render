@@ -64,6 +64,7 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
     curve_bridge(mut face, o, 0.32)
     square_jaw(mut face, o, [(2.95, -4.5), (2.95, -5.7), (3.2, -6.75), (3.9, -7.6), (5.25, -8.55), (6.5, -9.35), (7.5, -10.1)], 0.36, 0.50)
     let nails: Vec<NailCorner> = if body { nail_spots(skin) } else { [] }
+    let hands: Option<Hands> = if body { find_hands(skin) } else { .None }
     let tops: Vec<Part> = []
     if body {
         let top = load_part(dir, who, "top")?
@@ -114,18 +115,16 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
         names.push("${who}_${n}_c")
         names.push("${who}_${n}_n")
     }
-    names.push("${who}_iris")
     names.push("${who}_sclera")
     let pics = load_maps(dir, names)?
     let drawn = if body { load_maps(dir, ["${who}_body_sheet"])? } else { [] }
     let views = body_shots(o)
     let maps: Vec<Maps> = []
-    let iris = Image { w: 0, h: 0, data: [] }
     let sclera = Image { w: 0, h: 0, data: [] }
     let hold: Vec<Image> = []
     let i: u64 = 0
     for p in move pics {
-        if i == 8 { iris = p } else if i == 9 { sclera = p } else {
+        if i == 8 { sclera = p } else {
             hold.push(p)
             if hold.len() == 2 {
                 let normal = hold.pop() catch { std.NotFound => fail Err { msg: "pictures" } }
@@ -136,6 +135,7 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
                     if body {
                         paint_form(mut color, skin, 1.0, drawn[0], views[0], views[2], views[3], 200.0)
                     }
+                    if hands is .Some(h) { paint_hands(mut color, mut normal, h, 1.0, srgb_table()) }
                     paint_nails(mut color, nails, 1.0)
                 }
                 if body && maps.len() == 3 { same_halves(mut color) }
@@ -161,11 +161,12 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
     under.push(skin)
     for t in move tops { under.push(t) }
     let head = measure_head(face, under)
+    grow_brows(mut lashes, face, maps[0].color, head.o.z, v3(0.022, 0.0115, 0.0075))
     let style = half_up_style()
     if body { style.ends = -31.0; style.taper = 7.0; style.base = v_scale(style.base, 2.0) } else { style.forward = 4.6 }
     if !with_hair { style.strands = 1 }
     let hair = grow_half_up(face, head, style)
-    (Studio { surf, maps, iris, sclera, eyes, hair, lashes, lin: srgb_table() }, head)
+    (Studio { surf, maps, iris: paint_iris(v3(66.0, 36.0, 20.0), 1), sclera, eyes, hair, lashes, lin: srgb_table() }, head)
 }
 
 /// The three heads of the portrait sheet, 1774 x 887.

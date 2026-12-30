@@ -1,0 +1,199 @@
+namespace human_blood
+
+// The nearest place on a surface. The surface is sorted into boxes once; every question then looks at few triangles.
+
+pub struct Nearby {
+    pos: Vec<Vec3>
+    tris: Vec<Tri>
+    lo: Vec3
+    cell: f32
+    nx: u64
+    ny: u64
+    nz: u64
+    first: Vec<u32>     // where the triangles of a box start in `list`
+    list: Vec<u32>
+}
+
+/// A place on the surface: its triangle, how much of each corner, and how far off it is.
+@derive(Copy)
+pub struct Spot {
+    pub tri: Tri
+    pub w: Vec3
+    pub p: Vec3
+    pub far: f32
+}
+
+priv fn cell_of(n: Nearby, p: Vec3) -> (u64, u64, u64) {
+    let f = 1.0 / n.cell
+    (
+        std.num.min((std.f32.max(0.0, p.x - n.lo.x) * f).to_u64(), n.nx - 1),
+        std.num.min((std.f32.max(0.0, p.y - n.lo.y) * f).to_u64(), n.ny - 1),
+        std.num.min((std.f32.max(0.0, p.z - n.lo.z) * f).to_u64(), n.nz - 1),
+    )
+}
+
+/// Sort triangles into boxes of about `cell` (same unit as `pos`; a little over the size of a triangle is best).
+pub fn nearby(pos: [Vec3], tris: [Tri], cell: f32) -> Nearby {
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    for t in tris { for i in [t.a, t.b, t.c] {
+        let p = pos[i.to_u64()]
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    } }
+    if tris.len() == 0 { lo = v3(0.0, 0.0, 0.0); hi = lo }
+    let size = v_sub(hi, lo)
+    // never more boxes than fit in memory
+    let c = std.f32.max(cell, std.f32.max(size.x, std.f32.max(size.y, size.z)) / 250.0 + 1e-6)
+    let n = Nearby { pos: pos.to_vec(), tris: tris.to_vec(), lo, cell: c, nx: (size.x / c).to_u64() + 1, ny: (size.y / c).to_u64() + 1, nz: (size.z / c).to_u64() + 1, first: [], list: [] }
+    let count: Vec<u32> = Vec.filled(n.nx * n.ny * n.nz + 1, 0)
+    for pass in 0..2 {
+        for i in 0..tris.len() {
+            let a = pos[tris[i].a.to_u64()]
+            let b = pos[tris[i].b.to_u64()]
+            let e = pos[tris[i].c.to_u64()]
+            let q0 = cell_of(n, v3(std.f32.min(a.x, std.f32.min(b.x, e.x)), std.f32.min(a.y, std.f32.min(b.y, e.y)), std.f32.min(a.z, std.f32.min(b.z, e.z))))
+            let q1 = cell_of(n, v3(std.f32.max(a.x, std.f32.max(b.x, e.x)), std.f32.max(a.y, std.f32.max(b.y, e.y)), std.f32.max(a.z, std.f32.max(b.z, e.z))))
+            for z in q0.2..=q1.2 { for y in q0.1..=q1.1 { for x in q0.0..=q1.0 {
+                let at = (z * n.ny + y) * n.nx + x
+                if pass == 0 { count[at + 1] += 1 } else { n.list[count[at].to_u64()] = i.to_u32(); count[at] += 1 }
+            } } }
+        }
+        if pass == 0 {
+            for i in 1..count.len() { count[i] += count[i - 1] }
+            n.first = count.clone()
+            n.list = Vec.filled(count[count.len() - 1].to_u64(), 0)
+        }
+    }
+    n
+}
+
+/// Place on a triangle nearest to `p`, as shares of its corners.
+priv fn on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = v_sub(b, a)
+    let ac = v_sub(c, a)
+    let ap = v_sub(p, a)
+    let d1 = v_dot(ab, ap)
+    let d2 = v_dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return v3(1.0, 0.0, 0.0) }
+    let bp = v_sub(p, b)
+    let d3 = v_dot(ab, bp)
+    let d4 = v_dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return v3(0.0, 1.0, 0.0) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { let v = d1 / std.f32.max(1e-20, d1 - d3); return v3(1.0 - v, v, 0.0) }
+    let cp = v_sub(p, c)
+    let d5 = v_dot(ab, cp)
+    let d6 = v_dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return v3(0.0, 0.0, 1.0) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { let w = d2 / std.f32.max(1e-20, d2 - d6); return v3(1.0 - w, 0.0, w) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = (d4 - d3) / std.f32.max(1e-20, (d4 - d3) + (d5 - d6))
+        return v3(0.0, 1.0 - w, w)
+    }
+    let k = va + vb + vc
+    if k.abs() < 1e-30 { return v3(1.0, 0.0, 0.0) }
+    v3(va / k, vb / k, vc / k)
+}
+
+/// The nearest place on the surface not further than `reach` from `p`.
+pub fn nearest_spot(n: Nearby, p: Vec3, reach: f32) -> Option<Spot> { nearest_facing(n, p, reach, p, -2.0) }
+
+/// The same among triangles that face the way of `way` (their directions' cosine at least `least`).
+pub fn nearest_facing(n: Nearby, p: Vec3, reach: f32, way: Vec3, least: f32) -> Option<Spot> {
+    let best: Option<Spot> = .None
+    let limit = reach
+    let ring: u64 = 0
+    let c = cell_of(n, p)
+    let most = (reach / n.cell).to_u64() + 1
+    while ring <= most {
+        // everything in this ring is at least ring - 1 boxes away
+        if ring > 1 && (ring - 1).to_f32() * n.cell > limit { break }
+        let x0 = if c.0 > ring { c.0 - ring } else { 0 }
+        let y0 = if c.1 > ring { c.1 - ring } else { 0 }
+        let z0 = if c.2 > ring { c.2 - ring } else { 0 }
+        for z in z0..=std.num.min(c.2 + ring, n.nz - 1) {
+            for y in y0..=std.num.min(c.1 + ring, n.ny - 1) {
+                let edge = z + ring == c.2 || z == c.2 + ring || y + ring == c.1 || y == c.1 + ring
+                for x in x0..=std.num.min(c.0 + ring, n.nx - 1) {
+                    if !(edge || x + ring == c.0 || x == c.0 + ring) { continue }
+                    let at = (z * n.ny + y) * n.nx + x
+                    for q in n.first[at]..n.first[at + 1] {
+                        let t = n.tris[n.list[q.to_u64()].to_u64()]
+                        let a = n.pos[t.a.to_u64()]
+                        let b = n.pos[t.b.to_u64()]
+                        let e = n.pos[t.c.to_u64()]
+                        let w = on_triangle(p, a, b, e)
+                        let hit = v_add(v_scale(a, w.x), v_add(v_scale(b, w.y), v_scale(e, w.z)))
+                        let far = v_len(v_sub(p, hit))
+                        if far > limit { continue }
+                        if least > -1.0 && v_dot(v_norm(v_cross(v_sub(b, a), v_sub(e, a))), way) < least { continue }
+                        { limit = far; best = .Some(Spot { tri: t, w, p: hit, far }) }
+                    }
+                }
+            }
+        }
+        ring += 1
+    }
+    best
+}
+
+/// A surface seen from straight ahead (along y): for every cell the triangle in front and where it was hit.
+pub struct FrontView {
+    pub x0: f32
+    pub z0: f32
+    pub cell: f32
+    pub w: u64
+    pub h: u64
+    pub ahead: Vec<f32>         // y of the hit, -1e9 for none
+    pub tri: Vec<u32>
+    pub part: Vec<(f32, f32)>   // shares of the triangle's second and third corner
+}
+
+pub fn front_view(pos: [Vec3], tris: [Tri], x0: f32, z0: f32, cell: f32, w: u64, h: u64) -> FrontView {
+    let f = FrontView { x0, z0, cell, w, h, ahead: Vec.filled(w * h, -1e9), tri: Vec.filled(w * h, 0), part: Vec.filled(w * h, (0.0, 0.0)) }
+    for t in 0..tris.len() {
+        let a = pos[tris[t].a.to_u64()]
+        let b = pos[tris[t].b.to_u64()]
+        let c = pos[tris[t].c.to_u64()]
+        let ax = (a.x - x0) / cell
+        let ay = (a.z - z0) / cell
+        let bx = (b.x - x0) / cell - ax
+        let by = (b.z - z0) / cell - ay
+        let cx = (c.x - x0) / cell - ax
+        let cy = (c.z - z0) / cell - ay
+        let det = bx * cy - cx * by
+        if det.abs() < 1e-6 { continue }
+        let xa = std.f32.max(0.0, ax + std.f32.min(0.0, std.f32.min(bx, cx)))
+        let xb = std.f32.min((w - 1).to_f32(), ax + std.f32.max(0.0, std.f32.max(bx, cx)))
+        let ya = std.f32.max(0.0, ay + std.f32.min(0.0, std.f32.min(by, cy)))
+        let yb = std.f32.min((h - 1).to_f32(), ay + std.f32.max(0.0, std.f32.max(by, cy)))
+        if xa > xb || ya > yb { continue }
+        for y in ya.to_u64()..=yb.to_u64() { for x in xa.to_u64()..=xb.to_u64() {
+            let px = x.to_f32() - ax
+            let py = y.to_f32() - ay
+            let k1 = (px * cy - cx * py) / det
+            let k2 = (bx * py - px * by) / det
+            if k1 < -0.01 || k2 < -0.01 || k1 + k2 > 1.01 { continue }
+            let far = a.y * (1.0 - k1 - k2) + b.y * k1 + c.y * k2
+            let at = y * w + x
+            if far <= f.ahead[at] { continue }
+            f.ahead[at] = far
+            f.tri[at] = t.to_u32()
+            f.part[at] = (k1, k2)
+        } }
+    }
+    f
+}
+
+test "nearest place on a square" {
+    let pos: Vec<Vec3> = [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(1.0, 1.0, 0.0), v3(0.0, 1.0, 0.0)]
+    let n = nearby(pos, [Tri { a: 0, b: 1, c: 2, mat: 0 }, Tri { a: 0, b: 2, c: 3, mat: 0 }], 0.1)
+    let s = nearest_spot(n, v3(0.3, 0.6, 0.25), 1.0)
+    assert s is .Some(h) && (h.far - 0.25).abs() < 1e-5 && (h.p.x - 0.3).abs() < 1e-5
+    let t = nearest_spot(n, v3(2.0, 0.5, 0.0), 1.5)
+    assert t is .Some(h) && (h.far - 1.0).abs() < 1e-5
+    assert nearest_spot(n, v3(2.0, 0.5, 0.0), 0.5) is .None
+}

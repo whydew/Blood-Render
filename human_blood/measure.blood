@@ -109,15 +109,23 @@ pub fn measure_all(c: Character, m: Mesh, rig: Rig, max_tris: u64) -> Vec<Measur
     // 3. weights (every vertex normalized to 1.0 +/- 0.02, <= 8 bones, valid indices)
     let loose: u64 = 0
     let bad_bone: u64 = 0
+    let most: u64 = 0
     for i in 0..m.pos.len() {
-        let total = rig.w0[i] + rig.w1[i]
-        if (total - 1.0).abs() > 0.02 { loose += 1 }
-        if rig.b0[i].to_u64() >= rig.bones.len() || rig.b1[i].to_u64() >= rig.bones.len() { bad_bone += 1 }
+        let h = rig.held[i]
+        let used: u64 = 0
+        let bad = false
+        for k in 0..4 {
+            if h.w[k] > 0.0 { used += 1 }
+            if h.b[k].to_u64() >= rig.bones.len() { bad = true }
+        }
+        most = std.num.max(most, used)
+        if (h.w[0] + h.w[1] + h.w[2] + h.w[3] - 1.0).abs() > 0.02 { loose += 1 }
+        if bad { bad_bone += 1 }
     }
     out.push(MeasureResult {
         what: "weights",
         ok: loose == 0 && bad_bone == 0,
-        says: "$loose points not fully held, $bad_bone invalid bone indices, at most 2 bones a point",
+        says: "$loose points not fully held, $bad_bone invalid bone indices, at most $most of ${rig.bones.len()} bones a point",
     })
 
     // 4. stands on the floor

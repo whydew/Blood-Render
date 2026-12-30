@@ -16,7 +16,7 @@ pub struct Maps {
 pub struct Studio {
     pub surf: Surf
     pub maps: Vec<Maps>
-    pub iris: Image
+    pub iris: Vec<Vec3>      // from paint_iris
     pub sclera: Image
     pub eyes: Vec<Eyeball>
     pub hair: Strands
@@ -934,13 +934,11 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
         let rt = v_cross(up, e.gaze)
         let x = v_dot(off, rt) / ri
         let y = v_dot(off, up) / ri
-        let c = v_scale(color_at(s.iris, s.lin, 0.5 + x * 0.465, 0.5 - y * 0.465), 5.0)
-        let g = (c.x + c.y + c.z) * 0.3333       // the picture is nearly grey: her eyes are a warm dark brown
-        c = v3(g * 1.35 + 0.010, g * 0.56 + 0.004, g * 0.27 + 0.002)
+        // the two eyes are not twins
+        let c = iris_at(s.iris, if which == 0 { x } else { -x }, y)
         // light gathers opposite the lamp
         let glow = 1.0 + 0.9 * unit01(-y * 0.8 - x * 0.2) * sstep(0.95, 0.5, rho)
-        c = v_scale(c, glow * (1.0 - 0.62 * sstep(0.72, 0.98, rho)))
-        c = v_scale(c, sstep(0.30, 0.42, rho))
+        c = v_scale(c, glow)
         alb = v_mix(c, white, sstep(0.92, 1.08, rho))
     }
     (alb, if front { rho } else { 9.0 })
@@ -1046,7 +1044,6 @@ priv fn draw_strands(mut band: [Hit], w: u64, y0: u64, s: Strands, film: [Vec3],
     let fw = w.to_f32()
     for i in 0..s.tone.len() {
         if keep < 1.0 && rnd(i, 900) > keep { continue }
-        let wide = s.wide[i] * v.s
         let base = i * k
         for j in 0..(k - 1) {
             let a = film[base + j]
@@ -1058,7 +1055,7 @@ priv fn draw_strands(mut band: [Hit], w: u64, y0: u64, s: Strands, film: [Vec3],
             let long = std.f32.max(dx.abs(), dy.abs())
             let steps = long.to_u64() + 1
             let t = j.to_f32() / (k - 1).to_f32()
-            let here = wide * (1.0 - 0.8 * t)
+            let here = width_along(s, i, t) * v.s
             let lanes = std.f32.max(1.0, here.ceil()).to_u64()
             let across = dx.abs() < dy.abs()
             for q in 0..steps {
