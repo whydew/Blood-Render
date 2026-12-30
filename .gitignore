@@ -9,3 +9,5 @@
 # Generated renders & test artifacts
 human_blood/out/
 human_blood/test_run/
+human_blood/review/live/
+**/.review/

@@ -1,0 +1,64 @@
+namespace human_blood.cli
+
+/// The viewer is optional. A missing Windows desktop must never fail a build.
+pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if (std.sys.Env.var("BLOOD_REVIEW") ?? "") == "0" { return }
+    let root = std.sys.Env.var("SystemRoot") ?? ""
+    if root.len() == 0 { return }
+    let raw = std.sys.Env.arg0_bytes() ?? return
+    let exe = raw.to_str() catch { std.Malformed { .. } => return }
+    let dir = std.path.parent_in(.Windows, exe) catch { std.NotFound => "." }
+    let review = std.path.join_in(.Windows, dir, "review")
+    let app = std.path.join_in(.Windows, review, "BloodReview.exe")
+    let source = std.path.join_in(.Windows, review, "Review.cs")
+    let src = std.sys.Fs.stat(source) catch { std.sys.IoError { .. } => return }
+    let built = std.sys.Fs.stat(app) catch { std.sys.IoError { .. } => src }
+    if built.modified.ns <= src.modified.ns {
+        let compiler = std.sys.command(std.path.join_in(.Windows, root, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"))
+        std.sys.arg(mut compiler, "/nologo")
+        std.sys.arg(mut compiler, "/target:winexe")
+        std.sys.arg(mut compiler, "/optimize+")
+        std.sys.arg(mut compiler, "/reference:System.Web.Extensions.dll")
+        std.sys.arg(mut compiler, "/out:$app")
+        std.sys.arg(mut compiler, source)
+        let _ = std.sys.Process.run(compiler) catch {
+            std.sys.IoError { .. } => return
+            std.sys.Nonzero { .. } => return
+        }
+    }
+    let launch = std.sys.command(app)
+    std.sys.arg(mut launch, "--follow")
+    std.sys.arg(mut launch, path)
+    let child = std.sys.spawn_io(launch, .{ stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true }) catch {
+        std.sys.IoError { .. } => return
+    }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: failed, .. }) => failed.abort()
+    }
+}
+
+/// Keep one mesh hot while orbiting. Each input line requests a square BGR24 frame.
+/// Both widths are multiples of four so the desktop bitmap needs no row padding.
+pub fn stream_review(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+    let c = human_blood.load_any_character(path)?
+    let mesh = human_blood.build_character(c)?
+    let reader = std.io.StdinLineReader.new(.{})
+    while true {
+        let request = reader.next_line() catch {
+            std.io.TooLong { .. } => return
+            std.Malformed { .. } => return
+            std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        }
+        let line = match request { .Some(s) => s.trim(), .None => return }
+        let size: u64 = if line.ends_with(":drag") { 384 } else { 640 }
+        let img = human_blood.render_single(mesh, c, line, size)
+        for i in 0..(size * size) {
+            let p = i * 3
+            let r = img.data[p]
+            img.data[p] = img.data[p + 2]
+            img.data[p + 2] = r
+        }
+        std.sys.Stdio.write_out(img.data.view_of())?
+    }
+}
