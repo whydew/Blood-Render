@@ -362,8 +362,9 @@ pub fn wrap_human(m: Mesh, rig: Rig, own_joints: bool, face: Dna, body: Dna) -> 
     out
 }
 
-/// `wrap_human` for a folder of fitted parts or a rigged `.gltf`, written as two new DNA files. Says how it went.
-pub fn wrap_person(dir: str, who: str, face: str, body: str, out: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+/// `wrap_human` for a folder of fitted parts or a rigged `.gltf`, written as two new DNA files. `look` shapes only
+/// fitted parts. Says how it went.
+pub fn wrap_person(dir: str, who: str, look: PersonLook, face: str, body: str, out: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let m = empty_mesh()
     let rig = Rig { names: [], bones: [], held: [] }
     if dir.ends_with(".gltf") {
@@ -371,7 +372,7 @@ pub fn wrap_person(dir: str, who: str, face: str, body: str, out: str) -> str ne
         m = sort_slots(r)
         rig = seventeen(r.rig)?
     } else {
-        let got = load_studio(dir, who, true, false)?
+        let got = load_studio(dir, who, look, true, false)?
         m = whole_mesh(got.0, got.1.o)
         let tall: f32 = 0.0
         for q in got.0.surf.verts { tall = std.f32.max(tall, q.p.z * 0.01) }
@@ -389,7 +390,7 @@ pub fn wrap_person(dir: str, who: str, face: str, body: str, out: str) -> str ne
     move_dna_bones(mut bb, bd, w.body_bones)
     std.sys.Fs.write(std.path.join(out, "${who}_face.dna"), fb)?
     std.sys.Fs.write(std.path.join(out, "${who}_body.dna"), bb)?
-    "her skin and MetaHuman's lie ${w.off * 1000.0} mm apart on average, ${w.folded} triangles turned over"
+    "the skin and MetaHuman's lie ${w.off * 1000.0} mm apart on average, ${w.folded} triangles turned over"
 }
 
 test "a turn takes one direction to the other, and what sits near skin goes along with it" {

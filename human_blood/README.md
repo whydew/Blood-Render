@@ -154,11 +154,11 @@ $mpfb = 'anny\src\anny\data\mpfb2'       # from a clone of naver/anny; MakeHuman
 
 ```powershell
 $dna = 'UE_5.9\Engine\Plugins\MetaHuman\MetaHumanCoreTechLib\Content\ArchetypeDNA'
-.\human_blood.exe metahuman fit --who maya --face $dna\SKM_Face.dna --body $dna\SKM_Body.dna --out metahuman
+.\human_blood.exe metahuman fit --who <who> --face $dna\SKM_Face.dna --body $dna\SKM_Body.dna --out metahuman
 .\human_blood.exe metahuman person.gltf --who ann --face $dna\SKM_Face.dna --body $dna\SKM_Body.dna --out metahuman
 ```
 
-Lays Epic's head and body onto the person, moves the bones along and writes `<who>_face.dna` and `<who>_body.dna`. A glTF needs the bone names of Unreal, Mixamo or 3ds Max Biped, a separate `.bin`, and arms held away from the body.
+Lays Epic's head and body onto the person, moves the bones along and writes `<who>_face.dna` and `<who>_body.dna`. Fitted parts are shaped by their [look file](#the-look-file-what-is-particular-to-one-person) first. A glTF needs the bone names of Unreal, Mixamo or 3ds Max Biped, a separate `.bin`, and arms held away from the body.
 
 ## Hair from a sculpted shape
 
@@ -186,11 +186,11 @@ Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their pa
 .\human_blood.exe carry fit --who <who> --out export --size 2048                                    # rigged glTF, maps and checks
 ```
 
-For a quick look use `--scale 0.5 --ss 2 --lights 24`. For the most natural light add `--trace 128`: it follows single paths of light through skin and hair, and takes minutes instead of seconds. Fewer paths are quicker and grainier. `carry` and `studio` print which look file they used.
+For a quick look use `--scale 0.5 --ss 2 --lights 24`. For the most natural light add `--trace 128`: it follows single paths of light through skin and hair, and takes minutes instead of seconds. Fewer paths are quicker and grainier. `studio`, `carry` and `metahuman` print which look file they used.
 
 ### The look file: what is particular to one person
 
-`studio` and `carry` read `<who>_look.json` from the folder of fitted parts, or the file given with `--look`. Without one, the parts and pictures are used as they come, with brown eyes and brown hair. Every field is optional, and a misspelled field stops the command. Start small:
+`studio`, `carry` and `metahuman` read `<who>_look.json` from the folder of fitted parts, or the file given with `--look`. Without one, the parts and pictures are used as they come, with brown eyes and brown hair. Every field is optional, and a misspelled field stops the command. Start small:
 
 ```json
 {"iris": [96, 118, 138], "brows_linear": [0.09, 0.055, 0.032], "hair": {"linear": [0.34, 0.23, 0.12]}}
