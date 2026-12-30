@@ -26,7 +26,11 @@ function shortcut(e: KeyboardEvent) {
   )
     return
   const key = e.key.toLowerCase()
-  if (e.ctrlKey && key === "z") return store.undo(item)
+  if (e.ctrlKey && key === "z") {
+    // Otherwise the browser also undoes typing in the note, even without focus there.
+    e.preventDefault()
+    return store.undo(item)
+  }
   if (e.ctrlKey || e.altKey || e.metaKey) return
   if (key === " " && target.tagName !== "BUTTON") {
     e.preventDefault()

@@ -426,6 +426,7 @@ class Store {
     this.changed()
   }
   undo(i: Item) {
+    if (this.drawing) return
     i.marks.pop()
     this.changed()
   }
@@ -521,6 +522,7 @@ class Store {
 
   canSend = (i: Item) =>
     !this.sending &&
+    !this.drawing &&
     !!i.image &&
     (i.snapshot !== null ||
       i.files.length > 0 ||
@@ -533,7 +535,8 @@ class Store {
     this.notice = null
     this.changed()
     // Large files take a moment, so everything sent is taken now and only that is cleared.
-    const { priority, note, files } = i
+    const { priority, note } = i
+    const files = [...i.files]
     const shot = i.snapshot ?? this.capture(i as Shown)
     const marks = [...shot.marks]
     let id = ""
