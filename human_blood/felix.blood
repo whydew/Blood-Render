@@ -427,12 +427,6 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
         let r = v_dot(c, c)
         if r < 1.0 && p.y > 9.0 { out[i] = v3(p.x, p.y, p.z + 0.16 * (1.0 - r)) }
     }
-    // the wings come down further at the back, so that the opening is as short as the profile shows it
-    for i in 0..out.len() {
-        let p = out[i]
-        let w = v3(0.0, (p.y - 10.28) / 0.72, (p.z - 149.24) / 0.75)
-        out[i] = v3(p.x, p.y, p.z - 0.30 * sstep(1.0, 0.25, v_len(w)) * sstep(1.15, 1.6, (p.x + 0.15).abs()) * sstep(2.8, 2.3, (p.x + 0.15).abs()))
-    }
     // the middle line as both profiles draw it: a straight bridge from a shallow root, the chin's end rounder
     for i in 0..out.len() {
         let p = out[i]
@@ -441,13 +435,29 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
         let wide = if p.z > 149.0 { sstep(1.5, 0.35, (p.x + 0.15).abs()) } else { sstep(3.2, 1.0, (p.x + 0.15).abs()) }
         // the base of the nose lies higher in the profile, and its wing closes the opening behind
         let base = sstep(148.1, 148.8, p.z) * sstep(151.2, 149.6, p.z) * sstep(3.2, 2.5, (p.x + 0.15).abs()) * sstep(9.20, 9.90, p.y)
-        out[i] = v3(p.x, p.y + far * wide, p.z + 0.18 * base)
+        out[i] = v3(p.x, p.y + far * wide, p.z + std.f32.lerp(0.11, 0.18, sstep(0.2, 0.6, (p.x + 0.15).abs())) * base * (1.0 - 0.85 * sstep(0.45, 0.75, (p.x + 0.15).abs()) * sstep(2.2, 1.8, (p.x + 0.15).abs())))
     }
     throat_apple(mut out, 139.8)
-    // his left ear hangs as low as the right one
-    let ear: Vec<bool> = Vec.filled(out.len(), false)
-    for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 { for q in 0..3 { if on_ear(p.face.uv[t * 6 + q * 2], p.face.uv[t * 6 + q * 2 + 1]) > 0.9 { ear[p.face_spot[p.face.tri[t * 3 + q].to_u64()].to_u64()] = true } } } }
-    for i in 0..out.len() { if ear[i] && out[i].x < 0.0 { out[i] = v3(out[i].x, out[i].y, out[i].z - 0.52 * sstep(154.0, 150.0, out[i].z)) } }
+    // his left ear is the right one mirrored: only that one is drawn from the side
+    let ear: Vec<f32> = Vec.filled(out.len(), 0.0)
+    for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 { for q in 0..3 { let i = p.face_spot[p.face.tri[t * 3 + q].to_u64()].to_u64(); ear[i] = std.f32.max(ear[i], on_ear(p.face.uv[t * 6 + q * 2], p.face.uv[t * 6 + q * 2 + 1])) } } }
+    let right: Vec<u64> = []
+    for i in 0..out.len() { if m.base[i].x > 5.0 && m.base[i].y < 5.0 { right.push(i) } }
+    let drawn = out.clone()
+    for i in 0..out.len() {
+        if ear[i] <= 0.0 || m.base[i].x > 0.0 { continue }
+        let at = v3(-m.base[i].x, m.base[i].y, m.base[i].z)
+        // how the right one was moved near that place
+        let by = v3(0.0, 0.0, 0.0)
+        let all: f32 = 1e-9
+        for k in right {
+            let d = v_sub(m.base[k], at)
+            let far = v_dot(d, d)
+            if far < 1.0 { let w = (-far / 0.05).exp(); by = v_add(by, v_scale(v_sub(drawn[k], m.base[k]), w)); all += w }
+        }
+        let to = v_add(at, v_scale(by, 1.0 / all))
+        if all > 1e-3 { out[i] = v_mix(drawn[i], v3(-to.x, to.y, to.z), ear[i]) }
+    }
     if c.len() != 15 { return out }
     let tri: Vec<u32> = []
     for t in head_tris(p) { for i in [t.0, t.1, t.2] { tri.push(i) } }
@@ -465,6 +475,26 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
             for j in near[i] { m = v_add(m, v_scale(was[j.to_u64()], 1.0 / near[i].len().to_f32())) }
             out[i] = v_mix(p, m, 0.5 * much)
         }
+    }
+    // the openings as the drawings measure them, in millimetres from the middle of the nose's base (`felix grid`):
+    // the edge of each wing is an arch, highest a little ahead of its middle, and the partition hangs below it
+    for i in 0..out.len() {
+        let p = out[i]
+        let x = (p.x + 0.12).abs() * 10.0
+        let y = (p.y - 10.9) * 10.0
+        let z = (p.z - 149.2) * 10.0
+        if y < -9.0 || y > 19.0 || x > 24.0 || z < -5.0 || z > 14.0 { continue }
+        let mid = table_at([(-6.0, 13.0), (0.0, 10.0), (5.0, 8.0), (10.0, 6.0), (12.0, 5.0)], y)
+        let wing = sstep(mid - 1.5, mid + 1.5, x) * sstep(13.0, 2.0, z) * sstep(-3.0, -1.0, z)
+        let arch = table_at([(-6.5, 0.0), (-5.0, 0.0), (-2.0, 0.2), (1.0, 0.9), (3.0, 1.0), (5.0, 0.1), (7.0, 0.0), (8.5, 0.8), (10.5, 1.3), (12.5, 0.6), (14.0, 0.0)], y)
+        let wall = sstep(10.0, 6.0, x) * sstep(11.0, 1.0, z) * sstep(-4.5, -2.5, z)
+        let hang = table_at([(1.0, 0.0), (3.0, -0.3), (5.0, 0.1), (7.0, 0.7), (10.0, 1.4), (12.5, 1.8), (16.0, 1.7), (18.5, 0.6)], y)
+        // its front stands further out, so that from ahead it covers what the arch opens to the side
+        // steeply down from the arch to the partition, as the front shows it
+        let steep = 1.3 * sstep(2.5, 4.5, x) * sstep(9.0, 6.5, x) * sstep(4.0, 7.0, y) * sstep(14.0, 11.5, y) * sstep(6.0, 1.5, z)
+        let out_by = (1.5 * wing * sstep(-7.0, 5.0, y) * sstep(13.0, 8.0, y) * sstep(12.0, 2.0, z) - 1.3 * sstep(-6.0, -2.0, y) * sstep(4.0, 1.0, y) * sstep(11.0, 13.0, x) * sstep(16.5, 14.0, x) * sstep(-0.5, 2.0, z) * sstep(9.0, 5.0, z)) * (if p.x < -0.12 { -0.1 } else { 0.1 })
+        // the crease where the wing meets the cheek and the lip
+        out[i] = v3(p.x + out_by, p.y - 0.07 * wing_crease(p, 1.1), p.z + (arch * wing - hang * wall - steep - (if p.x < -0.12 { 0.6 } else { 0.0 }) * wing * sstep(1.0, 3.5, y) * sstep(12.0, 8.0, y)) * 0.1)
     }
     // an even rim round the openings of the nose
     for _ in 0..5 {
@@ -507,6 +537,23 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
         fit_lids(mut out, tri, e, s, want[w])
     }
     out
+}
+
+/// 1 along the crease round the wing of the nose, 0 at `wide` millimetres from it and further.
+pub fn wing_crease(p: Vec3, wide: f32) -> f32 {
+    if p.y < 8.6 || p.z < 148.4 || p.z > 150.2 { return 0.0 }
+    let x = (p.x + 0.12) * 10.0
+    let at = v3(if x > 0.0 { x } else { -x * 1.16 }, 0.0, (p.z - 149.2) * 10.0)
+    let line: [(f32, f32); 7] = [(20.8, 5.0), (20.3, 2.5), (19.3, 0.2), (17.8, -1.6), (16.0, -2.8), (14.0, -3.5), (12.0, -3.6)]
+    let best: f32 = 0.0
+    for i in 0..6 {
+        let a = v3(line[i].0, 0.0, line[i].1)
+        let way = v_sub(v3(line[i + 1].0, 0.0, line[i + 1].1), a)
+        let k = unit01(v_dot(v_sub(at, a), way) / v_dot(way, way))
+        let ends = sstep(0.0, 1.6, i.to_f32() + k) * sstep(6.0, 3.6, i.to_f32() + k)
+        best = std.f32.max(best, ends * sstep(wide, 0.0, v_len(v_sub(at, v_add(a, v_scale(way, k))))))
+    }
+    best
 }
 
 priv fn face_hairs(face: Part) -> Strands { let l = short_lashes(face); add_strands(mut l, felix_stubble(face)); l }

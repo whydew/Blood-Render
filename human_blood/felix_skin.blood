@@ -258,12 +258,17 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
             // the hole of the nose
             let hole = soft_at(shut, SHUT_N, x.to_f32() / SKIN_N.to_f32(), y.to_f32() / SKIN_N.to_f32())
             let fold = 1.25 * hole * ear * sstep(147.7, 148.6, t.p.z)
-            hole = if t.p.y > 6.5 && t.p.z > 147.9 { hole * sstep(1.60, 1.25, (t.p.x + 0.15).abs()) * sstep(148.84, 149.20, t.p.z) } else { 0.0 }
-            let deep = sstep(0.12, 0.45, hole) * std.f32.lerp(1.0, 0.85, sstep(-0.2, 0.5, t.n.z))
-            let under = sstep(0.08, 0.30, hole)
+            hole = if t.p.y > 6.5 && t.p.z > 147.9 { hole * sstep(1.56, 1.22, (t.p.x + 0.12).abs() + (if t.p.x < -0.12 { 0.32 } else { 0.24 }) * sstep(149.22, 149.45, t.p.z) * sstep(11.6, 11.2, t.p.y)) * sstep(148.62, 149.10, t.p.z) } else { 0.0 }
+            // the floor of the opening as dark as its walls, over the seam between them
+            if t.p.y > 9.8 { hole = std.f32.max(hole, 0.45 * sstep(11.4, 11.1, t.p.y) * sstep(0.62, 0.78, (t.p.x + 0.12).abs()) * sstep(1.40, 1.28, (t.p.x + 0.12).abs()) * sstep(149.02, 149.10, t.p.z) * sstep(149.6, 149.4, t.p.z) * sstep(-0.2, 0.2, t.n.z)) }
+            let deep = sstep(0.12, 0.45, hole) * sstep(149.05, 149.32, t.p.z) * sstep(1.75, 0.95, (t.p.x + 0.15).abs()) * std.f32.lerp(1.0, 0.85, sstep(-0.2, 0.5, t.n.z))
+            // the side of the partition catches the light below the arch of the wing, and the opening ends before the wing does
+            let lit = std.f32.max(sstep(0.15, 0.55, t.n.x * (if t.p.x < -0.12 { -1.0 } else { 1.0 })) * sstep(0.95, 0.70, (t.p.x + 0.12).abs()) * sstep(149.50, 149.28, t.p.z) * sstep(10.3, 10.7, t.p.y), 0.15 * sstep(11.0, 10.3, t.p.y) * sstep(149.35, 148.90, t.p.z))
+            deep = deep * (1.0 - 0.8 * lit)
+            let under = sstep(0.08, 0.30, hole) * (1.0 - 0.35 * lit)
             // ears keep the picture made for this mesh: their folds are finer than the fit
             base = v_mix(base, v_mul(tone, v3(1.0, 0.88, 0.83)), 0.65 * ear)
-            base = v_mix(base, v_mul(tone, v3(0.55, 0.38, 0.32)), under)
+            base = v_mix(base, v_mul(tone, v_mix(v3(0.80, 0.62, 0.55), v3(0.50, 0.33, 0.27), sstep(148.98, 149.22, t.p.z))), under)
             let w: f32 = 0.004 + ear * 1.0 + rim * 9.0 
             let mix = v_scale(base, w)
             // the drawing that sees a place best has nearly all the say: the mean of three blurs every hair
@@ -283,23 +288,46 @@ pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { st
                 w += g
             }
             mix = v_mix(mix, v_scale(v_mul(tone, v_mix(v3(0.94, 0.94, 0.95), v3(0.84, 0.86, 0.86), std.f32.min(1.0, beard * 1.6) * sstep(1.0, -0.6, jaw))), w * (1.0 + 0.06 * noise3(v_scale(t.p, 9.0), 84))), 0.92 * shaded)
+            // the drawn openings of the nose lie beside the real ones: about its base the skin is one tone, darker where it looks down
+            let base_x = (t.p.x + 0.15).abs()
+            let foot = sstep(9.3, 9.9, t.p.y) * sstep(148.60, 148.90, t.p.z) * sstep(150.05, 149.60, t.p.z) * sstep(2.0, 1.6, base_x) * (1.0 - under)
+            let down = std.f32.max(sstep(0.15, -0.75, t.n.z), 0.8 * sstep(149.15, 148.75, t.p.z) * sstep(0.4, 0.8, base_x))
+            mix = v_mix(mix, v_scale(v_mul(tone, v_mix(v3(0.97, 0.91, 0.89), v3(0.76, 0.66, 0.62), down)), w * (1.0 + 0.04 * noise3(v_scale(t.p, 9.0), 85))), 0.95 * foot)
             mix = v_mix(mix, v3(0.105 * w, 0.046 * w, 0.030 * w), deep * 0.94)
-            mix = v_scale(mix, 1.0 - 0.30 * sstep(0.03, 0.22, hole))
+            mix = v_scale(mix, 1.0 - 0.30 * sstep(0.03, 0.22, hole) * sstep(149.0, 149.25, t.p.z) * (1.0 - 0.6 * lit))
+            mix = v_mix(mix, v_scale(v_mul(tone, v3(0.40, 0.23, 0.18)), w), 0.7 * lit * sstep(0.08, 0.30, hole))
             mix = v_mul(mix, v3(1.0 - 0.62 * std.f32.min(1.0, fold), 1.0 - 0.76 * std.f32.min(1.0, fold), 1.0 - 0.80 * std.f32.min(1.0, fold)))
             // the way into the ear
             let ky = (t.p.y - 0.65) / 0.75
             let kz = (t.p.z - 150.9) / 0.85
             mix = v_mix(mix, v_scale(v_mul(tone, v3(0.34, 0.20, 0.15)), w), 0.9 * ear * sstep(1.0, 0.45, (ky * ky + kz * kz).sqrt()))
+            // the drawn folds of the ear: his lies a little further ahead and is wider than the drawn one
+            let turned = ear * sstep(-0.40, -0.10, t.n.x * (if t.p.x < 0.0 { -1.0 } else { 1.0 }))
+            if turned > 0.0 {
+                let o = seen_at(list[2].d.s, v3(t.p.x.abs(), t.p.y, t.p.z))
+                let c = color_at(list[2].d.img, lin, (437.0 + (o.0 - 444.0) * 0.86) / list[2].d.img.w.to_f32(), o.1 / list[2].d.img.h.to_f32())
+                let k = list[2].d.tone
+                mix = v_mix(mix, v_scale(v3(c.x * tone.x / k.x, c.y * tone.y / k.y, c.z * tone.z / k.z), w * 1.04), 0.85 * turned)
+            }
+            // no light on the floor of the opening
+            mix = v_scale(mix, 1.0 - 0.6 * sstep(0.1, 0.5, t.n.z) * sstep(9.7, 9.9, t.p.y) * sstep(11.6, 11.2, t.p.y) * sstep(0.60, 0.75, base_x) * sstep(1.45, 1.35, base_x) * sstep(148.90, 149.02, t.p.z) * sstep(149.7, 149.5, t.p.z))
             // the crease beside the wing
             let cx = ((t.p.x + 0.15).abs() - 2.2) / 0.5
             let cz = (t.p.z - 149.6) / 1.1
             let crease = sstep(1.0, 0.3, (cx * cx + cz * cz).sqrt()) * sstep(5.5, 6.5, t.p.y)
             mix = v_mix(mix, v_scale(v_mul(tone, v3(0.88, 0.74, 0.70)), w), 0.7 * crease)
             mix = v_mix(mix, v_scale(v_mul(tone, v3(0.80, 0.76, 0.71)), w * (1.0 + 0.10 * noise3(v_scale(t.p, 3.0), 81) + 0.08 * noise3(v_scale(t.p, 11.0), 82))), chin)
+            // the partition runs down to the lip in a round end, a shade under it
+            let end = t.p.z - (148.78 + 3.0 * base_x * base_x * base_x * base_x)
+            let mid = sstep(0.66, 0.40, base_x) * sstep(0.75, 0.40, t.n.x.abs()) * sstep(9.3, 9.9, t.p.y) * sstep(149.25, 149.10, t.p.z)
+            mix = v_mix(mix, v_scale(v_mul(tone, v3(0.88, 0.78, 0.73)), w), 0.55 * mid * sstep(-0.05, 0.10, end))
+            mix = v_mix(mix, v_scale(v_mul(tone, v3(0.45, 0.33, 0.28)), w), 0.55 * mid * sstep(-0.24, -0.04, end) * sstep(0.06, -0.03, end))
             // under the wing, where no drawing looks, it is the same skin in the wing's shade
             let nx = ((t.p.x + 0.15).abs() - 1.85) / 0.42
             let nz = (t.p.z - 148.75) / 0.55
-            mix = v_mix(mix, v_scale(v_mul(tone, v3(0.70, 0.55, 0.50)), w), 0.85 * sstep(1.0, 0.45, (nx * nx + nz * nz).sqrt()) * sstep(6.5, 7.2, t.p.y))
+            mix = v_mix(mix, v_scale(v_mul(tone, v3(0.90, 0.78, 0.73)), w), 0.85 * sstep(1.0, 0.45, (nx * nx + nz * nz).sqrt()) * sstep(6.5, 7.2, t.p.y))
+            let line = wing_crease(t.p, 0.8)
+            mix = v_mix(mix, v_scale(v_mul(tone, v3(0.36, 0.21, 0.17)), w), 0.95 * line)
             // the drawing's shade under the eye is stronger than its lids
             let bx = (t.p.x.abs() - 3.3) / 2.9
             let bz = (t.p.z - 153.0) / 1.9
