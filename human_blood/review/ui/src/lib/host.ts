@@ -60,6 +60,21 @@ export type Rendered = {
   says: string
 }
 
+/** Where the grid's zero is: a point of the model, or "-" for the middle of the picture, and
+    millimetres to move from there as the picture sees it. */
+export type Spot = { at: string; right: number; up: number }
+export type Grid = {
+  image: ImageData
+  /** Width of one of the three panels, and what lies between them. */
+  panel: number
+  gap: number
+  /** Millimetres across a panel. */
+  across: number
+  at: string
+  /** How the picture's scale is known. */
+  scale: string
+}
+
 type Webview = {
   addEventListener(
     type: "message",
@@ -81,6 +96,17 @@ async function ask(url: string, body?: unknown) {
   )
   if (!reply.ok) throw new Error(await reply.text())
   return reply
+}
+/** Blood's raw BGR24. */
+function pixels(bgr: Uint8Array, width: number) {
+  const image = new ImageData(width, bgr.length / 3 / width)
+  for (let i = 0, p = 0; i < bgr.length; i += 3, p += 4) {
+    image.data[p] = bgr[i + 2]
+    image.data[p + 1] = bgr[i + 1]
+    image.data[p + 2] = bgr[i]
+    image.data[p + 3] = 255
+  }
+  return image
 }
 const stamps = (reply: Response) => ({
   revision: reply.headers.get("X-Revision") ?? "",
@@ -106,14 +132,7 @@ export const host = {
       `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, pose: `${pose}`, pace })}`
     )
     const bgr = new Uint8Array(await reply.arrayBuffer())
-    const size = Math.sqrt(bgr.length / 3)
-    const image = new ImageData(size, size)
-    for (let i = 0, p = 0; i < bgr.length; i += 3, p += 4) {
-      image.data[p] = bgr[i + 2]
-      image.data[p + 1] = bgr[i + 1]
-      image.data[p + 2] = bgr[i]
-      image.data[p + 3] = 255
-    }
+    const image = pixels(bgr, Math.sqrt(bgr.length / 3))
     return { image: await createImageBitmap(image), ...stamps(reply) }
   },
   /**
@@ -125,6 +144,20 @@ export const host = {
       `/live?${new URLSearchParams({ source, kept: kept ? "1" : "" })}`
     )
     return { data: await reply.arrayBuffer(), ...stamps(reply) }
+  },
+  /** One picture and the model under the same millimetre grid. */
+  async grid(
+    source: string,
+    { view, path }: Reference,
+    want: Spot & { width: number; height: number; zoom: number }
+  ): Promise<Grid> {
+    const { width, height, zoom, right, up, at } = want
+    const reply = await ask(
+      `/grid?${new URLSearchParams({ source, view, path, width: `${width}`, height: `${height}`, zoom: zoom.toFixed(4), right: right.toFixed(3), up: up.toFixed(3), at })}`
+    )
+    const about = JSON.parse(reply.headers.get("X-Grid")!)
+    const bgr = new Uint8Array(await reply.arrayBuffer())
+    return { ...about, image: pixels(bgr, about.width) }
   },
   async still(source: string): Promise<Rendered> {
     const reply = await ask(`/still?${new URLSearchParams({ source })}`)

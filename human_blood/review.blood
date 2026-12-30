@@ -34,6 +34,36 @@ pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env }
     }
 }
 
+priv fn swap_red_blue(mut img: human_blood.Image) {
+    for i in 0..(img.w * img.h) {
+        let r = img.data[i * 3]
+        img.data[i * 3] = img.data[i * 3 + 2]
+        img.data[i * 3 + 2] = r
+    }
+}
+
+/// One picture's grid for the review page. `ask` is `grid`, view name, picture path, a panel's width and height, zoom
+/// (1 shows the whole picture), millimetres to move the zero right and up, and the zero as X,Y,Z or `-` for the middle.
+/// Read pictures and fitted cameras stay in `seen` until the file changes.
+priv fn grid_frame(m: human_blood.Mesh, c: human_blood.Character, ask: Vec<str>, mut seen: Vec<human_blood.Seen>) -> (str, human_blood.Image) needs { std.sys.Fs } fails { std.sys.IoError, human_blood.Err } {
+    if ask.len() != 9 { fail human_blood.Err { msg: "bad grid request" } }
+    let changed = std.sys.Fs.stat(ask[2])?.modified.ns
+    let n = seen.len()
+    for i in 0..seen.len() { if seen[i].path == ask[2] && seen[i].view_name == ask[1] { n = i } }
+    if n == seen.len() { seen.push(human_blood.see_picture(m, c, ask[1], ask[2])?) }
+    else if seen[n].changed != changed { seen[n] = human_blood.see_picture(m, c, ask[1], ask[2])? }
+    let w = std.num.clamp(human_blood.parse_u64_or(ask[3], 480), 32, 4096)
+    let h = std.num.clamp(human_blood.parse_u64_or(ask[4], 480), 32, 4096)
+    let across = human_blood.whole_picture_mm(seen[n], w, h) / std.f32.max(0.01, human_blood.parse_f32_or(ask[5], 1.0))
+    let right = human_blood.parse_f32_or(ask[6], 0.0)
+    let up = human_blood.parse_f32_or(ask[7], 0.0)
+    let xyz = ask[8].split(",")
+    let zero = if xyz.len() == 3 { human_blood.v3(human_blood.parse_f32_or(xyz[0], 0.0), human_blood.parse_f32_or(xyz[1], 0.0), human_blood.parse_f32_or(xyz[2], 0.0)) } else { human_blood.middle_spot(m, c, seen[n]) }
+    if right != 0.0 || up != 0.0 { zero = human_blood.spot_beside(m, c, seen[n], zero, right, up) }
+    let img = human_blood.grid_view(m, c, seen[n], zero, across, w, h, 0.0)
+    ("{\"width\":${img.w},\"height\":${img.h},\"panel\":$w,\"gap\":${human_blood.grid_gap()},\"across\":$across,\"at\":\"${zero.x},${zero.y},${zero.z}\",\"scale\":${std.json.encode(human_blood.scale_says(seen[n]))}}", img)
+}
+
 /// Keep one mesh hot while orbiting. Each input line requests a square BGR24 frame.
 /// Small frames keep up with a drag or a spin. The view at rest is large enough to
 /// stay sharp on a big window, and is what the reviewer marks and sends.
@@ -55,6 +85,7 @@ pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { s
     }
     let now: u64 = 0
     let posed = human_blood.try_pose(p, c, trials[0])
+    let seen: Vec<human_blood.Seen> = []
     let reader = std.io.StdinLineReader.new(.{})
     while true {
         let request = reader.next_line() catch {
@@ -62,7 +93,28 @@ pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { s
             std.Malformed { .. } => return
             std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
         }
-        let asked = match request { .Some(s) => s.trim().split(" pose:"), .None => return }
+        let whole = match request { .Some(s) => s.trim(), .None => return }
+        // pictures are measured against the character at rest, as they were drawn
+        if whole.starts_with("grid\t") {
+            let head = ""
+            let img = human_blood.make_image(0, 0, 0, 0, 0)
+            try {
+                let got = grid_frame(p.m, c, whole.split("\t"), mut seen)?
+                head = got.0
+                img = got.1
+            } catch {
+                human_blood.Err { msg } => { head = "{\"error\":${std.json.encode(msg)}}" }
+                std.sys.IoError { path: q, .. } => { head = "{\"error\":${std.json.encode("cannot read $q")}}" }
+            }
+            let start = std.bytes.Bytes.new()
+            start.push_u32_le(head.len().to_u32())
+            start.push_str(head)
+            std.sys.Stdio.write_out(start.view_of())?
+            swap_red_blue(mut img)
+            std.sys.Stdio.write_out(img.data.view_of())?
+            continue
+        }
+        let asked = whole.split(" pose:")
         let line = asked[0]
         let pose = if asked.len() > 1 { human_blood.parse_u64_or(asked[1], 0) } else { 0 }
         if pose != now && pose < trials.len() {
@@ -72,12 +124,7 @@ pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { s
         if line == "says" { std.sys.Stdio.write_out("${posed.1}\n")?; continue }
         let size: u64 = if line.ends_with(":drag") { 384 } else if line.ends_with(":play") { 640 } else { 1280 }
         let img = if figure is .Some(f) { f.picture(line, size) } else { human_blood.render_single(posed.0, c, line, size) }
-        for i in 0..(size * size) {
-            let p = i * 3
-            let r = img.data[p]
-            img.data[p] = img.data[p + 2]
-            img.data[p + 2] = r
-        }
+        swap_red_blue(mut img)
         std.sys.Stdio.write_out(img.data.view_of())?
     }
 }

@@ -19,6 +19,7 @@ import {
   type Note,
   type Rendered,
   type Source,
+  type Spot,
 } from "./host"
 import { token, words, written, type Attachment } from "./note"
 import { closestView, parseView, sameDirection, type View } from "./views"
@@ -79,6 +80,9 @@ export type Item = {
   /** Where the wipe divider sits, from 0 to 1. */
   wipe: number
   preferBody: boolean
+  /** Whether the millimetre grid stands in for the render, and where its zero is. */
+  grid: boolean
+  spot: Spot
   /** The face in the character list, and the revision it shows. */
   face: string | null
   /** The whole picture, for the overview. */
@@ -90,6 +94,8 @@ export type Item = {
   previews: { key: string; canvas: HTMLCanvasElement; done: number } | null
 }
 export type Shown = Item & { image: ImageBitmap }
+
+const middle: Spot = { at: "-", right: 0, up: 0 }
 
 const wrap = (n: number, by: number) => ((n % by) + by) % by
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -291,6 +297,8 @@ class Store {
         compare: "beside",
         wipe: 0.5,
         preferBody: false,
+        grid: false,
+        spot: middle,
         face: null,
         thumb: null,
         faceRevision: "",
@@ -529,8 +537,22 @@ class Store {
   }
   setMode(mode: Mode) {
     if (mode === "draw" && this.current?.snapshot) return
-    if (mode === "draw") this.spinning = false
+    if (mode === "draw") {
+      this.spinning = false
+      // Marks belong to the render.
+      if (this.current?.grid) this.toggleGrid(this.current)
+    }
     this.mode = mode
+    this.changed()
+  }
+  /** Render and grid each start from the whole view, for they measure zoom from different sizes. */
+  toggleGrid(i: Item) {
+    i.grid = !i.grid
+    if (i.grid && this.mode === "draw") this.mode = "rotate"
+    this.fit(i)
+  }
+  moveZero(i: Item, spot: Spot) {
+    i.spot = spot
     this.changed()
   }
   toggleFeedback() {
@@ -603,7 +625,8 @@ class Store {
   }
 
   zoomBy(i: Item, factor: number, fromCenterX = 0, fromCenterY = 0) {
-    const zoom = Math.max(0.25, Math.min(16, i.zoom * factor))
+    // A grid is drawn anew at every size, so it can go on to fractions of a millimetre.
+    const zoom = Math.max(0.25, Math.min(i.grid ? 200 : 16, i.zoom * factor))
     i.x += (fromCenterX - i.x) * (1 - zoom / i.zoom)
     i.y += (fromCenterY - i.y) * (1 - zoom / i.zoom)
     i.zoom = zoom
@@ -612,6 +635,7 @@ class Store {
   fit(i: Item) {
     i.x = i.y = 0
     i.zoom = 1
+    i.spot = middle
     this.changed()
   }
   undo(i: Item) {

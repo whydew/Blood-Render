@@ -15,6 +15,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  lm add <file.json> <name> <ax> <ay> <az> <dx_mm> <dy_mm> <dz_mm> <radius_m>\n")?
     std.sys.Stdio.write_out("  lm rm <file.json> <name>\n")?
     std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q|yaw:DEGREES[:PITCH]]\n")?
+    std.sys.Stdio.write_out("  grid <who|file> [--view VIEW,...] [--at X,Y,Z|LANDMARK] [--move RIGHT,UP] [--across MM] [--size PX] [--dark 0..255] [--out grid.png]\n")?
     std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
     std.sys.Stdio.write_out("  metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]\n")?
@@ -69,7 +70,48 @@ priv fn print_info(c: human_blood.Character) needs { std.sys.Fs, std.sys.Stdio }
     }
 }
 
-priv fn do_render(c: human_blood.Character, out_path: str, view_name: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+/// Write the millimetre grid, a row per picture, and say of each how its scale is known.
+priv fn write_grid(m: human_blood.Mesh, c: human_blood.Character, path: str, out_path: str, views: Vec<str>, at: Option<human_blood.Vec3>, aside: (f32, f32), across: f32, size: u64, dark: f32) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, human_blood.Err } {
+    let rows: Vec<human_blood.Image> = []
+    let says: Vec<str> = []
+    let spot = at
+    let wide = across
+    for name in views {
+        let from = ""
+        for pic in c.pictures { if pic.0 == name { from = pic.1.clone() } }
+        if from.len() == 0 { fail human_blood.Err { msg: "no picture for view '$name'" } }
+        let s = human_blood.see_picture(m, c, name, human_blood.picture_path(path, from))?
+        // the first picture settles the spot and the size for all
+        let zero = spot ?? human_blood.middle_spot(m, c, s)
+        if rows.len() == 0 && (aside.0 != 0.0 || aside.1 != 0.0) { zero = human_blood.spot_beside(m, c, s, zero, aside.0, aside.1) }
+        spot = .Some(zero)
+        if wide <= 0.0 { wide = human_blood.whole_picture_mm(s, size, size) }
+        rows.push(human_blood.grid_view(m, c, s, zero, wide, size, size, dark))
+        says.push("$name: ${human_blood.scale_says(s)}, ${s.cam.px_cm} px per cm; zero at ${zero.x},${zero.y},${zero.z} m; $wide mm across")
+    }
+    human_blood.write_png(out_path, human_blood.stack_images(rows, human_blood.grid_gap()))?
+    says
+}
+
+/// The grid that goes with every preview of a project with pictures: its path, or "" and why there is none.
+/// A picture that cannot be read never stops a render.
+priv fn preview_grid(m: human_blood.Mesh, c: human_blood.Character, path: str, preview: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    if c.pictures.len() == 0 { return ("", []) }
+    let views: Vec<str> = []
+    for pic in c.pictures { views.push(pic.0.clone()) }
+    let out_path = if preview.ends_with("_preview.png") { preview.replace("_preview.png", "_grid.png") } else { "${preview.replace(".png", "")}_grid.png" }
+    try { (out_path, write_grid(m, c, path, out_path, views, .None, (0.0, 0.0), 0.0, 480, 0.0)?) } catch {
+        human_blood.Err { msg } => ("", ["no grid: $msg"])
+        std.sys.IoError { path: p, .. } => ("", ["no grid: cannot use $p"])
+    }
+}
+
+priv fn say_grid(grid: (str, Vec<str>)) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if grid.0.len() > 0 { std.sys.Stdio.write_out("measured against its pictures: ${grid.0}\n")? }
+    for line in grid.1 { std.sys.Stdio.write_out("  $line\n")? }
+}
+
+priv fn do_render(c: human_blood.Character, path: str, out_path: str, view_name: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
     let m = human_blood.build_character(c)?
     let img = if view_name == "turnaround" {
         human_blood.render_turnaround(m, c, size)
@@ -78,6 +120,7 @@ priv fn do_render(c: human_blood.Character, out_path: str, view_name: str, size:
     }
     human_blood.write_png(out_path, img)?
     std.sys.Stdio.write_out("rendered $out_path (${img.w}x${img.h}, view=$view_name)\n")?
+    say_grid(preview_grid(m, c, path, out_path))?
 }
 
 priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, human_blood.Err } {
@@ -237,7 +280,7 @@ priv fn run_repl(proj_path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.St
         } else if cmd == "render" {
             let vname = if tok.len() >= 2 { tok[1].clone() } else { "turnaround" }
             let sz = if tok.len() >= 3 { human_blood.parse_u64_or(tok[2], 512) } else { 512 }
-            do_render(c, preview, vname, sz)?
+            do_render(c, proj_path, preview, vname, sz)?
         } else if cmd == "export" && tok.len() >= 2 {
             do_export(c, tok[1], 512)?
         } else {
@@ -423,7 +466,7 @@ pub fn main() -> u8 {
                 human_blood.save_character(path, c)?
                 std.sys.Stdio.write_out("updated $path: ${args[2]} = ${args[3]}\n")?
                 if !no_render {
-                    do_render(c, default_preview_path(path), "turnaround", 512)?
+                    do_render(c, path, default_preview_path(path), "turnaround", 512)?
                 }
                 return 0
             }
@@ -488,9 +531,48 @@ pub fn main() -> u8 {
                     let img = human_blood.render_turnaround_tex(m, c, tex, size, ssaa)
                     human_blood.write_png(out_path, img)?
                     std.sys.Stdio.write_out("rendered textured $out_path (${img.w}x${img.h}, ssaa=$ssaa)\n")?
+                    say_grid(preview_grid(m, c, resolve_person(path), out_path))?
                 } else {
-                    do_render(c, out_path, view_name, size)?
+                    do_render(c, resolve_person(path), out_path, view_name, size)?
                 }
+                return 0
+            }
+
+            if cmd == "grid" {
+                let usage = "usage: grid <who|file> [--view VIEW,...] [--at X,Y,Z|LANDMARK] [--move RIGHT,UP] [--across MM] [--size PX] [--dark 0..255] [--out grid.png]"
+                if args.len() < 2 || args.len() % 2 == 1 { fail human_blood.Err { msg: usage } }
+                let path = resolve_person(args[1])
+                let c = human_blood.load_any_character(path)?
+                if c.pictures.len() == 0 { fail human_blood.Err { msg: "$path has no pictures" } }
+                let out_path = default_preview_path(path).replace("_preview.png", "_grid.png")
+                let views: Vec<str> = []
+                for pic in c.pictures { views.push(pic.0.clone()) }
+                let at: Option<human_blood.Vec3> = .None
+                let aside = (0.0f32, 0.0f32)
+                let across: f32 = 0.0
+                let size: u64 = 480
+                let dark: f32 = 0.0
+                let i: u64 = 2
+                while i < args.len() {
+                    let v = args[i + 1]
+                    let parts = v.split(",")
+                    if args[i] == "--out" { out_path = v.clone() }
+                    else if args[i] == "--view" { views = parts }
+                    else if args[i] == "--across" { across = human_blood.parse_f32_or(v, 0.0) }
+                    else if args[i] == "--size" { size = std.num.clamp(human_blood.parse_u64_or(v, 480), 64, 4096) }
+                    else if args[i] == "--dark" { dark = human_blood.parse_f32_or(v, 0.0) }
+                    else if args[i] == "--move" && parts.len() == 2 { aside = (human_blood.parse_f32_or(parts[0], 0.0), human_blood.parse_f32_or(parts[1], 0.0)) }
+                    else if args[i] == "--at" && parts.len() == 3 { at = .Some(human_blood.v3(human_blood.parse_f32_or(parts[0], 0.0), human_blood.parse_f32_or(parts[1], 0.0), human_blood.parse_f32_or(parts[2], 0.0))) }
+                    else if args[i] == "--at" {
+                        for e in c.landmarks { if e.name == v { at = .Some(human_blood.v_add(e.at, e.delta)) } }
+                        if at.is_none() { fail human_blood.Err { msg: "no landmark named '$v'" } }
+                    }
+                    else { fail human_blood.Err { msg: usage } }
+                    i += 2
+                }
+                let m = human_blood.build_character(c)?
+                for line in write_grid(m, c, path, out_path, views, at, aside, across, size, dark)? { std.sys.Stdio.write_out("$line\n")? }
+                std.sys.Stdio.write_out("$out_path\n")?
                 return 0
             }
 
@@ -1048,10 +1130,13 @@ pub fn main() -> u8 {
                     let m = human_blood.build_character(c)?
                     let img = human_blood.render_turnaround(m, c, 512)
                     human_blood.write_png(preview_path, img)?
+                    let grid = preview_grid(m, c, proj_path, preview_path)
                     if as_json {
-                        std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$applied,\"project\":\"$proj_path\",\"preview\":\"$preview_path\",\"verts\":${m.pos.len()},\"tris\":${m.tris.len()}}\n")?
+                        let measured = if c.pictures.len() == 0 { "" } else { ",\"grid\":${std.json.encode(grid.0)},\"scales\":${std.json.encode(std.text.join(grid.1, "\n"))}" }
+                        std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$applied,\"project\":\"$proj_path\",\"preview\":\"$preview_path\",\"verts\":${m.pos.len()},\"tris\":${m.tris.len()}$measured}\n")?
                     } else {
                         std.sys.Stdio.write_out("applied $applied patch field(s) to $proj_path; rendered $preview_path\n")?
+                        say_grid(grid)?
                     }
                 } else {
                     if as_json {

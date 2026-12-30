@@ -62,12 +62,25 @@ pub struct LandmarkEdit {
     pub radius: f32
 }
 
+/// Where a picture was seen from, without perspective: the model's point `at` (metres) shows at pixel `x`, `y`, counted
+/// from the picture's top left corner, and a centimetre across the view is `px_cm` pixels.
+@derive(Copy)
+pub struct PictureCamera {
+    pub px_cm: f32
+    pub x: f32
+    pub y: f32
+    pub at: Vec3
+    pub yaw: f32
+    pub pitch: f32
+}
+
 /// Editable character project file (`human_blood.project/v1`).
 pub struct Character {
     pub name: str
     pub preset: str
     pub base_mesh: str // optional .obj path; empty = procedural mannequin
     pub pictures: Vec<(str, str)> // camera view and original modeling input
+    pub picture_cameras: Vec<(str, PictureCamera)> // where a picture was seen from, when that is known
     pub height_m: f32
     pub shoulder_scale: f32
     pub waist_scale: f32
@@ -181,6 +194,7 @@ pub fn make_preset(preset: str, name: str) -> Character {
         preset: preset.clone(),
         base_mesh: "",
         pictures: [],
+        picture_cameras: [],
         height_m: 1.76,
         shoulder_scale: 1.00,
         waist_scale: 1.00,
@@ -252,6 +266,10 @@ pub fn set_field(mut c: Character, key: str, val: str) fails { Err } {
     else if key == "pictures" {
         let pics = std.json.Value.parse(val) catch { _ => fail Err { msg: "invalid pictures JSON" } }
         read_pictures(mut c, pics)?
+    }
+    else if key == "picture_cameras" {
+        let cams = std.json.Value.parse(val) catch { _ => fail Err { msg: "invalid picture_cameras JSON" } }
+        read_picture_cameras(mut c, cams)?
     }
     else if key == "height_m" { c.height_m = parse_f32_or(val, c.height_m) }
     else if key == "shoulder_scale" { c.shoulder_scale = parse_f32_or(val, c.shoulder_scale) }
@@ -340,6 +358,18 @@ test "model picture paths survive project serialization" {
     assert json.contains("\"pictures\": {\"front\":\"images\\\\design A.jpg\",\"45_20\":\"../sketch.png\"}")
 }
 
+test "picture cameras survive project serialization" {
+    let c = make_preset("nora", "test")
+    let given = std.json.Value.parse("{\"45_20\":{\"px_per_cm\":38.5,\"x\":633,\"y\":448,\"at\":[0,0.02,1.53]},\"side\":{\"px_per_cm\":10,\"x\":1,\"y\":2,\"yaw\":88.5}}") catch { _ => std.json.Value.Null }
+    read_picture_cameras(mut c, given)?
+    let back = make_preset("nora", "test")
+    set_field(mut back, "picture_cameras", picture_cameras_json(c))?
+    assert back.picture_cameras.len() == 2
+    let a = back.picture_cameras[0].1
+    assert a.yaw == 45.0 && a.pitch == 20.0 && a.px_cm == 38.5 && a.x == 633.0 && a.at.z == c.picture_cameras[0].1.at.z
+    assert back.picture_cameras[1].1.yaw == 88.5 && back.picture_cameras[1].1.pitch == 0.0
+}
+
 pub fn read_pictures(mut c: Character, pictures: view std.json.Value) fails { Err } {
     if pictures is .Object { keys, values } {
         c.pictures = []
@@ -349,6 +379,57 @@ pub fn read_pictures(mut c: Character, pictures: view std.json.Value) fails { Er
         }
     } else {
         fail Err { msg: "pictures must map views to image paths" }
+    }
+}
+
+/// Yaw and pitch of a picture's view name: `front`, `body_side`, `three` or `45_20`. The review page reads the same names.
+pub fn view_angles(view_name: str) -> Option<(f32, f32)> {
+    let name = if view_name.starts_with("body_") { view_name.replace("body_", "") } else { view_name.clone() }
+    if name == "front" || name == "body" { return .Some((0.0, 0.0)) }
+    if name == "side" || name == "right" { return .Some((90.0, 0.0)) }
+    if name == "three" { return .Some((45.0, 0.0)) }
+    if name == "back" { return .Some((180.0, 0.0)) }
+    if name == "left" { return .Some((270.0, 0.0)) }
+    if name == "top" { return .Some((0.0, 90.0)) }
+    if name == "bottom" { return .Some((0.0, -90.0)) }
+    let parts = name.split("_")
+    if parts.len() != 2 { return .None }
+    let yaw = parse_f32_or(parts[0], 1e9)
+    let pitch = parse_f32_or(parts[1], 1e9)
+    if yaw > 1e8 || pitch > 1e8 { .None } else { .Some((yaw, pitch)) }
+}
+
+pub fn picture_cameras_json(c: Character) -> str {
+    let sb = "{"
+    for i in 0..c.picture_cameras.len() {
+        let k = c.picture_cameras[i].1
+        if i > 0 { sb.push(",") }
+        sb.push("\"${json_esc(c.picture_cameras[i].0)}\":{\"px_per_cm\":${k.px_cm},\"x\":${k.x},\"y\":${k.y},\"at\":[${k.at.x},${k.at.y},${k.at.z}],\"yaw\":${k.yaw},\"pitch\":${k.pitch}}")
+    }
+    sb.push("}")
+    sb
+}
+
+pub fn read_picture_cameras(mut c: Character, cameras: view std.json.Value) fails { Err } {
+    if cameras is .Object { keys, values } {
+        c.picture_cameras = []
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            let v = values.get(i)
+            let named = view_angles(name)
+            let k = PictureCamera {
+                px_cm: j_f32(v, "px_per_cm", 0.0),
+                x: j_f32(v, "x", 1e9),
+                y: j_f32(v, "y", 1e9),
+                at: j_vec3(v, "at", v3(0.0, 0.0, 0.0)),
+                yaw: j_f32(v, "yaw", match named { .Some(a) => a.0, .None => 1e9 }),
+                pitch: j_f32(v, "pitch", match named { .Some(a) => a.1, .None => 1e9 }),
+            }
+            if !(k.px_cm > 0.0) || k.x > 1e8 || k.y > 1e8 || k.yaw > 1e8 || k.pitch > 1e8 { fail Err { msg: "picture_cameras: '$name' needs px_per_cm, x and y, and yaw and pitch when its name is not a view" } }
+            c.picture_cameras.push((name, k))
+        }
+    } else {
+        fail Err { msg: "picture_cameras must map views to cameras" }
     }
 }
 
@@ -362,6 +443,7 @@ pub fn to_project_json(c: Character) -> str {
     sb.push("  \"preset\": \"${json_esc(c.preset)}\",\n")
     sb.push("  \"base_mesh\": \"${json_esc(c.base_mesh)}\",\n")
     if c.pictures.len() > 0 { sb.push("  \"pictures\": ${pictures_json(c)},\n") }
+    if c.picture_cameras.len() > 0 { sb.push("  \"picture_cameras\": ${picture_cameras_json(c)},\n") }
     sb.push("  \"height_m\": ${c.height_m},\n")
     sb.push("  \"shoulder_scale\": ${c.shoulder_scale},\n")
     sb.push("  \"waist_scale\": ${c.waist_scale},\n")
@@ -460,6 +542,7 @@ pub fn load_character(path: str) -> Character needs { std.sys.Fs } fails { std.s
     let c = make_preset(preset, name)
     c.base_mesh = j_str(doc, "base_mesh", "")
     if doc.get_view("pictures") is .Some(pics) { read_pictures(mut c, pics)? }
+    if doc.get_view("picture_cameras") is .Some(cams) { read_picture_cameras(mut c, cams)? }
     c.height_m = j_f32(doc, "height_m", c.height_m)
     c.shoulder_scale = j_f32(doc, "shoulder_scale", c.shoulder_scale)
     c.waist_scale = j_f32(doc, "waist_scale", c.waist_scale)

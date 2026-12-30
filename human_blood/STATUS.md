@@ -1,5 +1,11 @@
 # Status
 
+## 2026-12-30: a millimetre grid over pictures and model
+
+- `grid` and the **Grid** switch in Blood Review measure any project against its source pictures (`grid.blood`). `picture_cameras` records a picture's true scale; agents get it with every `render`, `set` and `apply` as `<name>_grid.png`; without a camera the scale is fitted by outline and marked approximate. `jpeg.blood` reads JPEG pictures.
+- Checked on Felix's drawings: 12 known widths, at 0, 39 and 90 degrees on picture and model, read within 0.12 mm. JPEG matches Pillow in seven variants.
+- Open: a fitted scale was 6 to 8% off on his bald portraits, partly because the exported head is larger than the one the cameras were made for. Fitted characters (`studio`) have no `pictures`, so no grid.
+
 ## 2026-12-30: studio pictures about 3 times quicker
 
 - `shoot` in `studio.blood` lit every point of every hair, though 0 to 4 in 100 show. It now finds what shows first and lights only that. Pictures are the same byte for byte: 16 of Felix, 3 of Maya. `--trace` gains nothing.
