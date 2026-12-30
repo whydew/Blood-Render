@@ -1,5 +1,9 @@
 # Status
 
+## 2026-12-30: second survey of outside repos
+
+- `PORTS.md` now says what to port next, what Unreal's own source offers and which tools to use as they are. Nothing was ported, and the seven ported repos have no newer commits.
+
 ## 2026-12-30: fitted characters are no longer only Maya
 
 - `studio` and `carry` had Maya's skin tone, eyes, hair colour, jaw, legs, seat and fingertips built in. They are now in `looks/maya.json`, read by `look.blood`; everyone else starts neutral.
