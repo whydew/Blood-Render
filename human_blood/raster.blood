@@ -294,7 +294,8 @@ priv fn auto_frame(m: Mesh) -> (Vec3, f32) {
     let dz = (hi.z - lo.z) * 0.5
     let dx = (hi.x - lo.x) * 0.5
     let dy = (hi.y - lo.y) * 0.5
-    let r = std.f32.max(dz, std.f32.max(dx, dy))
+    // Ensure wide A-pose / T-pose fingertips fit inside the 5:8 panel aspect ratio.
+    let r = std.f32.max(dz, std.f32.max(dx * 1.62, dy * 1.62))
     (center, std.f32.max(0.05, r * 1.12))
 }
 
