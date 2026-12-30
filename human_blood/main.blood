@@ -84,7 +84,8 @@ priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std
     human_blood.write_obj(obj_path, m)?
     human_blood.write_gltf(gltf_path, bin_name, bin_path, c, m, rig)?
     human_blood.bake_all_maps(out_dir, c, 256)?
-    let img = human_blood.render_turnaround(m, c, size)
+    let tex = human_blood.load_textures_from_dir(out_dir, c.name)
+    let img = human_blood.render_turnaround_tex(m, c, tex, size, true)
     human_blood.write_png(png_path, img)?
     let strip = human_blood.render_anim_strip(m, rig, c, "walk", 6, (size * 3) / 4)
     human_blood.write_png(strip_path, strip)?

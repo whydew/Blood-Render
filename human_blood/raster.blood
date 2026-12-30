@@ -53,15 +53,52 @@ pub fn sample_image(tex: Image, u: f32, v: f32) -> Vec3 {
     v3(r, g, b)
 }
 
-/// Optional albedo texture overrides per material slot (`MAT_SKIN`, `MAT_HAIR`, `MAT_SHIRT`/`MAT_TROUSERS`).
+/// Optional albedo + normal texture overrides per material slot.
 pub struct TextureSet {
     pub skin: Option<Image>
+    pub skin_nrm: Option<Image>
     pub hair: Option<Image>
     pub clothes: Option<Image>
 }
 
 pub fn empty_textures() -> TextureSet {
-    TextureSet { skin: .None, hair: .None, clothes: .None }
+    TextureSet { skin: .None, skin_nrm: .None, hair: .None, clothes: .None }
+}
+
+/// Auto-load baked or supplied PBR PNG textures (`<dir>/<name>_skin_colour.png`, etc.).
+pub fn load_textures_from_dir(dir: str, who: str) -> TextureSet needs { std.sys.Fs } {
+    let sp = std.path.join(dir, "${who}_skin_colour.png")
+    let snp = std.path.join(dir, "${who}_skin_normal.png")
+    let hp = std.path.join(dir, "${who}_hair_colour.png")
+    let cp = std.path.join(dir, "${who}_clothes_colour.png")
+    let skin: Option<Image> = try { .Some(read_png(sp)?) } catch { _ => .None }
+    let skin_nrm: Option<Image> = try { .Some(read_png(snp)?) } catch { _ => .None }
+    let hair: Option<Image> = try { .Some(read_png(hp)?) } catch { _ => .None }
+    let clothes: Option<Image> = try { .Some(read_png(cp)?) } catch { _ => .None }
+    TextureSet { skin, skin_nrm, hair, clothes }
+}
+
+/// Box-downsample an RGB image by 2x (for 2x2 SSAA antialiasing).
+pub fn downsample_2x(src: Image) -> Image {
+    let w = src.w / 2
+    let h = src.h / 2
+    let out = make_image(w, h, 0, 0, 0)
+    for y in 0..h {
+        let sy = y * 2
+        for x in 0..w {
+            let sx = x * 2
+            let p00 = (sy * src.w + sx) * 3
+            let p10 = (sy * src.w + sx + 1) * 3
+            let p01 = ((sy + 1) * src.w + sx) * 3
+            let p11 = ((sy + 1) * src.w + sx + 1) * 3
+            let op = (y * w + x) * 3
+            for ch in 0..3 {
+                let sum = src.data[p00 + ch].to_u32() + src.data[p10 + ch].to_u32() + src.data[p01 + ch].to_u32() + src.data[p11 + ch].to_u32()
+                out.data[op + ch] = (sum >> 2).to_u8()
+            }
+        }
+    }
+    out
 }
 
 /// Physically-based GGX microfacet + Schlick Fresnel + dual-lobe skin SSS shader.
@@ -111,7 +148,7 @@ priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
-pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, cam: Camera) {
+pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, tex: TextureSet, cam: Camera) {
     let fwd = v_norm(v_sub(cam.target, cam.eye))
     let right = v_norm(v_cross(fwd, v3(0.0, 0.0, 1.0)))
     let up = v_norm(v_cross(right, fwd))
@@ -123,7 +160,7 @@ pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh,
 
     for y in 0..ph {
         let t = y.to_f32() / ph.to_f32()
-        let bg = 0.13 + (1.0 - t) * 0.07
+        let bg = 0.12 + (1.0 - t) * 0.08
         let r = to_srgb_u8(bg * 0.96)
         let g = to_srgb_u8(bg * 0.99)
         let b = to_srgb_u8(bg * 1.06)
@@ -137,11 +174,15 @@ pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh,
 
     let fw = pw.to_f32()
     let fh = ph.to_f32()
+    let has_uv = m.uv.len() == m.pos.len()
 
     for tri in m.tris {
-        let pa = m.pos[tri.a.to_u64()]
-        let pb = m.pos[tri.b.to_u64()]
-        let pc = m.pos[tri.c.to_u64()]
+        let ia = tri.a.to_u64()
+        let ib = tri.b.to_u64()
+        let ic = tri.c.to_u64()
+        let pa = m.pos[ia]
+        let pb = m.pos[ib]
+        let pc = m.pos[ic]
 
         let da = v_sub(pa, cam.eye)
         let db = v_sub(pb, cam.eye)
@@ -167,10 +208,13 @@ pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh,
         let max_y = std.f32.min(fh - 1.0, std.f32.max(say, std.f32.max(sby, scy)).ceil()).to_i32().to_u64()
         if max_x >= pw || max_y >= ph { continue }
 
-        let na = m.nrm[tri.a.to_u64()]
-        let nb = m.nrm[tri.b.to_u64()]
-        let nc = m.nrm[tri.c.to_u64()]
-        let mat = mat_for(c, tri.mat)
+        let na = m.nrm[ia]
+        let nb = m.nrm[ib]
+        let nc = m.nrm[ic]
+        let uva: (f32, f32) = if has_uv { m.uv[ia] } else { (0.5, 0.5) }
+        let uvb: (f32, f32) = if has_uv { m.uv[ib] } else { (0.5, 0.5) }
+        let uvc: (f32, f32) = if has_uv { m.uv[ic] } else { (0.5, 0.5) }
+        let base_mat = mat_for(c, tri.mat)
         let inv_a = 1.0 / area
 
         for y in min_y..=max_y {
@@ -188,7 +232,35 @@ pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh,
                     let nx = w0 * na.x + w1 * nb.x + w2 * nc.x
                     let ny = w0 * na.y + w1 * nb.y + w2 * nc.y
                     let nz = w0 * na.z + w1 * nb.z + w2 * nc.z
-                    let col = shade(mat, v_norm(v3(nx, ny, nz)), view_dir)
+                    let mat = base_mat
+                    let u = w0 * uva.0 + w1 * uvb.0 + w2 * uvc.0
+                    let v = w0 * uva.1 + w1 * uvb.1 + w2 * uvc.1
+                    let n_vec = v_norm(v3(nx, ny, nz))
+
+                    if tri.mat == MAT_SKIN {
+                        if tex.skin is .Some(st) {
+                            let s = sample_image(st, u, v)
+                            mat.r = s.x; mat.g = s.y; mat.b = s.z
+                        }
+                        if tex.skin_nrm is .Some(sn) {
+                            let nm = sample_image(sn, u, v)
+                            n_vec = v_norm(v3(n_vec.x + (nm.x - 0.5) * 0.45, n_vec.y + (nm.y - 0.5) * 0.45, n_vec.z))
+                        }
+                    } else if tri.mat == MAT_HAIR {
+                        if tex.hair is .Some(ht) {
+                            let s = sample_image(ht, u, v)
+                            mat.r = s.x; mat.g = s.y; mat.b = s.z
+                        }
+                    } else if tri.mat == MAT_SHIRT || tri.mat == MAT_TROUSERS {
+                        if tex.clothes is .Some(ct) {
+                            let s = sample_image(ct, u, v)
+                            mat.r = mat.r * 0.55 + s.x * 0.45
+                            mat.g = mat.g * 0.55 + s.y * 0.45
+                            mat.b = mat.b * 0.55 + s.z * 0.45
+                        }
+                    }
+
+                    let col = shade(mat, n_vec, view_dir)
                     let p = ((oy + y) * img.w + (ox + x)) * 3
                     img.data[p] = to_srgb_u8(col.x)
                     img.data[p + 1] = to_srgb_u8(col.y)
@@ -197,6 +269,10 @@ pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh,
             }
         }
     }
+}
+
+pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, cam: Camera) {
+    render_panel_tex(mut img, ox, oy, pw, ph, m, c, empty_textures(), cam)
 }
 
 priv fn auto_frame(m: Mesh) -> (Vec3, f32) {
@@ -252,17 +328,23 @@ pub fn render_single(m: Mesh, c: Character, view_name: str, height: u64) -> Imag
     img
 }
 
+/// 4-panel turnaround sheet rendered with optional PBR textures & 2x2 SSAA antialiasing.
+pub fn render_turnaround_tex(m: Mesh, c: Character, tex: TextureSet, panel_h: u64, ssaa: bool) -> Image {
+    let h = if ssaa { panel_h * 2 } else { panel_h }
+    let pw = (h * 5) / 8
+    let ph = h
+    let img = make_image(pw * 4, ph, 24, 26, 30)
+    render_panel_tex(mut img, 0, 0, pw, ph, m, c, tex, cam_for_view(m, c, "front"))
+    render_panel_tex(mut img, pw, 0, pw, ph, m, c, tex, cam_for_view(m, c, "side"))
+    render_panel_tex(mut img, pw * 2, 0, pw, ph, m, c, tex, cam_for_view(m, c, "back"))
+    render_panel_tex(mut img, pw * 3, 0, pw, ph, m, c, tex, cam_for_view(m, c, "head"))
+    draw_dividers(mut img, pw, ph, 4)
+    if ssaa { downsample_2x(img) } else { img }
+}
+
 /// 4-panel turnaround sheet (Front, Right Profile, Back, Head 3/4 Closeup).
 pub fn render_turnaround(m: Mesh, c: Character, panel_h: u64) -> Image {
-    let pw = (panel_h * 5) / 8
-    let ph = panel_h
-    let img = make_image(pw * 4, ph, 24, 26, 30)
-    render_panel(mut img, 0, 0, pw, ph, m, c, cam_for_view(m, c, "front"))
-    render_panel(mut img, pw, 0, pw, ph, m, c, cam_for_view(m, c, "side"))
-    render_panel(mut img, pw * 2, 0, pw, ph, m, c, cam_for_view(m, c, "back"))
-    render_panel(mut img, pw * 3, 0, pw, ph, m, c, cam_for_view(m, c, "head"))
-    draw_dividers(mut img, pw, ph, 4)
-    img
+    render_turnaround_tex(m, c, empty_textures(), panel_h, false)
 }
 
 /// 4-panel side-by-side comparison sheet (A Front | B Front | A Profile | B Profile).
