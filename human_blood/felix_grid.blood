@@ -1,0 +1,105 @@
+namespace human_blood
+
+// A millimetre grid over the drawings and over the model, seen from the same cameras, to measure one against the other.
+
+/// What each place shows: its name, the point on the head where the grid is zero, millimetres left and right, up, down.
+priv fn grid_places() -> [(str, Vec3, f32, f32, f32); 4] {
+    [("nose", v3(-0.12, 10.9, 149.2), 24.0, 20.0, 12.0),
+     ("eyes", v3(0.0, 8.5, 153.45), 50.0, 24.0, 20.0),
+     ("mouth", v3(-0.1, 10.0, 146.8), 34.0, 14.0, 16.0),
+     ("ear", v3(-7.6, 0.6, 151.2), 26.0, 36.0, 38.0)]
+}
+
+priv fn grid_px(mut img: Image, x: i64, y: i64, c: (f32, f32, f32), much: f32) {
+    if x < 0 || y < 0 || x >= img.w.to_i64() || y >= img.h.to_i64() { return }
+    let q = (y.to_u64() * img.w + x.to_u64()) * 3
+    let by: [f32; 3] = [c.0, c.1, c.2]
+    for k in 0..3 { img.data[q + k] = std.f32.lerp(img.data[q + k].to_f32(), by[k], much).to_u8() }
+}
+
+/// A whole number in little square digits, its middle at `x`.
+priv fn grid_number(mut img: Image, n: i64, x: i64, y: i64) {
+    let shape: [u32; 10] = [31599, 11415, 29671, 29647, 23497, 31183, 31215, 29257, 31727, 31695]
+    let text = "${n.abs()}"
+    let at = x - text.len().to_i64() * 6
+    for b in std.bytes.of_str(text) {
+        let bits = shape[(b - 48).to_u64()]
+        for i in 0..15 { if (bits >> (14 - i).to_u32()) & 1 == 1 {
+            for u in 0..9 { grid_px(mut img, at + (i % 3).to_i64() * 3 + (u % 3).to_i64(), y + (i / 3).to_i64() * 3 + (u / 3).to_i64(), (10.0, 20.0, 60.0), 1.0) }
+        } }
+        at += 12
+    }
+}
+
+priv fn grid_lum(img: Image, x: u64, y: u64) -> f32 {
+    let q = (y * img.w + x) * 3
+    img.data[q].to_f32() * 0.30 + img.data[q + 1].to_f32() * 0.59 + img.data[q + 2].to_f32() * 0.11
+}
+
+/// Where the picture turns darker than `dark`, drawn as a line.
+priv fn grid_outline(mut onto: Image, from: Image, dark: f32, c: (f32, f32, f32)) {
+    for y in 1..(from.h - 1) { for x in 1..(from.w - 1) {
+        if grid_lum(from, x, y) < dark && (grid_lum(from, x + 1, y) >= dark || grid_lum(from, x - 1, y) >= dark || grid_lum(from, x, y + 1) >= dark || grid_lum(from, x, y - 1) >= dark) {
+            for u in 0..4 { grid_px(mut onto, x.to_i64() + (u % 2).to_i64(), y.to_i64() + (u / 2).to_i64(), c, 1.0) }
+        }
+    } }
+}
+
+/// `grid_nose.png` and so on: a column per portrait; the drawing, the model, and the dark shapes of both
+/// (drawing blue, model red). A thin line each millimetre, a strong one each five.
+pub fn felix_grid(mut p: Sitter, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let mm: f32 = 16.0
+    let sights = read_floats(std.path.join(work, "sights.bin"))?
+    p.set_head(felix_head(p, model, work))
+    let s = bald_studio(p, work)?
+    let views = felix_views()
+    let drawn: Vec<Image> = []
+    for v in views { drawn.push(read_png(std.path.join(work, "in/portrait-bald-${v.0}.png"))?) }
+    let lin = srgb_table()
+    for place in grid_places() {
+        let w = (place.2 * 2.0 * mm).to_u64()
+        let h = ((place.3 + place.4) * mm).to_u64()
+        let gap: u64 = 10
+        let out = make_image(w * 3 + gap * 2, h * 3 + gap * 2, 255, 255, 255)
+        for i in 0..3 {
+            let c = Sight { yaw: sights[i * 5], pitch: sights[i * 5 + 1], k: sights[i * 5 + 2], x: sights[i * 5 + 3], y: sights[i * 5 + 4] }
+            let zero = seen_at(c, place.1)
+            let z = mm * 10.0 / c.k
+            let zx = place.2 * mm
+            let zy = place.3 * mm
+            let mine = make_image(w, h, 0, 0, 0)
+            shoot(mut mine, s, shot_of(Sight { k: c.k * z, x: zx + (c.x - zero.0) * z, y: zy + (c.y - zero.1) * z, ..c }, w.to_f32()), 1.0, 2, 32, 22.0, v3(0.0, 0.0, 150.0), s.paths)
+            let theirs = make_image(w, h, 255, 255, 255)
+            let big = drawn[i].w.to_f32() / 1254.0
+            for y in 0..h { for x in 0..w {
+                if drawn_at(drawn[i], lin, (zero.0 + (x.to_f32() - zx) / z) * big, (zero.1 + (y.to_f32() - zy) / z) * big) is .Some(q) {
+                    let o = (y * w + x) * 3
+                    theirs.data[o] = srgb_byte(q.x)
+                    theirs.data[o + 1] = srgb_byte(q.y)
+                    theirs.data[o + 2] = srgb_byte(q.z)
+                }
+            } }
+            let both = make_image(w, h, 250, 246, 240)
+            grid_outline(mut both, theirs, 95.0, (20.0, 90.0, 230.0))
+            grid_outline(mut both, mine, 95.0, (220.0, 40.0, 30.0))
+            for r in 0..3 {
+                let pic = if r == 0 { theirs.clone() } else if r == 1 { mine.clone() } else { both.clone() }
+                for y in 0..h { for x in 0..w {
+                    let a = (x.to_i64() - zx.to_i64())
+                    let b = (y.to_i64() - zy.to_i64())
+                    let step = mm.to_i64()
+                    let much: f32 = if a == 0 || b == 0 { 0.85 } else if a % (step * 5) == 0 || b % (step * 5) == 0 { 0.5 } else if a % step == 0 || b % step == 0 { 0.17 } else { 0.0 }
+                    if much > 0.0 { grid_px(mut pic, x.to_i64(), y.to_i64(), if a == 0 || b == 0 { (0.0, 120.0, 90.0) } else { (10.0, 20.0, 60.0) }, much) }
+                } }
+                for t in 0..25 {
+                    let n = t.to_i64() - 12
+                    grid_number(mut pic, n * 5, zx.to_i64() + n * 5 * mm.to_i64(), 3)
+                    grid_number(mut pic, n * 5, 14, zy.to_i64() + n * 5 * mm.to_i64() + 3)
+                }
+                for y in 0..h { for x in 0..(w * 3) { out.data[((r * (h + gap) + y) * out.w + i * (w + gap)) * 3 + x] = pic.data[y * w * 3 + x] } }
+            }
+        }
+        write_png(std.path.join(work, "grid_${place.0}.png"), out)?
+    }
+    "grid_nose.png, grid_eyes.png, grid_mouth.png, grid_ear.png"
+}
