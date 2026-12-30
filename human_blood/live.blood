@@ -128,7 +128,7 @@ priv fn live_hair(mut out: std.bytes.Bytes, s: Studio, h: Strands, at: Framed) n
     let light = openness(s, h.pts, [], at)
     for i in 0..h.tone.len() { for j in 0..h.k {
         let q = i * h.k + j
-        let c = h.tone[i]
+        let c = tone_along(h, i, j.to_f32() / (h.k - 1).to_f32())
         live_f32(mut out, h.pts[q].x); live_f32(mut out, h.pts[q].y); live_f32(mut out, h.pts[q].z)
         out.push_byte(srgb_byte(c.x)); out.push_byte(srgb_byte(c.y)); out.push_byte(srgb_byte(c.z)); out.push_byte(light[q])
     } }
@@ -138,10 +138,11 @@ priv fn live_hair(mut out: std.bytes.Bytes, s: Studio, h: Strands, at: Framed) n
 /// At most `LIVE_POINTS` of the hair, looking as full.
 priv fn lighter_hair(h: Strands) -> Strands {
     let step = h.pts.len() / LIVE_POINTS + 1
-    let out = Strands { k: h.k, pts: [], tone: [], wide: [], taper: h.taper }
+    let out = Strands { k: h.k, pts: [], tone: [], wide: [], taper: h.taper, root: h.root, grown: [], tint: [] }
     for q in 0..(h.tone.len() / step) {
         let i = q * step
-        for j in 0..h.k { out.pts.push(h.pts[i * h.k + j]) }
+        for j in 0..h.k { out.pts.push(h.pts[i * h.k + j]); if h.tint.len() > 0 { out.tint.push(h.tint[i * h.k + j]) } }
+        if h.grown.len() > 0 { out.grown.push(h.grown[i]) }
         out.tone.push(h.tone[i])
         out.wide.push(h.wide[i] * std.f32.pow(step.to_f32(), 0.6))
     }
@@ -158,6 +159,10 @@ priv fn eye_axes(e: Eyeball) -> (Vec3, Vec3) {
 priv fn live_picture(s: Studio, kind: u32, tex: u64, most: u64) -> Image needs { std.tasks.Tasks } {
     if kind == SURF_MOUTH { return make_image(1, 1, srgb_byte(0.09), srgb_byte(0.018), srgb_byte(0.014)) }
     if kind == SURF_CARUNCLE { return make_image(1, 1, srgb_byte(0.25), srgb_byte(0.095), srgb_byte(0.075)) }
+    if kind == SURF_METAL || kind == SURF_RUBBER {
+        let c = color_at(s.maps[tex].color, s.lin, 0.5, 0.5)
+        return make_image(1, 1, srgb_byte(c.x), srgb_byte(c.y), srgb_byte(c.z))
+    }
     let eye = kind == SURF_EYE
     let w = if eye { LIVE_EYE } else { std.num.min(most, s.maps[tex].color.w) }
     let h = if eye { LIVE_EYE } else { std.num.min(most, s.maps[tex].color.h) }
@@ -192,15 +197,12 @@ priv fn live_picture(s: Studio, kind: u32, tex: u64, most: u64) -> Image needs {
 
 priv fn flat_corner(x: f32, z: f32) -> SurfVert { SurfVert { p: v3(x, 0.0, z), n: v3(0.0, 1.0, 0.0), t: v3(1.0, 0.0, 0.0), b: v3(0.0, 0.0, -1.0), u: x, v: z } }
 
-priv fn bald() -> Strands { Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3 } }
-
 test "a live model says what it holds" {
     let blank = make_image(2, 2, 128, 128, 128)
     let surf = Surf { verts: [flat_corner(0.0, 0.0), flat_corner(1.0, 0.0), flat_corner(0.0, 1.0)], tris: [SurfTri { a: 0, b: 1, c: 2, kind: SURF_CLOTH, tex: 0 }] }
-    let hair = Strands { k: 2, pts: [v3(0.0, 5.0, 0.0), v3(0.0, 5.0, 1.0)], tone: [v3(1.0, 0.0, 0.0)], wide: [0.01], taper: 0.3 }
-    let bare = Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3 }
-    let s = Studio { surf, maps: [Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(2, 2, 128, 128, 128), normal: blank }], iris: [], sclera: make_image(2, 2, 0, 0, 0), eyes: [], hair: bald(), lashes: bald(), lin: srgb_table(), paint: HeadPaint { cap: .None, lid: .None, band: .None } }
-    let out = provide { std.tasks.PoolTasks } { live_model(s, hair, bald(), Framed { focus: v3(0.0, 0.0, 0.0), tall: 10.0, fill: 0.5, paper: v3(1.0, 1.0, 1.0) }) }
+    let hair = Strands { k: 2, pts: [v3(0.0, 5.0, 0.0), v3(0.0, 5.0, 1.0)], tone: [v3(1.0, 0.0, 0.0)], wide: [0.01], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+    let s = Studio { surf, maps: [Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(2, 2, 128, 128, 128), normal: blank }], iris: [], sclera: make_image(2, 2, 0, 0, 0), eyes: [], hair: no_hair(), lashes: no_hair(), lin: srgb_table(), paper: v3(1.0, 1.0, 1.0), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    let out = provide { std.tasks.PoolTasks } { live_model(s, hair, no_hair(), Framed { focus: v3(0.0, 0.0, 0.0), tall: 10.0, fill: 0.5, paper: v3(1.0, 1.0, 1.0) }) }
     let head: u64 = 0
     let b = out.view_of()
     while b[head] != 10 { head += 1 }
