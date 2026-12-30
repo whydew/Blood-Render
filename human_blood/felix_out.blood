@@ -37,7 +37,7 @@ pub fn felix_stride(rig: Rig, t: f32, run: bool) -> Vec<Bend> fails { Err } {
 }
 
 /// Lowest point of him, for his feet to stand on the ground.
-priv fn lowest(p: Person, d: Dressed, bends: [Bend]) -> f32 {
+priv fn lowest(p: Sitter, d: Dressed, bends: [Bend]) -> f32 {
     let f = stand(p.rig, bends)
     let low: f32 = 1e9
     for w in d.wears { if w.name == "soles" { for q in stood(f, w.held, w.part.pos) { low = std.f32.min(low, q.z) } } }
@@ -45,7 +45,7 @@ priv fn lowest(p: Person, d: Dressed, bends: [Bend]) -> f32 {
 }
 
 /// Frames of one stride from ahead and the side: `clip_1_walk_00.png` and so on.
-pub fn felix_clip(mut p: Person, model: FaceModel, work: str, outfit: u64, run: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn felix_clip(mut p: Sitter, model: FaceModel, work: str, outfit: u64, run: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = felix_dress(mut p, model, work, outfit)?
     let s = felix_dressing_room(p, d, work)?
     let n: u64 = if run { 18 } else { 26 }
@@ -61,7 +61,7 @@ pub fn felix_clip(mut p: Person, model: FaceModel, work: str, outfit: u64, run: 
         if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
         let img = make_image(1120, 700, 0, 0, 0)
         for v in [(0u64, 32.0f32), (1, 90.0)] {
-            shoot(mut img, s, Shot { yaw: v.1, x0: 560.0 * v.0.to_f32(), x1: 560.0 * (v.0 + 1).to_f32(), at_x: 280.0 + 560.0 * v.0.to_f32(), at_y: 664.0, px_cm: 3.5, floor_y: 673.0, ..shot }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0))
+            shoot(mut img, s, Shot { yaw: v.1, x0: 560.0 * v.0.to_f32(), x1: 560.0 * (v.0 + 1).to_f32(), at_x: 280.0 + 560.0 * v.0.to_f32(), at_y: 664.0, px_cm: 3.5, floor_y: 673.0, ..shot }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0), s.paths)
         }
         write_png(std.path.join(work, "clip/clip_${outfit}_${name}_${if i < 10 { "0" } else { "" }}$i.png"), img)?
     }
@@ -135,7 +135,7 @@ priv fn most_grown(part: Part, held: [Held], f: [Frame]) -> (f32, Vec3) {
 }
 
 /// Photograph the trial poses from ahead, then from the side, `poses_1.png`, and say what stretches most.
-pub fn felix_poses(mut p: Person, model: FaceModel, work: str, outfit: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn felix_poses(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = felix_dress(mut p, model, work, outfit)?
     let s = felix_dressing_room(p, d, work)?
     let trials = felix_trials(p.rig)?
@@ -152,7 +152,7 @@ pub fn felix_poses(mut p: Person, model: FaceModel, work: str, outfit: u64) -> s
         if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
         for v in [(0u64, 25.0f32), (trials.len(), 90.0)] {
             let x = 620.0 * (i + v.0).to_f32()
-            shoot(mut img, s, Shot { yaw: v.1, x0: x, x1: x + 620.0, at_x: x + 310.0, at_y: 790.0, px_cm: 3.35, floor_y: 799.0, ..shot }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0))
+            shoot(mut img, s, Shot { yaw: v.1, x0: x, x1: x + 620.0, at_x: x + 310.0, at_y: 790.0, px_cm: 3.35, floor_y: 799.0, ..shot }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0), s.paths)
         }
     }
     write_png(std.path.join(work, "poses_$outfit.png"), img)?
@@ -224,7 +224,7 @@ priv fn felix_torn(m: Mesh, rig: Rig, tear: f32) -> (u64, f32, Vec3) fails { Err
 
 /// Write `felix_01.gltf` and so on with two lighter copies, pictures and the hair as a groom into `out`, read it
 /// back and check it. `faces` is a pack made by `pack-faces`, or "".
-pub fn felix_export(mut p: Person, model: FaceModel, work: str, outfit: u64, out: str, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn felix_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out: str, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = felix_dress(mut p, model, work, outfit)?
     let s = felix_dressing_room(p, d, work)?
     felix_enters(mut s, p, d, [], 0.0)?
@@ -299,11 +299,11 @@ pub fn felix_export(mut p: Person, model: FaceModel, work: str, outfit: u64, out
 
     let face: (Vec<Morph>, str) = if faces == "" { ([], "") } else { face_shapes(load_faces(faces)?, mut m) }
     let path = std.path.join(out, "$who.gltf")
-    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, face.0)?
+    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, face.0, [])?
     let near = felix_lighter(m, rig, d, o, head, 50, 8, 0.95, 0.40, true)
     let far = felix_lighter(m, rig, d, o, head, 130, 5, 1.55, 0.12, false)
-    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, face.0)?
-    write_gltf_with(std.path.join(out, "${who}_lod2.gltf"), "${who}_lod2.bin", std.path.join(out, "${who}_lod2.bin"), who, mats, far.0, far.1, [])?
+    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, face.0, [])?
+    write_gltf_with(std.path.join(out, "${who}_lod2.gltf"), "${who}_lod2.bin", std.path.join(out, "${who}_lod2.bin"), who, mats, far.0, far.1, [], [])?
     std.sys.Fs.write(std.path.join(out, "${who}_hair.abc"), groom_abc(d.hair, 24, root_uvs(d.hair, m, [SLOT_FACE])))?
 
     let checks: Vec<MeasureResult> = []

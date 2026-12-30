@@ -82,8 +82,10 @@ priv fn up_finger(l: [Vec3], s: f32, sure: f32) -> Vec3 {
     v_add(a, v_scale(v_norm(v_sub(a, at(l, sure - 1.5))), s - sure))
 }
 
-/// Find both hands of a standing body, hands hanging. Call before anything is moved. No hands: none found.
-pub fn find_hands(p: Part) -> Option<Hands> {
+/// Find both hands of a standing body, hands hanging, from the `tips` of the right fingers, thumb first. Call before
+/// anything is moved. No tips or no hands there: none found.
+pub fn find_hands(p: Part, tips: [Tip]) -> Option<Hands> {
+    if tips.len() < 5 { return .None }
     let w = weld_of(p)
     let nv = p.pos.len()
     let near: Vec<Vec<u32>> = []
@@ -97,7 +99,6 @@ pub fn find_hands(p: Part) -> Option<Hands> {
     }
     // how far up from its tip each finger bends: last joint, middle joint, knuckle, and where the web begins
     let reach: Vec<(f32, f32, f32, f32)> = [(2.9, 6.2, 8.8, 4.6), (2.4, 4.7, 8.8, 6.4), (2.5, 5.1, 9.5, 7.2), (2.5, 5.0, 9.0, 6.6), (2.1, 4.0, 7.4, 5.4)]
-    let tips = finger_tips()
     let fingers: Vec<Finger> = []
     for f in 0..5 {
         let best: f32 = 1.0

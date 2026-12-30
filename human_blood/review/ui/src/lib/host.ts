@@ -1,0 +1,144 @@
+// The page talks to Review.cs through these requests and a few pushed messages.
+export type Reference = { view: string; path: string; stamp: string }
+export type Source = {
+  path: string
+  name: string
+  project: boolean
+  strip: boolean
+  revision: string
+  changedUtc: string
+  references: Reference[]
+}
+/** Feedback already sent. `done` means the agent moved it to inbox/addressed. */
+export type Note = {
+  id: string
+  done: boolean
+  source: string
+  priority: string
+  text: string
+  createdUtc: string
+  degrees: number
+  pitch: number
+  marks: number
+  /** Left, top, right and bottom of the marks, in picture pixels. */
+  around: [number, number, number, number] | null
+  files: { name: string; picture: boolean }[]
+}
+export type HostState = {
+  type: "state"
+  linked: boolean
+  folder: string
+  problem: string | null
+  items: Source[]
+  notes: Note[]
+}
+export type HostMessage =
+  | HostState
+  | { type: "close" }
+  | {
+      type: "reference"
+      path: string
+      result: "added" | "taken" | "cancelled" | "failed"
+      error: string | null
+    }
+/** Small and quick while dragging, middling while spinning, sharp at rest. */
+export type Pace = "drag" | "play" | "rest"
+export const restWidth = 1280
+export type Rendered = {
+  image: ImageBitmap
+  revision: string
+  revisionUtc: string
+}
+
+type Webview = {
+  addEventListener(
+    type: "message",
+    fn: (e: { data: HostMessage }) => void
+  ): void
+}
+declare global {
+  interface Window {
+    chrome?: { webview?: Webview }
+  }
+}
+
+async function ask(url: string, body?: unknown) {
+  const reply = await fetch(
+    url,
+    body === undefined
+      ? undefined
+      : { method: "POST", body: JSON.stringify(body) }
+  )
+  if (!reply.ok) throw new Error(await reply.text())
+  return reply
+}
+const stamps = (reply: Response) => ({
+  revision: reply.headers.get("X-Revision") ?? "",
+  revisionUtc: reply.headers.get("X-Revision-Utc") ?? "",
+})
+
+export const host = {
+  listen(fn: (message: HostMessage) => void) {
+    window.chrome?.webview?.addEventListener("message", (e) => fn(e.data))
+  },
+  state: async () => (await ask("/state")).json() as Promise<HostState>,
+
+  /** One Blood frame, as raw BGR24. */
+  async frame(
+    source: string,
+    yaw: number,
+    pitch: number,
+    pace: Pace
+  ): Promise<Rendered> {
+    const reply = await ask(
+      `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, pace })}`
+    )
+    const bgr = new Uint8Array(await reply.arrayBuffer())
+    const size = Math.sqrt(bgr.length / 3)
+    const image = new ImageData(size, size)
+    for (let i = 0, p = 0; i < bgr.length; i += 3, p += 4) {
+      image.data[p] = bgr[i + 2]
+      image.data[p + 1] = bgr[i + 1]
+      image.data[p + 2] = bgr[i]
+      image.data[p + 3] = 255
+    }
+    return { image: await createImageBitmap(image), ...stamps(reply) }
+  },
+  async still(source: string): Promise<Rendered> {
+    const reply = await ask(`/still?${new URLSearchParams({ source })}`)
+    return {
+      image: await createImageBitmap(await reply.blob()),
+      ...stamps(reply),
+    }
+  },
+  picture: (r: Reference) =>
+    `/picture?${new URLSearchParams({ path: r.path, v: r.stamp })}`,
+  /** Opens the Windows file dialog. The answer arrives as a "reference" message. */
+  addReference: (source: string, yaw: number, pitch: number, taken: boolean) =>
+    ask("/reference", { source, yaw, pitch, taken }),
+  /** Starts a note and returns its id. Files go up next, then submit writes the note itself. */
+  begin: async () => (await (await ask("/begin", {})).json()).id as string,
+  /** Returns the name the file was saved under. */
+  async attach(id: string, name: string, file: File): Promise<string> {
+    const body = await file.arrayBuffer().catch(() => {
+      throw new Error(
+        `${name} can't be read any more. Remove it, or drop it again.`
+      )
+    })
+    const reply = await fetch(`/attach?${new URLSearchParams({ id, name })}`, {
+      method: "POST",
+      body,
+    })
+    if (!reply.ok) throw new Error(await reply.text())
+    return (await reply.json()).name
+  },
+  discard: (id: string) => ask("/discard", { id }),
+  attachment: (id: string, name: string) =>
+    `/attachment?${new URLSearchParams({ id, name })}`,
+  submit: async (feedback: object) =>
+    (await (await ask("/submit", feedback)).json()).id as string,
+  notify: (id: string, priority: string) => ask("/notify", { id, priority }),
+  notePicture: (id: string) => `/note?${new URLSearchParams({ id })}`,
+  guard: (on: boolean) => ask("/guard", { on }),
+  close: () => ask("/close", {}),
+}

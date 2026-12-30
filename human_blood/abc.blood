@@ -315,7 +315,7 @@ pub fn groom_abc(s: Strands, rows: u64, uvs: [(f32, f32)]) -> Vec<u8> needs { st
 }
 
 test "an archive opens with its mark and points at its last group" {
-    let s = Strands { k: 3, pts: [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 2.0)], tone: [v3(0.1, 0.1, 0.1)], wide: [0.01], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [] }
+    let s = Strands { k: 3, pts: [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 2.0)], tone: [v3(0.1, 0.1, 0.1)], wide: [0.01], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     let b = provide { std.tasks.PoolTasks } { groom_abc(s, 3, [(0.5, 0.25)]) }
     assert b[0] == 79 && b[5] == 0xff && b[7] == 1
     let at: u64 = 0
@@ -325,7 +325,7 @@ test "an archive opens with its mark and points at its last group" {
 }
 
 test "a hair follows the guides next to it" {
-    let s = Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [] }
+    let s = Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     for i in 0..6 {
         s.pts.push(v3(i.to_f32(), 0.0, 0.0))
         s.pts.push(v3(i.to_f32(), 0.0, 1.0))
@@ -342,7 +342,7 @@ test "a root finds its place on the picture" {
     let m = empty_mesh()
     for p in [(0.0f32, 0.0f32), (0.1, 0.0), (0.0, 0.1)] { m.pos.push(v3(p.0, p.1, 0.0)); m.nrm.push(v3(0.0, 0.0, 1.0)); m.uv.push((p.0 * 10.0, p.1 * 10.0)) }
     m.tris.push(Tri { a: 0, b: 1, c: 2, mat: 4 })
-    let s = Strands { k: 2, pts: [v3(2.0, 3.0, 0.1), v3(2.0, 3.0, 5.0)], tone: [v3(0.1, 0.1, 0.1)], wide: [0.01], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [] }
+    let s = Strands { k: 2, pts: [v3(2.0, 3.0, 0.1), v3(2.0, 3.0, 5.0)], tone: [v3(0.1, 0.1, 0.1)], wide: [0.01], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     let q = root_uvs(s, m, [4])[0]
     assert (q.0 - 0.2).abs() < 1e-4 && (q.1 - 0.3).abs() < 1e-4
 }

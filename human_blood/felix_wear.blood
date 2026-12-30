@@ -1298,7 +1298,7 @@ priv fn headphones(h: Head, bone: u64) -> Vec<Wear> {
 // --- outfits ---
 
 /// Everything he wears in one of the four outfits, in the pose the body rests in.
-pub fn felix_wears(p: Person, h: Head, outfit: u64) -> Vec<Wear> needs { std.tasks.Tasks } fails { Err } {
+pub fn felix_wears(p: Sitter, h: Head, outfit: u64) -> Vec<Wear> needs { std.tasks.Tasks } fails { Err } {
     let body = body_shell(p)?
     let j = joints_of(p.rig)?
     let head = joint_of(p.rig, "head")?

@@ -5,13 +5,16 @@ A character creator, editor, sculptor, rigger, texture baker and renderer in **B
 - [STATUS.md](STATUS.md): what was done last and what is open.
 - [PORTS.md](PORTS.md): outside repos worth porting to Blood, their licences and the order to do them in.
 
-## Three ways to make a character
+## Four ways to make a character
 
 | Way | Start from | Looks like | Commands |
 |---|---|---|---|
 | **Project** | a JSON file and a preset | a simple mannequin, for proportions, colours and pipeline tests; or your own `.obj`, `.gltf` or MetaHuman `.dna` as `base_mesh` | `new`, `apply`, `export` |
 | **Sculpt** | a GNM head or body pack | real anatomy, painted skin, simple hair, 64 joints with fingers | `sculpt`, `hair` |
 | **Fitted** | a folder of fitted parts and painted maps | the best quality here: single hairs, lit skin, drawn muscle form, expressions | `studio`, `carry` |
+| **Sliders** | age, sex, weight, muscle and more | plain but real anatomy in a bodysuit, or in clothes sewn from a pattern | `person` |
+
+Fitted people, slider people and any rigged glTF can then become MetaHumans with `metahuman`.
 
 ## Build (Windows)
 
@@ -27,7 +30,7 @@ blood build human_blood.cli.main -o human_blood.exe
 
 ## Live review on Windows
 
-Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the desktop host with the Windows .NET Framework compiler. Set `BLOOD_REVIEW=0` for unattended builds.
+Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the small desktop host with the Windows .NET Framework compiler. It shows its page in Microsoft Edge WebView2, which Windows 11 includes. The window follows the Windows light or dark setting. Set `BLOOD_REVIEW=0` for unattended builds.
 
 ```powershell
 New-Item -ItemType Directory -Force review/live
@@ -37,11 +40,55 @@ New-Item -ItemType Directory -Force review/live
 
 For manual folder monitoring, run `.\review\Review.cmd .\review\live` with the directory you want to watch. Each saved Blood project gets a named tab. The viewer invokes Blood for the current angle on project or base mesh changes. Relative mesh paths resolve from `human_blood`. Use `--no-render` on edits to skip redundant preview sheets. Other pipelines can overwrite a PNG in the same folder. A `*_turntable_strip.png` from `frames --anim turntable` rotates through its panels. A single PNG supports pan, zoom and markup.
 
-Drag horizontally and vertically to orbit a project through 360° on both axes. **Front** resets orientation. Right-drag to pan, scroll to zoom, and use **Fit** to reset framing. Blood streams 384 px frames while dragging and restores 640 px on release. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch. Choose **Draw** to trace freehand and **Undo** to remove the last stroke. If a render changes mid-review, the old view appears as a draft inset. Send it or drop the snapshot before drawing on the new view.
+Drag to orbit a project through 360° on both axes, or drag the timeline under the render. Hover the timeline to preview an angle. Its yellow ticks are angles with a reference picture. Drag the X/Y/Z compass to orbit, or click one of its ends to look from that side. Right-drag to pan, scroll to zoom, and press **F** to fit. **R**, **P** and **D** pick Rotate, Pan and Draw, and **Space** turns the character all the way round. Drag the gaps between panels to resize them. Blood streams 384 px frames while dragging, 640 px while spinning and 1280 px at rest. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch.
 
-Select Low, Normal, High or Urgent and send. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
+Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, your note keeps the earlier picture, shown under the note field. Send it, or press **×** there to use the new render.
 
-Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`.
+Drop files anywhere on the Feedback panel to send them with a note, paste a picture into the note, or use the paperclip. Any type works, up to 50 MB each. Folders do not. Once the note has words, a file also joins the sentence at the caret. Deleting it there keeps it attached.
+
+Select Low, Normal, High or Urgent and send with the button or **Ctrl+Enter**. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
+
+Attached files are saved beside the note in `<note id>.files/`, and the JSON lists them under `attachments` as paths relative to itself. In the note text, a file name in square brackets, such as `[pose side.png]`, marks where the reviewer placed that file.
+
+Agents should read the note, matching image and attachments, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs, with their `.files` folder, to `inbox/addressed/`. The viewer lists sent notes under the note field and marks a note **Handled** once its pair is moved.
+
+### Change how it looks
+
+The page in `review/ui` is React with [shadcn/ui](https://ui.shadcn.com) components. Its greys, type and seek bar come from StreamBridge. `review/Review.cs` only watches files, runs Blood, saves feedback and notifies T3. Attachments are adapted from [T3 Code](https://github.com/pingdotgg/t3code), with its MIT license in `review/ui/src/t3code`. Keep the greys untinted, so they cannot shift how skin and cloth look, and keep red for what the reviewer drew.
+
+```powershell
+cd review/ui
+npm install
+npm run build      # writes dist/index.html. Commit it, so nobody needs Node to open the viewer
+```
+
+`review/webview2` holds three files from Microsoft's `Microsoft.Web.WebView2` package, version 1.0.4402.50, with its license.
+
+### Compare against pictures or drawings
+
+The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. The reference panel can sit beside the render or wipe across it, and **×** closes it. Feedback records the visible picture's local path.
+
+```powershell
+.\human_blood.exe new hero.json --picture front pictures/portrait.png --picture three pictures/angle.jpg --picture side pictures/profile.png
+```
+
+For an existing project, update its `pictures` object or pass a patch like this to `apply`. The patch replaces the entire map. An empty map clears it.
+
+```json
+{"set":{"pictures":{"front":"pictures/portrait.png","45_20":"pictures/looking-down.jpg","back":"pictures/rear.png"}}}
+```
+
+Kit person files with literal `pictures = dict(front="...", three="...", side="...", body="...", body_side="...")` paths work directly. `three` means 45° and `side` means 90°. Use `left` or a numeric angle for the other side. When face and body views share a direction, use **Body** or **Face** to switch.
+
+For extra local images, rotate to the matching angle and choose **Add a picture for this angle** in the reference panel, or **Add reference** in the toolbar when there is none yet. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
+
+| Filename stem | View |
+|---|---|
+| `front`, `right`, `back`, `left` | Yaw 0°, 90°, 180°, 270° at level pitch |
+| `top`, `bottom` | Pitch 90°, −90° |
+| `45_20`, `315_-15` | Yaw and pitch in whole degrees, separated by an underscore |
+
+Use one picture per direction. Replace or remove the file in that folder to update a reference. The viewer selects an existing image by camera direction and leaves the original drawing unchanged.
 
 ## Project characters
 
@@ -75,10 +122,10 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 ```powershell
 .\human_blood.exe init --project MyGame.uproject --route metahuman --quality high
 .\human_blood.exe check cole
-.\human_blood.exe import cole --project MyGame.uproject --editor UnrealEditor-Cmd.exe --json
+.\human_blood.exe import cole --project MyGame.uproject --editor UnrealEditor.exe --json
 ```
 
-`import` prepares the files and prints the Unreal command. `ue_bridge/import_manifest.py` brings them in as a static mesh, `SM_<who>`, and has not been tested in a live editor. For a skinned mesh, import the `.gltf` in Unreal.
+`import` prepares the files and prints the Unreal command, which brings in the rigged mesh with its materials and a walk. See [Into Unreal](#into-unreal).
 
 ## Sculpting GNM heads and bodies
 
@@ -100,21 +147,85 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 .\human_blood.exe dna SKM_Face.dna --shape edited.obj --out new.dna      # the new shape in the same file
 ```
 
+Bend a body as Unreal does, with the small bones that keep knees, elbows and shoulders full:
+
+```powershell
+.\human_blood.exe dna SKM_Body.dna --bend 'calf_l=0,0,-90 lowerarm_r=0,0,60' --out bent.obj    # --plain leaves the small bones out
+```
+
 - `--shape` takes an `.obj` that `dna` wrote and you edited, with its points in the same order, or a project whose `base_mesh` is that `.dna`, with landmarks to sculpt it.
 - Only the finest level of detail is read and changed. Files of version 2.2 and later work; older ones are refused.
 - In Unreal, attach the new file with `unreal.DNAImporterLibrary.import_and_attach_dna(file, skeletal_mesh, True)`. The engine's own files are in `Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA`.
 
-## Fitted characters
-
-Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`), their painted maps and the approved body drawing (`<who>_body_sheet.png`). The folder can be anywhere and is not in this repository.
+## People from sliders
 
 ```powershell
-.\human_blood.exe studio fit --who maya --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
-.\human_blood.exe studio fit --who maya --sheet bust --out bust.png --scale 2 --ss 3 --lights 80   # three heads
-.\human_blood.exe carry fit --who maya --out export --size 2048                                    # rigged glTF, maps and checks
+$mpfb = 'anny\src\anny\data\mpfb2'       # from a clone of naver/anny; MakeHuman's CC0 shapes
+.\human_blood.exe person $mpfb --gender 1 --weight 0.8 --age 0.9 --out person.png
+.\human_blood.exe person $mpfb --gender 1 --wear dress_pencil_specification.json --out dressed.png
 ```
 
-For a quick look use `--scale 0.5 --ss 2 --lights 24`. Many corrections in `sheet.blood` and the half-up hair in `groom.blood` were made for Maya, so another person needs their own.
+- Writes the picture, and `person.gltf` with the 17 bones beside it. Sliders run from 0 to 1; ages are 0 baby, 0.33 child, 0.67 young adult, 1 old.
+- `--wear` takes a pattern file of [GarmentCode](https://github.com/maria-korosteleva/GarmentCode) (`assets/Patterns/*_specification.json`), sizes it to the person, sews it and lets it hang. Give it more than once for several pieces.
+
+## MetaHumans from other people
+
+```powershell
+$dna = 'UE_5.9\Engine\Plugins\MetaHuman\MetaHumanCoreTechLib\Content\ArchetypeDNA'
+.\human_blood.exe metahuman fit --who <who> --face $dna\SKM_Face.dna --body $dna\SKM_Body.dna --out metahuman
+.\human_blood.exe metahuman person.gltf --who ann --face $dna\SKM_Face.dna --body $dna\SKM_Body.dna --out metahuman
+```
+
+Lays Epic's head and body onto the person, moves the bones along and writes `<who>_face.dna` and `<who>_body.dna`. Fitted parts are shaped by their [look file](#the-look-file-what-is-particular-to-one-person) first. A glTF needs the bone names of Unreal, Mixamo or 3ds Max Biped, a separate `.bin`, and arms held away from the body.
+
+## Hair from a sculpted shape
+
+```powershell
+.\human_blood.exe shape-hair hair.obj head.obj --count 60000 --out hair_out
+```
+
+Traces single hairs along the locks of a solid hair mesh (metres, z up) and writes them as an Unreal Groom (`hair.abc`).
+
+## Into Unreal
+
+```powershell
+UnrealEditor.exe MyGame.uproject -ExecCmds="py C:/full/path/ue_bridge/import_human.py --who maya --carry C:/full/path/export --metahuman C:/full/path/metahuman"
+```
+
+`--carry` is a folder of `carry` or `export`, `--metahuman` one of `metahuman`; either may be left out. The project needs the plugins `PythonScriptPlugin` and `EditorScriptingUtilities`, and for hair and MetaHumans `HairStrands`, `AlembicHairImporter`, `RigLogic` and `MetaHumanCharacter`. Everything lands in `/Game/Humans/<who>`.
+
+## Fitted characters
+
+Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their painted maps. The folder can be anywhere and is not in this repository.
+
+```powershell
+.\human_blood.exe studio fit --who <who> --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
+.\human_blood.exe studio fit --who <who> --sheet bust --out bust.png --scale 2 --ss 3 --lights 80   # three heads
+.\human_blood.exe carry fit --who <who> --out export --size 2048                                    # rigged glTF, maps and checks
+```
+
+For a quick look use `--scale 0.5 --ss 2 --lights 24`. For the most natural light add `--trace 128`: it follows single paths of light through skin and hair, and takes minutes instead of seconds. Fewer paths are quicker and grainier. `studio`, `carry` and `metahuman` print which look file they used.
+
+### The look file: what is particular to one person
+
+`studio`, `carry` and `metahuman` read `<who>_look.json` from the folder of fitted parts, or the file given with `--look`. Without one, the parts and pictures are used as they come, with brown eyes and brown hair. Every field is optional, and a misspelled field stops the command. Start small:
+
+```json
+{"iris": [96, 118, 138], "brows_linear": [0.09, 0.055, 0.032], "hair": {"linear": [0.34, 0.23, 0.12]}}
+```
+
+[`looks/maya.json`](looks/maya.json) is a full example. Copy it next to her parts as `maya_look.json`, or pass `--look looks/maya.json`. Its shape corrections fit her body only, so do not reuse them for someone else.
+
+| Field | What it sets |
+|---|---|
+| `iris`, `skin` | Colours, sRGB 0 to 255. `skin` replaces the body picture's colour with one tone and hides tattoos |
+| `brows_linear` | Eyebrow colour, linear 0 to 1 |
+| `hair` | `linear` colour, `fringe_linear`, `hairline`, `tie`, `puff`, `ends`, `tail`, `taper`, `forward`, `gain` |
+| `bust_hair`, `body_hair` | The same fields, for one sheet only. `carry` uses `body_hair` |
+| `head` | Paint to take out of the face picture: `cap_linear` (a grey painted hair cap), `lid_linear` (painted lashes), `band` (a dark band under the jaw). `grain` is the corner of a clean 300 px square of skin. Shape: `nostrils`, `bridge`, `jaw`, `jaw_out`, `jaw_in` |
+| `body` | Shape: `arms_back`, `smooth`, `shorts`, `legs`, `thighs`, `knees`, `feet`, `hips`, `seat`. Paint: `drawing` lays the creases of `<who>_body_sheet.png` over the skin, `tips` places nails and hand detail, `top_gain`, `legs_gain`, `mirror_legs` |
+
+The only hairstyle for fitted characters is half-up. Another style needs code in `groom.blood`.
 
 `carry` writes into `--out`:
 
@@ -129,18 +240,19 @@ For expressions, make a pack once from the `FaceXModel` folder of [ICT-FaceKit](
 
 ```powershell
 .\human_blood.exe pack-faces ICT-FaceKit\FaceXModel faces.bin
-.\human_blood.exe carry fit --who maya --out export --faces faces.bin
+.\human_blood.exe carry fit --who <who> --out export --faces faces.bin
 ```
 
-The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, `mouthSmileRight`, ...), in LOD 1 too. It needs a face with open eyes and a closed mouth, and has only been tried on Maya.
+The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, `mouthSmileRight`, ...), in LOD 1 too. It needs a face with open eyes and a closed mouth.
 
 ## Limits
 
 - Fitted characters have 17 bones: no fingers. Only GNM characters have them.
 - `lod2` has no expressions and no eyelashes.
 - A closed eyelid shows the dark lash line painted into the skin map, stretched.
-- Skirts are the only cloth that hangs, and only in `pose` and `frames`: exports have them on the bones. Ruffled ones can sink a few points into the body on a long stride.
-- `dna` moves the skin but not the bones, so keep to changes that leave eyes, mouth and joints where they are.
+- Project skirts hang in `pose`, `frames` and the walk inside exported glTFs; other animations move them by the bones. Clothes from patterns hang once, standing, and then follow the bones. Ruffled skirts can sink a few points into the body on a long stride.
+- `metahuman` turns over a few hundred of the 122,000 triangles, on the inner lips and between the toes. People with few triangles leave facets.
+- `studio --trace` finds the lamps by chance, so dark places stay grainy the longest. Its hair is darker than in the plain studio, and faint lines show on the neck.
 - `load_mh_target` (MakeHuman shapes) works in code but no command uses it.
 
 ## Modules
@@ -173,12 +285,19 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `likeness.blood` | Face proportions, similarity score, fitting step |
 | `surf.blood` | Fitted parts: loading, normals, and shaping of body and clothes |
 | `groom.blood` | Half-up hair in locks and single hairs, wisps, eyelashes |
+| `look.blood` | The look file: what is particular to one fitted person |
 | `fiber.blood` | How hair scatters light |
 | `studio.blood` | Renderer for `studio`: area lights, shadows, skin, eyes, hair, cloth, nails |
-| `sheet.blood` | The body and portrait sheets: parts, corrections, cameras |
+| `sheet.blood` | The body and portrait sheets: parts, the look applied to them, cameras |
 | `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
 | `transfer.blood` | Clothes take their weights from the skin under them |
 | `expression.blood` | Face shapes carried over from another face |
 | `simplify.blood` | Fewer triangles for lighter copies |
 | `export.blood` | `carry`: fitted parts and hair cards on the rig, maps, lighter copies, checks |
-| `ue_bridge/import_manifest.py` | Imports a manifest inside Unreal |
+| `dna_pose.blood` | Bends a MetaHuman body with its small helper bones |
+| `wrap.blood`, `rigged.blood` | `metahuman`: Epic's meshes laid onto a person; rigged glTFs from elsewhere |
+| `anny.blood` | `person`: age, sex, weight, muscle and build from MakeHuman's shapes |
+| `sewing.blood` | Clothes sewn from GarmentCode's pattern files |
+| `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
+| `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
+| `ue_bridge/import_human.py` | Brings a person into Unreal: rigged mesh, materials, hair, MetaHuman |

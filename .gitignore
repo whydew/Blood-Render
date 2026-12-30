@@ -2,6 +2,7 @@
 .blood/
 *.exe
 *.dll
+!human_blood/review/webview2/*.dll
 *.lib
 *.obj
 *.pdb
@@ -11,3 +12,5 @@ human_blood/out/
 human_blood/test_run/
 human_blood/review/live/
 **/.review/
+*.refs/
+__pycache__/

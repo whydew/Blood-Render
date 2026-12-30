@@ -12,7 +12,7 @@ pub fn add_strands(mut a: Strands, b: Strands) {
 /// `thick` tells for a place how close the hairs stand, 0 to 1; `n` hairs are tried.
 pub fn grow_stubble(face: Part, n: u64, long: f32, tone: Vec3, thick: Vec3 -> f32) -> Strands {
     let k: u64 = 12        // as lashes have, to be drawn with them
-    let out = Strands { k, pts: [], tone: [], wide: [], taper: 0.7, root: v3(1.0, 1.0, 1.0), grown: [] }
+    let out = Strands { k, pts: [], tone: [], wide: [], taper: 0.7, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     // triangles by the skin they cover, bare ones left out
     let upto: Vec<f32> = []
     let which: Vec<u64> = []

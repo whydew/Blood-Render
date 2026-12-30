@@ -49,7 +49,7 @@ pub fn down_arm(j: Joints, q: Vec3) -> f32 {
 pub fn remeasure(mut s: Shell, j: Joints) { for i in 0..s.pos.len() { s.down[i] = down_arm(j, s.pos[i]) } }
 
 /// The body below the ears as one closed skin.
-pub fn body_shell(p: Person) -> Shell fails { Err } {
+pub fn body_shell(p: Sitter) -> Shell fails { Err } {
     let j = joints_of(p.rig)?
     let is_arm: Vec<bool> = []
     for n in p.rig.names { is_arm.push(n.contains("upperarm") || n.contains("lowerarm") || n.contains("hand") || n.contains("wrist") || n.contains("index") || n.contains("middle") || n.contains("ring") || n.contains("pinky") || n.contains("thumb")) }

@@ -1080,13 +1080,13 @@ pub fn extend_edges(mut p: Part, len: f32, slot: u32, within: f32) {
 
 /// A finger or toe tip on the fitted body (both sides alike): where it ends, where it points, where its nail
 /// faces, how far the nail's middle lies to the side, and its width and length.
-priv struct Tip {
-    at: Vec3
-    way: Vec3
-    up: Vec3
-    side: f32
-    wide: f32
-    long: f32
+pub struct Tip {
+    pub at: Vec3
+    pub way: Vec3
+    pub up: Vec3
+    pub side: f32
+    pub wide: f32
+    pub long: f32
 }
 
 /// A corner of a skin triangle by a nail: place in the picture, distance back from the tip and sideways (in nail
@@ -1099,29 +1099,6 @@ pub struct NailCorner {
     pub side: f32
     pub facing: f32
 }
-
-/// The ends of her right fingers, thumb first, then of her toes (on the fitted body, before anything is moved).
-priv fn finger_tips() -> Vec<Tip> {
-    let toe = v3(0.13, 0.95, -0.25)
-    let sky = v3(0.0, 0.0, 1.0)
-    // fingers curl about the line of the knuckles, so a nail faces across that and the finger
-    let f: fn(Vec3, Vec3, f32, f32, f32) -> Tip = { at, way, side, wide, long => Tip { at, way, up: v3(-way.z, 0.0, way.x), side, wide, long } }
-    [
-        Tip { at: v3(24.27, 26.45, 75.76), way: v3(-0.29, 0.52, -0.80), up: v3(0.35, 1.0, 0.2), side: 0.18, wide: 1.25, long: 1.35 },
-        f(v3(25.47, 26.23, 70.57), v3(-0.70, 0.29, -0.66), 0.10, 1.05, 1.20),
-        f(v3(25.07, 24.69, 69.51), v3(-0.81, 0.33, -0.48), -0.06, 1.08, 1.25),
-        f(v3(24.30, 22.58, 70.02), v3(-0.86, 0.42, -0.29), 0.10, 1.02, 1.20),
-        f(v3(24.35, 20.19, 71.59), v3(-0.86, 0.49, -0.16), 0.10, 0.90, 1.00),
-        Tip { at: v3(14.25, 18.95, 1.30), way: toe, up: v3(0.0, 0.3, 1.0), side: 0.0, wide: 1.70, long: 1.30 },
-        Tip { at: v3(16.45, 18.11, 0.52), way: toe, up: sky, side: 0.0, wide: 0.75, long: 0.75 },
-        Tip { at: v3(18.02, 16.81, 0.43), way: toe, up: sky, side: -0.20, wide: 0.68, long: 0.68 },
-        Tip { at: v3(19.12, 15.34, 0.42), way: toe, up: sky, side: -0.25, wide: 0.62, long: 0.62 },
-        Tip { at: v3(19.77, 13.60, 0.42), way: toe, up: sky, side: -0.15, wide: 0.55, long: 0.52 },
-    ]
-}
-
-/// Her body has no nails: find the skin they belong on, three corners a triangle. Call before anything is moved.
-pub fn nail_spots(p: Part) -> Vec<NailCorner> { nails_at(p, finger_tips()) }
 
 /// The same for a body with a skeleton: every finger's last two bones say where its end is and which way is up.
 pub fn nails_of(p: Part, held: [Held], rig: Rig) -> Vec<NailCorner> fails { Err } {
@@ -1140,10 +1117,12 @@ pub fn nails_of(p: Part, held: [Held], rig: Rig) -> Vec<NailCorner> fails { Err 
         for i in 0..p.pos.len() { if held[i].b[0].to_u64() == end { let d = v_dot(v_sub(p.pos[i], c), way); if d > far { far = d; at = p.pos[i] } } }
         tips.push(Tip { at, way, up: v_sub(v_scale(was, v_dot(way, was)), way), side: 0.0, wide: size[f].0, long: size[f].1 })
     }
-    nails_at(p, tips)
+    nail_spots(p, tips)
 }
 
-priv fn nails_at(p: Part, tips: [Tip]) -> Vec<NailCorner> {
+/// The fitted body has no nails: find the skin they belong on, three corners a triangle. `tips` are the ends of the
+/// right fingers and toes. Call before anything is moved.
+pub fn nail_spots(p: Part, tips: [Tip]) -> Vec<NailCorner> {
     let out: Vec<NailCorner> = []
     for tip in tips {
         let way = v_norm(tip.way)

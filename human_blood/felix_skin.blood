@@ -132,7 +132,7 @@ priv fn pierced(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3, far: f32) -> bool {
 }
 
 /// The picture without the fine strokes of its pen: every point the mean of those near it that are nearly as light.
-priv fn calm(img: Image) -> Image needs { std.tasks.Tasks } {
+priv fn calm_at(img: Image) -> Image needs { std.tasks.Tasks } {
     let out = Image { w: img.w, h: img.h, data: img.data.clone() }
     std.tasks.par_for_chunks_mut(mut out.data, img.w * 3, { y, mut row =>
         for x in 0..img.w {
@@ -159,7 +159,7 @@ priv fn calm(img: Image) -> Image needs { std.tasks.Tasks } {
 }
 
 /// Paint `skin_face.png` and `skin_body.png` in `work`.
-pub fn felix_paint(mut p: Person, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn felix_paint(mut p: Sitter, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let lin = srgb_table()
     let cams = read_floats(std.path.join(work, "sights.bin"))?
     p.set_head(felix_head(p, model, work))
@@ -174,7 +174,7 @@ pub fn felix_paint(mut p: Person, model: FaceModel, work: str) -> str needs { st
     for i in 0..5 {
         let j: u64 = if i < 3 { i } else { i - 2 }
         let s = Sight { yaw: cams[j * 5], pitch: cams[j * 5 + 1], k: cams[j * 5 + 2], x: cams[j * 5 + 3], y: cams[j * 5 + 4] }
-        let img = calm(read_png(std.path.join(work, "in/portrait-bald-${names[i]}.png"))?)
+        let img = calm_at(read_png(std.path.join(work, "in/portrait-bald-${names[i]}.png"))?)
         let nudge = Nudge { at: [], by: [], reach: 45.0 }
         if j < 2 {
             let mine = read_marks(std.path.join(work, "seen_${names[i]}.lm"))?
@@ -442,7 +442,7 @@ priv fn hand_tint(a: Arm, q: Vec3, qn: Vec3) -> Vec3 {
 
 /// The body in Unreal's own colours turned to his tone, chest, back and legs from the undressed sheet, navy briefs.
 /// Writes `skin_body.png` and `skin_body_n.png`.
-pub fn felix_paint_body(mut p: Person, model: FaceModel, work: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn felix_paint_body(mut p: Sitter, model: FaceModel, work: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let lin = srgb_table()
     let tb = read_floats(std.path.join(work, "tone.bin"))?
     let tone = v3(tb[0], tb[1], tb[2])

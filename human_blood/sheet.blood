@@ -2,6 +2,9 @@ namespace human_blood
 
 // Sheets: the approved turnarounds as camera set-ups, and the scene for a fitted character.
 
+/// Side of the square of skin whose grain fills smooth places of the face's picture.
+const GRAIN: u64 = 300
+
 priv fn load_maps(dir: str, names: [str]) -> Vec<Image> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let raw: Vec<Vec<u8>> = []
     for n in names { raw.push(std.sys.Fs.read(std.path.join(dir, "$n.png"))?) }
@@ -18,7 +21,7 @@ priv fn try_png(b: [u8]) -> Image {
     decode_png(b) catch { Err { .. } => Image { w: 0, h: 0, data: [] } }
 }
 
-/// The middle of an eyeball, where it looks and how big it is (slot 2 her left, 3 her right).
+/// The middle of an eyeball, where it looks and how big it is (slot 2 the left one, 3 the right).
 priv fn eyeball(face: Part, slot: u32) -> Eyeball {
     // pole of the ball: the corner nearest the middle of the picture
     let best: f32 = 9.0
@@ -42,69 +45,63 @@ priv fn eyeball(face: Part, slot: u32) -> Eyeball {
     Eyeball { c, gaze: v_norm(v_sub(pole, c)), r, iris: 0.72 }
 }
 
-/// What her fitted thighs lack against the approved body sheet, seen from in front, behind and the side.
-priv fn leg_rows() -> Vec<LegRow> {
-    let r: fn(f32, f32, f32, f32, f32) -> LegRow = { z, outer, inner, front, back => LegRow { z, outer, inner, front, back } }
-    [r(36.0, 0.0, 0.0, 0.0, 0.0), r(42.0, 0.0, 0.5, 0.26, -0.21), r(48.0, 0.1, 0.8, 0.15, -0.85), r(51.0, 0.25, 0.6, 0.05, -0.55), r(53.0, 0.4, 0.5, 0.15, -0.35), r(56.0, 0.75, 0.3, 0.15, -0.35), r(58.0, 0.9, 0.5, 0.15, -0.45),
-     r(61.0, 0.9, 0.8, 0.0, -0.55), r(64.0, 0.85, 0.9, -0.2, -0.55), r(66.0, 1.0, 0.6, -0.25, -0.45), r(69.0, 0.85, 0.6, -0.45, -0.65), r(72.0, 0.2, 0.6, -0.85, -0.85), r(77.0, 0.1, 0.4, -0.85, -0.85)]
+/// Apply the look's `smooth` entries for one part.
+priv fn smooth_part(mut p: Part, name: str, look: PersonLook) {
+    for s in look.smooth { if s.part == name { iron(mut p, s.at, s.size, s.passes, s.plump) } }
 }
 
-/// Side outline of her seat on the approved body sheet, from the fold up: height, how far back.
-priv fn seat_line() -> Vec<(f32, f32)> {
-    [(74.4, -11.5), (75.4, -12.3), (76.6, -13.0), (78.0, -13.6), (79.6, -14.1), (81.3, -14.5), (83.1, -14.5), (84.9, -14.3), (86.6, -13.8), (88.4, -13.0), (90.1, -11.9), (91.9, -10.5), (93.7, -8.8), (95.4, -7.0), (97.0, -5.4)]
-}
-
-/// What she wears on a sheet: the black tee of the portrait, or tank top and shorts.
-pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, Head) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+/// The person on a sheet: with the top and legs on the body sheet, with the tee on the portrait. What is done to the
+/// fitted parts beyond mending cut edges comes from the look.
+pub fn load_studio(dir: str, who: str, look: PersonLook, body: bool, with_hair: bool) -> (Studio, Head) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let face = load_part(dir, who, "face")?
     let skin = load_part(dir, who, "body")?
-    // the jaw's outline is read off the approved profile
     let o = measure_head(face, []).o
-    lift_nostrils(mut face, o, 0.40)
-    curve_bridge(mut face, o, 0.32)
-    square_jaw(mut face, o, [(2.95, -4.5), (2.95, -5.7), (3.2, -6.75), (3.9, -7.6), (5.25, -8.55), (6.5, -9.35), (7.5, -10.1)], 0.36, 0.50)
-    let nails: Vec<NailCorner> = if body { nail_spots(skin) } else { [] }
-    let hands: Option<Hands> = if body { find_hands(skin) } else { .None }
+    if look.nostrils != 0.0 { lift_nostrils(mut face, o, look.nostrils) }
+    if look.bridge != 0.0 { curve_bridge(mut face, o, look.bridge) }
+    if look.jaw is .Some(j) { square_jaw(mut face, o, j.edge, j.out, j.in) }
+    let nails: Vec<NailCorner> = if body { nail_spots(skin, look.tips) } else { [] }
+    let hands: Option<Hands> = if body { find_hands(skin, look.tips) } else { .None }
     let tops: Vec<Part> = []
     if body {
         let top = load_part(dir, who, "top")?
         tidy_edges(mut top)
         extend_edges(mut skin, 2.6, skin.slot[0], 99.0)
-        iron(mut top, v3(13.5, 1.0, 117.5), v3(4.0, 11.0, 4.5), 12, 0.0)
-        iron(mut top, v3(8.7, 6.0, 133.0), v3(5.0, 11.0, 9.0), 8, 0.0)
+        smooth_part(mut top, "top", look)
         calm_edges(mut top, 105.0)
-        // the fit pressed a groove into her under the straps
-        iron(mut face, v3(8.6, 6.8, 133.8), v3(4.5, 7.0, 4.6), 25, 0.0)
+        smooth_part(mut face, "face", look)
         extend_edges(mut face, 2.6, 8, 9.5)
-        relax_arms(mut skin, mut face, 13.3)
+        if look.arms_back != 0.0 { relax_arms(mut skin, mut face, look.arms_back) }
         keep_apart(mut skin, top, top.pos.len(), 93.0, 128.0)
         let bare: Vec<Part> = [skin, face]
         settle(mut top, bare, 126.0, 0.30)
         face = bare.pop() catch { std.NotFound => fail Err { msg: "face" } }
         skin = bare.pop() catch { std.NotFound => fail Err { msg: "skin" } }
         let legs = load_part(dir, who, "legs")?
-        finer(mut legs)
-        lower_hem(mut legs, 4.2)
-        close_legs(mut legs, 79.0)
-        let low: Vec<Part> = [skin, legs]
-        fill_legs(mut low, leg_rows())
-        legs = low.pop() catch { std.NotFound => fail Err { msg: "legs" } }
-        skin = low.pop() catch { std.NotFound => fail Err { msg: "skin" } }
-        part_thighs(mut legs, 80.0)
-        fill_thighs(mut skin, 0.62, [(45.0, 0.0), (52.0, 0.4), (57.0, 1.0), (61.0, 2.4), (65.0, 3.4), (74.0, 3.8), (79.0, 1.0), (83.0, 0.0)])
-        fill_thighs(mut skin, -0.55, [(62.0, 0.0), (67.0, 0.3), (70.0, 0.6), (76.0, 0.6), (80.0, 0.0)])
-        fill_thighs(mut legs, -0.55, [(66.0, 0.5), (75.0, 0.5), (80.0, 0.3), (84.0, 0.0)])
-        fill_thighs(mut legs, 0.62, [(62.0, 1.6), (73.0, 1.6), (79.0, 0.8), (83.0, 0.0)])
-        shape_knees(mut skin)
-        straight_feet(mut skin)
-        iron(mut skin, v3(26.5, 3.0, 82.5), v3(6.5, 8.0, 6.0), 30, 0.22)
-        widen_hips(mut legs, [(69.0, -0.2), (71.0, -0.45), (73.5, -0.35), (74.8, 0.2), (76.5, 0.6), (80.0, 0.75), (83.0, 0.45), (86.5, -0.1), (90.0, -0.25), (95.0, 0.0)])
+        if look.shorts is .Some(s) {
+            finer(mut legs)
+            lower_hem(mut legs, s.lower)
+            close_legs(mut legs, s.close)
+        }
+        if look.legs.len() > 0 {
+            let low: Vec<Part> = [skin, legs]
+            fill_legs(mut low, look.legs)
+            legs = low.pop() catch { std.NotFound => fail Err { msg: "legs" } }
+            skin = low.pop() catch { std.NotFound => fail Err { msg: "skin" } }
+        }
+        if look.shorts is .Some(s) { part_thighs(mut legs, s.hollow) }
+        for t in look.thighs { if t.part == "skin" { fill_thighs(mut skin, t.ahead, t.line) } else { fill_thighs(mut legs, t.ahead, t.line) } }
+        if look.knees { shape_knees(mut skin) }
+        if look.feet { straight_feet(mut skin) }
+        smooth_part(mut skin, "skin", look)
+        if look.hips.len() > 0 { widen_hips(mut legs, look.hips) }
         let set: Vec<Part> = [top, legs, skin]
-        round_seat(mut set, seat_line())
+        if look.seat.len() > 0 { round_seat(mut set, look.seat) }
         skin = set.pop() catch { std.NotFound => fail Err { msg: "skin" } }
         legs = set.pop() catch { std.NotFound => fail Err { msg: "legs" } }
-        hug_hem(mut legs, skin, 0.35)
-        tuck_middle(mut legs)
+        if look.shorts.is_some() {
+            hug_hem(mut legs, skin, 0.35)
+            tuck_middle(mut legs)
+        }
         set.push(legs)
         for s in move set { tops.push(s) }
     } else {
@@ -117,8 +114,10 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
     }
     names.push("${who}_sclera")
     let pics = load_maps(dir, names)?
-    let drawn = if body { load_maps(dir, ["${who}_body_sheet"])? } else { [] }
+    let drawn = if body && look.drawing { load_maps(dir, ["${who}_body_sheet"])? } else { [] }
     let views = body_shots(o)
+    let one = v3(1.0, 1.0, 1.0)
+    let gains: [Vec3; 4] = [one, one, if body { look.top_gain } else { one }, if body { look.legs_gain } else { one }]
     let maps: Vec<Maps> = []
     let sclera = Image { w: 0, h: 0, data: [] }
     let hold: Vec<Image> = []
@@ -129,18 +128,20 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
             if hold.len() == 2 {
                 let normal = hold.pop() catch { std.NotFound => fail Err { msg: "pictures" } }
                 let color = hold.pop() catch { std.NotFound => fail Err { msg: "pictures" } }
-                if maps.len() == 0 { even_grain(mut color, 1400, 880, 300); if body { fade_neck(mut color, 0.76, 0.90); paint_form(mut color, face, 0.0, drawn[0], views[0], views[2], views[3], 142.0) } }
+                if maps.len() == 0 {
+                    even_grain(mut color, look.grain.0, look.grain.1, GRAIN)?
+                    if body && look.skin is .Some(tone) { fade_neck(mut color, 0.76, 0.90, tone) }
+                    if drawn.len() > 0 { paint_form(mut color, face, 0.0, drawn[0], views[0], views[2], views[3], 142.0) }
+                }
                 if maps.len() == 1 {
-                    one_tone(mut color)
-                    if body {
-                        paint_form(mut color, skin, 1.0, drawn[0], views[0], views[2], views[3], 200.0)
-                    }
+                    if look.skin is .Some(tone) { one_tone(mut color, tone) }
+                    if drawn.len() > 0 { paint_form(mut color, skin, 1.0, drawn[0], views[0], views[2], views[3], 200.0) }
                     if hands is .Some(h) { paint_hands(mut color, mut normal, h, 1.0, srgb_table()) }
                     paint_nails(mut color, nails, 1.0)
                 }
-                if body && maps.len() == 3 { same_halves(mut color) }
+                if body && maps.len() == 3 && look.mirror_legs { same_halves(mut color) }
                 if body && maps.len() >= 2 { even_light(mut color, 0.8) }
-                maps.push(Maps { gain: if !body || maps.len() < 2 { v3(1.0, 1.0, 1.0) } else if maps.len() == 2 { v3(2.85, 3.2, 3.75) } else { v3(5.8, 5.4, 5.8) }, color, normal })
+                maps.push(Maps { gain: gains[maps.len()], color, normal })
             }
         }
         i += 1
@@ -161,12 +162,11 @@ pub fn load_studio(dir: str, who: str, body: bool, with_hair: bool) -> (Studio, 
     under.push(skin)
     for t in move tops { under.push(t) }
     let head = measure_head(face, under)
-    grow_brows(mut lashes, face, maps[0].color, head.o.z, v3(0.022, 0.0115, 0.0075))
-    let style = half_up_style()
-    if body { style.ends = -31.0; style.taper = 7.0; style.base = v_scale(style.base, 2.0) } else { style.forward = 4.6 }
+    grow_brows(mut lashes, face, maps[0].color, head.o.z, look.brows)
+    let style = look.hair.clone()
     if !with_hair { style.strands = 1 }
     let hair = grow_half_up(face, head, style)
-    (Studio { surf, maps, iris: paint_iris(v3(66.0, 36.0, 20.0), 1), sclera, eyes, hair, lashes, lin: srgb_table(), paper: v3(0.973, 0.853, 0.691), finished: false }, head)
+    (Studio { surf, maps, iris: paint_iris(look.iris, 1), sclera, eyes, hair, lashes, lin: srgb_table(), paper: v3(0.973, 0.853, 0.691), paths: 0, finished: false, paint: HeadPaint { cap: look.cap, lid: look.lid, band: look.band } }, head)
 }
 
 /// The three heads of the portrait sheet, 1774 x 887.
@@ -188,8 +188,8 @@ pub fn body_shots(o: Vec3) -> Vec<Shot> {
 }
 
 /// Photograph a sheet; `only` picks single figures ("" for all, else like "0,2").
-pub fn photograph(dir: str, who: str, body: bool, scale: f32, ss: u64, lights: u64, only: str, with_hair: bool) -> Image needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
-    let got = load_studio(dir, who, body, with_hair)?
+pub fn photograph(dir: str, who: str, look: PersonLook, body: bool, scale: f32, ss: u64, lights: u64, only: str, with_hair: bool, paths: u64) -> Image needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let got = load_studio(dir, who, look, body, with_hair)?
     let s = got.0
     let o = got.1.o
     let shots = if body { body_shots(o) } else { bust_shots(o) }
@@ -201,7 +201,7 @@ pub fn photograph(dir: str, who: str, body: bool, scale: f32, ss: u64, lights: u
     let want = only.split(",")
     for i in 0..shots.len() {
         if only.len() > 0 && !want.contains("$i") { continue }
-        shoot(mut img, s, shots[i], scale, ss, lights, half, center)
+        shoot(mut img, s, shots[i], scale, ss, lights, half, center, paths)
     }
     img
 }

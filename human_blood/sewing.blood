@@ -1,0 +1,604 @@
+namespace human_blood
+
+// Clothes from sewing patterns: flat panels, sized to a person, cut, sewn together and hung on the body.
+//
+// Reads the pattern files of GarmentCode at 3b3c23c (MIT licence): the panels with straight, quadratic, cubic and round
+// edges, where each panel stands round the body, and which edge is sewn to which. Ported from its pygarment/meshgen:
+// boxmeshgen.py (equal points on both sides of a seam, sewn points made one) and pattern/utils.py (edges).
+// Changes: a pattern is sized to the person by the girths and heights below, the cloth is cut by our own triangulation
+// instead of CGAL, and it hangs with cloth.blood instead of Warp. The programs that draw patterns are not here.
+
+const SEW_STEP: f32 = 0.017         // metres between points of the cloth
+const SEW_SLIP: f32 = 0.1           // of its way that cloth on the body still goes
+const SEW_PULL: u64 = 260           // steps that draw the seams together
+
+@derive(std.Json)
+priv struct GcEdge {
+    endpoints: Vec<u64>
+    curvature: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct GcPanel {
+    vertices: Vec<Vec<f32>>
+    edges: Vec<GcEdge>
+    translation: Vec<f32>
+    rotation: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct GcPattern {
+    panels: Map<str, GcPanel>
+    stitches: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct GcFile { pattern: GcPattern }
+
+/// How a body is built, in metres; heights are above the ground.
+pub struct Sizes {
+    pub heights: [f32; 7]           // ground, crotch, hips, waist, bust, shoulder beside the neck, top of the head
+    pub hips: f32
+    pub waist: f32
+    pub bust: f32
+    pub shoulder: f32               // from the middle to the tip
+    pub arm: f32                    // shoulder to wrist
+    pub droop: f32                  // how far the arm hangs below level, radians
+    pub mid: f32                    // how far the middle of the waist is in front
+}
+
+/// The body GarmentCode's own patterns are drawn for (assets/bodies/mean_all.yaml).
+priv fn mean_sizes() -> Sizes {
+    Sizes { heights: [0.0, 0.765, 0.853, 1.088, 1.2, 1.441, 1.72], hips: 1.035, waist: 0.843, bust: 0.998, shoulder: 0.182, arm: 0.54, droop: 0.794, mid: 0.0 }
+}
+
+/// Length of the tape round points seen from above.
+priv fn girth(move pts: Vec<Vec3>) -> f32 {
+    if pts.len() < 3 { return 0.0 }
+    pts.sort_by { a, b => if a.x == b.x { by_f32(a.y, b.y) } else { by_f32(a.x, b.x) } }
+    let sum: f32 = 0.0
+    for back in [false, true] {
+        let hull: Vec<Vec3> = []
+        for i in 0..pts.len() {
+            let p = pts[if back { pts.len() - 1 - i } else { i }]
+            while hull.len() > 1 && flat_side(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 { hull.truncate(hull.len() - 1) }
+            hull.push(p)
+        }
+        for i in 1..hull.len() { sum += v_len(v_sub(v3(hull[i].x, hull[i].y, 0.0), v3(hull[i - 1].x, hull[i - 1].y, 0.0))) }
+    }
+    sum
+}
+
+/// Twice the area of a, b, c seen from above; positive when they go against the clock.
+priv fn flat_side(a: Vec3, b: Vec3, c: Vec3) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn of_arm(bone: str) -> bool {
+    for w in ["arm", "hand", "thumb", "index", "middle", "ring", "pinky"] { if bone.contains(w) { return true } }
+    false
+}
+
+priv fn spot_of(rig: Rig, bone: str) -> Vec3 fails { Err } {
+    rig.bones[rig.names.index_of(bone) ?? fail Err { msg: "clothes need a skeleton with the bone $bone" }].rest
+}
+
+priv fn tape_at(trunk: [Vec3], z: f32) -> f32 {
+    let at: Vec<Vec3> = []
+    for p in trunk { if (p.z - z).abs() < 0.015 { at.push(p) } }
+    girth(move at)
+}
+
+/// Measure a standing person with a mannequin skeleton.
+pub fn sizes_of(m: Mesh, rig: Rig) -> Sizes fails { Err } {
+    let up = spot_of(rig, "upperarm_r")?
+    let hand = spot_of(rig, "hand_r")?
+    let neck = spot_of(rig, "neck_01")?.z
+    let over: f32 = 0.0
+    let trunk: Vec<Vec3> = []
+    let top: f32 = 0.0
+    let crotch: f32 = 1e9
+    for i in 0..m.pos.len() {
+        let p = m.pos[i]
+        top = std.f32.max(top, p.z)
+        let b = rig.names[rig.held[i].b[0].to_u64()]
+        if b != "head" && b != "neck_01" && (p.x.abs() - 0.13).abs() < 0.01 { over = std.f32.max(over, p.z) }
+        if of_arm(b) { continue }
+        trunk.push(p)
+        if p.x.abs() < 0.012 && p.z > top * 0.3 { crotch = std.f32.min(crotch, p.z) }
+    }
+    let waist: f32 = 1e9
+    let waist_z = crotch + 0.6 * (neck - crotch) * 0.5
+    let from = crotch + 0.32 * (neck - crotch)
+    for k in 0..24 {
+        let z = from + k.to_f32() / 24.0 * 0.32 * (neck - crotch)
+        let g = tape_at(trunk, z)
+        if g > 0.0 && g < waist { waist = g; waist_z = z }
+    }
+    let hips_z = crotch + 0.27 * (waist_z - crotch)
+    let bust_z = waist_z + 0.3 * (neck - waist_z)
+    let front: f32 = -1e9
+    let back: f32 = 1e9
+    for p in trunk { if (p.z - waist_z).abs() < 0.02 { front = std.f32.max(front, p.y); back = std.f32.min(back, p.y) } }
+    let along = v_sub(hand, up)
+    Sizes {
+        heights: [0.0, crotch, hips_z, waist_z, bust_z, over, top], hips: tape_at(trunk, hips_z), waist, bust: tape_at(trunk, bust_z),
+        shoulder: up.x.abs() + 0.01, arm: v_len(along), droop: (-along.z).atan2(along.x.abs()), mid: (front + back) * 0.5,
+    }
+}
+
+priv fn height_on(z: f32, a: Sizes, b: Sizes) -> f32 {
+    let k: u64 = 0
+    while k < 5 && z > a.heights[k + 1] { k += 1 }
+    b.heights[k] + (z - a.heights[k]) * (b.heights[k + 1] - b.heights[k]) / (a.heights[k + 1] - a.heights[k])
+}
+
+/// How much wider cloth is cut at a height of `a`.
+priv fn wider_at(z: f32, a: Sizes, b: Sizes) -> f32 {
+    let at = [a.heights[2], a.heights[3], a.heights[4], a.heights[5]]
+    let by = [b.hips / a.hips, b.waist / a.waist, b.bust / a.bust, b.shoulder / a.shoulder]
+    if z <= at[0] { return by[0] }
+    for k in 0..3 { if z < at[k + 1] { return by[k] + (by[k + 1] - by[k]) * (z - at[k]) / (at[k + 1] - at[k]) } }
+    by[3]
+}
+
+priv struct Panel {
+    name: str
+    at: Vec<Vec3>                   // flat, metres
+    ends: Vec<(u64, u64)>
+    bows: Vec<Option<std.json.Value>>
+    turn: Vec3                      // radians
+    move_to: Vec3                   // x to the wearer's left, y up, z forward, as GarmentCode has it
+}
+
+/// Resize a panel drawn for `a` to `b`.
+priv fn sized(mut p: Panel, a: Sizes, b: Sizes) {
+    if p.turn.z.abs() < 0.02 {
+        let side = wider_at(p.move_to.y + p.at[0].y, a, b)
+        for i in 0..p.at.len() {
+            let z = p.at[i].y + p.move_to.y
+            p.at[i] = v3((p.at[i].x + (if p.turn.y.abs() < 0.02 { p.move_to.x } else { 0.0 })) * wider_at(z, a, b), height_on(z, a, b), 0.0)
+        }
+        p.move_to = v3(if p.turn.y.abs() < 0.02 { 0.0 } else { p.move_to.x * side }, 0.0, p.move_to.z)
+    } else {
+        // a sleeve lies along the arm: turn it about the shoulder with it
+        let long = b.arm / a.arm
+        let thick = b.bust / a.bust
+        for i in 0..p.at.len() { p.at[i] = v3(p.at[i].x * long, p.at[i].y * thick, 0.0) }
+        let s: f32 = if p.move_to.x < 0.0 { -1.0 } else { 1.0 }
+        let tip = a.heights[5] - 0.01
+        let turn = s * (a.droop - b.droop)
+        let from = v3((p.move_to.x - s * a.shoulder) * long, (p.move_to.y - tip) * long, 0.0)
+        let r = rot_z(from, turn)
+        p.move_to = v3(s * b.shoulder + r.x, height_on(tip, a, b) + r.y, p.move_to.z)
+        p.turn.z += turn
+    }
+    // deeper people need the panels further out
+    let deep = std.f32.max(1.0, std.f32.max(b.waist / a.waist, b.bust / a.bust))
+    p.move_to.z = p.move_to.z * deep + b.mid
+}
+
+priv fn json_f32(v: std.json.Value, at: u64) -> f32 {
+    let x = v.at_view(at) ?? return 0.0
+    if x.as_f64() is .Some(n) { n.to_f32() } else { 0.0 }
+}
+
+/// `n + 1` points along an edge, equally far apart.
+priv fn along_edge(a: Vec3, b: Vec3, bow: Option<std.json.Value>, n: u64) -> Vec<Vec3> fails { Err } {
+    let fine: Vec<Vec3> = []
+    let line = v_sub(b, a)
+    let side = v3(-line.y, line.x, 0.0)
+    let kind = "line"
+    let ctl: Vec<Vec3> = []
+    let arc: [f32; 3] = [0.0, 0.0, 0.0]
+    if bow is .Some(c) {
+        let given = c.get_view("params")
+        kind = if given is .None { "quadratic" } else { ((c.get_view("type") ?? fail Err { msg: "an edge of the pattern has no kind" }).as_str() ?? "").clone() }
+        if given is .Some(ps) {
+            if kind == "circle" { arc = [json_f32(ps, 0) * 0.01, json_f32(ps, 1), json_f32(ps, 2)] } else {
+                let k: u64 = 0
+                while ps.at_view(k) is .Some(q) { ctl.push(v_add(a, v_add(v_scale(line, json_f32(q, 0)), v_scale(side, json_f32(q, 1))))); k += 1 }
+            }
+        } else { ctl.push(v_add(a, v_add(v_scale(line, json_f32(c, 0)), v_scale(side, json_f32(c, 1))))) }
+    }
+    let far = v_len(line)
+    let mid = v_scale(v_add(a, b), 0.5)
+    let r = std.f32.max(arc[0], far * 0.5)
+    let left: f32 = if (arc[1] > 0.5) != (arc[2] > 0.5) { 1.0 } else { -1.0 }
+    let hub = v_add(mid, v_scale(side, left * std.f32.max(0.0, r * r - far * far * 0.25).sqrt() / std.f32.max(far, 1e-9)))
+    let start = (a.y - hub.y).atan2(a.x - hub.x)
+    let sweep = (b.y - hub.y).atan2(b.x - hub.x) - start
+    if arc[2] > 0.5 { if sweep < 0.0 { sweep += 2.0 * PI } } else if sweep > 0.0 { sweep -= 2.0 * PI }
+    for i in 0..97 {
+        let t = i.to_f32() / 96.0
+        let u = 1.0 - t
+        fine.push(if kind == "line" { v_add(a, v_scale(line, t)) }
+            else if kind == "circle" { v3(hub.x + r * (start + sweep * t).cos(), hub.y + r * (start + sweep * t).sin(), 0.0) }
+            else if kind == "quadratic" && ctl.len() == 1 { v_add(v_scale(a, u * u), v_add(v_scale(ctl[0], 2.0 * u * t), v_scale(b, t * t))) }
+            else if kind == "cubic" && ctl.len() == 2 { v_add(v_add(v_scale(a, u * u * u), v_scale(ctl[0], 3.0 * u * u * t)), v_add(v_scale(ctl[1], 3.0 * u * t * t), v_scale(b, t * t * t))) }
+            else { fail Err { msg: "an edge of the pattern bends in a way that is not read: $kind" } })
+    }
+    let run: Vec<f32> = [0.0]
+    for i in 1..97 { run.push(run[i - 1] + v_len(v_sub(fine[i], fine[i - 1]))) }
+    let out: Vec<Vec3> = [a]
+    let k: u64 = 1
+    let count = if n > 0 { n } else { std.num.max(1, (run[96] / SEW_STEP).ceil().to_u64()) }
+    for i in 1..count {
+        let want = run[96] * i.to_f32() / count.to_f32()
+        while k < 96 && run[k] < want { k += 1 }
+        let t = (want - run[k - 1]) / std.f32.max(run[k] - run[k - 1], 1e-9)
+        out.push(v_add(fine[k - 1], v_scale(v_sub(fine[k], fine[k - 1]), t)))
+    }
+    out.push(b)
+    out
+}
+
+/// Triangles that fill an outline running against the clock, with points about `step` apart inside. The outline comes first in the points.
+pub fn fill_outline(ring: [Vec3], step: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) fails { Err } {
+    let pts = ring.to_vec()
+    let tris: Vec<[u32; 3]> = []
+    // cut off corners until nothing is left
+    let left: Vec<u32> = []
+    for i in 0..ring.len() { left.push(i.to_u32()) }
+    while left.len() > 3 {
+        let n = left.len()
+        let best: f32 = 0.0
+        let which = n
+        for k in 0..n {
+            let a = pts[left[(k + n - 1) % n].to_u64()]
+            let b = pts[left[k].to_u64()]
+            let c = pts[left[(k + 1) % n].to_u64()]
+            let area = flat_side(a, b, c)
+            let long = std.f32.max(v_len(v_sub(a, b)), std.f32.max(v_len(v_sub(b, c)), v_len(v_sub(a, c))))
+            if area <= 1e-9 || area / (long * long) <= best { continue }
+            let free = true
+            for j in 0..n {
+                if j == k || j == (k + 1) % n || j == (k + n - 1) % n { continue }
+                let p = pts[left[j].to_u64()]
+                if flat_side(a, b, p) >= 0.0 && flat_side(b, c, p) >= 0.0 && flat_side(c, a, p) >= -1e-9 { free = false; break }
+            }
+            if free { best = area / (long * long); which = k }
+        }
+        if which == n { fail Err { msg: "the outline of a panel crosses itself" } }
+        tris.push([left[(which + n - 1) % n], left[which], left[(which + 1) % n]])
+        left.remove(which) catch { _ => 0 }
+    }
+    tris.push([left[0], left[1], left[2]])
+
+    let lo = v3(1e9, 1e9, 0.0)
+    let hi = v3(-1e9, -1e9, 0.0)
+    for p in ring { lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), 0.0); hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), 0.0) }
+    let row: u64 = 0
+    while lo.y + row.to_f32() * step * 0.866 < hi.y {
+        let col: u64 = 0
+        while lo.x + col.to_f32() * step < hi.x {
+            // a little off the grid, so that no point falls on a line
+            let wob = ((row * 7919 + col * 104729) % 1000).to_f32() * 1e-5 * step
+            let p = v3(lo.x + (col.to_f32() + (if row % 2 == 1 { 0.5 } else { 0.0 })) * step + wob + 0.00031, lo.y + row.to_f32() * step * 0.866 + 1.7 * wob + 0.00017, 0.0)
+            col += 1
+            let clear = true
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let d = v_sub(ring[(i + 1) % ring.len()], a)
+                let t = std.f32.min(1.0, std.f32.max(0.0, v_dot(v_sub(p, a), d) / std.f32.max(v_dot(d, d), 1e-12)))
+                if v_len(v_sub(p, v_add(a, v_scale(d, t)))) < step * 0.6 { clear = false; break }
+            }
+            if !clear { continue }
+            for k in 0..tris.len() {
+                let t = tris[k]
+                if flat_side(pts[t[0].to_u64()], pts[t[1].to_u64()], p) <= 0.0 || flat_side(pts[t[1].to_u64()], pts[t[2].to_u64()], p) <= 0.0 || flat_side(pts[t[2].to_u64()], pts[t[0].to_u64()], p) <= 0.0 { continue }
+                let i = pts.len().to_u32()
+                pts.push(p)
+                tris[k] = [t[0], t[1], i]
+                tris.push([t[1], t[2], i])
+                tris.push([t[2], t[0], i])
+                break
+            }
+        }
+        row += 1
+    }
+
+    // turn the shared side of two triangles wherever that makes them rounder
+    for _ in 0..400 {
+        let turned = false
+        let seen: Map<u64, u64> = Map.new<u64, u64>()
+        let done: Vec<bool> = Vec.filled(tris.len(), false)
+        for k in 0..tris.len() { for e in 0..3 {
+            let a = tris[k][e]
+            let b = tris[k][(e + 1) % 3]
+            let key = (std.num.min(a, b).to_u64() << 32) | std.num.max(a, b).to_u64()
+            if !(seen.lookup(key) is .Some(_)) { seen.insert(key, k); continue }
+            let o = seen.lookup(key) ?? continue
+            if done[k] || done[o] { continue }
+            let c = tris[k][(e + 2) % 3]
+            let d = tris[o][0] ^ tris[o][1] ^ tris[o][2] ^ a ^ b
+            let pa = pts[a.to_u64()]
+            let pb = pts[b.to_u64()]
+            let pc = pts[c.to_u64()]
+            let pd = pts[d.to_u64()]
+            if flat_side(pc, pa, pd) <= 1e-10 || flat_side(pd, pb, pc) <= 1e-10 { continue }
+            if corner_at(pc, pa, pb) + corner_at(pd, pa, pb) <= PI + 1e-3 { continue }
+            tris[k] = [c, a, d]
+            tris[o] = [d, b, c]
+            done[k] = true
+            done[o] = true
+            turned = true
+        } }
+        if !turned { break }
+    }
+    (pts, tris)
+}
+
+priv fn corner_at(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let u = v_sub(a, p)
+    let v = v_sub(b, p)
+    (u.x * v.y - u.y * v.x).abs().atan2(v_dot(u, v))
+}
+
+priv fn ring_back(i: u64, n: u64, clock: bool) -> u64 { if clock && i < n { n - 1 - i } else { i } }
+
+priv fn root_of(mut up: Vec<u64>, of: u64) -> u64 {
+    let i = of
+    while up[i] != i { up[i] = up[up[i]]; i = up[i] }
+    i
+}
+
+/// Cloth cut and sewn but not yet worn: every seam still open wide between the panels it joins.
+pub struct Sewn {
+    pub start: Vec<Vec3>
+    pub uv: Vec<(f32, f32)>
+    pub tris: Vec<Tri>
+    joined: Vec<Pair>
+    folds: Vec<Pair>
+    pub top: f32                    // its top, to tell trousers and skirts from the rest
+}
+
+/// Read a pattern and cut it for a person of these sizes.
+pub fn sew_pattern(text: str, to: Sizes) -> Sewn fails { Err } {
+    let file: GcFile = std.json.decode<GcFile>(text) catch { e => fail Err { msg: "not a GarmentCode pattern: $e" } }
+    let names: Vec<str> = []
+    for k in file.pattern.panels.keys_view() { names.push(k.clone()) }
+    names.sort()
+    let from = mean_sizes()
+    let panels: Vec<Panel> = []
+    for n in names {
+        let g = file.pattern.panels.lookup(n) ?? continue
+        if g.translation.len() != 3 || g.rotation.len() != 3 || g.edges.len() < 3 { fail Err { msg: "the panel $n is not complete" } }
+        let p = Panel { name: n.clone(), at: [], ends: [], bows: [], turn: v_scale(v3(g.rotation[0], g.rotation[1], g.rotation[2]), PI / 180.0), move_to: v_scale(v3(g.translation[0], g.translation[1], g.translation[2]), 0.01) }
+        for v in g.vertices { if v.len() != 2 { fail Err { msg: "the panel $n is not flat" } }; p.at.push(v3(v[0] * 0.01, v[1] * 0.01, 0.0)) }
+        for e in g.edges {
+            if e.endpoints.len() != 2 || e.endpoints[0] >= p.at.len() || e.endpoints[1] >= p.at.len() { fail Err { msg: "an edge of the panel $n has no end" } }
+            p.ends.push((e.endpoints[0], e.endpoints[1]))
+            p.bows.push(e.curvature.clone())
+        }
+        for i in 0..p.ends.len() { if p.ends[i].1 != p.ends[(i + 1) % p.ends.len()].0 { fail Err { msg: "the edges of the panel $n do not follow each other" } } }
+        sized(mut p, from, to)
+        panels.push(p)
+    }
+
+    // both sides of a seam get as many points as the longer one needs
+    let seams: Vec<[u64; 4]> = []
+    let flip: Vec<bool> = []
+    let counts: Vec<Vec<u64>> = []
+    for p in panels {
+        let c: Vec<u64> = []
+        for i in 0..p.ends.len() { c.push(along_edge(p.at[p.ends[i].0], p.at[p.ends[i].1], p.bows[i], 0)?.len() - 1) }
+        counts.push(c)
+    }
+    for s in file.pattern.stitches {
+        let one: [u64; 4] = [0, 0, 0, 0]
+        for k in 0..2 {
+            let side = s.at_view(k) ?? fail Err { msg: "a seam of the pattern has one side" }
+            let name = (side.get_view("panel") ?? fail Err { msg: "a seam of the pattern names no panel" }).as_str() ?? ""
+            one[k * 2] = names.index_of(name) ?? fail Err { msg: "a seam of the pattern names $name, which is not there" }
+            one[k * 2 + 1] = json_whole(side, "edge", 0)
+            if one[k * 2 + 1] >= panels[one[k * 2]].ends.len() { fail Err { msg: "a seam of the pattern names an edge that is not there" } }
+        }
+        let most = std.num.max(counts[one[0]][one[1]], counts[one[2]][one[3]])
+        counts[one[0]][one[1]] = most
+        counts[one[2]][one[3]] = most
+        seams.push(one)
+        flip.push(s.at_view(2) is .None)
+    }
+
+    let flat: Vec<Vec3> = []
+    let place: Vec<Vec3> = []
+    let cut: Vec<[u32; 3]> = []
+    let edge_at: Vec<Vec<Vec<u64>>> = []        // for each panel and edge its points
+    for q in 0..panels.len() {
+        let p = panels[q]
+        let base = flat.len()
+        let ring: Vec<Vec3> = []
+        let mine: Vec<Vec<u64>> = []
+        for i in 0..p.ends.len() {
+            let line = along_edge(p.at[p.ends[i].0], p.at[p.ends[i].1], p.bows[i], counts[q][i])?
+            let ids: Vec<u64> = []
+            for k in 0..line.len() { ids.push(base + ring.len() + k) }
+            for k in 0..(line.len() - 1) { ring.push(line[k]) }
+            mine.push(ids)
+        }
+        let n = ring.len()
+        let last = mine.len() - 1
+        let end = mine[last].len() - 1
+        mine[last][end] = base
+        let area: f32 = 0.0
+        for i in 0..n { area += flat_side(v3(0.0, 0.0, 0.0), ring[i], ring[(i + 1) % n]) }
+        let clock = area < 0.0
+        if clock { ring.reverse() }
+        let filled = fill_outline(ring, SEW_STEP) catch { Err { msg } => fail Err { msg: "${p.name}: $msg" } }
+        // the outline goes back into the order of the edges
+        let face = rot_xyz(v3(0.0, 0.0, 1.0), p.turn)
+        for i in 0..filled.0.len() {
+            let f = filled.0[ring_back(i, n, clock)]
+            let w = v_add(rot_xyz(f, p.turn), p.move_to)
+            flat.push(f)
+            place.push(v3(-w.x, w.z, w.y + 0.055))        // shoulder seams are drawn 3.5 cm under the skin; start over it and come down
+        }
+        let out = face.x * p.move_to.x + face.z * (p.move_to.z - to.mid) >= 0.0
+        for t in filled.1 {
+            let a = (base + ring_back(t[0].to_u64(), n, clock)).to_u32()
+            let b = (base + ring_back(t[1].to_u64(), n, clock)).to_u32()
+            let c = (base + ring_back(t[2].to_u64(), n, clock)).to_u32()
+            cut.push(if out { [a, b, c] } else { [a, c, b] })
+        }
+        edge_at.push(mine)
+    }
+
+    // sewn points become one
+    let up: Vec<u64> = []
+    for i in 0..flat.len() { up.push(i) }
+    for s in 0..seams.len() {
+        let a = edge_at[seams[s][0]][seams[s][1]].clone()
+        let b = edge_at[seams[s][2]][seams[s][3]].clone()
+        for i in 0..a.len() {
+            let x = root_of(mut up, a[if flip[s] { a.len() - 1 - i } else { i }])
+            let y = root_of(mut up, b[i])
+            if x != y { up[x] = y }
+        }
+    }
+    let id: Vec<u32> = Vec.filled(flat.len(), 0)
+    let out = Sewn { start: [], uv: [], tris: [], joined: [], folds: [], top: 0.0 }
+    let many: Vec<f32> = []
+    let new: Map<u64, u32> = Map.new<u64, u32>()
+    for i in 0..flat.len() {
+        let r = root_of(mut up, i)
+        if new.lookup(r) is .None { new.insert(r, out.start.len().to_u32()); out.start.push(v3(0.0, 0.0, 0.0)); out.uv.push((flat[i].x, flat[i].y)); many.push(0.0) }
+        id[i] = new.lookup(r) ?? 0
+        let k = id[i].to_u64()
+        out.start[k] = v_add(out.start[k], place[i])
+        many[k] += 1.0
+    }
+    for k in 0..many.len() { out.start[k] = v_scale(out.start[k], 1.0 / many[k]); out.top = std.f32.max(out.top, out.start[k].z) }
+
+    let sides: Map<u64, u64> = Map.new<u64, u64>()     // where a side is in `joined`
+    let tip: Vec<(u64, f32, f32)> = []                 // the corner over it: which, how far along, how high
+    let uses: Vec<f32> = []
+    for t in cut {
+        let g = [id[t[0].to_u64()], id[t[1].to_u64()], id[t[2].to_u64()]]
+        if g[0] == g[1] || g[1] == g[2] || g[0] == g[2] { continue }
+        out.tris.push(Tri { a: g[0], b: g[1], c: g[2], mat: 0 })
+        for e in 0..3 {
+            let turn = g[e] > g[(e + 1) % 3]
+            let a = if turn { (e + 1) % 3 } else { e }
+            let b = if turn { e } else { (e + 1) % 3 }
+            let c = (e + 2) % 3
+            let pa = flat[t[a].to_u64()]
+            let d = v_sub(flat[t[b].to_u64()], pa)
+            let l = std.f32.max(v_len(d), 1e-6)
+            let v = v_sub(flat[t[c].to_u64()], pa)
+            let one = (g[c].to_u64(), v_dot(v, d) / l, (d.x * v.y - d.y * v.x).abs() / l)
+            let key = (g[a].to_u64() << 32) | g[b].to_u64()
+            if sides.lookup(key) is .Some(j) {
+                let was = tip[j]
+                if was.0 != one.0 { out.folds.push(Pair { a: was.0, b: one.0, rest: ((was.1 - one.1) * (was.1 - one.1) + (was.2 + one.2) * (was.2 + one.2)).sqrt() }) }
+                out.joined[j].rest = (out.joined[j].rest * uses[j] + l) / (uses[j] + 1.0)
+                uses[j] += 1.0
+            } else {
+                sides.insert(key, out.joined.len())
+                out.joined.push(Pair { a: g[a].to_u64(), b: g[b].to_u64(), rest: l })
+                tip.push(one)
+                uses.push(1.0)
+            }
+        }
+    }
+    out
+}
+
+/// Draw the seams together round the body, then let the cloth hang for `seconds`.
+pub fn put_on(s: Sewn, skin: Nearby, seconds: f32) -> Vec<Vec3> {
+    let at = s.start.clone()
+    let loose: Vec<bool> = Vec.filled(at.len(), false)
+    let h = CLOTH_STEP
+    let was = at.clone()
+    let speed: Vec<Vec3> = Vec.filled(at.len(), v3(0.0, 0.0, 0.0))
+    let keep = (-(CLOTH_DRAG + CLOTH_AIR) * h).exp()
+    let steps = SEW_PULL + (seconds / h).to_u64()
+    for step in 0..steps {
+        let sewing = step < SEW_PULL
+        for i in 0..at.len() {
+            was[i] = at[i]
+            if sewing { continue }
+            let v = v_scale(speed[i], keep)
+            at[i] = v_add(at[i], v_scale(v3(v.x, v.y, v.z - 9.81 * h), h))
+        }
+        let rounds: u64 = if sewing { 4 } else { 2 }
+        let n = s.joined.len()
+        for r in 0..rounds {
+            // there and back, so that no side gets ahead
+            for k in 0..n { keep_length(mut at, loose, s.joined[if r % 2 == 0 { k } else { n - 1 - k }], CLOTH_STRETCH / (h * h), !sewing) }
+            for q in s.folds { keep_length(mut at, loose, q, CLOTH_BEND / (h * h), false) }
+        }
+        for i in 0..at.len() {
+            let hit = press(mut at, mut was, i, skin)
+            // cloth that lies on the body stays there instead of creeping down
+            if hit && !sewing { at[i] = v_add(was[i], v_scale(v_sub(at[i], was[i]), SEW_SLIP)) }
+            if at[i].z < CLOTH_CLEAR { at[i] = v3(at[i].x, at[i].y, CLOTH_CLEAR) }
+            speed[i] = v_scale(v_sub(at[i], was[i]), 1.0 / h)
+        }
+    }
+    at
+}
+
+/// Dress a rigged person in a pattern. The cloth joins the mesh and follows the bones of the skin under it; a bodysuit under it turns dark.
+pub fn wear(mut m: Mesh, mut rig: Rig, pattern: str, dressed: bool) needs { std.tasks.Tasks } fails { Err } {
+    let to = sizes_of(m, rig)?
+    let s = sew_pattern(pattern, to)?
+    if !dressed { for i in 0..m.tris.len() { if m.tris[i].mat == MAT_SHIRT { m.tris[i].mat = MAT_SHOES } } }
+    let mat = if s.top < to.heights[4] { MAT_TROUSERS } else { MAT_SHIRT }
+    let at = put_on(s, nearby(m.pos, m.tris, 0.03), 1.5)
+    let base = m.pos.len()
+    let own: u32 = 1000
+    let nrm: Vec<Vec3> = Vec.filled(at.len(), v3(0.0, 0.0, 0.0))
+    for t in s.tris {
+        let n = v_cross(v_sub(at[t.b.to_u64()], at[t.a.to_u64()]), v_sub(at[t.c.to_u64()], at[t.a.to_u64()]))
+        for i in [t.a, t.b, t.c] { nrm[i.to_u64()] = v_add(nrm[i.to_u64()], n) }
+        let b = base.to_u32()
+        m.tris.push(Tri { a: t.a + b, b: t.b + b, c: t.c + b, mat: own })
+    }
+    for i in 0..at.len() {
+        m.pos.push(at[i])
+        m.nrm.push(v_norm(nrm[i]))
+        m.uv.push(s.uv[i])
+        rig.held.push(held_by(0, 1.0, 0, 0.0))
+    }
+    let body: Vec<u32> = []
+    for t in m.tris { if t.mat != own && !body.contains(t.mat) { body.push(t.mat) } }
+    rig.held = weights_from_body(m, rig.held, body, [own], 0.25).0
+    for i in 0..m.tris.len() { if m.tris[i].mat == own { m.tris[i].mat = mat } }
+}
+
+test "two squares sewn at the sides make a tube that hangs round a post" {
+    // a square with a dart cut into its top: filled without gaps or overlaps
+    let ring: Vec<Vec3> = []
+    let corners = [v3(0.0, 0.0, 0.0), v3(0.2, 0.0, 0.0), v3(0.2, 0.2, 0.0), v3(0.11, 0.2, 0.0), v3(0.1, 0.1, 0.0), v3(0.09, 0.2, 0.0), v3(0.0, 0.2, 0.0)]
+    for i in 0..7 { let line = along_edge(corners[i], corners[(i + 1) % 7], .None, 6)?; for k in 0..6 { ring.push(line[k]) } }
+    let f = fill_outline(ring, 0.03)?
+    let area: f32 = 0.0
+    for t in f.1 {
+        let one = flat_side(f.0[t[0].to_u64()], f.0[t[1].to_u64()], f.0[t[2].to_u64()])
+        assert one > 0.0
+        area += one * 0.5
+    }
+    assert (area - 0.039).abs() < 1e-5 && f.0.len() > ring.len() + 15
+
+    // a quarter of a circle of 10 cm, against the clock about the origin
+    let bow = std.json.Value.parse("{\"type\": \"circle\", \"params\": [10, 0, 1]}") catch { _ => fail Err { msg: "json" } }
+    for p in along_edge(v3(0.1, 0.0, 0.0), v3(0.0, 0.1, 0.0), .Some(bow), 8)? { assert (v_len(p) - 0.1).abs() < 1e-5 && p.x > -1e-5 && p.y > -1e-5 }
+
+    let panel = "\"vertices\": [[-10, 0], [10, 0], [10, 10], [-10, 10]], \"edges\": [{\"endpoints\": [0, 1]}, {\"endpoints\": [1, 2]}, {\"endpoints\": [2, 3]}, {\"endpoints\": [3, 0]}], \"rotation\": [0, 0, 0]"
+    let text = "{\"pattern\": {\"panels\": {\"front\": {$panel, \"translation\": [0, 100, 20]}, \"back\": {$panel, \"translation\": [0, 100, -20]}}, \"stitches\": [[{\"panel\": \"front\", \"edge\": 1}, {\"panel\": \"back\", \"edge\": 1}, \"right_wrong\"], [{\"panel\": \"front\", \"edge\": 3}, {\"panel\": \"back\", \"edge\": 3}, \"right_wrong\"]]}}"
+    let s = sew_pattern(text, mean_sizes())?
+    // a tube: as many sides as points and triangles together
+    assert s.joined.len() == s.start.len() + s.tris.len()
+    let post: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    for i in 0..24 {
+        let a = i.to_f32() / 24.0 * 2.0 * PI
+        post.push(v3(a.cos() * 0.05, a.sin() * 0.05, 0.0))
+        post.push(v3(a.cos() * 0.05, a.sin() * 0.05, 1.5))
+        let k = (i * 2).to_u32()
+        let n = ((i + 1) % 24 * 2).to_u32()
+        tris.push(Tri { a: k, b: n, c: k + 1, mat: 0 })
+        tris.push(Tri { a: n, b: n + 1, c: k + 1, mat: 0 })
+    }
+    let at = put_on(s, nearby(post, tris, 0.05), 0.05)
+    for p in at { let r = v_len(v3(p.x, p.y, 0.0)); assert r > 0.05 && r < 0.11 }
+}

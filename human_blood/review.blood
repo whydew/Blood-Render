@@ -15,12 +15,8 @@ pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env }
     let built = std.sys.Fs.stat(app) catch { std.sys.IoError { .. } => src }
     if built.modified.ns <= src.modified.ns {
         let compiler = std.sys.command(std.path.join_in(.Windows, root, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"))
-        std.sys.arg(mut compiler, "/nologo")
-        std.sys.arg(mut compiler, "/target:winexe")
-        std.sys.arg(mut compiler, "/optimize+")
-        std.sys.arg(mut compiler, "/reference:System.Web.Extensions.dll")
-        std.sys.arg(mut compiler, "/out:$app")
-        std.sys.arg(mut compiler, source)
+        std.sys.arg(mut compiler, "@BloodReview.rsp")
+        std.sys.in_dir(mut compiler, review)
         let _ = std.sys.Process.run(compiler) catch {
             std.sys.IoError { .. } => return
             std.sys.Nonzero { .. } => return
@@ -39,9 +35,11 @@ pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env }
 }
 
 /// Keep one mesh hot while orbiting. Each input line requests a square BGR24 frame.
-/// Both widths are multiples of four so the desktop bitmap needs no row padding.
-pub fn stream_review(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+/// Small frames keep up with a drag or a spin. The view at rest is large enough to
+/// stay sharp on a big window, and is what the reviewer marks and sends.
+pub fn stream_review(path: str, with_pictures: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
     let c = human_blood.load_any_character(path)?
+    if with_pictures { std.sys.Stdio.write_out("${human_blood.pictures_json(c)}\n")? }
     let mesh = human_blood.build_character(c)?
     let reader = std.io.StdinLineReader.new(.{})
     while true {
@@ -51,7 +49,7 @@ pub fn stream_review(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.
             std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
         }
         let line = match request { .Some(s) => s.trim(), .None => return }
-        let size: u64 = if line.ends_with(":drag") { 384 } else { 640 }
+        let size: u64 = if line.ends_with(":drag") { 384 } else if line.ends_with(":play") { 640 } else { 1280 }
         let img = human_blood.render_single(mesh, c, line, size)
         for i in 0..(size * size) {
             let p = i * 3

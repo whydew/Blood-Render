@@ -29,7 +29,7 @@ pub struct Shag {
 }
 
 /// On the skull in the direction of the point `q`.
-priv fn on_skull(h: Head, q: Vec3, off: f32) -> Vec3 {
+priv fn onto_skull(h: Head, q: Vec3, off: f32) -> Vec3 {
     let e = v_norm(v_sub(q, CORE))
     v_add(CORE, v_scale(e, skull_at(h, e) + off))
 }
@@ -37,15 +37,15 @@ priv fn on_skull(h: Head, q: Vec3, off: f32) -> Vec3 {
 /// A place `round` degrees about the head at the height `z`, on `side`.
 priv fn round_at(h: Head, side: f32, round: f32, z: f32, off: f32) -> Vec3 {
     let a = round / 57.29578
-    let q = on_skull(h, v3(side * a.sin() * 8.0, 1.0 + a.cos() * 8.0, z), off)
+    let q = onto_skull(h, v3(side * a.sin() * 8.0, 1.0 + a.cos() * 8.0, z), off)
     q
 }
 
 /// The place on the front of the skull that far to the side and that high.
 priv fn front_at(h: Head, x: f32, z: f32) -> Vec3 {
     let q = v3(x, 8.0, z)
-    for _ in 0..12 { let p = on_skull(h, q, 0.0); q = v3(q.x + x - p.x, 8.0, q.z + z - p.z) }
-    on_skull(h, q, 0.0)
+    for _ in 0..12 { let p = onto_skull(h, q, 0.0); q = v3(q.x + x - p.x, 8.0, q.z + z - p.z) }
+    onto_skull(h, q, 0.0)
 }
 
 const BROW_Z: f32 = 6.85       // the hairline's middle
@@ -72,7 +72,7 @@ priv fn lay_out(h: Head, st: Shag) -> Vec<Lock> {
                 let root = if t.0 == 1 { round_at(h, side, round - 10.0, 2.0 + 1.5 * rnd(id, 703), 0.0) } else if t.0 == 2 { round_at(h, side, std.f32.max(48.0, round - 22.0), 6.0 + 1.6 * rnd(id, 703), 0.0) } else {
                     // along the parting from the forehead to the crown, those of the crown fanning out
                     let y = std.f32.lerp(6.4, -5.2, std.f32.pow(s, 2.2))
-                    on_skull(h, v3(st.part + side * (0.02 + 0.2 * rnd(id, 731)), y, 9.0), 0.0)
+                    onto_skull(h, v3(st.part + side * (0.02 + 0.2 * rnd(id, 731)), y, 9.0), 0.0)
                 }
                 out.push(Lock { root, side, round, end, lift: t.6 + 0.35 * rnd_n(id, 704), half: (if t.0 < 3 { 0.60 } else { 0.40 }) + 0.55 * rnd(id, 705), hairs: (if t.0 < 3 { 620 } else { 520 }) + (300.0 * rnd(id, 706)).to_u64(),
                     flick: turn * (if t.0 == 1 { 2.2 } else if t.0 == 2 { 2.7 } else { 2.6 }) * (0.5 + 1.0 * rnd(id, 707)), curl: -1.7 - 1.9 * (round * 0.085 + 0.8 * t.0.to_f32()).sin() + 0.45 * rnd_n(id, 708),
@@ -94,7 +94,7 @@ priv fn lay_out(h: Head, st: Shag) -> Vec<Lock> {
             id += 1
             let s = (i.to_f32() + 0.3 + 0.5 * rnd(id, 732)) / 24.0
             let x = st.part * sstep(0.1, 0.6, s) + side * 0.03
-            let root = if s < 0.25 { front_at(h, x - side * 0.25 * rnd(id, 733), BROW_Z - 0.10 + 8.0 * s) } else { on_skull(h, v3(x, std.f32.lerp(6.8, -5.5, (s - 0.25) / 0.75), 9.0), 0.0) }
+            let root = if s < 0.25 { front_at(h, x - side * 0.25 * rnd(id, 733), BROW_Z - 0.10 + 8.0 * s) } else { onto_skull(h, v3(x, std.f32.lerp(6.8, -5.5, (s - 0.25) / 0.75), 9.0), 0.0) }
             out.push(Lock { root, side, round: std.f32.lerp(66.0, 165.0, s), end: -2.5, lift: 0.35 + 0.3 * rnd(id, 704), half: 0.30 + 0.15 * rnd(id, 705), hairs: 190, flick: 0.8, curl: 0.5, dark: 9.0 + 5.0 * rnd(id, 709), tone: 0.8, rise: 1.4 * sstep(0.35, 0.1, s) })
         }
         for i in 0..13 {

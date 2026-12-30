@@ -124,7 +124,7 @@ pub fn iron_fold(mut pos: [Vec3], near: [Vec<u32>], ball: Eyeball, s: Sight, wan
 /// Lashes from the edges of both lids: out from the ball, fanned to the sides, upper ones curling up.
 pub fn lid_lashes(face: Part, balls: [Eyeball], tone: Vec3) -> Strands {
     let k: u64 = 12
-    let out = Strands { k, pts: [], tone: [], wide: [], taper: 1.0, root: v3(1.0, 1.0, 1.0), grown: [] }
+    let out = Strands { k, pts: [], tone: [], wide: [], taper: 1.0, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     let tri: Vec<u32> = []
     for t in 0..face.slot.len() { if face.slot[t] == 8 { for c in 0..3 { tri.push(face.tri[t * 3 + c]) } } }
     for w in 0..balls.len() {

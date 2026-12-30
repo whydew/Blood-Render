@@ -91,7 +91,7 @@ pub fn grow_layered(face: Part, h: Head, st: Cut) -> Strands needs { std.tasks.T
             fall(mut run[(j * k)..(j * k + k)], k, roots[id].p, side[id], h, st, id, lock[id].to_u64(), broad[lock[id].to_u64()].to_u64(), roots[broad[lock[id].to_u64()].to_u64()].p)
         }
     })
-    let s = Strands { k, pts, tone: [], wide: [], taper: 0.7, root: st.root, grown: [] }
+    let s = Strands { k, pts, tone: [], wide: [], taper: 0.7, root: st.root, grown: [], tint: [] }
     // draw the hairs of a lock together towards their ends, some leave it
     for i in 0..n {
         let g = lock[i].to_u64()

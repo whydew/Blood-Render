@@ -1,5 +1,21 @@
 # Status
 
+## 2026-12-30: ten integrations
+
+| Source, commit, licence | Now in | What it does here |
+|---|---|---|
+| [MetaHuman Maker](https://github.com/TREE-Ind/MetahumanMaker) dfd4c40, MIT | `wrap.blood` | `metahuman`: a fitted, slider or rigged person as a MetaHuman, bones included |
+| [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic) d3d329b, MIT | `dna_pose.blood` | `dna --bend`: small bones keep knees and elbows full |
+| [mesh-2-hair](https://github.com/vibegameengine/mesh-2-hair) 7024f03, MIT | `shape_hair.blood` | `shape-hair`: single hairs along a sculpted shape |
+| [Anny](https://github.com/naver/anny) 8f35dc2, Apache-2.0, CC0 shapes | `anny.blood` | `person`: age, sex, weight and muscle sliders |
+| [GarmentCode](https://github.com/maria-korosteleva/GarmentCode) 3b3c23c, MIT | `sewing.blood` | `person --wear`: clothes sewn from a pattern |
+| [tinybvh](https://github.com/jbikker/tinybvh) 58439ef, MIT | `bvh.blood` | What a ray hits first |
+| [Cycles](https://github.com/blender/cycles) 7c48cb7, Apache-2.0 | `trace.blood` | `studio --trace`: light followed through skin and hair |
+
+- `ue_bridge/import_human.py` replaces `import_manifest.py`. In the Unreal 5.9 editor Maya came in with rig, hair and as a MetaHuman Character, and a project character with rig, materials and walk. Exports carry a walk with the skirt hanging.
+- Checked: bends match compiled OpenRigLogic within 0.06 mm over 12 poses, sliders match Anny's data within 0.0002 mm, two Microsoft Rocketbox and two slider people became MetaHumans (skins 2.6 to 2.9 mm apart, Maya 0.95 mm).
+- Open: GarmentCode's programs that draw patterns are not ported, only its files are read. Traced hair is darker than in the plain studio. mesh-2-hair's beards are left out.
+
 ## 2026-12-30: three more repos and two Unreal files ported
 
 | Source, commit, licence | Now in | What it does here |
@@ -18,6 +34,12 @@
 ## 2026-12-30: second survey of outside repos
 
 - `PORTS.md` now says what to port next, what Unreal's own source offers and which tools to use as they are. Nothing was ported, and the seven ported repos have no newer commits.
+
+## 2026-12-30: fitted characters are no longer only Maya
+
+- `studio` and `carry` had Maya's skin tone, eyes, hair colour, jaw, legs, seat and fingertips built in. They are now in `looks/maya.json`, read by `look.blood`; everyone else starts neutral.
+- With that file Maya's sheets and export are the same byte for byte. Carla, Darlene, Loretta and Maria were rendered as a check. `--who` is now required.
+- Open: half-up is the only hairstyle. The test exports of Carla and Maria pass every check but `clothes bend with the body`, which they miss by 2 and 5 points of cloth (346 of 344 allowed, 550 of 545). Before, Carla failed 3 checks.
 
 ## 2026-12-30: Blood Render repository rename
 

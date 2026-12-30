@@ -1,0 +1,258 @@
+namespace human_blood
+
+// Single hairs from a sculpted hair shape: the solid locks of a generated bust, a figurine or a scan.
+// Port of the head-hair part of github.com/vibegameengine/mesh-2-hair 7024f03 (MIT), packages/plugin-mesh2hair/src/
+// mesh2hair/stages/{2_flowFieldSolver,4_strandTracer}.ts: which way the locks run (along their ridges, otherwise down
+// from the crown) and hairs traced along the outer surface with their roots on the skull. Its beards, brows, cuffs,
+// texture streaks and browser workspace are not ported.
+
+/// The surface of a hair shape and which way hair runs on it.
+pub struct HairShape {
+    near: Nearby
+    flow: Vec<Vec3>     // per point
+    nrm: Vec<Vec3>      // smoothed
+    skull: Vec3         // middle of the skull, metres
+}
+
+const SKULL_WIDE: Vec3 = v3(0.074, 0.094, 0.102)
+
+/// `v` averaged with its neighbours `times` over; kept in the surface if `flat` is given.
+priv fn soften(v: [Vec3], near: [Vec<u32>], times: u64, flat: Option<[Vec3]>) -> Vec<Vec3> {
+    let now = v.to_vec()
+    for _ in 0..times {
+        let next: Vec<Vec3> = Vec.with_capacity(now.len())
+        for i in 0..now.len() {
+            let s = v_scale(now[i], 1.5)
+            for j in near[i] { s = v_add(s, now[j.to_u64()]) }
+            if flat is .Some(n) { s = v_sub(s, v_scale(n[i], v_dot(s, n[i]))) }
+            next.push(v_norm(s))
+        }
+        now = next
+    }
+    now
+}
+
+/// Read a hair shape. `head` is what shows of the person, in metres, z up, looking along y; it may be open under the hair.
+pub fn read_hair_shape(hair: Mesh, head: Mesh) -> HairShape {
+    let n = hair.pos.len()
+    let near: Vec<Vec<u32>> = []
+    for _ in 0..n { near.push([]) }
+    for t in hair.tris { for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+        let a = e.0.to_u64()
+        let b = e.1.to_u64()
+        if a == b { continue }
+        if !near[a].contains(e.1) { near[a].push(e.1) }
+        if !near[b].contains(e.0) { near[b].push(e.0) }
+    } }
+    let box = mesh_bounds(hair)
+    let top = box.1.z
+    // the face, on the height of brow and nose, says where the skull is
+    let front: f32 = -1e9
+    let xs = v3(1e9, -1e9, 0.0)
+    for p in head.pos {
+        if p.z > top - 0.17 && p.z < top - 0.07 {
+            front = std.f32.max(front, p.y)
+            xs.x = std.f32.min(xs.x, p.x)
+            xs.y = std.f32.max(xs.y, p.x)
+        }
+    }
+    let skull = v3(if xs.x < xs.y { (xs.x + xs.y) * 0.5 } else { (box.0.x + box.1.x) * 0.5 }, if front > -1e8 { front - 0.105 } else { (box.0.y + box.1.y) * 0.5 }, top - 0.018 - SKULL_WIDE.z)
+
+    let nrm = soften(hair.nrm, near, 5, .None)
+    let flow: Vec<Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = hair.pos[i]
+        let u = nrm[i]
+        // down and away from the crown
+        let g = v3(0.0, 0.0, -1.0)
+        if p.z > skull.z {
+            let d = v_norm(v_sub(p, v3(skull.x, skull.y - 0.015, skull.z + SKULL_WIDE.z * 0.8)))
+            g = v3(d.x * 0.58, d.y * 0.58, d.z * 0.42 - 0.85)
+        }
+        g = v_sub(g, v_scale(u, v_dot(g, u)))
+        // along a lock its normals hardly change; across it they turn
+        let t1 = v_norm(v_cross(if u.z.abs() > 0.92 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) }, u))
+        let t2 = v_cross(u, t1)
+        g = if v_len(g) > 1e-5 { v_norm(g) } else { t1 }
+        let xx: f32 = 0.0
+        let xy: f32 = 0.0
+        let yy: f32 = 0.0
+        for j in near[i] {
+            let d = v_sub(hair.nrm[j.to_u64()], hair.nrm[i])
+            let a = v_dot(d, t1)
+            let b = v_dot(d, t2)
+            xx += a * a; xy += a * b; yy += b * b
+        }
+        let all = xx + yy
+        if all > 1e-5 {
+            let gap = ((xx - yy) * (xx - yy) + 4.0 * xy * xy).sqrt()
+            let clear = std.f32.min(1.0, gap / all * 1.4)
+            // of its two forms the longer one is exact
+            let low = 0.5 * (all - gap)
+            let a = v3(xy, low - xx, 0.0)
+            let b = v3(low - yy, xy, 0.0)
+            let e = if v_len(a) > v_len(b) { a } else { b }
+            if clear > 0.1 && v_len(e) > 1e-7 {
+                let q = v_norm(e)
+                let r = v_add(v_scale(t1, q.x), v_scale(t2, q.y))
+                if v_dot(r, g) < 0.0 { r = v_scale(r, -1.0) }
+                g = v_norm(v_mix(g, r, clear * 0.72))
+            }
+        }
+        flow.push(g)
+    }
+    HairShape { near: nearby(hair.pos, hair.tris, 0.012), flow: soften(flow, near, 5, .Some(nrm.view_of())), nrm, skull }
+}
+
+/// The skull under the hair: the place on it straight below `p`, and how far `p` is above it.
+priv fn on_skull(s: HairShape, p: Vec3) -> (Vec3, f32) {
+    let d = v_sub(p, s.skull)
+    let l = v_len(v3(d.x / SKULL_WIDE.x, d.y / SKULL_WIDE.y, d.z / SKULL_WIDE.z))
+    let q = v_add(s.skull, v_scale(d, 1.0 / std.f32.max(l, 1e-6)))
+    (q, v_len(v_sub(p, q)) * (if l < 1.0 { -1.0 } else { 1.0 }))
+}
+
+/// Where hair grows: the skull but for face, ears and neck.
+priv fn over_scalp(s: HairShape, p: Vec3) -> bool {
+    let q = on_skull(s, p)
+    if q.1 > 0.045 { return false }
+    let z = q.0.z - s.skull.z
+    let y = q.0.y - s.skull.y
+    // the hairline: high at the brow, down past the ears to the nape
+    z > table_at([(-0.10, -0.075), (-0.03, -0.055), (0.03, -0.01), (0.075, 0.045), (0.10, 0.05)], y)
+}
+
+/// A value of the points, at a place on a triangle.
+priv fn at_spot(v: [Vec3], q: Spot) -> Vec3 {
+    v_add(v_scale(v[q.tri.a.to_u64()], q.w.x), v_add(v_scale(v[q.tri.b.to_u64()], q.w.y), v_scale(v[q.tri.c.to_u64()], q.w.z)))
+}
+
+/// A line along the locks from `p`, down them (`way` 1) or up (-1), in steps of `step`. Up, it ends `more` past the
+/// place where it is over the scalp, and is empty if it never comes there.
+priv fn along_lock(s: HairShape, p: Vec3, n0: Vec3, way: f32, step: f32, most: u64, more: f32) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    let at = p
+    let n = n0
+    let d = v3(0.0, 0.0, 0.0)
+    let there = way < 0.0 && over_scalp(s, p)
+    let past: f32 = 0.0
+    for _ in 0..most {
+        if there { if past >= more { break }; past += step }
+        let q = nearest_facing(s.near, at, 0.013, n, 0.2) ?? break
+        let f = v_scale(at_spot(s.flow, q), way)
+        n = v_norm(at_spot(s.nrm, q))
+        // hair does not turn on the spot
+        d = if v_len(d) < 0.5 { v_norm(f) } else { v_norm(v_add(v_scale(d, 0.45), v_scale(f, 0.55))) }
+        at = v_add(v_mix(at, q.p, 0.8), v_scale(d, step))
+        if way < 0.0 && !there && over_scalp(s, at) { there = true }
+        out.push(at)
+    }
+    if way < 0.0 && !there { return [] }
+    out
+}
+
+/// `count` tries at a hair, starting evenly all over the shape; those that lead to no scalp are left out. Centimetres.
+pub fn trace_hair_shape(s: HairShape, hair: Mesh, count: u64, base: Vec3) -> Strands needs { std.tasks.Tasks } {
+    let k: u64 = 48
+    let sum: Vec<f32> = [0.0f32]
+    for t in hair.tris {
+        let a = hair.pos[t.a.to_u64()]
+        sum.push(sum[sum.len() - 1] + v_len(v_cross(v_sub(hair.pos[t.b.to_u64()], a), v_sub(hair.pos[t.c.to_u64()], a))))
+    }
+    let ids: Vec<u64> = []
+    for i in 0..count { ids.push(i) }
+    let lines = std.tasks.par_map(ids, { i =>
+        let none: Vec<Vec3> = []
+        let want = (i.to_f32() + rnd(i, 1)) / count.to_f32() * sum[sum.len() - 1]
+        let lo: u64 = 0
+        let hi = hair.tris.len() - 1
+        while lo < hi { let m = (lo + hi) / 2; if sum[m + 1] < want { lo = m + 1 } else { hi = m } }
+        let t = hair.tris[lo]
+        let u = rnd(i, 2)
+        let v = rnd(i, 3)
+        if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v }
+        let a = hair.pos[t.a.to_u64()]
+        let p = v_add(a, v_add(v_scale(v_sub(hair.pos[t.b.to_u64()], a), u), v_scale(v_sub(hair.pos[t.c.to_u64()], a), v)))
+        let n = v_norm(v_cross(v_sub(hair.pos[t.b.to_u64()], a), v_sub(hair.pos[t.c.to_u64()], a)))
+        // the inside of the shape over the skull is no hair
+        if over_scalp(s, p) && v_dot(n, v_sub(p, s.skull)) < 0.0 { return none }
+        let up = along_lock(s, p, n, -1.0, 0.005, 160, 0.06 * rnd(i, 4))
+        if up.len() == 0 && !over_scalp(s, p) { return none }
+        let down = along_lock(s, p, n, 1.0, 0.005, 200, 0.0)
+        let line: Vec<Vec3> = []
+        for j in 0..up.len() { line.push(up[up.len() - 1 - j]) }
+        line.push(p)
+        line.append_cloned(down)
+        if line.len() < 4 { return none }
+        // hairs fill the lock down to its other side
+        let deep: f32 = 0.02
+        if nearest_facing(s.near, v_sub(p, v_scale(n, 0.001)), 0.02, v_scale(n, -1.0), 0.3) is .Some(q) { deep = q.far }
+        deep = deep * 0.85 * rnd(i, 5)
+        let root = on_skull(s, line[0]).0
+        let out: Vec<Vec3> = Vec.with_capacity(k)
+        let m = n
+        for j in 0..k {
+            let f = j.to_f32() / (k - 1).to_f32()
+            let at = f * (line.len() - 1).to_f32()
+            let l = std.num.min(at.to_u64(), line.len() - 2)
+            let q = v_mix(line[l], line[l + 1], at - l.to_f32())
+            // inwards from where the hair is now
+            if nearest_spot(s.near, q, 0.013) is .Some(e) {
+                let w = v_norm(at_spot(s.nrm, e))
+                if v_dot(w, m) > 0.0 { m = v_norm(v_mix(m, w, 0.5)) }
+            }
+            q = v_sub(q, v_scale(m, deep))
+            let over = on_skull(s, q)
+            if over.1 < 0.001 { q = v_add(over.0, v_scale(v_norm(v_sub(over.0, s.skull)), 0.001)) }
+            // out of the skin over the first two centimetres or so
+            let out_by = sstep(0.0, std.f32.min(0.5, 0.025 / (0.005 * line.len().to_f32())), f)
+            out.push(v_scale(v_mix(v_add(root, v_scale(v_sub(q, line[0]), out_by)), q, out_by), 100.0))
+        }
+        out
+    })
+    let s2 = Strands { k, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+    for i in 0..lines.len() {
+        if lines[i].len() == 0 { continue }
+        s2.pts.append_cloned(lines[i])
+        s2.tone.push(hair_tone(base, i / 40, i / 40 + 9000, i))
+        s2.wide.push(0.008)
+    }
+    uneven_ends(mut s2, 0.7, 0.2)
+    s2
+}
+
+test "hairs run along the ridges of a shape and start on the skull" {
+    // a hood of eight upright ridges round a skull, open below
+    let hair = empty_mesh()
+    let wide: u64 = 96
+    let rows: u64 = 40
+    for r in 0..rows { for a in 0..wide {
+        let turn = a.to_f32() / wide.to_f32() * 6.2831853
+        let f = r.to_f32() / (rows - 1).to_f32()
+        let down = f * 2.2
+        let out = 0.115 + 0.006 * (turn * 8.0).cos()
+        let flat = if down < 1.57 { down.sin() } else { 1.0 }
+        let z = if down < 1.57 { down.cos() * 0.115 } else { -(down - 1.57) * 0.3 }
+        hair.pos.push(v3(turn.cos() * out * flat, turn.sin() * out * flat, z))
+        hair.nrm.push(v3(0.0, 0.0, 1.0)); hair.uv.push((0.5, 0.5))
+    } }
+    for r in 0..(rows - 1) { for a in 0..wide {
+        let i = (r * wide + a).to_u32()
+        let j = (r * wide + (a + 1) % wide).to_u32()
+        hair.tris.push(Tri { a: i, b: i + wide.to_u32(), c: j, mat: 1 })
+        hair.tris.push(Tri { a: j, b: i + wide.to_u32(), c: j + wide.to_u32(), mat: 1 })
+    } }
+    recompute_normals(mut hair)
+    let s = read_hair_shape(hair, empty_mesh())
+    let got = provide { std.tasks.PoolTasks } { trace_hair_shape(s, hair, 300, v3(0.2, 0.1, 0.05)) }
+    assert got.tone.len() > 150
+    for i in 0..got.tone.len() {
+        let root = v_scale(got.pts[i * got.k], 0.01)
+        assert on_skull(s, root).1.abs() < 0.004
+        let tip = got.pts[i * got.k + got.k - 1]
+        assert tip.z < root.z * 100.0
+        // on the straight part a hair stays on its side
+        let mid = got.pts[i * got.k + got.k * 3 / 4]
+        if mid.z < -1.0 { assert (tip.y.atan2(tip.x) - mid.y.atan2(mid.x)).abs() < 0.2 }
+    }
+}

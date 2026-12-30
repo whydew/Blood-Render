@@ -4,9 +4,9 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("human_blood — standalone Blood character creator/editor (ue5-human-kit compatible)\n")?
     std.sys.Stdio.write_out("ue5-human-kit drop-in commands:\n")?
     std.sys.Stdio.write_out("  init --project X.uproject [--route metahuman|open] [--quality high|light]\n")?
-    std.sys.Stdio.write_out("  new <who|file.json> [--preset P] [--name N] [--mesh file.obj]   (omit --preset with no args to list 29)\n")?
+    std.sys.Stdio.write_out("  new <who|file.json> [--preset P] [--name N] [--mesh file.obj] [--picture VIEW PATH ...]\n")?
     std.sys.Stdio.write_out("  check <who|file.py|file.json> [--json]\n")?
-    std.sys.Stdio.write_out("  import <who|file.py|file.json> [--project X.uproject] [--editor UE_CMD] [--json]\n")?
+    std.sys.Stdio.write_out("  import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]\n")?
     std.sys.Stdio.write_out("  presets\n")?
     std.sys.Stdio.write_out("agent/editor commands:\n")?
     std.sys.Stdio.write_out("  info <file.json>\n")?
@@ -17,17 +17,20 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q|yaw:DEGREES[:PITCH]]\n")?
     std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
-    std.sys.Stdio.write_out("  dna <file.dna> [--shape edited.obj|character.json] [--out new.dna|model.gltf|model.obj]\n")?
+    std.sys.Stdio.write_out("  metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]\n")?
+    std.sys.Stdio.write_out("  dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--out new.dna|model.gltf|model.obj]\n")?
     std.sys.Stdio.write_out("  pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\n")?
     std.sys.Stdio.write_out("  frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  measure <who|file> [--json]\n")?
     std.sys.Stdio.write_out("  bake <who|file> --out DIR [--size 256]\n")?
     std.sys.Stdio.write_out("  sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--hair short|bob|long|wavy|curly] [--out sculpt.png] [--size 480]\n")?
     std.sys.Stdio.write_out("  pack-gnm <gnm_body.npz|gnm_head.npz> <pack.bin>\n")?
+    std.sys.Stdio.write_out("  person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle|--weight|--height|--proportions|--african|--asian|--caucasian 0..1] [--out person.png]\n")?
+    std.sys.Stdio.write_out("  shape-hair <hair.obj> <head.obj> [--count 60000] [--color r,g,b] [--out DIR]\n")?
     std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
-    std.sys.Stdio.write_out("  studio <parts-dir> [--who NAME] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]\n")?
+    std.sys.Stdio.write_out("  studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]\n")?
     std.sys.Stdio.write_out("  pack-faces <FaceXModel-dir> <faces.bin>\n")?
-    std.sys.Stdio.write_out("  carry <parts-dir> [--who NAME] [--out dir] [--size 2048] [--faces faces.bin]\n")?
+    std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -76,7 +79,7 @@ priv fn do_render(c: human_blood.Character, out_path: str, view_name: str, size:
     std.sys.Stdio.write_out("rendered $out_path (${img.w}x${img.h}, view=$view_name)\n")?
 }
 
-priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, human_blood.Err } {
     std.sys.Fs.make_dir_all(out_dir)?
     let m = human_blood.build_character(c)?
     let rig = human_blood.build_rig(c, m)
@@ -89,7 +92,8 @@ priv fn do_export(c: human_blood.Character, out_dir: str, size: u64) needs { std
     let meas_path = std.path.join(out_dir, "measured.json")
     let json_path = std.path.join(out_dir, "${c.name}_manifest.json")
     human_blood.write_obj(obj_path, m)?
-    human_blood.write_gltf(gltf_path, bin_name, bin_path, c, m, rig)?
+    let walk = human_blood.walk_clip(m, rig, c)
+    human_blood.write_gltf(gltf_path, bin_name, bin_path, c, m, rig, walk.0, walk.1)?
     human_blood.bake_all_maps(out_dir, c, 256)?
     let tex = human_blood.load_textures_from_dir(out_dir, c.name)
     let img = human_blood.render_turnaround_tex(m, c, tex, size, true)
@@ -158,7 +162,7 @@ priv fn run_validate(c: human_blood.Character, as_json: bool) -> bool needs { st
     checks_ok
 }
 
-priv fn run_repl(proj_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
+priv fn run_repl(proj_path: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, human_blood.Err } {
     let c = human_blood.load_character(proj_path)?
     let dirty = false
     let preview = default_preview_path(proj_path)
@@ -256,8 +260,8 @@ pub fn main() -> u8 {
                 return 0
             }
 
-            if cmd == "review-stream" && args.len() == 2 {
-                stream_review(args[1])?
+            if cmd == "review-stream" && args.len() >= 2 {
+                stream_review(args[1], args.len() == 3 && args[2] == "--pictures")?
                 return 0
             }
 
@@ -299,7 +303,7 @@ pub fn main() -> u8 {
                 std.sys.Fs.make_dir_all(work)?
                 let ok = run_validate(c, as_json)?
                 if !as_json {
-                    do_export(c, work, 512)?
+                    provide { std.tasks.PoolTasks } { do_export(c, work, 512)? }
                 } else {
                     let m = human_blood.build_character(c)?
                     let obj_p = std.path.join(work, "${c.name}.obj")
@@ -311,7 +315,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "import" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: import <who|file.py|file.json> [--project X.uproject] [--editor UE_CMD] [--json]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]" } }
                 let as_json = false
                 let project = ""
                 let editor = ""
@@ -327,18 +331,20 @@ pub fn main() -> u8 {
                 let target = resolve_person(args[1])
                 let c = human_blood.load_any_character(target)?
                 let work = std.path.join("humans/_workshop", c.name)
-                do_export(c, work, 512)?
+                provide { std.tasks.PoolTasks } { do_export(c, work, 512)? }
                 let man_p = std.path.join(work, "${c.name}_manifest.json")
-                let bridge = "ue_bridge/import_manifest.py"
-                let ue_cmd = "$editor \"$project\" -run=pythonscript -script=\"$bridge --manifest $man_p\""
+                let bridge = "ue_bridge/import_human.py"
+                // Unreal starts in a folder of its own
+                let ask = "${std.sys.Fs.resolve(bridge)?} --who ${c.name} --carry ${std.sys.Fs.resolve(work)?}".replace("\\", "/")
+                let ue_cmd = "$editor \"$project\" -ExecCmds=\"py $ask\""
                 if as_json {
-                    std.sys.Stdio.write_out("{\"ok\":true,\"name\":\"${c.name}\",\"manifest\":\"$man_p\",\"ue_command\":\"$bridge --manifest $man_p\"}\n")?
+                    std.sys.Stdio.write_out("{\"ok\":true,\"name\":\"${c.name}\",\"manifest\":\"$man_p\",\"ue_command\":\"$ask\"}\n")?
                 } else {
                     std.sys.Stdio.write_out("prepared import bundle for ${c.name}: $man_p\n")?
                     if editor.len() > 0 && project.len() > 0 {
                         std.sys.Stdio.write_out("run in Unreal: $ue_cmd\n")?
                     } else {
-                        std.sys.Stdio.write_out("next: pass $man_p to UnrealEditor-Cmd with $bridge\n")?
+                        std.sys.Stdio.write_out("next: run this in the editor: py $ask\n")?
                     }
                 }
                 return 0
@@ -362,11 +368,19 @@ pub fn main() -> u8 {
                 let preset = "default"
                 let name = if is_who { path.clone() } else { human_blood.path_stem(path) }
                 let mesh_p = ""
+                let pictures: Vec<(str, str)> = []
                 let i: u64 = 2
-                while i + 1 < args.len() {
+                while i < args.len() {
+                    if i + 1 >= args.len() { fail human_blood.Err { msg: "new: missing value for ${args[i]}" } }
                     if args[i] == "--preset" { preset = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--name" { name = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--mesh" { mesh_p = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--picture" {
+                        if i + 2 >= args.len() { fail human_blood.Err { msg: "--picture needs VIEW PATH" } }
+                        pictures.push((args[i+1].clone(), args[i+2].clone()))
+                        i += 3
+                        continue
+                    }
                     i += 1
                 }
                 let out_path = if is_who {
@@ -377,6 +391,7 @@ pub fn main() -> u8 {
                 }
                 let c = human_blood.make_preset(preset, name)
                 c.base_mesh = mesh_p
+                c.pictures = pictures
                 human_blood.save_character(out_path, c)?
                 open_review(out_path)
                 std.sys.Stdio.write_out("created $out_path (preset=${c.preset}, name=${c.name})\n")?
@@ -485,7 +500,7 @@ pub fn main() -> u8 {
                     i += 1
                 }
                 let c = human_blood.load_any_character(resolve_person(path))?
-                do_export(c, out_dir, size)?
+                provide { std.tasks.PoolTasks } { do_export(c, out_dir, size)? }
                 return 0
             }
 
@@ -511,18 +526,23 @@ pub fn main() -> u8 {
             }
 
             if cmd == "dna" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: dna <file.dna> [--shape edited.obj|character.json] [--out new.dna|model.gltf|model.obj]" } }
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--plain] [--out new.dna|model.gltf|model.obj]" } }
                 let out_path = ""
                 let shape = ""
+                let bend = ""
+                let small = true
                 let i: u64 = 2
-                while i + 1 < args.len() {
+                while i < args.len() {
+                    if args[i] == "--plain" { small = false }
+                    if i + 1 == args.len() { break }
                     if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--bend" { bend = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--shape" { shape = args[i + 1].clone(); i += 2; continue }
                     i += 1
                 }
                 let raw = std.sys.Fs.read(args[1])?
                 let d = human_blood.read_dna(raw)?
-                for p in d.parts { std.sys.Stdio.write_out("  ${p.name}: ${p.mesh.pos.len()} vertices, ${p.mesh.tris.len()} triangles, ${p.morphs.len()} blend shapes\n")? }
+                for p in d.parts { if p.fine { std.sys.Stdio.write_out("  ${p.name}: ${p.mesh.pos.len()} vertices, ${p.mesh.tris.len()} triangles, ${p.morphs.len()} blend shapes\n")? } }
                 std.sys.Stdio.write_out("${args[1]}: ${d.names.len()} bones\n")?
                 if shape.len() > 0 {
                     if !out_path.ends_with(".dna") { fail human_blood.Err { msg: "--shape writes a DNA file: give --out new.dna" } }
@@ -532,8 +552,9 @@ pub fn main() -> u8 {
                     let n = human_blood.reshape_dna(mut raw, d, pos)?
                     std.sys.Fs.write(out_path, raw)?
                     std.sys.Stdio.write_out("moved $n points -> $out_path\n")?
+                } else if bend.len() > 0 && !out_path.ends_with(".obj") { fail human_blood.Err { msg: "--bend writes a bent shape: give --out model.obj" }
                 } else if out_path.ends_with(".obj") {
-                    human_blood.write_obj(out_path, human_blood.dna_mesh(d, false))?
+                    human_blood.write_obj(out_path, if bend.len() == 0 { human_blood.dna_mesh(d, false) } else { human_blood.bend_dna(d, human_blood.read_dna_moves(raw)?, human_blood.parse_bends(bend)?, small)? })?
                 } else if out_path.ends_with(".gltf") {
                     let stem = human_blood.path_stem(out_path)
                     let bin_path = "${out_path[..(out_path.len() - 5)]}.bin"
@@ -753,9 +774,85 @@ pub fn main() -> u8 {
                     for j in 0..rig.names.len() { if rig.names[j] == "head" { top = j } }
                     while rig.held.len() < m.pos.len() { rig.held.push(human_blood.held_by(top, 1.0, top, 0.0)) }
                     let gltf_out = std.path.join(tex_dir, "${c.name}.gltf")
-                    human_blood.write_gltf(gltf_out, "${c.name}.bin", std.path.join(tex_dir, "${c.name}.bin"), c, m, rig)?
+                    human_blood.write_gltf(gltf_out, "${c.name}.bin", std.path.join(tex_dir, "${c.name}.bin"), c, m, rig, [], [])?
                     std.sys.Stdio.write_out("  rigged with its own ${rig.bones.len()} joints: $gltf_out\n")?
                 }
+                return 0
+            }
+
+            if cmd == "person" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle ..] [--weight ..] [--height ..] [--proportions ..] [--african ..] [--asian ..] [--caucasian ..] [--wear pattern.json ..] [--out person.png] [--size 480]" } }
+                let p = human_blood.middling()
+                let out_path = "person.png"
+                let size: u64 = 480
+                let worn: Vec<str> = []
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    let v = human_blood.parse_f32_or(args[i + 1], 0.5)
+                    if args[i] == "--age" { p.age = v }
+                    else if args[i] == "--gender" { p.gender = v }
+                    else if args[i] == "--muscle" { p.muscle = v }
+                    else if args[i] == "--weight" { p.weight = v }
+                    else if args[i] == "--height" { p.height = v }
+                    else if args[i] == "--proportions" { p.proportions = v }
+                    else if args[i] == "--african" { p.african = v }
+                    else if args[i] == "--asian" { p.asian = v }
+                    else if args[i] == "--caucasian" { p.caucasian = v }
+                    else if args[i] == "--wear" { worn.push(args[i + 1].clone()) }
+                    else if args[i] == "--out" { out_path = args[i + 1].clone() }
+                    else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 480) }
+                    else { fail human_blood.Err { msg: "person: unknown option ${args[i]}" } }
+                    i += 2
+                }
+                open_review(out_path)
+                let made = human_blood.make_person(args[1], p)?
+                for w in worn {
+                    let text = std.sys.Fs.read_text(w) catch { std.Malformed { .. } => fail human_blood.Err { msg: "not text: $w" }, std.sys.IoError { path: at, kind } => fail std.sys.IoError { path: at, kind } }
+                    provide { std.tasks.PoolTasks } { human_blood.wear(mut made.0, mut made.1, text, w != worn[0])? }
+                }
+                let dir = std.path.parent_in(.Windows, out_path) catch { std.NotFound => "." }
+                if dir.len() == 0 { dir = "." }
+                std.sys.Fs.make_dir_all(dir)?
+                let c = human_blood.make_preset("default", "person")
+                human_blood.bake_skin_maps(dir, c.name, c.skin, 512)?
+                human_blood.bake_eye_map(dir, c.name, c.eye, 256)?
+                let img = human_blood.render_turnaround(made.0, c, size)
+                human_blood.write_png(out_path, img)?
+                let gltf = std.path.join(dir, "person.gltf")
+                human_blood.write_gltf(gltf, "person.bin", std.path.join(dir, "person.bin"), c, made.0, made.1, [], [])?
+                let tall = human_blood.mesh_bounds(made.0).1.z
+                std.sys.Stdio.write_out("made a person ${(tall * 100.0).round()} cm tall, ${made.1.bones.len()} bones -> $out_path, $gltf\n")?
+                return 0
+            }
+
+            if cmd == "shape-hair" {
+                if args.len() < 3 { fail human_blood.Err { msg: "usage: shape-hair <hair.obj> <head.obj> [--count 60000] [--color r,g,b] [--out DIR] [--size 480]" } }
+                let out_dir = "shape_hair"
+                let count: u64 = 60000
+                let size: u64 = 480
+                let base = human_blood.half_up_style().base
+                let i: u64 = 3
+                while i + 1 < args.len() {
+                    if args[i] == "--out" { out_dir = args[i + 1].clone() }
+                    else if args[i] == "--count" { count = human_blood.parse_u64_or(args[i + 1], 60000) }
+                    else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 480) }
+                    else if args[i] == "--color" {
+                        let c = args[i + 1].split(",")
+                        if c.len() == 3 { base = human_blood.v3(human_blood.parse_f32_or(c[0], base.x), human_blood.parse_f32_or(c[1], base.y), human_blood.parse_f32_or(c[2], base.z)) }
+                    }
+                    else { fail human_blood.Err { msg: "shape-hair: unknown option ${args[i]}" } }
+                    i += 2
+                }
+                std.sys.Fs.make_dir_all(out_dir)?
+                let hair = human_blood.load_obj(args[1], human_blood.MAT_HAIR)?
+                let m = human_blood.load_obj(args[2], human_blood.MAT_SKIN)?
+                let shape = human_blood.read_hair_shape(hair, m)
+                let grown = provide { std.tasks.PoolTasks } { human_blood.trace_hair_shape(shape, hair, count, base) }
+                if grown.tone.len() == 0 { fail human_blood.Err { msg: "no hair found: the shapes must be in metres, z up, looking along y" } }
+                let uvs = human_blood.root_uvs(grown, m, [human_blood.MAT_SKIN])
+                let abc_out = std.path.join(out_dir, "hair.abc")
+                std.sys.Fs.write(abc_out, provide { std.tasks.PoolTasks } { human_blood.groom_abc(grown, 48, uvs) })?
+                std.sys.Stdio.write_out("traced ${grown.tone.len()} hairs from ${hair.tris.len()} triangles -> $abc_out\n")?
                 return 0
             }
 
@@ -806,8 +903,9 @@ pub fn main() -> u8 {
             }
 
             if cmd == "studio" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: studio <parts-dir> [--who NAME] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]" } }
-                let who = "maya"
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]" } }
+                let who = ""
+                let given = ""
                 let sheet = "bust"
                 let out_path = "studio.png"
                 let only = ""
@@ -815,33 +913,41 @@ pub fn main() -> u8 {
                 let ss: u64 = 3
                 let lights: u64 = 80
                 let hair = true
+                let paths: u64 = 0
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--bald" { hair = false; i += 1; continue }
                     if i + 1 >= args.len() { fail human_blood.Err { msg: "studio: ${args[i]} needs a value" } }
                     let val = args[i + 1]
                     if args[i] == "--who" { who = val.clone() }
+                    else if args[i] == "--look" { given = val.clone() }
                     else if args[i] == "--sheet" { sheet = val.clone() }
                     else if args[i] == "--out" { out_path = val.clone() }
                     else if args[i] == "--only" { only = val.clone() }
                     else if args[i] == "--scale" { scale = human_blood.parse_f32_or(val, 1.0) }
                     else if args[i] == "--ss" { ss = human_blood.parse_u64_or(val, 3) }
                     else if args[i] == "--lights" { lights = human_blood.parse_u64_or(val, 80) }
+                    else if args[i] == "--trace" { paths = human_blood.parse_u64_or(val, 8) }
                     else { fail human_blood.Err { msg: "studio: unknown option ${args[i]}" } }
                     i += 2
                 }
+                if who == "" { fail human_blood.Err { msg: "studio: --who is needed, the name the fitted parts start with" } }
                 if sheet != "bust" && sheet != "body" { fail human_blood.Err { msg: "studio: --sheet is bust or body" } }
                 if ss == 0 || lights == 0 || scale <= 0.0 { fail human_blood.Err { msg: "studio: --scale, --ss and --lights must be above zero" } }
+                let at = human_blood.find_look(args[1], who, given)?
+                let look = human_blood.load_look(at, sheet == "body")?
+                std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")?
                 open_review(out_path)
-                let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, sheet == "body", scale, ss, lights, only, hair)? }
+                let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, look, sheet == "body", scale, ss, lights, only, hair, paths)? }
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("photographed $who ($sheet) -> $out_path (${img.w}x${img.h})\n")?
                 return 0
             }
 
             if cmd == "carry" {
-                if args.len() < 2 { fail human_blood.Err { msg: "usage: carry <parts-dir> [--who NAME] [--out dir] [--size 2048] [--faces faces.bin]" } }
-                let who = "maya"
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]" } }
+                let who = ""
+                let given = ""
                 let out = "out"
                 let size: u64 = 2048
                 let faces = ""
@@ -849,14 +955,19 @@ pub fn main() -> u8 {
                 while i < args.len() {
                     if i + 1 >= args.len() { fail human_blood.Err { msg: "carry: ${args[i]} needs a value" } }
                     if args[i] == "--who" { who = args[i + 1].clone() }
+                    else if args[i] == "--look" { given = args[i + 1].clone() }
                     else if args[i] == "--out" { out = args[i + 1].clone() }
                     else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 2048) }
                     else if args[i] == "--faces" { faces = args[i + 1].clone() }
                     else { fail human_blood.Err { msg: "carry: unknown option ${args[i]}" } }
                     i += 2
                 }
+                if who == "" { fail human_blood.Err { msg: "carry: --who is needed, the name the fitted parts start with" } }
                 if size == 0 { fail human_blood.Err { msg: "carry: --size must be above zero" } }
-                let checks = provide { std.tasks.PoolTasks } { human_blood.export_character(args[1], who, out, size, faces)? }
+                let at = human_blood.find_look(args[1], who, given)?
+                let look = human_blood.load_look(at, true)?
+                std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")?
+                let checks = provide { std.tasks.PoolTasks } { human_blood.export_character(args[1], who, look, out, size, faces)? }
                 let failed: u8 = 0
                 for r in checks {
                     std.sys.Stdio.write_out("  ${if r.ok { "PASS" } else { "FAIL" }}  ${r.what}: ${r.says}\n")?
@@ -866,9 +977,36 @@ pub fn main() -> u8 {
                 return failed
             }
 
+            if cmd == "metahuman" {
+                let who = ""
+                let given = ""
+                let out = "metahuman"
+                let face = ""
+                let body = ""
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--who" { who = args[i + 1].clone() }
+                    else if args[i] == "--out" { out = args[i + 1].clone() }
+                    else if args[i] == "--look" { given = args[i + 1].clone() }
+                    else if args[i] == "--face" { face = args[i + 1].clone() }
+                    else if args[i] == "--body" { body = args[i + 1].clone() }
+                    else { fail human_blood.Err { msg: "metahuman: unknown option ${args[i]}" } }
+                    i += 2
+                }
+                if args.len() < 2 || face == "" || body == "" { fail human_blood.Err { msg: "usage: metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]" } }
+                if who == "" { fail human_blood.Err { msg: "metahuman: --who is needed, the name the fitted parts start with or the new files get" } }
+                let fitted = !args[1].ends_with(".gltf")
+                let at = if fitted { human_blood.find_look(args[1], who, given)? } else { "" }
+                let look = human_blood.load_look(at, true)?
+                if fitted { std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")? }
+                let says = provide { std.tasks.PoolTasks } { human_blood.wrap_person(args[1], who, look, face, body, out)? }
+                std.sys.Stdio.write_out("$says\nwrote ${who}_face.dna and ${who}_body.dna -> $out\n")?
+                return 0
+            }
+
             if cmd == "edit" {
                 if args.len() < 2 { fail human_blood.Err { msg: "usage: edit <file.json>" } }
-                run_repl(args[1])?
+                provide { std.tasks.PoolTasks } { run_repl(args[1])? }
                 return 0
             }
 

@@ -1,0 +1,6 @@
+# Compiler options shared by Review.cmd and review.blood. Run csc from this folder.
+/nologo /target:winexe /platform:x64 /optimize+ /out:BloodReview.exe
+/reference:System.Web.dll /reference:System.Web.Extensions.dll
+/reference:webview2\Microsoft.Web.WebView2.Core.dll
+/reference:webview2\Microsoft.Web.WebView2.WinForms.dll
+Review.cs

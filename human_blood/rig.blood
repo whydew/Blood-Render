@@ -104,6 +104,33 @@ priv fn rot_xyz(v: Vec3, e: Vec3) -> Vec3 {
     rot_z(rot_y(rot_x(v, e.x), e.y), e.z)
 }
 
+@derive(Copy)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub fn q_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn q_back(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+/// The turn of `rot_xyz`.
+pub fn euler_quat(e: Vec3) -> Quat {
+    let x = Quat { x: (e.x * 0.5).sin(), y: 0.0, z: 0.0, w: (e.x * 0.5).cos() }
+    let y = Quat { x: 0.0, y: (e.y * 0.5).sin(), z: 0.0, w: (e.y * 0.5).cos() }
+    let z = Quat { x: 0.0, y: 0.0, z: (e.z * 0.5).sin(), w: (e.z * 0.5).cos() }
+    q_mul(z, q_mul(y, x))
+}
+
 /// Distance from point `p` to line segment `a..b`.
 pub fn seg_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     let ab = v_sub(b, a)
@@ -245,6 +272,35 @@ pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
         return Mesh { pos, nrm, uv, tris }
     }
 
+    let at = posed_bones(rig, pose_name, phase)
+    let world_pos = at.0
+    let world_rot = at.1
+    let pos: Vec<Vec3> = Vec.filled(m.pos.len(), v3(0.0, 0.0, 0.0))
+    let nrm: Vec<Vec3> = Vec.filled(m.nrm.len(), v3(0.0, 0.0, 1.0))
+    let uv: Vec<(f32, f32)> = []
+    for u in m.uv { uv.push(u) }
+    let tris: Vec<Tri> = []
+    for t in m.tris { tris.push(t) }
+
+    for vi in 0..m.pos.len() {
+        let vp = m.pos[vi]
+        let h = rig.held[vi]
+        let q = v3(0.0, 0.0, 0.0)
+        for k in 0..4 {
+            if h.w[k] <= 0.0 { continue }
+            let i = h.b[k].to_u64()
+            q = v_add(q, v_scale(v_add(world_pos[i], rot_xyz(v_sub(vp, rig.bones[i].rest), world_rot[i])), h.w[k]))
+        }
+        pos[vi] = q
+    }
+
+    let out = Mesh { pos, nrm, uv, tris }
+    recompute_normals(mut out)
+    out
+}
+
+/// Where a named pose puts every bone, and how it turns each (radians round x, then y, then z).
+pub fn posed_bones(rig: Rig, pose_name: str, phase: f32) -> (Vec<Vec3>, Vec<Vec3>) {
     // poses are written for the 17 bones; a richer skeleton takes them by name, its other bones follow along
     let pr = pose_local_rots(pose_name, phase)
     let root_off = pr.1
@@ -270,26 +326,13 @@ pub fn apply_pose(m: Mesh, rig: Rig, pose_name: str, phase: f32) -> Mesh {
         }
     }
 
-    let pos: Vec<Vec3> = Vec.filled(m.pos.len(), v3(0.0, 0.0, 0.0))
-    let nrm: Vec<Vec3> = Vec.filled(m.nrm.len(), v3(0.0, 0.0, 1.0))
-    let uv: Vec<(f32, f32)> = []
-    for u in m.uv { uv.push(u) }
-    let tris: Vec<Tri> = []
-    for t in m.tris { tris.push(t) }
+    (world_pos, world_rot)
+}
 
-    for vi in 0..m.pos.len() {
-        let vp = m.pos[vi]
-        let h = rig.held[vi]
-        let q = v3(0.0, 0.0, 0.0)
-        for k in 0..4 {
-            if h.w[k] <= 0.0 { continue }
-            let i = h.b[k].to_u64()
-            q = v_add(q, v_scale(v_add(world_pos[i], rot_xyz(v_sub(vp, rig.bones[i].rest), world_rot[i])), h.w[k]))
-        }
-        pos[vi] = q
-    }
-
-    let out = Mesh { pos, nrm, uv, tris }
-    recompute_normals(mut out)
-    out
+test "a bone's turn as a quaternion is the turn of its three angles" {
+    let e = v3(0.4, -0.7, 1.1)
+    let p = v3(0.3, 0.5, -0.2)
+    let q = euler_quat(e)
+    let r = q_mul(q_mul(q, Quat { x: p.x, y: p.y, z: p.z, w: 0.0 }), q_back(q))
+    assert v_len(v_sub(v3(r.x, r.y, r.z), rot_xyz(p, e))) < 1e-5
 }
