@@ -33,14 +33,22 @@ priv fn push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
     out.push_u32_be(crc)
 }
 
-pub fn encode_png(img: Image) -> Vec<u8> fails { Err } {
-    let stride = img.w * 3
-    if img.data.len() != img.h * stride {
+pub fn encode_png(img: Image) -> Vec<u8> fails { Err } { encode_png_of(img.w, img.h, img.data, 3)? }
+
+/// Red, green, blue and cover, 4 bytes a pixel.
+pub fn write_png_rgba(path: str, w: u64, h: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let bytes = encode_png_of(w, h, data, 4)?
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn encode_png_of(w: u64, h: u64, data: [u8], ch: u64) -> Vec<u8> fails { Err } {
+    let stride = w * ch
+    if data.len() != h * stride {
         fail Err { msg: "PNG pixel buffer size mismatch" }
     }
-    let raw = std.bytes.Bytes.with_capacity(img.h * (1 + stride))
-    let dv = img.data.view_of()
-    for y in 0..img.h {
+    let raw = std.bytes.Bytes.with_capacity(h * (1 + stride))
+    let dv = data
+    for y in 0..h {
         raw.push_byte(0)
         let start = y * stride
         raw.push_bytes(dv[start..(start + stride)])
@@ -51,10 +59,10 @@ pub fn encode_png(img: Image) -> Vec<u8> fails { Err } {
     let out = std.bytes.Bytes.with_capacity(64 + zdata.len())
     out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     let ihdr = std.bytes.Bytes.with_capacity(13)
-    ihdr.push_u32_be(img.w.to_u32())
-    ihdr.push_u32_be(img.h.to_u32())
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
     ihdr.push_byte(8)
-    ihdr.push_byte(2) // RGB
+    ihdr.push_byte(if ch == 4 { 6 } else { 2 }) // RGBA or RGB
     ihdr.push_byte(0)
     ihdr.push_byte(0)
     ihdr.push_byte(0)

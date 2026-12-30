@@ -37,10 +37,32 @@ priv fn read_f32_le(b: [u8], at: u64) -> f32 {
     f32.from_bits(read_u32_le(b, at))
 }
 
+/// One material of an exported mesh; `color` and `normal` are picture files next to the glTF ("" for none).
+pub struct GltfMaterial {
+    pub name: str
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub rough: f32
+    pub color: str
+    pub normal: str
+    pub cut: bool       // the colour picture has clear parts; seen from both sides
+}
+
 /// Export a rigged glTF 2.0 pair (`<stem>.gltf` + `<stem>.bin`) with:
 /// POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0, inverseBindMatrices, PBR materials, and skeleton skin.
 /// Imports directly as a rigged SkeletalMesh in UE5 Interchange, Blender, Godot, and Bevy.
 pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m: Mesh, rig: Rig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mats: Vec<GltfMaterial> = []
+    for i in 0..6 {
+        let s = mat_slot_spec(c, i.to_u32())
+        mats.push(GltfMaterial { name: mat_slot_name(i.to_u32()), r: s.r, g: s.g, b: s.b, rough: s.rough, color: "", normal: "", cut: false })
+    }
+    write_gltf_with(gltf_path, bin_name, bin_path, c.name, mats, m, rig)?
+}
+
+/// The same with any materials: `Tri.mat` counts into `mats`.
+pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, mats: [GltfMaterial], m: Mesh, rig: Rig) needs { std.sys.Fs } fails { std.sys.IoError } {
     let nv = m.pos.len()
     let bin = std.bytes.Bytes.with_capacity(nv * 56 + m.tris.len() * 12 + NUM_BONES * 64 + 128)
 
@@ -128,7 +150,7 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     let prim_lens: Vec<u64> = []
     let prim_cnts: Vec<u64> = []
     let prim_mats: Vec<u32> = []
-    for mid in 0..6 {
+    for mid in 0..mats.len() {
         let off = bin.len()
         let cnt: u64 = 0
         for t in m.tris {
@@ -158,7 +180,7 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
 
     // Nodes: 0 = skinned mesh, 1..NUM_BONES = skeleton joints
     sb.push("  \"nodes\": [\n")
-    sb.push("    { \"name\": \"${c.name}\", \"mesh\": 0, \"skin\": 0 },\n")
+    sb.push("    { \"name\": \"$name\", \"mesh\": 0, \"skin\": 0 },\n")
     for i in 0..NUM_BONES {
         let bp = rig.bones[i].parent
         let r = rig.bones[i].rest
@@ -188,19 +210,33 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
         let nidx = i + 1
         if i == 0 { jlist = "$nidx" } else { jlist.push(", $nidx") }
     }
-    sb.push("  \"skins\": [{ \"name\": \"${c.name}_Skeleton\", \"skeleton\": 1, \"inverseBindMatrices\": 5, \"joints\": [$jlist] }],\n")
+    sb.push("  \"skins\": [{ \"name\": \"${name}_Skeleton\", \"skeleton\": 1, \"inverseBindMatrices\": 5, \"joints\": [$jlist] }],\n")
 
     // Materials (PBR Metallic/Roughness)
     sb.push("  \"materials\": [\n")
-    for mid in 0..6 {
-        let ms = mat_slot_spec(c, mid.to_u32())
-        let comma = if mid < 5 { "," } else { "" }
-        sb.push("    { \"name\": \"${mat_slot_name(mid.to_u32())}\", \"pbrMetallicRoughness\": { \"baseColorFactor\": [${ms.r}, ${ms.g}, ${ms.b}, 1.0], \"metallicFactor\": 0.0, \"roughnessFactor\": ${ms.rough} } }$comma\n")
+    let pics: Vec<str> = []
+    for mid in 0..mats.len() {
+        let ms = mats[mid]
+        let comma = if mid + 1 < mats.len() { "," } else { "" }
+        let extra = ""
+        let base = ""
+        if ms.color.len() > 0 { base = ", \"baseColorTexture\": { \"index\": ${pics.len()} }"; pics.push(ms.color.clone()) }
+        if ms.normal.len() > 0 { extra = ", \"normalTexture\": { \"index\": ${pics.len()} }"; pics.push(ms.normal.clone()) }
+        if ms.cut { extra.push(", \"alphaMode\": \"MASK\", \"alphaCutoff\": 0.35, \"doubleSided\": true") }
+        sb.push("    { \"name\": \"${ms.name}\", \"pbrMetallicRoughness\": { \"baseColorFactor\": [${ms.r}, ${ms.g}, ${ms.b}, 1.0], \"metallicFactor\": 0.0, \"roughnessFactor\": ${ms.rough}$base }$extra }$comma\n")
     }
     sb.push("  ],\n")
 
+    if pics.len() > 0 {
+        sb.push("  \"samplers\": [{ \"magFilter\": 9729, \"minFilter\": 9987 }],\n  \"images\": [")
+        for i in 0..pics.len() { sb.push("${if i > 0 { ", " } else { "" }}{ \"uri\": \"${pics[i]}\" }") }
+        sb.push("],\n  \"textures\": [")
+        for i in 0..pics.len() { sb.push("${if i > 0 { ", " } else { "" }}{ \"sampler\": 0, \"source\": $i }") }
+        sb.push("],\n")
+    }
+
     // Mesh primitives (one per non-empty material slot)
-    sb.push("  \"meshes\": [{ \"name\": \"${c.name}\", \"primitives\": [\n")
+    sb.push("  \"meshes\": [{ \"name\": \"$name\", \"primitives\": [\n")
     for pi in 0..prim_mats.len() {
         let acc_idx = 6 + pi
         let comma = if pi + 1 < prim_mats.len() { "," } else { "" }

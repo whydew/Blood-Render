@@ -81,7 +81,7 @@ priv fn rot_xyz(v: Vec3, e: Vec3) -> Vec3 {
 }
 
 /// Distance from point `p` to line segment `a..b`.
-priv fn seg_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+pub fn seg_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     let ab = v_sub(b, a)
     let len2 = v_dot(ab, ab)
     if len2 < 1e-8 { return v_len(v_sub(p, a)) }

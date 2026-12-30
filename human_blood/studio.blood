@@ -1,0 +1,993 @@
+namespace human_blood
+
+// Studio: photographs a fitted character (skin, eyes, clothes, single hairs) on cream paper.
+//
+// Light comes from all round (`studio_light`), sampled in many directions, each with its own shadow map,
+// so soft shadows, occlusion and light through hair all come from one sum. Skin light is spread under the
+// surface per colour, everything ends in the ACES film curve. Lengths are centimetres.
+
+/// Colour and normal picture of one material.
+pub struct Maps {
+    pub gain: Vec3       // the picture is this much too dark
+    pub color: Image
+    pub normal: Image
+}
+
+pub struct Studio {
+    pub surf: Surf
+    pub maps: Vec<Maps>
+    pub iris: Image
+    pub sclera: Image
+    pub eyes: Vec<Eyeball>
+    pub hair: Strands
+    pub lashes: Strands
+    pub lin: Vec<f32>        // sRGB byte -> linear
+}
+
+@derive(Copy)
+pub struct Eyeball {
+    pub c: Vec3
+    pub gaze: Vec3
+    pub r: f32
+}
+
+/// One figure of a sheet: from where it is seen and where it stands on the paper (all in sheet pixels).
+@derive(Copy)
+pub struct Shot {
+    pub yaw: f32         // degrees; 90 looks at her right side
+    pub pitch: f32
+    pub x0: f32          // panel edges
+    pub x1: f32
+    pub at_x: f32        // where `focus` lands
+    pub at_y: f32
+    pub focus: Vec3
+    pub px_cm: f32
+    pub cut_y: f32       // below this only what lies between `cut_l` and `cut_r` (from `at_x`) of her body is drawn (0: all)
+    pub cut_l: f32
+    pub cut_r: f32
+    pub drape: bool      // below `cut_y` hair outside `hair_l`..`hair_r` (from `at_x`) falls in front of the shoulders
+    pub hair_l: f32
+    pub hair_r: f32
+    pub fade_y: f32      // everything ends here (0: never)
+    pub fill: f32        // light coming back from the paper into the shadows
+    pub floor_y: f32     // soft shadow under the feet (0: none)
+}
+
+@derive(Copy)
+priv struct View {
+    r: Vec3
+    u: Vec3
+    d: Vec3              // towards the camera
+    f: Vec3
+    s: f32               // samples per cm
+    cx: f32
+    cy: f32
+}
+
+@derive(Copy)
+priv struct Light {
+    dir: Vec3
+    a: Vec3
+    b: Vec3
+    rad: Vec3
+}
+
+priv struct LightMap {
+    solid: Vec<f32>
+    hair: Vec<f32>
+}
+
+@derive(Copy)
+priv struct Hit {
+    z: f32
+    id: u32
+    b: f32
+    c: f32
+}
+
+/// What one finished pixel gathers from its samples.
+@derive(Copy)
+priv struct Acc {
+    irr: Vec3            // skin: light, colour, shine
+    alb: Vec3
+    spec: Vec3
+    z: f32
+    skin: f32            // part of the pixel that is skin
+    rest: Vec3           // everything else, already through the film curve
+}
+
+const LM: u64 = 512
+const NONE: u32 = 0xFFFFFFFF
+const HAIR_BIT: u32 = 0x80000000
+const LASH_BIT: u32 = 0x40000000
+const ID_MASK: u32 = 0x3FFFFFFF
+
+/// Above the line of her jaw (from the shot's focus): the face, which no hair is laid over.
+@inline
+priv fn of_face(q: Vec3) -> bool { q.y > 2.0 && q.z > -5.8 - (q.y - 2.0) * 0.78 }
+
+/// Is this place on the sheet past the drawn part of her shoulders? `grain` 0..1 roughens the edge.
+@inline
+priv fn cut_off(sh: Shot, sx: f32, sy: f32, grain: f32) -> bool {
+    if sh.cut_y <= 0.0 || sy < sh.cut_y { return false }
+    let d = sx - sh.at_x
+    let e = (grain - 0.5) * 16.0
+    d < sh.cut_l + e || d > sh.cut_r + e
+}
+
+pub fn unit01(x: f32) -> f32 { std.f32.max(0.0, std.f32.min(1.0, x)) }
+priv fn v_mul(a: Vec3, b: Vec3) -> Vec3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+priv fn film(x: f32) -> f32 {
+    let v = x * 0.77
+    unit01((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14))
+}
+
+/// The film curve, half per colour and half on brightness alone, so shadows do not turn orange nor lights pale.
+priv fn film3(c: Vec3) -> Vec3 {
+    let l = std.f32.max(1e-5, c.x * 0.30 + c.y * 0.59 + c.z * 0.11)
+    let k = film(l) / l * 0.55
+    v3(unit01(film(c.x) * 0.45 + c.x * k), unit01(film(c.y) * 0.45 + c.y * k), unit01(film(c.z) * 0.45 + c.z * k))
+}
+
+pub fn srgb_byte(x: f32) -> u8 {
+    let c = unit01(x)
+    let g = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+    (g * 255.0 + 0.5).to_u8()
+}
+
+pub fn srgb_table() -> Vec<f32> {
+    let t: Vec<f32> = []
+    for i in 0..256 {
+        let c = i.to_f32() / 255.0
+        t.push(if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) })
+    }
+    t
+}
+
+/// Light arriving from a direction given in camera terms (x right, y up, z towards the camera).
+priv fn studio_light(x: f32, y: f32, z: f32) -> Vec3 {
+    let key = soft_box(x, y, z, v3(-0.50, 0.52, 0.69), 7.0) * 2.7
+    let fill = soft_box(x, y, z, v3(0.62, 0.22, 0.75), 4.0) * 0.80
+    let top = soft_box(x, y, z, v3(0.05, 0.95, -0.10), 4.0) * 0.75
+    let rim = soft_box(x, y, z, v3(0.25, 0.45, -0.85), 6.0) * 0.9
+    let sky = 0.47 + 0.12 * y
+    v3(
+        key * 1.00 + fill * 1.00 + top * 1.00 + rim + sky * 1.02,
+        key * 0.955 + fill * 0.965 + top * 0.985 + rim * 0.96 + sky * 0.96,
+        key * 0.90 + fill * 0.93 + top * 0.97 + rim * 0.92 + sky * 0.88,
+    )
+}
+
+priv fn soft_box(x: f32, y: f32, z: f32, at: Vec3, sharp: f32) -> f32 {
+    let n = v_norm(at)
+    ((x * n.x + y * n.y + z * n.z - 1.0) * sharp).exp()
+}
+
+priv fn make_lights(v: View, n: u64) -> Vec<Light> {
+    let out: Vec<Light> = []
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let y = 1.0 - (i.to_f32() + 0.5) * 2.0 / n.to_f32()
+        let q = (1.0 - y * y).sqrt()
+        let a = i.to_f32() * 2.3999632
+        let x = q * a.cos()
+        let z = q * a.sin()
+        let c = studio_light(x, y, z)
+        sum = sum + c.y * std.f32.max(0.0, z)
+        let dir = v_norm(v_add(v_add(v_scale(v.r, x), v_scale(v.u, y)), v_scale(v.d, z)))
+        let up = if dir.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+        let s = v_norm(v_cross(up, dir))
+        out.push(Light { dir, a: s, b: v_cross(dir, s), rad: c })
+    }
+    // a surface that faces the camera, with nothing in the way, receives 1
+    for i in 0..out.len() { let l = out[i]; out[i] = Light { rad: v_scale(l.rad, 1.0 / sum), ..l } }
+    out
+}
+
+/// Shadow map cell of a point: (x, y), or outside.
+@inline
+priv fn lm_cell(l: Light, c: Vec3, half: f32, p: Vec3, jx: f32, jy: f32) -> u64 {
+    let q = v_sub(p, c)
+    let k = LM.to_f32() * 0.5
+    let x = (v_dot(q, l.a) / half + 1.0) * k + jx
+    let y = (v_dot(q, l.b) / half + 1.0) * k + jy
+    if x < 0.0 || y < 0.0 || x >= LM.to_f32() || y >= LM.to_f32() { LM * LM } else { y.to_u64() * LM + x.to_u64() }
+}
+
+priv fn make_map(s: Studio, sh: Shot, v: View, l: Light, c: Vec3, half: f32) -> LightMap {
+    let solid: Vec<f32> = Vec.filled(LM * LM, -1e9)
+    let hair: Vec<f32> = Vec.filled(LM * LM, -1e9)
+    let k = LM.to_f32() * 0.5
+    let top = LM.to_f32() - 1.0
+    for t in s.surf.tris {
+        if t.kind == SURF_CARUNCLE { continue }
+        if sh.cut_y > 0.0 {
+            let q = v_sub(s.surf.verts[t.a.to_u64()].p, sh.focus)
+            let at = v_dot(q, v.r) * sh.px_cm
+            let y = sh.at_y - v_dot(q, v.u) * sh.px_cm
+            if cut_off(sh, sh.at_x + at, y, 0.5) { continue }
+            if sh.drape && !of_face(q) && y > sh.cut_y && (at < sh.hair_l || at > sh.hair_r) { continue }
+        }
+        let pa = v_sub(s.surf.verts[t.a.to_u64()].p, c)
+        let pb = v_sub(s.surf.verts[t.b.to_u64()].p, c)
+        let pc = v_sub(s.surf.verts[t.c.to_u64()].p, c)
+        let ax = (v_dot(pa, l.a) / half + 1.0) * k
+        let ay = (v_dot(pa, l.b) / half + 1.0) * k
+        let bx = (v_dot(pb, l.a) / half + 1.0) * k
+        let by = (v_dot(pb, l.b) / half + 1.0) * k
+        let cx = (v_dot(pc, l.a) / half + 1.0) * k
+        let cy = (v_dot(pc, l.b) / half + 1.0) * k
+        let x0 = std.f32.max(0.0, std.f32.min(ax, std.f32.min(bx, cx)).floor())
+        let x1 = std.f32.min(top, std.f32.max(ax, std.f32.max(bx, cx)))
+        let y0 = std.f32.max(0.0, std.f32.min(ay, std.f32.min(by, cy)).floor())
+        let y1 = std.f32.min(top, std.f32.max(ay, std.f32.max(by, cy)))
+        if x0 > x1 || y0 > y1 { continue }
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area.abs() < 1e-6 { continue }
+        let da = v_dot(pa, l.dir)
+        let db = v_dot(pb, l.dir)
+        let dc = v_dot(pc, l.dir)
+        for y in y0.to_u64()..=y1.to_u64() {
+            for x in x0.to_u64()..=x1.to_u64() {
+                let px = x.to_f32() + 0.5
+                let py = y.to_f32() + 0.5
+                let w1 = ((px - ax) * (cy - ay) - (py - ay) * (cx - ax)) / area
+                let w2 = ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / area
+                let w0 = 1.0 - w1 - w2
+                if w0 < -0.01 || w1 < -0.01 || w2 < -0.01 { continue }
+                let d = w0 * da + w1 * db + w2 * dc
+                let q = y * LM + x
+                if d > solid[q] { solid[q] = d }
+            }
+        }
+    }
+    let hk = s.hair.k
+    let n = s.hair.tone.len()
+    for i in 0..n {
+        for j in 1..hk {
+            let p = s.hair.pts[i * hk + j]
+            let q = lm_cell(l, c, half, p, 0.0, 0.0)
+            if q >= LM * LM { continue }
+            let d = v_dot(v_sub(p, c), l.dir)
+            if d > hair[q] { hair[q] = d }
+        }
+    }
+    // a lone stray hair must not count as the front of the hair: take the middle of the neighbourhood
+    let soft: Vec<f32> = Vec.filled(LM * LM, -1e9)
+    for y in 1..(LM - 1) {
+        for x in 1..(LM - 1) {
+            let q = y * LM + x
+            let a = mid3(hair[q - 1], hair[q], hair[q + 1])
+            let b = mid3(hair[q - LM], hair[q], hair[q + LM])
+            let m = std.f32.min(a, b)
+            if m > -1e8 {
+                let e = (hair[q - 1] + hair[q + 1] + hair[q - LM] + hair[q + LM]) * 0.25
+                soft[q] = if e > -1e7 { m * 0.5 + std.f32.min(e, hair[q]) * 0.5 } else { m }
+            }
+        }
+    }
+    LightMap { solid, hair: soft }
+}
+
+priv fn mid3(a: f32, b: f32, c: f32) -> f32 {
+    std.f32.max(std.f32.min(a, b), std.f32.min(std.f32.max(a, b), c))
+}
+
+priv fn make_view(sh: Shot, k: f32, x0: f32) -> View {
+    let a = sh.yaw / 57.29578
+    let p = sh.pitch / 57.29578
+    let d = v3(a.sin() * p.cos(), a.cos() * p.cos(), p.sin())
+    let r = v_norm(v_cross(v_scale(d, -1.0), v3(0.0, 0.0, 1.0)))
+    let u = v_cross(d, r)
+    View { r, u, d, f: sh.focus, s: sh.px_cm * k, cx: (sh.at_x - x0) * k, cy: sh.at_y * k }
+}
+
+/// Place on the film (samples) and depth, smaller is nearer.
+@inline
+priv fn on_film(v: View, p: Vec3) -> Vec3 {
+    let q = v_sub(p, v.f)
+    v3(v.cx + v_dot(q, v.r) * v.s, v.cy - v_dot(q, v.u) * v.s, -v_dot(q, v.d))
+}
+
+priv fn film_points(v: View, pts: [Vec3]) -> Vec<Vec3> needs { std.tasks.Tasks } {
+    let out: Vec<Vec3> = Vec.filled(pts.len(), v3(0.0, 0.0, 0.0))
+    std.tasks.par_for_chunks_mut(mut out, 8192, { c, mut run =>
+        for i in 0..run.len() { run[i] = on_film(v, pts[c * 8192 + i]) }
+    })
+    out
+}
+
+@inline
+priv fn tex_at(t: Image, u: f32, v: f32) -> (Vec3, Vec3, Vec3, Vec3, f32, f32) {
+    let x = std.f32.max(0.0, std.f32.min(t.w.to_f32() - 1.001, u * t.w.to_f32() - 0.5))
+    let y = std.f32.max(0.0, std.f32.min(t.h.to_f32() - 1.001, v * t.h.to_f32() - 0.5))
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let q = (j * t.w + i) * 3
+    let r = q + t.w * 3
+    (byte3(t, q), byte3(t, q + 3), byte3(t, r), byte3(t, r + 3), x - i.to_f32(), y - j.to_f32())
+}
+
+@inline
+priv fn byte3(t: Image, p: u64) -> Vec3 { v3(t.data[p].to_f32(), t.data[p + 1].to_f32(), t.data[p + 2].to_f32()) }
+
+/// Colour picture, smoothly, linear light. v runs down the picture.
+pub fn color_at(t: Image, lin: [f32], u: f32, v: f32) -> Vec3 {
+    let c = tex_at(t, u, v)
+    let a = v_mix(lin3(lin, c.0), lin3(lin, c.1), c.4)
+    let b = v_mix(lin3(lin, c.2), lin3(lin, c.3), c.4)
+    v_mix(a, b, c.5)
+}
+
+@inline
+priv fn lin3(lin: [f32], c: Vec3) -> Vec3 { v3(lin[c.x.to_u64()], lin[c.y.to_u64()], lin[c.z.to_u64()]) }
+
+pub fn normal_at(t: Image, u: f32, v: f32) -> Vec3 {
+    let c = tex_at(t, u, v)
+    let m = v_mix(v_mix(c.0, c.1, c.4), v_mix(c.2, c.3, c.4), c.5)
+    v3(m.x / 127.5 - 1.0, m.y / 127.5 - 1.0, m.z / 127.5 - 1.0)
+}
+
+/// How much of a light reaches a point; hair in the way lets some through.
+@inline
+priv fn lit(l: Light, m: LightMap, c: Vec3, half: f32, p: Vec3, jx: f32, jy: f32, bias: f32, thick: f32) -> f32 {
+    let q = lm_cell(l, c, half, p, jx, jy)
+    if q >= LM * LM { return 1.0 }
+    let d = v_dot(v_sub(p, c), l.dir)
+    if m.solid[q] > d + bias { return 0.0 }
+    let h = m.hair[q] - d - bias
+    if h <= 0.0 { 1.0 } else { (-thick * std.f32.min(h, 2.2)).exp() }
+}
+
+@derive(Copy)
+priv struct Lit {
+    irr: Vec3
+    alb: Vec3
+    spec: Vec3
+}
+
+priv struct Stage {
+    v: View
+    lights: Vec<Light>
+    maps: Vec<LightMap>
+    c: Vec3
+    half: f32
+    fill: f32
+    film: Vec<Vec3>          // surface vertices on the film
+    hair: Vec<Vec3>
+    lash: Vec<Vec3>
+    hair_lit: Vec<Vec3>
+    lash_lit: Vec<Vec3>
+}
+
+priv fn ggx(n: Vec3, v: Vec3, l: Vec3, ndl: f32, ndv: f32, rough: f32, f0: f32) -> f32 {
+    let h = v_norm(v_add(v, l))
+    let ndh = unit01(v_dot(n, h))
+    let a = rough * rough
+    let a2 = a * a
+    let e = ndh * ndh * (a2 - 1.0) + 1.0
+    let d = a2 / (3.14159 * e * e)
+    let k = a * 0.5
+    let g = 1.0 / ((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k))
+    let m = 1.0 - unit01(v_dot(v, h))
+    let m2 = m * m
+    let f = f0 + (1.0 - f0) * m2 * m2 * m
+    d * g * f * 0.25 * ndl * 3.14159
+}
+
+priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Lit {
+    let a = s.surf.verts[t.a.to_u64()]
+    let b = s.surf.verts[t.b.to_u64()]
+    let c = s.surf.verts[t.c.to_u64()]
+    let w0 = 1.0 - h.b - h.c
+    let p = bary(a.p, b.p, c.p, w0, h.b, h.c)
+    let ng = v_norm(bary(a.n, b.n, c.n, w0, h.b, h.c))
+    let u = a.u * w0 + b.u * h.b + c.u * h.c
+    let w = a.v * w0 + b.v * h.b + c.v * h.c
+    let v = st.v.d
+    if v_dot(ng, v) < -0.2 { ng = v_scale(ng, -1.0) }
+    if t.kind == SURF_EYE { return shade_eye(s, st, t.tex.to_u64(), p, u, w, seed) }
+
+    let n = ng
+    let alb = v3(0.09, 0.018, 0.014)
+    let rough: f32 = 0.5
+    let f0: f32 = 0.028
+    let wrap = v3(0.0, 0.0, 0.0)
+    let fuzz: f32 = 0.0
+    if t.kind == SURF_CARUNCLE {
+        // wet pink rim; under the upper lashes it is dark
+        let top = sstep(0.10, 0.30, p.z - s.eyes[0].c.z)
+        alb = v_mix(v3(0.46, 0.17, 0.13), v3(0.045, 0.022, 0.018), top)
+        rough = 0.28
+    } else if t.kind == SURF_SKIN || t.kind == SURF_CLOTH {
+        let m = s.maps[t.tex.to_u64()]
+        alb = if t.kind == SURF_SKIN { skin_color(s, t.tex, u, w) } else { v_mul(color_at(m.color, s.lin, u, w), m.gain) }
+        let q = normal_at(m.normal, u, w)
+        let k: f32 = if t.kind == SURF_SKIN { 0.9 } else { 1.0 }
+        let tt = bary(a.t, b.t, c.t, w0, h.b, h.c)
+        let bb = bary(a.b, b.b, c.b, w0, h.b, h.c)
+        n = v_norm(v_add(v_add(v_scale(tt, q.x * k), v_scale(bb, q.y * k)), v_scale(ng, std.f32.max(0.2, q.z))))
+        if t.kind == SURF_SKIN {
+            let red = alb.y / std.f32.max(1e-4, alb.x)
+            let lip = sstep(0.36, 0.24, red) * sstep(0.10, 0.2, alb.x)
+            rough = 0.50 - 0.16 * lip
+            wrap = v3(0.12, 0.06, 0.04)
+        } else {
+            rough = 0.82
+            fuzz = 0.35
+        }
+    }
+    let ndv = std.f32.max(0.05, v_dot(n, v))
+    let irr = v3(0.0, 0.0, 0.0)
+    let spec = v3(0.0, 0.0, 0.0)
+    let o = v_add(p, v_scale(ng, 0.10))
+    for i in 0..st.lights.len() {
+        let l = st.lights[i]
+        let ndl = v_dot(n, l.dir)
+        let g = v_dot(ng, l.dir)
+        if ndl < -0.22 || g < -0.25 { continue }
+        let jx = rnd(seed, i.to_u32() * 2 + 300) * 2.4 - 1.2
+        let jy = rnd(seed, i.to_u32() * 2 + 301) * 2.4 - 1.2
+        let vis = lit(l, st.maps[i], st.c, st.half, o, jx, jy, 0.10 + 0.12 * (1.0 - unit01(g)), 2.6)
+        if vis <= 0.0 { continue }
+        irr = v3(
+            irr.x + l.rad.x * vis * std.f32.max(0.0, (ndl + wrap.x) / (1.0 + wrap.x)),
+            irr.y + l.rad.y * vis * std.f32.max(0.0, (ndl + wrap.y) / (1.0 + wrap.y)),
+            irr.z + l.rad.z * vis * std.f32.max(0.0, (ndl + wrap.z) / (1.0 + wrap.z)),
+        )
+        if ndl > 0.0 {
+            let k = ggx(n, v, l.dir, ndl, ndv, rough, f0) * vis * (if t.kind == SURF_SKIN { 0.5 } else { 1.0 })
+            spec = v_add(spec, v_scale(l.rad, k))
+        }
+    }
+    if st.fill > 0.0 {
+        // light thrown back by the paper around her and by her own skin, seen where the lamps do not reach
+        let f = st.fill * std.f32.max(0.0, 1.0 - irr.y)
+        irr = v3(irr.x + f * 0.92, irr.y + f, irr.z + f * 1.10)
+    }
+    if fuzz > 0.0 {
+        let e = std.f32.pow(1.0 - ndv, 3.0) * fuzz
+        spec = v_add(spec, v_scale(v_mul(irr, v3(alb.x + 0.02, alb.y + 0.02, alb.z + 0.02)), e))
+    }
+    Lit { irr, alb, spec }
+}
+
+/// The painted face has skin grain in the middle only; jaw, ears and neck are smooth. Carry the grain of a square of
+/// `n` pixels at (`x0`, `y0`) to every place that has none.
+pub fn even_grain(mut img: Image, x0: u64, y0: u64, n: u64) needs { std.tasks.Tasks } {
+    let w = img.w
+    // the grain itself: a pixel against the mean around it
+    let grain: Vec<f32> = Vec.with_capacity(n * n)
+    for y in 0..n { for x in 0..n {
+        let sum: f32 = 0.0
+        for j in 0..9 { for i in 0..9 { sum += luma(img.data, ((y0 + y + j * 3 - 12) * w + x0 + x + i * 3 - 12) * 3) } }
+        grain.push(luma(img.data, ((y0 + y) * w + x0 + x) * 3) / std.f32.max(1.0, sum / 81.0) - 1.0)
+    } }
+    // how much grain there is already, by blocks of 16
+    let bw = w / 16
+    let bh = img.h / 16
+    let has: Vec<f32> = Vec.with_capacity(bw * bh)
+    for by in 0..bh { for bx in 0..bw {
+        let m: f32 = 0.0
+        let s: f32 = 0.0
+        for j in 0..8 { for i in 0..8 {
+            let a = luma(img.data, ((by * 16 + 4 + j) * w + bx * 16 + 4 + i) * 3)
+            m += a
+            s += a * a
+        } }
+        m = m / 64.0
+        has.push(std.f32.max(0.0, s / 64.0 - m * m).sqrt() / std.f32.max(1.0, m))
+    } }
+    for _ in 0..3 {
+        let old = has.clone()
+        for by in 1..(bh - 1) { for bx in 1..(bw - 1) {
+            let i = by * bw + bx
+            has[i] = (old[i] * 2.0 + old[i - 1] + old[i + 1] + old[i - bw] + old[i + bw]) / 6.0
+        } }
+    }
+    std.tasks.par_for_chunks_mut(mut img.data, w * 3, { y, mut row =>
+        for x in 0..w {
+            let fx = std.f32.max(0.0, (x.to_f32() - 8.0) / 16.0)
+            let fy = std.f32.max(0.0, (y.to_f32() - 8.0) / 16.0)
+            let ix = std.num.min(fx.to_u64(), bw - 2)
+            let iy = std.num.min(fy.to_u64(), bh - 2)
+            let tx = std.f32.min(1.0, fx - ix.to_f32())
+            let ty = std.f32.min(1.0, fy - iy.to_f32())
+            let i = iy * bw + ix
+            let h = (has[i] * (1.0 - tx) + has[i + 1] * tx) * (1.0 - ty) + (has[i + bw] * (1.0 - tx) + has[i + bw + 1] * tx) * ty
+            let much = sstep(0.011, 0.004, h)
+            if much <= 0.0 { continue }
+            // two mirrored layings of the square, changing over in patches, so no pattern shows
+            let one = grain[mirror(y, n) * n + mirror(x, n)]
+            let two = grain[mirror(x + 137, n) * n + mirror(y + 211, n)]
+            let k = sstep(0.35, 0.65, 0.5 + 0.5 * (x.to_f32() * 0.0113 + 1.7 * (y.to_f32() * 0.0071).sin()).sin())
+            let g = 1.0 + (one * (1.0 - k) + two * k) * much
+            for c in 0..3 { row[x * 3 + c] = std.f32.min(255.0, row[x * 3 + c].to_f32() * g + 0.5).to_u8() }
+        }
+    })
+}
+
+priv fn mirror(x: u64, n: u64) -> u64 {
+    let r = x % (n * 2)
+    if r < n { r } else { n * 2 - 1 - r }
+}
+
+@inline
+priv fn luma(d: [u8], at: u64) -> f32 {
+    d[at].to_f32() * 0.3 + d[at + 1].to_f32() * 0.59 + d[at + 2].to_f32() * 0.11
+}
+
+/// Paint nails on the body's picture: a pale rosy plate with a lighter edge, a dark line round it.
+pub fn paint_nails(mut img: Image, spots: [NailCorner], off_u: f32) {
+    let w = img.w.to_f32()
+    let h = img.h.to_f32()
+    for t in 0..(spots.len() / 3) {
+        let a = spots[t * 3]
+        let b = spots[t * 3 + 1]
+        let c = spots[t * 3 + 2]
+        let ax = (a.u - off_u) * w
+        let ay = a.v * h
+        let bx = (b.u - off_u) * w - ax
+        let by = b.v * h - ay
+        let cx = (c.u - off_u) * w - ax
+        let cy = c.v * h - ay
+        let det = bx * cy - cx * by
+        if det.abs() < 1e-6 { continue }
+        let x0 = std.f32.max(0.0, ax + std.f32.min(0.0, std.f32.min(bx, cx)) - 1.0).to_u64()
+        let x1 = std.f32.min(w - 1.0, ax + std.f32.max(0.0, std.f32.max(bx, cx)) + 1.0).to_u64()
+        let y0 = std.f32.max(0.0, ay + std.f32.min(0.0, std.f32.min(by, cy)) - 1.0).to_u64()
+        let y1 = std.f32.min(h - 1.0, ay + std.f32.max(0.0, std.f32.max(by, cy)) + 1.0).to_u64()
+        for y in y0..=y1 { for x in x0..=x1 {
+            let px = x.to_f32() + 0.5 - ax
+            let py = y.to_f32() + 0.5 - ay
+            let k1 = (px * cy - cx * py) / det
+            let k2 = (bx * py - px * by) / det
+            if k1 < -0.02 || k2 < -0.02 || k1 + k2 > 1.02 { continue }
+            let k0 = 1.0 - k1 - k2
+            let back = a.back * k0 + b.back * k1 + c.back * k2
+            let side = (a.side * k0 + b.side * k1 + c.side * k2).abs()
+            let facing = a.facing * k0 + b.facing * k1 + c.facing * k2
+            if facing < 0.0 || back < -0.2 { continue }
+            // round where it grows out, nearly straight at the sides: 1 on its rim
+            let m = std.f32.max(0.0, (back - 0.45) / 0.55)
+            let rim = std.f32.pow(std.f32.pow(side, 3.0) + std.f32.pow(m, 2.4), 0.36)
+            let on = sstep(1.03, 0.95, rim) * sstep(-0.2, -0.1, back) * sstep(0.0, 0.2, facing)
+            let line = sstep(0.86, 0.98, rim) * sstep(1.22, 1.04, rim) * sstep(0.0, 0.2, facing)
+            let plate = v_mix(v3(229.0, 180.0, 154.0), v3(241.0, 212.0, 186.0), std.f32.max(sstep(0.12, 0.04, back), 0.55 * sstep(0.78, 0.92, back) * sstep(0.6, 0.3, side)))
+            let at = (y * img.w + x) * 3
+            let now = v3(img.data[at].to_f32(), img.data[at + 1].to_f32(), img.data[at + 2].to_f32())
+            let q = v_mix(v_mix(now, plate, on), v3(158.0, 100.0, 88.0), line * 0.7)
+            img.data[at] = q.x.to_u8()
+            img.data[at + 1] = q.y.to_u8()
+            img.data[at + 2] = q.z.to_u8()
+        } }
+    }
+}
+
+/// Colour of her skin at a place of the head's (0) or body's (1) picture.
+pub fn skin_color(s: Studio, tex: u32, u: f32, w: f32) -> Vec3 {
+    let a = color_at(s.maps[tex.to_u64()].color, s.lin, u, w)
+    if tex == 0 { a = head_paint(a, u, w) } else {
+        // dark seams and painted shade on the body's picture: the lamps make the shade
+        // (nails are rosier than skin and stay)
+        a = v_mix(a, v3(0.655, 0.308, 0.164), (0.25 + 0.70 * sstep(0.66, 0.48, a.x)) * sstep(0.41, 0.34, a.z / std.f32.max(1e-4, a.x)))
+    }
+    v3(a.x * 0.96, a.y * 0.88, a.z * 0.90)
+}
+
+/// The head's picture has a grey cap for hair and a dark band painted under the jaw: here the scalp gets the
+/// colour of skin under brown hair, and the band is lifted because the lamps already make that shadow.
+priv fn head_paint(a: Vec3, u: f32, w: f32) -> Vec3 {
+    let c = a
+    let side = (u - 0.5).abs()
+    if w < 0.60 && !(side < 0.24 && w > 0.27) {
+        let grey = sstep(0.73, 0.42, (a.x - a.z) / std.f32.max(1e-4, a.x))
+        // the blurred rim of the cap becomes skin, the cap itself scalp
+        c = v_mix(v_mix(c, v3(0.60, 0.315, 0.185), sstep(0.0, 0.3, grey)), v3(0.190, 0.092, 0.052), sstep(0.45, 0.95, grey))
+    }
+    // lashes painted on the closed lid: hers are real hairs, only the dark rim stays
+    if side > 0.07 && side < 0.225 && w > 0.325 && w < 0.366 {
+        let dark = sstep(0.26, 0.10, a.x) * sstep(0.325, 0.332, w) * sstep(0.369, 0.360, w)
+        c = v_mix(c, v3(0.44, 0.21, 0.13), dark * 0.6)
+    }
+    let band = sstep(0.62, 0.68, w) * sstep(0.90, 0.80, w)
+    if band > 0.0 {
+        let up = std.f32.max(1.0, std.f32.min(1.9, 0.52 / std.f32.max(0.05, a.x)))
+        c = v_mix(c, v3(a.x * up, a.y * up * 1.06, a.z * up * 1.10), band * 0.75)
+    }
+    c
+}
+
+@inline
+pub fn bary(a: Vec3, b: Vec3, c: Vec3, x: f32, y: f32, z: f32) -> Vec3 {
+    v3(a.x * x + b.x * y + c.x * z, a.y * x + b.y * y + c.y * z, a.z * x + b.z * y + c.z * z)
+}
+
+/// Colour of an eyeball at a point seen from direction `v`, and how far out of the iris it is (1 at its rim).
+pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Vec3, f32) {
+    let e = s.eyes[which]
+    let n = v_norm(v_sub(p, e.c))
+    let flat = v_sub(n, v_scale(e.gaze, v_dot(n, e.gaze)))
+    // the iris lies behind the cornea: it moves a little against the outside
+    let vt = v_sub(v, v_scale(e.gaze, v_dot(v, e.gaze)))
+    let ri: f32 = 0.72
+    let off = v_sub(v_scale(flat, e.r), v_scale(vt, 0.10))
+    let rho = v_len(off) / ri
+    let front = v_dot(n, e.gaze) > 0.3
+    let white = v_scale(color_at(s.sclera, s.lin, u, w), 1.0)
+    let lum = (white.x + white.y + white.z) * 0.3333
+    // the stored white is painted dim for another shader; keep its veins, set its level
+    white = v3(0.47 * (0.8 + 0.2 * white.x / lum) * unit01(lum * 5.0), 0.40 * (0.75 + 0.25 * white.y / lum) * unit01(lum * 5.0), 0.35 * (0.75 + 0.25 * white.z / lum) * unit01(lum * 5.0))
+    let alb = white
+    if front && rho < 1.12 {
+        let up = v_norm(v_sub(v3(0.0, 0.0, 1.0), v_scale(e.gaze, e.gaze.z)))
+        let rt = v_cross(up, e.gaze)
+        let x = v_dot(off, rt) / ri
+        let y = v_dot(off, up) / ri
+        let c = v_scale(color_at(s.iris, s.lin, 0.5 + x * 0.465, 0.5 - y * 0.465), 5.0)
+        let g = (c.x + c.y + c.z) * 0.3333       // the picture is nearly grey: her eyes are a warm dark brown
+        c = v3(g * 1.35 + 0.010, g * 0.56 + 0.004, g * 0.27 + 0.002)
+        // light gathers opposite the lamp
+        let glow = 1.0 + 0.9 * unit01(-y * 0.8 - x * 0.2) * sstep(0.95, 0.5, rho)
+        c = v_scale(c, glow * (1.0 - 0.62 * sstep(0.72, 0.98, rho)))
+        c = v_scale(c, sstep(0.30, 0.42, rho))
+        alb = v_mix(c, white, sstep(0.92, 1.08, rho))
+    }
+    (alb, if front { rho } else { 9.0 })
+}
+
+/// Eyeball: white with fine veins, a sunken iris seen through the cornea, dark rim, lamps mirrored in the wet surface.
+priv fn shade_eye(s: Studio, st: Stage, which: u64, p: Vec3, u: f32, w: f32, seed: u64) -> Lit {
+    let e = s.eyes[which]
+    let v = st.v.d
+    let q = v_sub(p, e.c)
+    let n = v_norm(q)
+    let flat = v_sub(n, v_scale(e.gaze, v_dot(n, e.gaze)))
+    let seen = eye_color(s, which, p, v, u, w)
+    let alb = seen.0
+    let rho = seen.1
+    let shine: f32 = if rho < 1.12 { 1.0 } else { 0.6 }
+    // the upper lid and its lashes keep light off the top of the eye
+    alb = v_scale(alb, 1.0 - 0.45 * sstep(0.05, 0.42, n.z - e.gaze.z))
+    let irr = v3(0.0, 0.0, 0.0)
+    let o = v_add(p, v_scale(n, 0.05))
+    for i in 0..st.lights.len() {
+        let l = st.lights[i]
+        let ndl = unit01((v_dot(n, l.dir) + 0.2) / 1.2)
+        if ndl <= 0.0 { continue }
+        let jx = rnd(seed, i.to_u32() * 2 + 300) * 3.0 - 1.5
+        let jy = rnd(seed, i.to_u32() * 2 + 301) * 3.0 - 1.5
+        let vis = lit(l, st.maps[i], st.c, st.half, o, jx, jy, 0.12, 2.6)
+        irr = v_add(irr, v_scale(l.rad, vis * ndl))
+    }
+    // the cornea is rounder than the ball: its normals lean further out, so the lamp is seen in it
+    let bulge: f32 = if rho < 1.15 { 1.75 } else { 1.0 }
+    let m = v_norm(v_add(e.gaze, v_scale(flat, bulge)))
+    let r = v_sub(v_scale(m, 2.0 * v_dot(m, v)), v)
+    let rx = v_dot(r, st.v.r)
+    let ry = v_dot(r, st.v.u)
+    let rz = v_dot(r, st.v.d)
+    let spec: f32 = 0.0
+    if rz > 0.0 {
+        let a = (rx + 0.30).abs()
+        let b = (ry - 0.46).abs()
+        spec = 0.95 * sstep(0.14, 0.09, a) * sstep(0.17, 0.11, b)
+        spec = spec + 0.10 * sstep(0.22, 0.12, (rx - 0.5).abs()) * sstep(0.3, 0.2, (ry - 0.15).abs())
+    }
+    let sky = 0.018 * unit01(ry + 0.4)
+    let k = (spec + sky) * shine
+    Lit { irr, alb, spec: v3(k, k * 0.98, k * 0.95) }
+}
+
+/// Light on single hairs: a white mirror highlight, a coloured one through the hair, and scattered colour.
+priv fn light_strands(s: Strands, st: Stage, thick: f32) -> Vec<Vec3> needs { std.tasks.Tasks } {
+    let out: Vec<Vec3> = Vec.filled(s.pts.len(), v3(0.0, 0.0, 0.0))
+    let k = s.k
+    std.tasks.par_for_chunks_mut(mut out, k * 64, { c, mut run =>
+        for j in 0..(run.len() / k) {
+            let id = c * 64 + j
+            let col = s.tone[id]
+            let tint = v3(col.x.sqrt() * 1.0, col.y.sqrt() * 0.95, col.z.sqrt() * 0.9)
+            for i in 0..k {
+                let p = s.pts[id * k + i]
+                let a = s.pts[id * k + (if i > 0 { i - 1 } else { i })]
+                let b = s.pts[id * k + (if i + 1 < k { i + 1 } else { i })]
+                let t = v_norm(v_sub(b, a))
+                let sr = v_dot(t, st.v.d)
+                let cr = std.f32.max(0.05, (1.0 - sr * sr).sqrt())
+                let sum = v3(0.0, 0.0, 0.0)
+                for q in 0..st.lights.len() {
+                    let l = st.lights[q]
+                    let jx = rnd(id * 64 + i, q.to_u32() * 2 + 500) * 2.0 - 1.0
+                    let jy = rnd(id * 64 + i, q.to_u32() * 2 + 501) * 2.0 - 1.0
+                    let vis = lit(l, st.maps[q], st.c, st.half, p, jx, jy, 0.10, thick)
+                    if vis < 0.004 { continue }
+                    let si = v_dot(t, l.dir)
+                    let ci = std.f32.max(0.02, (1.0 - si * si).sqrt())
+                    let cphi = unit01(((v_dot(l.dir, st.v.d) - si * sr) / (ci * cr)) * 0.5 + 0.5)
+                    let hm = (si + sr) * 0.5
+                    // scales tilt the first highlight to the root, the second to the tip
+                    let r1 = hm + 0.07
+                    let r2 = hm - 0.10
+                    let m1 = (-r1 * r1 * 42.0).exp() * 0.30
+                    let m2 = (-r2 * r2 * 13.0).exp() * 0.42 * cphi * cphi
+                    let tt = (-hm * hm * 20.0).exp() * unit01(1.0 - cphi * 2.2) * 1.5
+                    let d = ci * (0.45 + 0.55 * cphi) + 0.10
+                    let m = m1 * (0.35 + 0.65 * cphi)
+                    sum = v3(
+                        sum.x + l.rad.x * vis * (col.x * (d + tt) + tint.x * m2 * 0.72 + m * 0.12),
+                        sum.y + l.rad.y * vis * (col.y * (d + tt) + tint.y * m2 * 0.72 + m * 0.115),
+                        sum.z + l.rad.z * vis * (col.z * (d + tt) + tint.z * m2 * 0.72 + m * 0.11),
+                    )
+                }
+                run[j * k + i] = sum
+            }
+        }
+    })
+    out
+}
+
+/// Draw strands into one band of the film.
+priv fn draw_strands(mut band: [Hit], w: u64, y0: u64, s: Strands, film: [Vec3], v: View, bit: u32, keep: f32, lift: f32) {
+    let k = s.k
+    let fy0 = y0.to_f32()
+    let rows = band.len() / w
+    let fy1 = fy0 + rows.to_f32()
+    let fw = w.to_f32()
+    for i in 0..s.tone.len() {
+        if keep < 1.0 && rnd(i, 900) > keep { continue }
+        let wide = s.wide[i] * v.s
+        let base = i * k
+        for j in 0..(k - 1) {
+            let a = film[base + j]
+            let b = film[base + j + 1]
+            if std.f32.max(a.y, b.y) < fy0 - 3.0 || std.f32.min(a.y, b.y) > fy1 + 3.0 { continue }
+            if std.f32.max(a.x, b.x) < 0.0 || std.f32.min(a.x, b.x) >= fw { continue }
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let long = std.f32.max(dx.abs(), dy.abs())
+            let steps = long.to_u64() + 1
+            let t = j.to_f32() / (k - 1).to_f32()
+            let here = wide * (1.0 - 0.8 * t)
+            let lanes = std.f32.max(1.0, here.ceil()).to_u64()
+            let across = dx.abs() < dy.abs()
+            for q in 0..steps {
+                let f = q.to_f32() / steps.to_f32()
+                let x = a.x + dx * f
+                let y = a.y + dy * f
+                let z = a.z + (b.z - a.z) * f - lift
+                for m in 0..lanes {
+                    let o = m.to_f32() - (lanes - 1).to_f32() * 0.5
+                    let xx = if across { x + o } else { x }
+                    let yy = if across { y } else { y + o }
+                    if xx < 0.0 || xx >= fw || yy < fy0 || yy >= fy1 { continue }
+                    let at = (yy - fy0).to_u64() * w + xx.to_u64()
+                    if z < band[at].z { band[at] = Hit { z, id: bit | (base + j).to_u32(), b: f, c: 0.0 } }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_surface(mut band: [Hit], w: u64, y0: u64, s: Surf, film: [Vec3], sh: Shot, kk: f32) {
+    let rows = band.len() / w
+    let fy0 = y0.to_f32()
+    let fy1 = (y0 + rows).to_f32()
+    for ti in 0..s.tris.len() {
+        let t = s.tris[ti]
+        let a = film[t.a.to_u64()]
+        let b = film[t.b.to_u64()]
+        let c = film[t.c.to_u64()]
+        let ylo = std.f32.min(a.y, std.f32.min(b.y, c.y))
+        let yhi = std.f32.max(a.y, std.f32.max(b.y, c.y))
+        if yhi < fy0 || ylo >= fy1 { continue }
+        let xlo = std.f32.max(0.0, std.f32.min(a.x, std.f32.min(b.x, c.x)))
+        let xhi = std.f32.min(w.to_f32() - 1.0, std.f32.max(a.x, std.f32.max(b.x, c.x)))
+        if xlo > xhi { continue }
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        if area.abs() < 1e-7 { continue }
+        let drape = sh.drape && !of_face(v_sub(s.verts[t.a.to_u64()].p, sh.focus))
+        let ya = std.f32.max(fy0, ylo.floor()).to_u64()
+        let yb = std.f32.min(fy1 - 1.0, yhi).to_u64()
+        for y in ya..=yb {
+            for x in xlo.to_u64()..=xhi.to_u64() {
+                let px = x.to_f32() + 0.5 - a.x
+                let py = y.to_f32() + 0.5 - a.y
+                let w1 = (px * (c.y - a.y) - py * (c.x - a.x)) / area
+                let w2 = ((b.x - a.x) * py - (b.y - a.y) * px) / area
+                if w1 < -1e-4 || w2 < -1e-4 || w1 + w2 > 1.0001 { continue }
+                let z = a.z + (b.z - a.z) * w1 + (c.z - a.z) * w2
+                let at = (y - y0) * w + x
+                if drape {
+                    // here hair falls in front of the shoulders: put them behind it, along a calm edge of fine hairs
+                    let sx = sh.x0 + x.to_f32() / kk - sh.at_x
+                    let sy = y.to_f32() / kk
+                    let in = 50.0 * sstep(sh.cut_y - 15.0, sh.cut_y - 120.0, sy) + 3.0 * (sy * 0.045 + sx * 0.02).sin()
+                    let fine = 1.6 * (sx * 2.1 + sy * 0.16).sin() + 1.2 * (sx * 4.7 + sy * 0.23).sin()
+                    if sy > sh.cut_y - 120.0 && std.f32.max(sh.hair_l - sx, sx - sh.hair_r) - in > 4.0 + fine { z = z + 30.0 }
+                }
+                // cloth lies on the skin even where the fit has let it sink in a little
+                if t.kind == SURF_CLOTH { z = z - 0.6 }
+                if z >= band[at].z { continue }
+                if sh.cut_y > 0.0 && cut_off(sh, sh.x0 + x.to_f32() / kk, y.to_f32() / kk, rnd(y * 65536 + x, 88)) { continue }
+                band[at] = Hit { z, id: ti.to_u32(), b: w1, c: w2 }
+            }
+        }
+    }
+}
+
+/// The paper behind her, with the soft shadow she stands on.
+priv fn paper(sh: Shot, x: f32, y: f32) -> Vec3 {
+    let c = v3(0.973, 0.853, 0.691)
+    if sh.floor_y <= 0.0 { return c }
+    let dx = (x - sh.at_x) / (sh.px_cm * 26.0)
+    let dy = (y - sh.floor_y) / (sh.px_cm * 2.6)
+    let q = 0.26 * (-(dx * dx + dy * dy) * 1.6).exp()
+    v3(c.x * (1.0 - q), c.y * (1.0 - q * 1.05), c.z * (1.0 - q * 1.1))
+}
+
+/// Photograph one figure into its panel of `img`. `k` output pixels per sheet pixel, `ss` samples across a pixel.
+pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64, half: f32, center: Vec3) needs { std.tasks.Tasks } {
+    let ox = (sh.x0 * k + 0.5).to_u64()
+    let w = (sh.x1 * k + 0.5).to_u64() - ox
+    let h = img.h
+    let kk = k * ss.to_f32()
+    let v = make_view(sh, kk, sh.x0)
+    let lights = make_lights(v, n_lights)
+    let maps = std.tasks.par_map_dynamic(lights, 1, { l => make_map(s, sh, v, l, center, half) })
+    let verts: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
+    for q in s.surf.verts { verts.push(q.p) }
+    let st = Stage { v, lights, maps, c: center, half, fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [] }
+    let hl = light_strands(s.hair, st, 1.55)
+    let ll = light_strands(s.lashes, st, 1.55)
+    st.hair_lit = hl
+    st.lash_lit = ll
+
+    let ww = w * ss
+    let keep = std.f32.max(0.42, std.f32.min(1.0, v.s * 0.0115))
+    let acc: Vec<Acc> = Vec.filled(w * h, empty_acc())
+    let rows: u64 = 8
+    std.tasks.par_for_chunks_mut(mut acc, w * rows, { ci, mut out =>
+        let y0 = ci * rows
+        let n = out.len() / w
+        let band: Vec<Hit> = Vec.filled(ww * n * ss, Hit { z: 1e9, id: NONE, b: 0.0, c: 0.0 })
+        draw_surface(mut band, ww, y0 * ss, s.surf, st.film, sh, kk)
+        draw_strands(mut band, ww, y0 * ss, s.hair, st.hair, v, HAIR_BIT, keep, 0.0)
+        draw_strands(mut band, ww, y0 * ss, s.lashes, st.lash, v, LASH_BIT, 1.0, 0.03)
+        let part = 1.0 / (ss * ss).to_f32()
+        for y in 0..(n * ss) {
+            for x in 0..ww {
+                let hit = band[y * ww + x]
+                let at = (y / ss) * w + x / ss
+                let a = out[at]
+                let sx = sh.x0 + (x.to_f32() + 0.5) / kk
+                let sy = ((y0 * ss + y).to_f32() + 0.5) / kk
+                let seed = (y0 * ss + y) * 65536 + x
+                let back = paper(sh, sx, sy)
+                if hit.id == NONE {
+                    a.rest = v_add(a.rest, v_scale(back, part))
+                    out[at] = a
+                    continue
+                }
+                if sh.fade_y > 0.0 && sy > sh.fade_y - 16.0 {
+                    // the drawing ends in loose chalk strokes, hair a little later than cloth
+                    let hair = hit.id & HAIR_BIT != 0
+                    let q = if hair { ((hit.id & 0x7FFFFFFF).to_u64()) / s.hair.k } else { (sy * 1.3).to_u64() * 4096 + (sx * 1.3).to_u64() }
+                    let end = sh.fade_y + (rnd(q, 77) + rnd(seed, 78) - 1.0) * (if hair { 20.0 } else { 15.0 }) + wander(11, 9, sx * 0.05) * 2.5
+                    if sy > end {
+                        a.rest = v_add(a.rest, v_scale(back, part))
+                        out[at] = a
+                        continue
+                    }
+                }
+                if hit.id & HAIR_BIT != 0 || hit.id & LASH_BIT != 0 {
+                    let is_hair = hit.id & HAIR_BIT != 0
+                    let q = (hit.id & (if is_hair { 0x7FFFFFFF } else { ID_MASK })).to_u64()
+                    let c = if is_hair { v_mix(st.hair_lit[q], st.hair_lit[q + 1], hit.b) } else { v_mix(st.lash_lit[q], st.lash_lit[q + 1], hit.b) }
+                    a.rest = v_add(a.rest, v_scale(film3(c), part))
+                    out[at] = a
+                    continue
+                }
+                let t = s.surf.tris[hit.id.to_u64()]
+                let l = shade_surface(s, st, t, hit, seed)
+                if t.kind == SURF_SKIN {
+                    a.irr = v_add(a.irr, v_scale(l.irr, part))
+                    a.alb = v_add(a.alb, v_scale(l.alb, part))
+                    a.spec = v_add(a.spec, v_scale(l.spec, part))
+                    a.z = a.z + hit.z * part
+                    a.skin = a.skin + part
+                } else {
+                    let c = film3(v_add(v_mul(l.irr, l.alb), l.spec))
+                    a.rest = v_add(a.rest, v_scale(c, part))
+                }
+                out[at] = a
+            }
+        }
+    })
+
+    // light spreads under the skin, red furthest
+    let irr: Vec<Vec4> = Vec.with_capacity(w * h)
+    for a in acc {
+        let c = std.f32.max(a.skin, 1e-6)
+        irr.push(Vec4 { x: a.irr.x / c, y: a.irr.y / c, z: a.irr.z / c, w: if a.skin > 0.0 { a.z / c } else { 1e9 } })
+    }
+    let px = sh.px_cm * k
+    let across = spread(irr, w, h, px, true)
+    let both = spread(across, w, h, px, false)
+
+    for y in 0..h {
+        for x in 0..w {
+            let a = acc[y * w + x]
+            let c = a.rest
+            if a.skin > 0.0 {
+                let g = both[y * w + x]
+                let o = irr[y * w + x]
+                let m = 1.0 / a.skin
+                let li = v3(o.x * 0.15 + g.x * 0.85, o.y * 0.30 + g.y * 0.70, o.z * 0.45 + g.z * 0.55)
+                let lit = film3(v_scale(v_add(v_mul(li, a.alb), a.spec), m))
+                c = v_add(c, v_scale(lit, a.skin))
+            }
+            let p = (y * img.w + ox + x) * 3
+            img.data[p] = srgb_byte(c.x)
+            img.data[p + 1] = srgb_byte(c.y)
+            img.data[p + 2] = srgb_byte(c.z)
+        }
+    }
+}
+
+priv fn empty_acc() -> Acc {
+    let z = v3(0.0, 0.0, 0.0)
+    Acc { irr: z, alb: z, spec: z, z: 0.0, skin: 0.0, rest: z }
+}
+
+@derive(Copy)
+priv struct Vec4 {
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+}
+
+/// One direction of the under-skin blur; `w` is depth, light does not jump between far apart places.
+priv fn spread(src: [Vec4], w: u64, h: u64, px: f32, flat: bool) -> Vec<Vec4> needs { std.tasks.Tasks } {
+    let sr = 0.13 * px
+    let sg = 0.07 * px
+    let sb = 0.05 * px
+    let reach = (sr * 2.4).to_u64() + 1
+    let kr: Vec<f32> = []
+    let kg: Vec<f32> = []
+    let kb: Vec<f32> = []
+    for i in 0..=reach {
+        let d = i.to_f32()
+        kr.push((-d * d / (2.0 * sr * sr + 1e-6)).exp())
+        kg.push((-d * d / (2.0 * sg * sg + 1e-6)).exp())
+        kb.push((-d * d / (2.0 * sb * sb + 1e-6)).exp())
+    }
+    let out: Vec<Vec4> = Vec.filled(w * h, Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1e9 })
+    std.tasks.par_for_chunks_mut(mut out, w, { y, mut row =>
+        for x in 0..w {
+            let c = src[y * w + x]
+            if c.w > 1e8 { continue }
+            let sum = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: c.w }
+            let nr: f32 = 0.0
+            let ng: f32 = 0.0
+            let nb: f32 = 0.0
+            for i in 0..(2 * reach + 1) {
+                let at = if flat { x + i } else { y + i }
+                if at < reach || at - reach >= (if flat { w } else { h }) { continue }
+                let q = if flat { src[y * w + at - reach] } else { src[(at - reach) * w + x] }
+                if (q.w - c.w).abs() > 0.7 { continue }
+                let d = if i > reach { i - reach } else { reach - i }
+                sum.x = sum.x + q.x * kr[d]
+                sum.y = sum.y + q.y * kg[d]
+                sum.z = sum.z + q.z * kb[d]
+                nr = nr + kr[d]
+                ng = ng + kg[d]
+                nb = nb + kb[d]
+            }
+            row[x] = Vec4 { x: sum.x / nr, y: sum.y / ng, z: sum.z / nb, w: c.w }
+        }
+    })
+    out
+}

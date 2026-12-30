@@ -43,6 +43,16 @@ blood build human_blood.cli.main -o human_blood.exe
 .\human_blood.exe sculpt gnm_pack_v2.bin --id 0:2.5,1:-2.0,3:1.8 --expr 0:1.2,4:1.0 --hair bob --out sculpted.png --size 480
 ```
 
+## Fitted characters: `studio` and `carry`
+
+Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their painted maps. The folder is not in this repository.
+
+```powershell
+.\human_blood.exe studio fit --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
+.\human_blood.exe studio fit --sheet bust --out bust.png --scale 2 --ss 3 --lights 80   # three heads
+.\human_blood.exe carry fit --out export --size 2048                                    # rigged glTF 2.0 + maps, then every check
+```
+
 ## Modules
 
 | File | Purpose |
@@ -62,5 +72,10 @@ blood build human_blood.cli.main -o human_blood.exe
 | `likeness.blood` | Face proportion metrics, similarity score, and proportional fitting step |
 | `kit.blood` | `$ue5-human-kit` `humans/<who>.py` parser, 29 preset list, `humans/settings.json` writer |
 | `agent.blood` | Self-describing `schema_json()` and atomic `apply_patch_file()` |
+| `surf.blood` | Fitted parts: loading, normals, welding, and the shaping of seat, legs, feet, hems, straps, jaw and nose |
+| `groom.blood` | Half-up hair in locks and single strands, temple wisps, eyelashes |
+| `studio.blood` | Strand and skin renderer for the sheets: area lights, shadow maps, skin, eyes, cloth, nails |
+| `sheet.blood` | The body and portrait sheets: which parts, which corrections, which cameras |
+| `export.blood` | `carry`: fitted parts and hair cards onto the 17-bone rig, glTF and maps |
 | `png.blood` | Pure-Blood 8-bit PNG encoder & decoder (CRC + zlib + all 5 filters) |
 | `ue_bridge/import_manifest.py` | Thin UE5 Editor Python adapter for final `.uasset` / material / `SM_<who>` import |

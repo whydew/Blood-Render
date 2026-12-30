@@ -23,6 +23,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  bake <who|file> --out DIR [--size 256]\n")?
     std.sys.Stdio.write_out("  sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--hair short|bob|long|wavy|curly] [--out sculpt.png] [--size 480]\n")?
     std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
+    std.sys.Stdio.write_out("  studio <parts-dir> [--who NAME] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]\n")?
+    std.sys.Stdio.write_out("  carry <parts-dir> [--who NAME] [--out dir] [--size 2048]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -693,6 +695,64 @@ pub fn main() -> u8 {
                 std.sys.Stdio.write_out("  strands_json: $json_strands\n")?
                 std.sys.Stdio.write_out("  cards_obj:    $cards_obj\n")?
                 return 0
+            }
+
+            if cmd == "studio" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: studio <parts-dir> [--who NAME] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald]" } }
+                let who = "maya"
+                let sheet = "bust"
+                let out_path = "studio.png"
+                let only = ""
+                let scale: f32 = 1.0
+                let ss: u64 = 3
+                let lights: u64 = 80
+                let hair = true
+                let i: u64 = 2
+                while i < args.len() {
+                    if args[i] == "--bald" { hair = false; i += 1; continue }
+                    if i + 1 >= args.len() { fail human_blood.Err { msg: "studio: ${args[i]} needs a value" } }
+                    let val = args[i + 1]
+                    if args[i] == "--who" { who = val.clone() }
+                    else if args[i] == "--sheet" { sheet = val.clone() }
+                    else if args[i] == "--out" { out_path = val.clone() }
+                    else if args[i] == "--only" { only = val.clone() }
+                    else if args[i] == "--scale" { scale = human_blood.parse_f32_or(val, 1.0) }
+                    else if args[i] == "--ss" { ss = human_blood.parse_u64_or(val, 3) }
+                    else if args[i] == "--lights" { lights = human_blood.parse_u64_or(val, 80) }
+                    else { fail human_blood.Err { msg: "studio: unknown option ${args[i]}" } }
+                    i += 2
+                }
+                if sheet != "bust" && sheet != "body" { fail human_blood.Err { msg: "studio: --sheet is bust or body" } }
+                if ss == 0 || lights == 0 || scale <= 0.0 { fail human_blood.Err { msg: "studio: --scale, --ss and --lights must be above zero" } }
+                let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, sheet == "body", scale, ss, lights, only, hair)? }
+                human_blood.write_png(out_path, img)?
+                std.sys.Stdio.write_out("photographed $who ($sheet) -> $out_path (${img.w}x${img.h})\n")?
+                return 0
+            }
+
+            if cmd == "carry" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: carry <parts-dir> [--who NAME] [--out dir] [--size 2048]" } }
+                let who = "maya"
+                let out = "out"
+                let size: u64 = 2048
+                let i: u64 = 2
+                while i < args.len() {
+                    if i + 1 >= args.len() { fail human_blood.Err { msg: "carry: ${args[i]} needs a value" } }
+                    if args[i] == "--who" { who = args[i + 1].clone() }
+                    else if args[i] == "--out" { out = args[i + 1].clone() }
+                    else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 2048) }
+                    else { fail human_blood.Err { msg: "carry: unknown option ${args[i]}" } }
+                    i += 2
+                }
+                if size == 0 { fail human_blood.Err { msg: "carry: --size must be above zero" } }
+                let checks = provide { std.tasks.PoolTasks } { human_blood.export_character(args[1], who, out, size)? }
+                let failed: u8 = 0
+                for r in checks {
+                    std.sys.Stdio.write_out("  ${if r.ok { "PASS" } else { "FAIL" }}  ${r.what}: ${r.says}\n")?
+                    if !r.ok { failed = 1 }
+                }
+                std.sys.Stdio.write_out("exported $who -> $out\n")?
+                return failed
             }
 
             if cmd == "edit" {
