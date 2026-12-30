@@ -183,6 +183,11 @@ sealed class Review : Form {
     volatile bool dirty = true;
     // Unsent feedback lives in the page, so the page decides whether the window may close.
     bool guard;
+    // Saved notes the thread has not been told about, and how the last try went: sending, busy, asking or failed.
+    readonly HashSet<string> untold = new HashSet<string>();
+    string delivery = "sending";
+    Task<string> telling;
+    DateTime nextTell;
     int ticks;
     string state = "{}";
 
@@ -195,6 +200,7 @@ sealed class Review : Form {
         Guid id;
         thread = Guid.TryParse(target, out id) ? id.ToString() : null;
         Directory.CreateDirectory(folder);
+        if (File.Exists(Path.Combine(inbox, "untold.txt"))) untold.UnionWith(File.ReadAllLines(Path.Combine(inbox, "untold.txt")));
         dark = (Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             "AppsUseLightTheme", 1) ?? 1).Equals(0);
         Text = "Blood Review";
@@ -216,6 +222,7 @@ sealed class Review : Form {
             // Reference pictures and followed projects can sit outside the watched folder.
             if (++ticks % 20 == 0) { orbit.ReleaseIdle(); dirty = true; }
             if (dirty || sources.Values.Any(s => s.Stale)) Scan();
+            Tell();
         };
         Load += delegate { Start(); };
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
@@ -223,7 +230,7 @@ sealed class Review : Form {
             e.Cancel = true;
             web.CoreWebView2.PostWebMessageAsJson("{\"type\":\"close\"}");
         };
-        FormClosed += delegate { timer.Dispose(); watcher.Dispose(); };
+        FormClosed += delegate { timer.Dispose(); watcher.Dispose(); TellBeforeClosing(); };
     }
 
     async void Start() {
@@ -354,10 +361,9 @@ sealed class Review : Form {
                         dirty = true;
                         break;
                     case "/notify":
-                        string id = (string)input["id"], level = (string)input["priority"];
-                        if (Path.GetFileName(id) != id) throw new ArgumentException("Not a note");
-                        string note = Path.Combine(inbox, id + ".json");
-                        await Task.Run(() => Notify(note, level));
+                        nextTell = DateTime.MinValue; // Try again now.
+                        if (telling == null) delivery = "sending";
+                        dirty = true;
                         break;
                     case "/guard":
                         guard = (bool)input["on"];
@@ -462,7 +468,7 @@ sealed class Review : Form {
                     : ((System.Collections.IEnumerable)attached).Cast<object>().Select(a => Path.GetFileName(Convert.ToString(a))).ToArray();
                 Func<string,object> get = key => { object value; note.Data.TryGetValue(key, out value); return value; };
                 var strokes = get("strokes") as System.Collections.ICollection;
-                found[id] = new { id, done, source = get("source"), priority = get("priority"), text = get("note"),
+                found[id] = new { id, done, delivery = !done && thread != null && untold.Contains(id) ? delivery : null, source = get("source"), priority = get("priority"), text = get("note"),
                     createdUtc = get("createdUtc"), degrees = get("degrees"), pitch = get("pitch"), pose = get("pose"),
                     marks = strokes == null ? 0 : strokes.Count, around = note.Around,
                     files = note.Files.Select(name => new { name, picture = Picture(name) != null }) };
@@ -540,24 +546,76 @@ sealed class Review : Form {
             attachments = ((System.Collections.IEnumerable)f["attachments"]).Cast<string>().Select(name => id + ".files/" + Path.GetFileName(name)) }));
         File.Move(root + ".tmp", root + ".json");
         saving.Remove(id);
+        if (thread != null) { untold.Add(id); KeepUntold(); }
         return id;
     }
-    void Notify(string path, string level) {
+    // T3 only queues a message for a busy thread and never takes it back, even once the agent has handled the note.
+    // So notes are held here until the thread is free, and whatever is still in the inbox then goes as one message.
+    void Tell() {
+        if (thread == null || telling != null || DateTime.UtcNow < nextTell) return;
+        if (untold.RemoveWhere(id => !File.Exists(Path.Combine(inbox, id + ".json"))) > 0) KeepUntold();
+        if (untold.Count == 0) return;
+        var ids = untold.ToArray();
+        telling = Task.Run(() => {
+            try {
+                string found = Availability();
+                if (found == "free") { Notify(); return "sent"; }
+                return found;
+            } catch (Exception) { return "failed"; }
+        });
+        telling.ContinueWith(done => {
+            telling = null;
+            delivery = done.Result;
+            if (delivery == "sent") { untold.ExceptWith(ids); KeepUntold(); delivery = "sending"; }
+            nextTell = DateTime.UtcNow.AddSeconds(delivery == "sending" ? 0 : 10);
+            dirty = true;
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+    // Kept on disk, so a note is still sent if this window stops first.
+    void KeepUntold() { File.WriteAllLines(Path.Combine(inbox, "untold.txt"), untold); }
+    // A closed window cannot wait for the thread, so T3's queue takes over.
+    void TellBeforeClosing() {
         if (thread == null) return;
-        // Only the parsed GUID enters the shell. User content stays in the inbox.
-        var start = new ProcessStartInfo("cmd.exe", "/d /c t3.cmd thread send " + thread + " -") {
+        if (telling != null && telling.Wait(60000)) {
+            delivery = telling.Result;
+            if (delivery == "sent") untold.Clear();
+        }
+        untold.RemoveWhere(id => !File.Exists(Path.Combine(inbox, id + ".json")));
+        if (untold.Count > 0 && delivery != "asking") {
+            try { Notify(); untold.Clear(); } catch (Exception) { }
+        }
+        if (Directory.Exists(inbox)) KeepUntold();
+    }
+    // "free", "busy", or "asking" when a message would be taken as the answer to the agent's question.
+    string Availability() {
+        var reply = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue }
+            .Deserialize<Dictionary<string,object>>(T3("show " + thread + " --messages 0 --json", ""));
+        var now = (Dictionary<string,object>)reply["thread"];
+        if (Convert.ToInt32(now["pendingRequestCount"]) > 0) return "asking";
+        bool ended = new[] { "idle", "completed", "interrupted", "failed", "cancelled", "rolled_back" }.Contains((string)now["status"]);
+        return now["activeRunId"] == null && ended ? "free" : "busy";
+    }
+    void Notify() {
+        T3("send " + thread + " -", "New Blood Review feedback. In this inbox, open every review JSON, its adjacent marked PNG and every file under its attachments. " +
+            "Address Urgent, High, Normal, then Low. " +
+            "Move handled pairs, with their .files folder, into an addressed subfolder. Inbox: " + inbox);
+    }
+    // Only the parsed GUID enters the shell. Paths go through standard input.
+    static string T3(string command, string input) {
+        var start = new ProcessStartInfo("cmd.exe", "/d /c t3.cmd thread " + command) {
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System),
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+            RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8
         };
         using (var p = Process.Start(start)) {
-            string message = "[" + level + " priority] Open this Blood review JSON, its adjacent marked PNG and every file under its attachments. " +
-                "Check the same inbox for pending notes for this thread and address Urgent, High, Normal, then Low. " +
-                "Move handled pairs, with their .files folder, into an addressed subfolder. Review file: " + path;
-            var bytes = Encoding.UTF8.GetBytes(message);
+            var output = p.StandardOutput.ReadToEndAsync();
+            var bytes = Encoding.UTF8.GetBytes(input);
             p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
             p.StandardInput.Close();
-            if (!p.WaitForExit(15000)) throw new IOException("T3 timed out");
+            // On a loaded computer T3 can take over 15 seconds. Giving up early would send the message twice.
+            if (!p.WaitForExit(60000)) throw new IOException("T3 timed out");
             if (p.ExitCode != 0) throw new IOException("Check t3.cmd and the launch thread");
+            return output.Result;
         }
     }
 

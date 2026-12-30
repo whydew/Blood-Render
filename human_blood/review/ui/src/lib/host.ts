@@ -17,6 +17,8 @@ export type Source = {
 export type Note = {
   id: string
   done: boolean
+  /** Null once T3 has the note. `busy` and `asking` hold it until the thread is free. */
+  delivery: "sending" | "busy" | "asking" | "failed" | null
   source: string
   priority: string
   text: string
@@ -147,7 +149,8 @@ export const host = {
     `/attachment?${new URLSearchParams({ id, name })}`,
   submit: async (feedback: object) =>
     (await (await ask("/submit", feedback)).json()).id as string,
-  notify: (id: string, priority: string) => ask("/notify", { id, priority }),
+  /** Notes are sent by themselves. This tries a failed one again now. */
+  notify: () => ask("/notify", {}),
   notePicture: (id: string) => `/note?${new URLSearchParams({ id })}`,
   guard: (on: boolean) => ask("/guard", { on }),
   close: () => ask("/close", {}),

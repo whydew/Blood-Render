@@ -52,3 +52,8 @@
 
 - Tabs scroll with the wheel and fade where there are more, **All** opens a grid of every picture, arrows and Ctrl+Tab cycle, and plain pictures keep a thumbnail of the whole picture instead of a blank corner.
 - Checked in the real window with 16 and 18 tabs: scrolling to the end, picking from the grid, a full circle by keyboard, and arrows left to the caret inside a note.
+
+## Feedback stuck in T3's queue
+
+- Notes are held while the thread is busy, then go as one message for what is still in the inbox. Before, each note queued its own message, which stayed after the note was handled, and a T3 slower than 15 s looked like a failure, so trying again queued copies.
+- Checked in the real window with a stand-in `t3.cmd`: free, busy, handled meanwhile, waiting for an answer, an 18 s send, failure and retry, closing and reopening. Open: one try against a live thread.

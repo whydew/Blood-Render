@@ -117,7 +117,6 @@ class Store {
   /** Puts files at the caret of the open note. The editor sets this. */
   place: ((files: Attachment[]) => void) | null = null
   /** Notes saved to the inbox that T3 did not confirm. */
-  undelivered = new Set<string>()
   sending = false
   closing = false
   turning = false
@@ -662,20 +661,7 @@ class Store {
     i.priority = "Normal"
     this.detach(i, files)
     if (this.mode === "draw") this.mode = "rotate"
-    this.changed()
-    await this.deliver(id, priority)
     this.sending = false
-    this.changed()
-  }
-  /** Tells the T3 thread about a saved note. Also used to try again. */
-  async deliver(id: string, priority: string) {
-    if (!this.linked) return
-    this.undelivered.delete(id)
-    try {
-      await host.notify(id, priority)
-    } catch {
-      this.undelivered.add(id)
-    }
     this.changed()
   }
 }
