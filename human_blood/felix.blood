@@ -53,7 +53,7 @@ priv fn bald_studio(p: Person, work: str) -> Studio needs { std.sys.Fs, std.task
     let surf = Surf { verts: [], tris: [] }
     add_face(mut surf, p)
     let eyes: Vec<Eyeball> = [felix_eye(p.face, 2), felix_eye(p.face, 3)]
-    Studio { surf, maps, iris: paint_iris(v3(52.0, 31.0, 19.0), 1), sclera: make_image(8, 8, 148, 104, 98), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), finished: true }
+    Studio { surf, maps, iris: paint_iris(v3(66.0, 41.0, 26.0), 1), sclera: make_image(8, 8, 148, 104, 98), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), finished: true }
 }
 
 priv fn felix_eye(face: Part, slot: u32) -> Eyeball { let e = eyeball(face, slot); e.iris = 0.63; e }
@@ -421,6 +421,20 @@ priv fn felix_head(p: Person, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
     let old = p.head_points()
     let want = drawn_eyes()
     let near = neighbours(head_tris(p), out.len())
+    // small folds of the mesh where the wing of the nose meets the cheek
+    for _ in 0..20 {
+        let was = out.clone()
+        for i in 0..out.len() {
+            let p = was[i]
+            if p.y < 6.0 || near[i].len() == 0 { continue }
+            let much: f32 = 0.0
+            for q in [(-1.70f32, 150.5f32), (-1.95, 149.25), (1.62, 149.1)] { much = std.f32.max(much, sstep(0.50, 0.15, ((p.x - q.0) * (p.x - q.0) + (p.z - q.1) * (p.z - q.1)).sqrt())) }
+            if much <= 0.0 { continue }
+            let m = v3(0.0, 0.0, 0.0)
+            for j in near[i] { m = v_add(m, v_scale(was[j.to_u64()], 1.0 / near[i].len().to_f32())) }
+            out[i] = v_mix(p, m, 0.6 * much)
+        }
+    }
     for slot in [2u32, 3] {
         let face = bent(p.face, p.face.pos.clone())
         let which: Vec<u64> = []
@@ -449,14 +463,14 @@ pub fn beard_at(p: Vec3) -> f32 {
     // over the lip, down beside the mouth
     let lip = sstep(149.05 - 0.28 * x, 148.75 - 0.28 * x, p.z) * sstep(147.0, 147.5, p.z) * sstep(3.5, 2.9, x)
     let beside = sstep(3.9, 3.3, x) * sstep(2.3, 2.7, x) * sstep(148.3, 147.7, p.z) * 0.8
-    let tuft = sstep(1.5, 0.7, x) * sstep(146.45, 146.2, p.z) * 0.9
+    let tuft = sstep(1.5, 0.7, x) * sstep(146.1, 145.8, p.z) * 0.9
     let chin = sstep(145.4, 144.2, p.z + 0.10 * x)
     // the cheek's edge rises towards the ear
     let edge = 144.9 + 0.62 * std.f32.max(0.0, x - 2.6)
     let jaw = sstep(edge + 1.0, edge - 1.4, p.z) * std.f32.lerp(0.62, 0.30, sstep(3.5, 6.5, x))
     let throat = sstep(140.6, 143.4, p.z)
     let back = sstep(1.5, 4.5, p.y)
-    std.f32.max(std.f32.max(lip, beside), std.f32.max(tuft, std.f32.max(chin, jaw))) * bare * throat * back * (if p.z < 143.6 && p.y < 7.0 { 0.30f32 } else { 1.0f32 })
+    std.f32.max(std.f32.max(lip, beside), std.f32.max(tuft, std.f32.max(chin, jaw))) * bare * throat * back * (if p.z < 143.6 && p.y < 7.0 { 0.30f32 } else { std.f32.lerp(0.40, 1.0, sstep(141.4, 142.8, p.z)) })
 }
 
 /// Stubble of a face, moulded or already on the body: its eyes tell how it was moved and sized.
@@ -465,7 +479,7 @@ priv fn felix_stubble(face: Part) -> Strands {
     let b = felix_eye(face, 3).c
     let mid = v_scale(v_add(a, b), 0.5)
     let size = 5.953 / v_len(v_sub(a, b))
-    grow_stubble(face, 60000, 0.16, v3(0.042, 0.029, 0.020), { p => let q = v_scale(v_sub(p, mid), size); let at = v3(q.x + 0.06, q.y + 7.606, q.z + 153.455); beard_at(at) * std.f32.lerp(0.42, 1.0, sstep(144.9, 143.6, at.z) * sstep(5.0, 7.0, at.y)) })
+    grow_stubble(face, 52000, 0.15, v3(0.062, 0.040, 0.026), { p => let q = v_scale(v_sub(p, mid), size); let at = v3(q.x + 0.06, q.y + 7.606, q.z + 153.455); beard_at(at) * std.f32.lerp(0.42, 1.0, sstep(144.9, 143.6, at.z) * sstep(5.0, 7.0, at.y)) })
 }
 
 priv fn short_lashes(face: Part) -> Strands { lid_lashes(face, [felix_eye(face, 2), felix_eye(face, 3)], v3(0.016, 0.010, 0.008)) }
@@ -477,8 +491,8 @@ pub fn Strands.clone_strands(s: Strands) -> Strands {
 /// The dark coat under his fair locks; it also tells where hair stands on the scalp.
 priv fn fair_cut() -> Cut {
     Cut { strands: 40000, locks: 420, waves: 130, line: felix_hairline(), soft: 1.3, part: -0.6, fringe: false, lift: 0.15, wave: 0.10, flick: 0.1,
-        ends: [(0.0, 3.0), (30.0, 2.0), (50.0, 0.6), (72.0, -0.6), (88.0, -3.0), (102.0, -8.0), (120.0, -10.0), (180.0, -10.6)],
-        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.715, 0.380, 0.196), root: v3(0.050, 0.047, 0.050), grown: 0.0 }
+        ends: [(0.0, 3.0), (30.0, 2.0), (50.0, 0.6), (72.0, 1.6), (88.0, 0.2), (102.0, -2.3), (120.0, -4.3), (180.0, -4.8)],
+        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.86, 0.445, 0.232), root: v3(0.062, 0.066, 0.076), grown: 0.0 }
 }
 
 /// Fair hair with dark roots, parted near the middle, in layers down to the nape.
@@ -488,13 +502,32 @@ priv fn fair_hair(face: Part, h: Head, coat: Cut) -> Strands needs { std.tasks.T
 
 /// The brown bowl cut of the fourth outfit.
 priv fn bowl_cut() -> Cut {
-    Cut { strands: 120000, locks: 480, waves: 480, line: felix_hairline(), soft: 1.0, part: 0.0, fringe: true, lift: 1.1, wave: 0.16, flick: -0.15,
-        ends: [(0.0, 2.3), (28.0, 2.1), (42.0, 1.0), (54.0, -1.4), (66.0, -4.0), (80.0, -5.0), (100.0, -6.0), (130.0, -8.4), (180.0, -9.8)],
-        layer: 0.4, ragged: 0.36, cap: [], base: v3(0.036, 0.0215, 0.0142), root: v3(1.0, 1.0, 1.0), grown: 0.0 }
+    Cut { strands: 120000, locks: 480, waves: 480, line: felix_hairline(), soft: 1.0, part: 0.0, fringe: true, lift: 1.1, wave: 0.30, flick: -0.15,
+        ends: [(0.0, 2.3), (28.0, 2.1), (42.0, 1.0), (54.0, -1.4), (66.0, -4.0), (80.0, -5.0), (100.0, -5.6), (130.0, -7.6), (180.0, -10.4)],
+        layer: 0.4, ragged: 0.50, cap: [], base: v3(0.031, 0.0185, 0.0120), root: v3(1.0, 1.0, 1.0), grown: 0.0 }
+}
+
+/// The bowl cut with its ends thinned: hairs of a lock end at different heights, some of them well inside.
+priv fn brown_hair(face: Part, h: Head) -> Strands needs { std.tasks.Tasks } {
+    let s = grow_layered(face, h, bowl_cut())
+    let k = s.k
+    for i in 0..s.tone.len() {
+        let r = rnd(i, 881)
+        let much = 0.13 * r * r + (if rnd(i, 882) < 0.10 { 0.18 * rnd(i, 883) } else { 0.0 })
+        let was: Vec<Vec3> = []
+        for j in 0..k { was.push(s.pts[i * k + j]) }
+        for j in 0..k {
+            let x = (1.0 - much) * j.to_f32()
+            let a = std.num.min(x.to_u64(), k - 2)
+            s.pts[i * k + j] = v_mix(was[a], was[a + 1], x - a.to_f32())
+        }
+        s.tone[i] = v_scale(s.tone[i], (0.22 * rnd_n(i, 884)).exp())
+    }
+    s
 }
 
 priv fn felix_hairline() -> Vec<(f32, f32)> {
-    [(0.0, 7.5), (10.0, 7.4), (22.0, 6.9), (36.0, 5.7), (46.0, 4.2), (54.0, 2.2), (60.0, 0.6), (66.0, -0.8), (71.0, -1.4), (76.0, -0.6), (83.0, 0.0), (88.0, 0.5), (95.0, 0.9), (108.0, -1.6), (122.0, -4.4), (142.0, -5.4), (180.0, -5.4)]
+    [(0.0, 6.9), (10.0, 6.9), (22.0, 6.6), (36.0, 5.7), (46.0, 4.2), (54.0, 2.2), (60.0, 0.6), (66.0, -0.8), (71.0, -1.4), (76.0, -0.6), (83.0, 0.0), (88.0, 0.5), (95.0, 0.9), (108.0, -1.6), (122.0, -4.4), (142.0, -5.4), (180.0, -5.4)]
 }
 
 /// Photograph the head with hair from the portraits' cameras.
@@ -503,7 +536,7 @@ pub fn felix_hair(mut p: Person, model: FaceModel, work: str, which: str) -> str
     let c = read_floats(std.path.join(work, "sights.bin"))?
     let s = bald_studio(p, work)?
     let h = measure_head(p.face, [])
-    s.hair = if which == "bowl" { grow_layered(p.face, h, bowl_cut()) } else { fair_hair(p.face, h, fair_cut()) }
+    s.hair = if which == "bowl" { brown_hair(p.face, h) } else { fair_hair(p.face, h, fair_cut()) }
     thin_brows(mut s.lashes, p.face, s.maps[0].color, h.o.z)
     dark_scalp(mut s.maps[0].color, p.face, h, if which == "bowl" { bowl_cut() } else { fair_cut() })
     let img = make_image(3762, 1254, 0, 0, 0)
@@ -534,7 +567,7 @@ pub fn felix_dress(mut p: Person, model: FaceModel, work: str, outfit: u64) -> D
     let h = measure_head(p.face, [])
     let cut = if outfit == 4 { bowl_cut() } else { fair_cut() }
     if outfit == 3 { cut.cap = cap_line() }
-    let hair = if outfit == 4 { grow_layered(p.face, h, cut) } else { fair_hair(p.face, h, cut) }
+    let hair = if outfit == 4 { brown_hair(p.face, h) } else { fair_hair(p.face, h, cut) }
     let under = cut_scalp(p.face, h, cut)
     let wears = felix_wears(p, h, outfit)?
     let j = joints_of(p.rig)?
@@ -554,8 +587,16 @@ pub fn felix_dress(mut p: Person, model: FaceModel, work: str, outfit: u64) -> D
     for t in 0..p.face.slot.len() {
         if p.face.slot[t] != 8 { continue }
         let all = true
-        for c in 0..3 { let q = p.face.pos[p.face.tri[t * 3 + c].to_u64()]; if q.z > 156.0 || !hidden_by(outfit, j, q) { all = false } }
+        for c in 0..3 { let q = p.face.pos[p.face.tri[t * 3 + c].to_u64()]; if q.z > 156.0 || !hidden_by(outfit, j, q) && !(outfit == 4 && on_ear(p.face.uv[t * 6 + c * 2], p.face.uv[t * 6 + c * 2 + 1]) > 0.05) { all = false } }
         if all { p.face.slot[t] = 9 }
+    }
+    let drawn = std.path.join(work, "in/outfit-0$outfit.png")
+    if std.sys.Fs.exists(drawn)? {
+        let f = stand(p.rig, felix_pose(p.rig)?)
+        let posed: Vec<Part> = []
+        for w in wears { posed.push(bent(w.part, stood(f, w.held, w.part.pos))) }
+        let skin: Vec<Part> = [bent(p.skin, stood(f, p.skin_held, p.skin.pos))]
+        draw_folds(mut wears, posed, skin, read_png(drawn)?, 1.0)
     }
     Dressed { hair, lashes: short_lashes(p.face), beard: felix_stubble(p.face), wears, under, cut }
 }
@@ -571,7 +612,7 @@ pub fn felix_dressing_room(p: Person, d: Dressed, work: str) -> Studio needs { s
 
 priv fn moved(pos: [Vec3], up: f32) -> Vec<Vec3> { let out: Vec<Vec3> = []; for q in pos { out.push(v3(q.x, q.y, q.z + up)) }; out }
 
-priv fn bent(q: Part, move pos: Vec<Vec3>) -> Part {
+pub fn bent(q: Part, move pos: Vec<Vec3>) -> Part {
     let o = Part { pos, nrm: [], tri: q.tri.clone(), uv: q.uv.clone(), slot: q.slot.clone() }
     part_normals(mut o)
     o

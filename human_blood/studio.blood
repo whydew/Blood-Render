@@ -480,7 +480,7 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
     if st.fill > 0.0 {
         // light thrown back by the paper around her and by her own skin, seen where the lamps do not reach
         let f = st.fill * std.f32.max(0.0, 1.0 - irr.y)
-        irr = v3(irr.x + f * 0.92, irr.y + f, irr.z + f * 1.10)
+        irr = if s.finished && t.kind == SURF_SKIN { v3(irr.x + f * 1.12, irr.y + f, irr.z + f * 0.92) } else { v3(irr.x + f * 0.92, irr.y + f, irr.z + f * 1.10) }
     }
     spec = v_add(spec, shine)
     if fuzz > 0.0 {
@@ -665,7 +665,7 @@ pub fn same_halves(mut img: Image) {
 }
 
 /// Mean over a square of `r` to every side, `times` times.
-priv fn box_mean(mut a: Vec<f32>, w: u64, h: u64, r: u64, times: u64) {
+pub fn box_mean(mut a: Vec<f32>, w: u64, h: u64, r: u64, times: u64) {
     for _ in 0..times {
         for turn in 0..2 {
             let n = if turn == 0 { w } else { h }
