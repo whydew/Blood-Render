@@ -1055,7 +1055,8 @@ priv fn eye_glint(e: Eyeball, view: View, n: Vec3, rho: f32) -> Vec3 {
 }
 
 /// Light on single hairs (see fiber.blood), each lamp dimmed by the skin, cloth and hair between.
-priv fn light_strands(s: Strands, st: Stage, thick: f32) -> Vec<Vec3> needs { std.tasks.Tasks } {
+/// Light the points of the hairs that `want` marks; the others stay black.
+priv fn light_strands(s: Strands, st: Stage, thick: f32, want: [bool]) -> Vec<Vec3> needs { std.tasks.Tasks } {
     let out: Vec<Vec3> = Vec.filled(s.pts.len(), v3(0.0, 0.0, 0.0))
     let k = s.k
     std.tasks.par_for_chunks_mut(mut out, k * 64, { c, mut run =>
@@ -1063,6 +1064,7 @@ priv fn light_strands(s: Strands, st: Stage, thick: f32) -> Vec<Vec3> needs { st
             let id = c * 64 + j
             let f = fiber(s.tone[id], HAIR_ROUGH, HAIR_ROUGH_ROUND, HAIR_SHINE)
             for i in 0..k {
+                if !want[id * k + i] { continue }
                 let p = s.pts[id * k + i]
                 let a = s.pts[id * k + (if i > 0 { i - 1 } else { i })]
                 let b = s.pts[id * k + (if i + 1 < k { i + 1 } else { i })]
@@ -1198,22 +1200,41 @@ pub fn shoot(mut img: Image, s: Studio, sh: Shot, k: f32, ss: u64, n_lights: u64
     let verts: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
     for q in s.surf.verts { verts.push(q.p) }
     let st = Stage { v, lights, maps, c: center, half, fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [] }
-    let hl = light_strands(s.hair, st, 1.55)
-    let ll = light_strands(s.lashes, st, 1.55)
-    st.hair_lit = hl
-    st.lash_lit = ll
-
     let ww = w * ss
     let keep = std.f32.max(0.42, std.f32.min(1.0, v.s * 0.0115))
     let acc: Vec<Acc> = Vec.filled(w * h, empty_acc())
     let rows: u64 = 8
+    // find what each sample sees first: of a head of hair only a few points in a hundred show, and lighting one is dear
+    let film: Vec<Hit> = Vec.filled(ww * h * ss, Hit { z: 1e9, id: NONE, b: 0.0, c: 0.0 })
+    std.tasks.par_for_chunks_mut(mut film, ww * rows * ss, { ci, mut band =>
+        let y0 = ci * rows * ss
+        draw_surface(mut band, ww, y0, s.surf, st.film, sh, kk)
+        draw_strands(mut band, ww, y0, s.hair, st.hair, v, HAIR_BIT, keep, 0.0)
+        draw_strands(mut band, ww, y0, s.lashes, st.lash, v, LASH_BIT, 1.0, 0.03)
+    })
+    // paths of light may ask for any hair
+    let hair_seen: Vec<bool> = Vec.filled(s.hair.pts.len(), paths > 0)
+    let lash_seen: Vec<bool> = Vec.filled(s.lashes.pts.len(), paths > 0)
+    for hit in film {
+        if hit.id == NONE { continue }
+        if hit.id & HAIR_BIT != 0 {
+            let q = (hit.id & 0x7FFFFFFF).to_u64()
+            hair_seen[q] = true
+            hair_seen[q + 1] = true
+        } else if hit.id & LASH_BIT != 0 {
+            let q = (hit.id & ID_MASK).to_u64()
+            lash_seen[q] = true
+            lash_seen[q + 1] = true
+        }
+    }
+    let hl = light_strands(s.hair, st, 1.55, hair_seen)
+    let ll = light_strands(s.lashes, st, 1.55, lash_seen)
+    st.hair_lit = hl
+    st.lash_lit = ll
     std.tasks.par_for_chunks_mut(mut acc, w * rows, { ci, mut out =>
         let y0 = ci * rows
         let n = out.len() / w
-        let band: Vec<Hit> = Vec.filled(ww * n * ss, Hit { z: 1e9, id: NONE, b: 0.0, c: 0.0 })
-        draw_surface(mut band, ww, y0 * ss, s.surf, st.film, sh, kk)
-        draw_strands(mut band, ww, y0 * ss, s.hair, st.hair, v, HAIR_BIT, keep, 0.0)
-        draw_strands(mut band, ww, y0 * ss, s.lashes, st.lash, v, LASH_BIT, 1.0, 0.03)
+        let band = film[(y0 * ss * ww)..((y0 + n) * ss * ww)]
         let part = 1.0 / (ss * ss).to_f32()
         for y in 0..(n * ss) {
             for x in 0..ww {
