@@ -577,6 +577,7 @@ pub fn main() -> u8 {
                 }
                 let says = provide { std.tasks.PoolTasks } {
                     if cmd == "look" { human_blood.felix_look(mut p, model, args[2])? }
+                    else if cmd == "grid" { human_blood.felix_grid(mut p, model, args[2])? }
                     else if cmd == "paint" { human_blood.felix_paint(mut p, model, args[2])? }
                     else if cmd == "paintbody" { human_blood.felix_paint_body(mut p, model, args[2])?; "painted" }
                     else if cmd == "hair" || cmd == "bowl" { human_blood.felix_hair(mut p, model, args[2], cmd)? }
@@ -585,7 +586,7 @@ pub fn main() -> u8 {
                     else if cmd.starts_with("walk") || cmd.starts_with("run") { human_blood.felix_clip(mut p, model, args[2], of, cmd.starts_with("run"))? }
                     else if cmd.starts_with("poses") { human_blood.felix_poses(mut p, model, args[2], of)? }
                     else if cmd == "mould" { human_blood.felix_mould(mut p, model, args[2], if args.len() > 4 { human_blood.parse_f32_or(args[4], 0.1) } else { 0.1 }, if args.len() > 5 { human_blood.parse_f32_or(args[5], 0.5) } else { 0.5 })? }
-                    else { fail human_blood.Err { msg: "felix look|mould|paint|paintbody|hair|bowl|body|outfit1..4|walk1..4|run1..4|poses1..4|export1..4" } }
+                    else { fail human_blood.Err { msg: "felix look|grid|mould|paint|paintbody|hair|bowl|body|outfit1..4|walk1..4|run1..4|poses1..4|export1..4" } }
                 }
                 std.sys.Stdio.write_out("$says\n")?
                 return 0
