@@ -81,6 +81,16 @@ pub fn load_obj(path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } fails 
         std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
         std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in OBJ: $path" }
     }
+    let m = parse_obj(text, default_mat)
+    if m.pos.len() == 0 || m.tris.len() == 0 {
+        fail Err { msg: "OBJ file has no geometry: $path" }
+    }
+    recompute_normals(mut m)
+    m
+}
+
+/// The points and triangles of an .obj text, without normals.
+pub fn parse_obj(text: str, default_mat: u32) -> Mesh {
     let m = empty_mesh()
     let raw_uv: Vec<(f32, f32)> = []
     let cur_mat = default_mat
@@ -135,10 +145,6 @@ pub fn load_obj(path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } fails 
             }
         }
     }
-    if m.pos.len() == 0 || m.tris.len() == 0 {
-        fail Err { msg: "OBJ file has no geometry: $path" }
-    }
-    recompute_normals(mut m)
     m
 }
 
