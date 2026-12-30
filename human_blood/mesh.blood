@@ -286,8 +286,10 @@ pub fn build_character(c: Character) -> Mesh needs { std.sys.Fs } fails { std.sy
     add_ellipsoid(mut m, v3(0.0, 0.064 * hs, head_z - 0.082 * hs), 0.028 * hs, 0.024 * hs, 0.022 * hs, 6, 12, MAT_SKIN, false, 1.0)
 
     if c.has_hair {
-        add_ellipsoid(mut m, v3(0.0, -0.012 * hs, head_z + 0.028 * hs), 0.088 * hs, 0.104 * hs, 0.098 * hs, 12, 24, MAT_HAIR, false, 1.0)
-        add_ellipsoid(mut m, v3(0.0, -0.048 * hs, head_z - 0.012 * hs), 0.078 * hs, 0.066 * hs, 0.068 * hs, 10, 18, MAT_HAIR, false, 1.0)
+        add_hair_style(mut m, c.hair_style, c)
+    }
+    if c.accessory != "none" && c.accessory.len() > 0 {
+        add_accessory(mut m, c.accessory, c)
     }
 
     let edits: Vec<LandmarkEdit> = []
@@ -349,6 +351,9 @@ pub fn build_character(c: Character) -> Mesh needs { std.sys.Fs } fails { std.sy
         add_ellipsoid(mut m, v3(hx * 0.92, 0.056 * s, 0.044 * s), 0.046 * s + extra_c * 0.5, 0.118 * s, 0.046 * s, 6, 14, m_shoe, false, 1.0)
     }
 
+    if c.has_clothes && c.skirt != "none" && c.skirt.len() > 0 {
+        add_skirt(mut m, c.skirt, c)
+    }
     recompute_normals(mut m)
     m
 }

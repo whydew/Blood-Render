@@ -245,6 +245,10 @@ pub fn load_person_py(path: str) -> Character needs { std.sys.Fs } fails { std.s
     if line_value(text, "hair") is .Some(hv) && hv == "None" {
         c.has_hair = false
     } else if extract_dict_body(text, "hair = dict(") is .Some(hb) {
+        if hb.contains("bob") { c.hair_style = "bob" }
+        else if hb.contains("Long") || hb.contains("long") { c.hair_style = "long" }
+        else if hb.contains("Buzz") || hb.contains("buzz") { c.hair_style = "buzz" }
+        else if hb.contains("Ponytail") || hb.contains("ponytail") { c.hair_style = "ponytail" }
         if dict_num(hb, "melanin") is .Some(mel) {
             let red = dict_num(hb, "redness") ?? 0.2
             let d = 1.0 - mel * 0.90

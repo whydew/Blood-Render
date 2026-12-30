@@ -31,6 +31,9 @@ pub fn schema_json() -> str {
     sb.push("    \"brow_proj_mm\": \"f32\",\n")
     sb.push("    \"hair\": \"bool\",\n")
     sb.push("    \"clothes\": \"bool\",\n")
+    sb.push("    \"skirt\": \"str (none|pencil_skirt|straight_skirt|skater_skirt|midi_skirt|ruffled_skirt|tiered_skirt)\",\n")
+    sb.push("    \"hair_style\": \"str (short|buzz|bob|long|ponytail)\",\n")
+    sb.push("    \"accessory\": \"str (none|hat|glasses)\",\n")
     sb.push("    \"skin.color\": \"#rrggbb | r,g,b\",\n")
     sb.push("    \"skin.rough\": \"f32 (0..1)\",\n")
     sb.push("    \"skin.sss\": \"f32 (0..1)\",\n")
@@ -66,7 +69,7 @@ pub fn apply_patch_file(mut c: Character, patch_path: str) -> u64 needs { std.sy
 
     let set_obj = doc.get_view("set")
     if set_obj is .Some(so) {
-        let keys = ["name", "preset", "base_mesh", "height_m", "shoulder_scale", "waist_scale", "hip_scale", "head_scale", "jaw_width", "nose_proj_mm", "chin_proj_mm", "brow_proj_mm", "hair", "clothes", "skin.color", "skin.rough", "skin.sss", "hair.color", "hair.rough", "eye.color", "shirt.color", "shirt.rough", "trousers.color", "trousers.rough", "shoes.color", "shoes.rough"]
+        let keys = ["name", "preset", "base_mesh", "height_m", "shoulder_scale", "waist_scale", "hip_scale", "head_scale", "jaw_width", "nose_proj_mm", "chin_proj_mm", "brow_proj_mm", "hair", "clothes", "skirt", "hair_style", "accessory", "skin.color", "skin.rough", "skin.sss", "hair.color", "hair.rough", "eye.color", "shirt.color", "shirt.rough", "trousers.color", "trousers.rough", "shoes.color", "shoes.rough"]
         for k in keys {
             let fv = so.get_view(k)
             if fv is .Some(val) {

@@ -33,6 +33,33 @@ pub fn add_skirt(mut m: Mesh, style: str, c: Character) {
             m.nrm.push(v3(th.cos(), th.sin(), 0.0))
         }
     }
+    // Settle the skirt mesh under gravity using the Blood cloth spring solver.
+    let n_skirt = (rings + 1) * segs
+    let rest_pos: Vec<Vec3> = []
+    let held: Vec<f32> = []
+    let springs: Vec<Spring> = []
+    for i in 0..n_skirt {
+        rest_pos.push(m.pos[base.to_u64() + i])
+        held.push(if i < segs { 1.0 } else { 0.0 }) // pin top waistband ring
+    }
+    for r in 0..=rings {
+        for sg in 0..segs {
+            let i = (r * segs + sg).to_u32()
+            let next_sg = (r * segs + ((sg + 1) % segs)).to_u32()
+            let d_ring = v_len(v_sub(rest_pos[next_sg.to_u64()], rest_pos[i.to_u64()]))
+            springs.push(Spring { a: i, b: next_sg, rest: d_ring, stiff: CLOTH_PULL })
+            if r < rings {
+                let down = ((r + 1) * segs + sg).to_u32()
+                let d_down = v_len(v_sub(rest_pos[down.to_u64()], rest_pos[i.to_u64()]))
+                springs.push(Spring { a: i, b: down, rest: d_down, stiff: CLOTH_PULL })
+            }
+        }
+    }
+    let settled = settle_cloth(rest_pos.view_of(), held.view_of(), springs.view_of(), 24, 0.02)
+    for i in 0..n_skirt {
+        m.pos[base.to_u64() + i] = settled[i]
+    }
+
     let su = segs.to_u32()
     for r in 0..rings {
         let row0 = base + r.to_u32() * su

@@ -78,6 +78,9 @@ pub struct Character {
     pub brow_proj_mm: f32
     pub has_clothes: bool
     pub has_hair: bool
+    pub skirt: str      // "none" | "pencil_skirt" | "straight_skirt" | "skater_skirt" | "midi_skirt" | "ruffled_skirt" | "tiered_skirt"
+    pub hair_style: str // "short" | "buzz" | "bob" | "long" | "ponytail"
+    pub accessory: str  // "none" | "hat" | "glasses"
     pub skin: Material
     pub hair: Material
     pub eye: Material
@@ -211,6 +214,9 @@ pub fn make_preset(preset: str, name: str) -> Character {
         brow_proj_mm: 0.0,
         has_clothes: true,
         has_hair: true,
+        skirt: "none",
+        hair_style: "short",
+        accessory: "none",
         skin: Material { r: 0.78, g: 0.57, b: 0.44, rough: 0.52, spec: 0.28, sss: 0.45 },
         hair: Material { r: 0.14, g: 0.09, b: 0.06, rough: 0.62, spec: 0.24, sss: 0.0 },
         eye: Material { r: 0.16, g: 0.28, b: 0.36, rough: 0.08, spec: 0.85, sss: 0.0 },
@@ -276,6 +282,9 @@ pub fn set_field(mut c: Character, key: str, val: str) fails { Err } {
     else if key == "brow_proj_mm" { c.brow_proj_mm = parse_f32_or(val, c.brow_proj_mm) }
     else if key == "hair" { c.has_hair = parse_bool_strict(val)? }
     else if key == "clothes" { c.has_clothes = parse_bool_strict(val)? }
+    else if key == "skirt" { c.skirt = val.clone() }
+    else if key == "hair_style" { c.hair_style = val.clone() }
+    else if key == "accessory" { c.accessory = val.clone() }
     else if key == "skin.color" { let t = parse_rgb(val)?; c.skin.r = t.0; c.skin.g = t.1; c.skin.b = t.2 }
     else if key == "hair.color" { let t = parse_rgb(val)?; c.hair.r = t.0; c.hair.g = t.1; c.hair.b = t.2 }
     else if key == "eye.color" { let t = parse_rgb(val)?; c.eye.r = t.0; c.eye.g = t.1; c.eye.b = t.2 }
@@ -351,6 +360,9 @@ pub fn to_project_json(c: Character) -> str {
     sb.push("  \"brow_proj_mm\": ${c.brow_proj_mm},\n")
     sb.push("  \"hair\": $hair_s,\n")
     sb.push("  \"clothes\": $clothes_s,\n")
+    sb.push("  \"skirt\": \"${json_esc(c.skirt)}\",\n")
+    sb.push("  \"hair_style\": \"${json_esc(c.hair_style)}\",\n")
+    sb.push("  \"accessory\": \"${json_esc(c.accessory)}\",\n")
     sb.push("  \"materials\": {\n")
     sb.push("    \"skin\": ${j_mat_str(c.skin)},\n")
     sb.push("    \"hair\": ${j_mat_str(c.hair)},\n")
@@ -445,6 +457,9 @@ pub fn load_character(path: str) -> Character needs { std.sys.Fs } fails { std.s
     c.brow_proj_mm = j_f32(doc, "brow_proj_mm", c.brow_proj_mm)
     c.has_hair = j_bool(doc, "hair", c.has_hair)
     c.has_clothes = j_bool(doc, "clothes", c.has_clothes)
+    c.skirt = j_str(doc, "skirt", c.skirt)
+    c.hair_style = j_str(doc, "hair_style", c.hair_style)
+    c.accessory = j_str(doc, "accessory", c.accessory)
 
     let mats = doc.get_view("materials")
     if mats is .Some(mv) {
