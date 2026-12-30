@@ -604,16 +604,10 @@ pub fn main() -> u8 {
                     }
                 }
                 let m = human_blood.eval_gnm_mesh(pack, id_w.view_of(), ex_w.view_of())
-                // Assign cylindrical face UVs so regional lips/brows/blush/pores align accurately.
-                for vi in 0..m.pos.len() {
-                    let p = m.pos[vi]
-                    let u = (p.x.atan2(p.y) / (2.0 * 3.14159265)) + 0.5
-                    let vv = (p.z - 0.065) / 0.34
-                    m.uv[vi] = (u, vv)
-                }
                 let c = human_blood.make_preset("default", "sculpt")
                 c.base_mesh = pack_path.clone()
                 c.hair.r = 0.22; c.hair.g = 0.14; c.hair.b = 0.09
+                c.eye.r = 0.22; c.eye.g = 0.38; c.eye.b = 0.52
                 let tex_dir = std.path.parent_in(.Windows, out_path) catch {
                     std.NotFound => std.path.parent(out_path) catch { std.NotFound => "." }
                 }

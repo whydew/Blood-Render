@@ -40,10 +40,10 @@ priv fn to_srgb_u8(lin: f32) -> u8 {
     (g * 255.0 + 0.5).to_i32().to_u8()
 }
 
-/// Sample an RGB texture at wrapped UV `(u, v)` and convert sRGB-ish 0..255 to linear 0..1.
+/// Sample an RGB texture at wrapped U / clamped V (avoids hairline bleeding onto collarbone).
 pub fn sample_image(tex: Image, u: f32, v: f32) -> Vec3 {
     let uf = u - u.floor()
-    let vf = v - v.floor()
+    let vf = clamp01(v)
     let ix = (uf * (tex.w - 1).to_f32()).to_i32().to_u64()
     let iy = ((1.0 - vf) * (tex.h - 1).to_f32()).to_i32().to_u64()
     let p = (iy * tex.w + ix) * 3
