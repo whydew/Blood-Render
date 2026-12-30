@@ -1,0 +1,111 @@
+namespace human_blood
+
+/// Native Blood loader & evaluator for a compact binary GNM v4.0 head blendshape pack.
+/// Binary layout (little-endian):
+///   magic: 4 bytes ("GNM1")
+///   n_verts: u32, n_tris: u32, n_id: u32, n_expr: u32
+///   template_pos: f32[n_verts * 3] (Z-up, +Y forward)
+///   tris: u32[n_tris * 3]
+///   id_basis: f32[n_id * n_verts * 3]
+///   expr_basis: f32[n_expr * n_verts * 3]
+pub struct GnmPack {
+    pub n_verts: u64
+    pub n_tris: u64
+    pub n_id: u64
+    pub n_expr: u64
+    pub template_pos: Vec<f32>
+    pub tris: Vec<u32>
+    pub id_basis: Vec<f32>
+    pub expr_basis: Vec<f32>
+}
+
+priv fn gnm_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+priv fn gnm_f32(b: [u8], at: u64) -> f32 {
+    f32.from_bits(gnm_u32(b, at))
+}
+
+pub fn load_gnm_pack(path: str) -> GnmPack needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read(path)?
+    let b = raw.view_of()
+    if b.len() < 20 || b[0] != 'G' || b[1] != 'N' || b[2] != 'M' || b[3] != '1' {
+        fail Err { msg: "not a GNM1 binary pack: $path" }
+    }
+    let nv = gnm_u32(b, 4).to_u64()
+    let nt = gnm_u32(b, 8).to_u64()
+    let ni = gnm_u32(b, 12).to_u64()
+    let ne = gnm_u32(b, 16).to_u64()
+    let off: u64 = 20
+
+    let tp_cnt = nv * 3
+    let tr_cnt = nt * 3
+    let id_cnt = ni * nv * 3
+    let ex_cnt = ne * nv * 3
+    let need_bytes = off + (tp_cnt + tr_cnt + id_cnt + ex_cnt) * 4
+    if b.len() < need_bytes {
+        fail Err { msg: "truncated GNM1 pack: $path" }
+    }
+
+    let template_pos: Vec<f32> = Vec.filled(tp_cnt, 0.0)
+    for i in 0..tp_cnt { template_pos[i] = gnm_f32(b, off + i * 4) }
+    off += tp_cnt * 4
+
+    let tris: Vec<u32> = Vec.filled(tr_cnt, 0)
+    for i in 0..tr_cnt { tris[i] = gnm_u32(b, off + i * 4) }
+    off += tr_cnt * 4
+
+    let id_basis: Vec<f32> = Vec.filled(id_cnt, 0.0)
+    for i in 0..id_cnt { id_basis[i] = gnm_f32(b, off + i * 4) }
+    off += id_cnt * 4
+
+    let expr_basis: Vec<f32> = Vec.filled(ex_cnt, 0.0)
+    for i in 0..ex_cnt { expr_basis[i] = gnm_f32(b, off + i * 4) }
+
+    GnmPack { n_verts: nv, n_tris: nt, n_id: ni, n_expr: ne, template_pos, tris, id_basis, expr_basis }
+}
+
+/// Evaluate `pos = template + sum(id_w[i] * id_basis[i]) + sum(ex_w[j] * expr_basis[j])` natively in Blood.
+pub fn eval_gnm_mesh(pack: GnmPack, id_w: [f32], ex_w: [f32]) -> Mesh {
+    let nv = pack.n_verts
+    let stride = nv * 3
+    let pos_f: Vec<f32> = Vec.filled(stride, 0.0)
+    for i in 0..stride { pos_f[i] = pack.template_pos[i] }
+
+    let use_id = if id_w.len() < pack.n_id { id_w.len() } else { pack.n_id }
+    for k in 0..use_id {
+        let w = id_w[k]
+        if w.abs() < 1e-6 { continue }
+        let base = k * stride
+        for i in 0..stride { pos_f[i] = pos_f[i] + w * pack.id_basis[base + i] }
+    }
+
+    let use_ex = if ex_w.len() < pack.n_expr { ex_w.len() } else { pack.n_expr }
+    for k in 0..use_ex {
+        let w = ex_w[k]
+        if w.abs() < 1e-6 { continue }
+        let base = k * stride
+        for i in 0..stride { pos_f[i] = pos_f[i] + w * pack.expr_basis[base + i] }
+    }
+
+    let m = empty_mesh()
+    for i in 0..nv {
+        m.pos.push(v3(pos_f[i * 3], pos_f[i * 3 + 1], pos_f[i * 3 + 2]))
+        m.nrm.push(v3(0.0, 0.0, 1.0))
+        m.uv.push((0.5, 0.5))
+    }
+    for i in 0..pack.n_tris {
+        m.tris.push(Tri {
+            a: pack.tris[i * 3],
+            b: pack.tris[i * 3 + 1],
+            c: pack.tris[i * 3 + 2],
+            mat: MAT_SKIN,
+        })
+    }
+    recompute_normals(mut m)
+    m
+}

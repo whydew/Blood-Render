@@ -106,10 +106,52 @@ pub fn bake_cloth_maps(out_dir: str, who: str, cloth: Material, size: u64) needs
     write_png(std.path.join(out_dir, "${who}_clothes_masks.png"), msk)?
 }
 
-/// Bake all PBR texture sets required by `measure.py` (skin, hair, clothes).
+/// Bake a realistic eyeball texture (sclera, peripheral tint, dark limbal ring, radial fibrous iris, pupil).
+pub fn bake_eye_map(out_dir: str, who: str, eye: Material, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let col = make_image(size, size, 240, 236, 232)
+    let cx = size.to_f32() * 0.5
+    let cy = size.to_f32() * 0.5
+    let max_r = size.to_f32() * 0.5
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x.to_f32() - cx) / max_r
+            let dy = (y.to_f32() - cy) / max_r
+            let rad = (dx * dx + dy * dy).sqrt()
+            let ang = dy.atan2(dx)
+            let p = (y * size + x) * 3
+            if rad < 0.145 {
+                // Sharp dark pupil
+                col.data[p] = 10
+                col.data[p + 1] = 10
+                col.data[p + 2] = 12
+            } else if rad < 0.34 {
+                // Radial fibrous iris
+                let fiber = ((ang * 28.0).sin() * 0.5 + 0.5) * 0.25 + hash2((x / 2).to_u32(), (y / 2).to_u32(), 41) * 0.12
+                let rim = std.f32.max(0.0, (rad - 0.28) / 0.06)
+                let k = (0.72 + fiber) * (1.0 - rim * 0.68)
+                // Inner warm hazel ring near pupil
+                let inner = std.f32.max(0.0, 1.0 - (rad - 0.145) / 0.06) * 0.14
+                col.data[p] = u8_clamp(eye.r * 1.45 * k + inner * 0.9)
+                col.data[p + 1] = u8_clamp(eye.g * 1.45 * k + inner * 0.5)
+                col.data[p + 2] = u8_clamp(eye.b * 1.45 * k)
+            } else {
+                // Warm ivory sclera with subtle corner tint
+                let edge_t = std.f32.min(1.0, (rad - 0.34) / 0.66)
+                let vein = hash2((x / 3).to_u32(), (y / 3).to_u32(), 59) * 0.04 * edge_t
+                col.data[p] = u8_clamp(0.95 - edge_t * 0.06 + vein)
+                col.data[p + 1] = u8_clamp(0.93 - edge_t * 0.10)
+                col.data[p + 2] = u8_clamp(0.91 - edge_t * 0.12)
+            }
+        }
+    }
+    write_png(std.path.join(out_dir, "${who}_eye_colour.png"), col)?
+}
+
+/// Bake all PBR texture sets required by `measure.py` (skin, hair, eye, clothes).
 pub fn bake_all_maps(out_dir: str, c: Character, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
     let sz = if size < 64 { 64 } else { size }
     bake_skin_maps(out_dir, c.name, c.skin, sz)?
     bake_hair_maps(out_dir, c.name, c.hair, sz)?
+    bake_eye_map(out_dir, c.name, c.eye, sz)?
     bake_cloth_maps(out_dir, c.name, c.shirt, sz)?
 }

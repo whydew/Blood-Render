@@ -58,11 +58,12 @@ pub struct TextureSet {
     pub skin: Option<Image>
     pub skin_nrm: Option<Image>
     pub hair: Option<Image>
+    pub eye: Option<Image>
     pub clothes: Option<Image>
 }
 
 pub fn empty_textures() -> TextureSet {
-    TextureSet { skin: .None, skin_nrm: .None, hair: .None, clothes: .None }
+    TextureSet { skin: .None, skin_nrm: .None, hair: .None, eye: .None, clothes: .None }
 }
 
 /// Auto-load baked or supplied PBR PNG textures (`<dir>/<name>_skin_colour.png`, etc.).
@@ -70,12 +71,14 @@ pub fn load_textures_from_dir(dir: str, who: str) -> TextureSet needs { std.sys.
     let sp = std.path.join(dir, "${who}_skin_colour.png")
     let snp = std.path.join(dir, "${who}_skin_normal.png")
     let hp = std.path.join(dir, "${who}_hair_colour.png")
+    let ep = std.path.join(dir, "${who}_eye_colour.png")
     let cp = std.path.join(dir, "${who}_clothes_colour.png")
     let skin: Option<Image> = try { .Some(read_png(sp)?) } catch { _ => .None }
     let skin_nrm: Option<Image> = try { .Some(read_png(snp)?) } catch { _ => .None }
     let hair: Option<Image> = try { .Some(read_png(hp)?) } catch { _ => .None }
+    let eye: Option<Image> = try { .Some(read_png(ep)?) } catch { _ => .None }
     let clothes: Option<Image> = try { .Some(read_png(cp)?) } catch { _ => .None }
-    TextureSet { skin, skin_nrm, hair, clothes }
+    TextureSet { skin, skin_nrm, hair, eye, clothes }
 }
 
 /// Box-downsample an RGB image by 2x (for 2x2 SSAA antialiasing).
@@ -251,6 +254,14 @@ pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: M
                             let s = sample_image(ht, u, v)
                             mat.r = s.x; mat.g = s.y; mat.b = s.z
                         }
+                    } else if tri.mat == MAT_EYE {
+                        if tex.eye is .Some(et) {
+                            let s = sample_image(et, u, v)
+                            mat.r = s.x; mat.g = s.y; mat.b = s.z
+                        }
+                        mat.rough = 0.05
+                        mat.spec = 1.0
+                        mat.sss = 0.0
                     } else if tri.mat == MAT_SHIRT || tri.mat == MAT_TROUSERS {
                         if tex.clothes is .Some(ct) {
                             let s = sample_image(ct, u, v)
