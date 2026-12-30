@@ -17,6 +17,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q|yaw:DEGREES[:PITCH]]\n")?
     std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
+    std.sys.Stdio.write_out("  dna <file.dna> [--shape edited.obj|character.json] [--out new.dna|model.gltf|model.obj]\n")?
     std.sys.Stdio.write_out("  pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\n")?
     std.sys.Stdio.write_out("  frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  measure <who|file> [--json]\n")?
@@ -515,6 +516,38 @@ pub fn main() -> u8 {
                 let img = human_blood.render_compare(ma, ca, mb, cb, size)
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("compared ${ca.name} vs ${cb.name} -> $out_path (${img.w}x${img.h})\n")?
+                return 0
+            }
+
+            if cmd == "dna" {
+                if args.len() < 2 { fail human_blood.Err { msg: "usage: dna <file.dna> [--shape edited.obj|character.json] [--out new.dna|model.gltf|model.obj]" } }
+                let out_path = ""
+                let shape = ""
+                let i: u64 = 2
+                while i + 1 < args.len() {
+                    if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--shape" { shape = args[i + 1].clone(); i += 2; continue }
+                    i += 1
+                }
+                let raw = std.sys.Fs.read(args[1])?
+                let d = human_blood.read_dna(raw)?
+                for p in d.parts { std.sys.Stdio.write_out("  ${p.name}: ${p.mesh.pos.len()} vertices, ${p.mesh.tris.len()} triangles, ${p.morphs.len()} blend shapes\n")? }
+                std.sys.Stdio.write_out("${args[1]}: ${d.names.len()} bones\n")?
+                if shape.len() > 0 {
+                    if !out_path.ends_with(".dna") { fail human_blood.Err { msg: "--shape writes a DNA file: give --out new.dna" } }
+                    let pos = if shape.ends_with(".obj") { human_blood.load_obj(shape, 0)?.pos } else {
+                        human_blood.build_character(human_blood.load_any_character(shape)?)?.pos
+                    }
+                    let n = human_blood.reshape_dna(mut raw, d, pos)?
+                    std.sys.Fs.write(out_path, raw)?
+                    std.sys.Stdio.write_out("moved $n points -> $out_path\n")?
+                } else if out_path.ends_with(".obj") {
+                    human_blood.write_obj(out_path, human_blood.dna_mesh(d, false))?
+                } else if out_path.ends_with(".gltf") {
+                    let stem = human_blood.path_stem(out_path)
+                    let bin_path = "${out_path[..(out_path.len() - 5)]}.bin"
+                    human_blood.write_dna_gltf(out_path, "$stem.bin", bin_path, stem, d)?
+                } else if out_path.len() > 0 { fail human_blood.Err { msg: "--out must end in .gltf, .obj, or .dna with --shape" } }
                 return 0
             }
 
