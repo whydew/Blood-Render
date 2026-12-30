@@ -14,7 +14,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  lm list <file.json>\n")?
     std.sys.Stdio.write_out("  lm add <file.json> <name> <ax> <ay> <az> <dx_mm> <dy_mm> <dz_mm> <radius_m>\n")?
     std.sys.Stdio.write_out("  lm rm <file.json> <name>\n")?
-    std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q]\n")?
+    std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q|yaw:DEGREES[:PITCH]]\n")?
     std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
     std.sys.Stdio.write_out("  pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\n")?
@@ -255,6 +255,11 @@ pub fn main() -> u8 {
                 return 0
             }
 
+            if cmd == "review-stream" && args.len() == 2 {
+                stream_review(args[1])?
+                return 0
+            }
+
             if cmd == "presets" {
                 let ps = human_blood.kit_presets()
                 for p in ps {
@@ -338,6 +343,13 @@ pub fn main() -> u8 {
                 return 0
             }
 
+            if args.len() >= 2 && (cmd == "edit" || cmd == "set" || cmd == "apply" || cmd == "render" || cmd == "export" || cmd == "bake" || cmd == "pose" || cmd == "frames") {
+                open_review(resolve_person(args[1]))
+            }
+            if cmd == "lm" && args.len() >= 3 && (args[1] == "add" || args[1] == "rm") {
+                open_review(args[2])
+            }
+
             if cmd == "new" {
                 if args.len() < 2 {
                     let ps = human_blood.kit_presets()
@@ -365,6 +377,7 @@ pub fn main() -> u8 {
                 let c = human_blood.make_preset(preset, name)
                 c.base_mesh = mesh_p
                 human_blood.save_character(out_path, c)?
+                open_review(out_path)
                 std.sys.Stdio.write_out("created $out_path (preset=${c.preset}, name=${c.name})\n")?
                 return 0
             }
@@ -489,6 +502,7 @@ pub fn main() -> u8 {
                 let cb = human_blood.load_any_character(resolve_person(args[2]))?
                 let ma = human_blood.build_character(ca)?
                 let mb = human_blood.build_character(cb)?
+                open_review(out_path)
                 let img = human_blood.render_compare(ma, ca, mb, cb, size)
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("compared ${ca.name} vs ${cb.name} -> $out_path (${img.w}x${img.h})\n")?
@@ -620,6 +634,7 @@ pub fn main() -> u8 {
                     if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 480); i += 2; continue }
                     i += 1
                 }
+                open_review(out_path)
                 let pack = human_blood.load_gnm_pack(pack_path)?
                 let id_w: Vec<f32> = Vec.filled(pack.n_id, 0.0)
                 let ex_w: Vec<f32> = Vec.filled(pack.n_expr, 0.0)
@@ -696,6 +711,8 @@ pub fn main() -> u8 {
                     i += 1
                 }
                 std.sys.Fs.make_dir_all(out_dir)?
+                let png_out = std.path.join(out_dir, "hair_${style}_turnaround.png")
+                open_review(png_out)
                 let pack = human_blood.load_gnm_pack(pack_path)?
                 let id_w: Vec<f32> = Vec.filled(pack.n_id, 0.0)
                 let ex_w: Vec<f32> = Vec.filled(pack.n_expr, 0.0)
@@ -714,8 +731,9 @@ pub fn main() -> u8 {
                 human_blood.bake_eye_map(out_dir, c.name, c.eye, 256)?
                 let tex = human_blood.load_textures_from_dir(out_dir, c.name)
                 let img = human_blood.render_turnaround_tex(m, c, tex, size, true)
-                let png_out = std.path.join(out_dir, "hair_${style}_turnaround.png")
+
                 let cards_obj = std.path.join(out_dir, "hair_${style}_cards.obj")
+
                 human_blood.write_png(png_out, img)?
                 human_blood.write_obj(cards_obj, m)?
                 std.sys.Stdio.write_out("grew ${grown.hair.tone.len()} $style hairs in ${grown.locks.len()} locks -> $png_out\n")?
@@ -751,6 +769,7 @@ pub fn main() -> u8 {
                 }
                 if sheet != "bust" && sheet != "body" { fail human_blood.Err { msg: "studio: --sheet is bust or body" } }
                 if ss == 0 || lights == 0 || scale <= 0.0 { fail human_blood.Err { msg: "studio: --scale, --ss and --lights must be above zero" } }
+                open_review(out_path)
                 let img = provide { std.tasks.PoolTasks } { human_blood.photograph(args[1], who, sheet == "body", scale, ss, lights, only, hair)? }
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("photographed $who ($sheet) -> $out_path (${img.w}x${img.h})\n")?

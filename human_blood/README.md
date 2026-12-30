@@ -25,6 +25,24 @@ blood build human_blood.cli.main -o human_blood.exe
 
 `blood test` runs the tests inside the modules. `validate`, `measure` and the checks printed by `carry` test the characters themselves. `human_blood.exe help` lists every command and option.
 
+## Live review on Windows
+
+Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the desktop host with the Windows .NET Framework compiler. Set `BLOOD_REVIEW=0` for unattended builds.
+
+```powershell
+New-Item -ItemType Directory -Force review/live
+.\human_blood.exe new review/live/hero.json --preset nora --name Hero
+.\human_blood.exe set review/live/hero.json shoulder_scale 1.1 --no-render
+```
+
+For manual folder monitoring, run `.\review\Review.cmd .\review\live` with the directory you want to watch. Each saved Blood project gets a named tab. The viewer invokes Blood for the current angle on project or base mesh changes. Relative mesh paths resolve from `human_blood`. Use `--no-render` on edits to skip redundant preview sheets. Other pipelines can overwrite a PNG in the same folder. A `*_turntable_strip.png` from `frames --anim turntable` rotates through its panels. A single PNG supports pan, zoom and markup.
+
+Drag horizontally and vertically to orbit a project through 360° on both axes. **Front** resets orientation. Right-drag to pan, scroll to zoom, and use **Fit** to reset framing. Blood streams 384 px frames while dragging and restores 640 px on release. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch. Choose **Draw** to trace freehand and **Undo** to remove the last stroke. If a render changes mid-review, the old view appears as a draft inset. Send it or drop the snapshot before drawing on the new view.
+
+Select Low, Normal, High or Urgent and send. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
+
+Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`.
+
 ## Project characters
 
 ```powershell

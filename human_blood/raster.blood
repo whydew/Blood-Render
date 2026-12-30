@@ -5,6 +5,7 @@ pub struct Camera {
     pub eye: Vec3
     pub target: Vec3
     pub half_h: f32
+    pub orbit_yaw: Option<f32> = .None
 }
 
 priv fn mat_for(c: Character, id: u32) -> Material {
@@ -169,7 +170,11 @@ priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 
 pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, tex: TextureSet, cam: Camera) {
     let fwd = v_norm(v_sub(cam.target, cam.eye))
-    let right = v_norm(v_cross(fwd, v3(0.0, 0.0, 1.0)))
+    // Keep the camera's horizontal axis defined even when looking straight down or up.
+    let right = match cam.orbit_yaw {
+        .Some(yaw) => v3(-yaw.cos(), yaw.sin(), 0.0)
+        .None => v_norm(v_cross(fwd, v3(0.0, 0.0, 1.0)))
+    }
     let up = v_norm(v_cross(right, fwd))
     let view_dir = v_scale(fwd, -1.0)
     let aspect = pw.to_f32() / ph.to_f32()
@@ -326,6 +331,15 @@ priv fn cam_for_view(m: Mesh, c: Character, view_name: str) -> Camera {
     let center = frame.0
     let half_h = frame.1
     let dist = half_h * 3.2
+    if view_name.starts_with("yaw:") {
+        let parts = view_name.split(":")
+        let degrees = if parts.len() >= 2 { parse_f32_or(parts[1], 0.0) } else { 0.0 }
+        let angle = degrees * 0.01745329252
+        let pitch = if parts.len() >= 3 { parse_f32_or(parts[2], 0.0) * 0.01745329252 } else { 0.0 }
+        let radius = dist * pitch.cos()
+        let eye = v_add(center, v3(radius * angle.sin(), radius * angle.cos(), dist * pitch.sin()))
+        return Camera { eye, target: center, half_h, orbit_yaw: .Some(angle) }
+    }
     if view_name == "side" || view_name == "profile" {
         return Camera { eye: v_add(center, v3(dist, 0.0, 0.0)), target: center, half_h }
     }
