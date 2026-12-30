@@ -243,7 +243,7 @@ pub fn felix_paint(mut p: Person, model: FaceModel, work: str) -> str needs { st
             // the upper one is dark with lashes, the lower one wet and pink; folds the drawing cannot look into are dark
             let high = sstep(0.55, 0.25, (look.1 - table_at(lid.up, look.0)) / std.f32.max(1.0, table_at(lid.low, look.0) - table_at(lid.up, look.0)))
             base = v_mix(base, v_scale(tone, 0.10), eye * (1.0 - rim))
-            base = v_mix(base, v_mix(v_mul(tone, v3(0.80, 0.70, 0.70)), v3(0.045, 0.024, 0.018), high), rim)
+            base = v_mix(base, v_mix(v_mul(tone, v_mix(v3(0.66, 0.50, 0.48), v3(0.24, 0.14, 0.12), sstep(16.0, 4.0, (look.0 - (if t.p.x > 0.0 { lid.up[0].0 } else { lid.up[lid.up.len() - 1].0 })).abs()))), v3(0.045, 0.024, 0.018), high), rim)
             // skin under stubble is greyer, also under the chin, where no drawing looks
             let beard = beard_at(t.p)
             let below = sstep(0.05, -0.35, t.n.z) * sstep(4.0, 7.0, t.p.y)
@@ -257,9 +257,9 @@ pub fn felix_paint(mut p: Person, model: FaceModel, work: str) -> str needs { st
             let by_ear = std.f32.max(ear, sstep(1.60, 1.25, (ey * ey + ez * ez).sqrt()) * sstep(5.0, 5.8, t.p.x.abs()))
             // the hole of the nose
             let hole = soft_at(shut, SHUT_N, x.to_f32() / SKIN_N.to_f32(), y.to_f32() / SKIN_N.to_f32())
-            let fold = hole * ear * sstep(147.7, 148.6, t.p.z)
+            let fold = 1.25 * hole * ear * sstep(147.7, 148.6, t.p.z)
             hole = if t.p.y > 6.5 && t.p.z > 147.9 { hole * sstep(1.75, 1.45, (t.p.x + 0.15).abs()) * sstep(147.9, 148.35, t.p.z) } else { 0.0 }
-            let deep = sstep(0.16, 0.60, hole) * std.f32.lerp(1.0, 0.45, sstep(-0.2, 0.5, t.n.z))
+            let deep = sstep(0.12, 0.45, hole) * std.f32.lerp(1.0, 0.45, sstep(-0.2, 0.5, t.n.z))
             let under = sstep(0.08, 0.30, hole)
             // ears keep the picture made for this mesh: their folds are finer than the fit
             base = v_mix(base, v_mul(tone, v3(1.0, 0.88, 0.83)), 0.65 * ear)
@@ -274,12 +274,13 @@ pub fn felix_paint(mut p: Person, model: FaceModel, work: str) -> str needs { st
                 let g = got.1 * (got.1 / best) * (got.1 / best) * (got.1 / best)
                 // no yellow in the shade of the jaw
                 let pale = got.0.x * tone.z / tone.x * 0.90
-                mix = v_add(mix, v_scale(v_mix(v3(got.0.x, got.0.y, if got.0.z < pale { std.f32.lerp(got.0.z, pale, sstep(7.5, 5.5, t.p.y)) } else { got.0.z }), tone, 0.35 * sstep(143.5, 138.0, t.p.z)), g))
+                let warm = std.f32.max(got.0.y, got.0.x * tone.y / tone.x * 0.86 * sstep(7.5, 5.5, t.p.y))
+                mix = v_add(mix, v_scale(v_mix(v3(got.0.x, warm, if got.0.z < pale { std.f32.lerp(got.0.z, pale, sstep(7.5, 5.5, t.p.y)) } else { got.0.z }), tone, 0.35 * sstep(143.5, 138.0, t.p.z)), g))
                 w += g
             }
-            mix = v_mix(mix, v3(0.085 * w, 0.034 * w, 0.024 * w), deep * 0.93)
+            mix = v_mix(mix, v3(0.060 * w, 0.026 * w, 0.019 * w), deep * 0.96)
             mix = v_scale(mix, 1.0 - 0.30 * sstep(0.03, 0.22, hole))
-            mix = v_mul(mix, v3(1.0 - 0.62 * fold, 1.0 - 0.74 * fold, 1.0 - 0.78 * fold))
+            mix = v_mul(mix, v3(1.0 - 0.62 * std.f32.min(1.0, fold), 1.0 - 0.76 * std.f32.min(1.0, fold), 1.0 - 0.80 * std.f32.min(1.0, fold)))
             // the way into the ear
             let ky = (t.p.y - 0.65) / 0.75
             let kz = (t.p.z - 150.9) / 0.85
@@ -433,8 +434,8 @@ priv fn hand_tint(a: Arm, q: Vec3, qn: Vec3) -> Vec3 {
     let thick = fore * sstep(1.12, 0.92, g) * (0.35 + 0.65 * sstep(-0.5, 0.6, turn.cos()))
     let strands = thick * (0.13 * sstep(0.30, 0.62, hair) + 0.11 * sstep(0.30, 0.62, more))
     red = std.f32.min(red, 0.9)
-    c = v3(1.0 + 0.02 * red, 1.0 - 0.13 * red, 1.0 - 0.13 * red)
-    c = v3(c.x * (1.0 - 0.9 * dark), c.y * (1.0 - 1.15 * dark), c.z * (1.0 - 1.2 * dark))
+    c = v3(1.0 + 0.01 * red, 1.0 - 0.20 * red, 1.0 - 0.21 * red)
+    c = v3(c.x * (1.0 - 1.35 * dark), c.y * (1.0 - 1.75 * dark), c.z * (1.0 - 1.85 * dark))
     c = v3(c.x * (1.0 - 0.9 * blue), c.y * (1.0 - 0.35 * blue), c.z * (1.0 - 0.10 * blue))
     v3(c.x * (1.0 - 0.85 * strands), c.y * (1.0 - 1.05 * strands), c.z * (1.0 - 1.3 * strands))
 }

@@ -41,12 +41,13 @@ pub fn grow_stubble(face: Part, n: u64, long: f32, tone: Vec3, thick: Vec3 -> f3
         let ib = face.tri[t * 3 + 1].to_u64()
         let ic = face.tri[t * 3 + 2].to_u64()
         let p = bary(face.pos[ia], face.pos[ib], face.pos[ic], 1.0 - u - v, u, v)
-        if rnd(i, 404) > thick(p) { continue }
         let nrm = v_norm(bary(face.nrm[ia], face.nrm[ib], face.nrm[ic], 1.0 - u - v, u, v))
+        // under the jaw they thin out, or their ends pile up to a line along it
+        if rnd(i, 404) > thick(p) * (0.25 + 0.75 * sstep(-0.70, -0.10, nrm.z)) { continue }
         // down the face, close to the skin, no two quite alike
         let down = v3(p.x * 0.05 + 0.45 * rnd_n(i, 405), 0.35 * rnd_n(i, 406), -1.0)
         let along = v_norm(v_sub(down, v_scale(nrm, v_dot(down, nrm))))
-        let way = v_norm(v_add(along, v_scale(nrm, 0.45 + 0.35 * rnd(i, 407))))
+        let way = v_norm(v_add(along, v_scale(nrm, 0.25 + 0.30 * rnd(i, 407))))
         let far = long * (0.55 + 0.75 * rnd(i, 408))
         for j in 0..k {
             let s = j.to_f32() / (k - 1).to_f32()

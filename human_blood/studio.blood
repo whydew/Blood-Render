@@ -965,7 +965,7 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
     let white = v_scale(color_at(s.sclera, s.lin, u, w), 1.0)
     let lum = (white.x + white.y + white.z) * 0.3333
     // the stored white is painted dim for another shader; keep its veins, set its level
-    white = v3(0.47 * (0.8 + 0.2 * white.x / lum) * unit01(lum * 5.0), 0.40 * (0.75 + 0.25 * white.y / lum) * unit01(lum * 5.0), 0.35 * (0.75 + 0.25 * white.z / lum) * unit01(lum * 5.0))
+    white = v3(0.56 * (0.8 + 0.2 * white.x / lum) * unit01(lum * 5.0), 0.48 * (0.75 + 0.25 * white.y / lum) * unit01(lum * 5.0), 0.425 * (0.75 + 0.25 * white.z / lum) * unit01(lum * 5.0))
     let alb = white
     if front && rho < 1.12 {
         let up = v_norm(v_sub(v3(0.0, 0.0, 1.0), v_scale(e.gaze, e.gaze.z)))

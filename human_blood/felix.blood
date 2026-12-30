@@ -92,6 +92,12 @@ pub fn felix_look(mut p: Person, model: FaceModel, work: str) -> str needs { std
         let img = make_image(1254, 1254, 0, 0, 0)
         shoot(mut img, s, shot_of(c, 1254.0), 1.0, 2, 32, 22.0, v3(0.0, 0.0, 150.0))
         write_png(std.path.join(work, "seen_${views[i].0}.png"), img)?
+        // the two views no portrait shows
+        if i != 1 {
+            let other = make_image(1254, 1254, 0, 0, 0)
+            shoot(mut other, s, shot_of(Sight { yaw: if i == 0 { c.yaw + 180.0 } else { -c.yaw }, pitch: if i == 0 { -c.pitch } else { c.pitch }, x: 1254.0 - c.x, ..c }, 1254.0), 1.0, 2, 32, 22.0, v3(0.0, 0.0, 150.0))
+            write_png(std.path.join(work, if i == 0 { "seen_back.png" } else { "seen_left.png" }), other)?
+        }
         if i == 0 {
             // brows to chin, near enough to count lashes
             let near = make_image(1254, 1254, 0, 0, 0)
@@ -479,7 +485,7 @@ priv fn felix_stubble(face: Part) -> Strands {
     let b = felix_eye(face, 3).c
     let mid = v_scale(v_add(a, b), 0.5)
     let size = 5.953 / v_len(v_sub(a, b))
-    grow_stubble(face, 52000, 0.15, v3(0.062, 0.040, 0.026), { p => let q = v_scale(v_sub(p, mid), size); let at = v3(q.x + 0.06, q.y + 7.606, q.z + 153.455); beard_at(at) * std.f32.lerp(0.42, 1.0, sstep(144.9, 143.6, at.z) * sstep(5.0, 7.0, at.y)) })
+    grow_stubble(face, 64000, 0.15, v3(0.062, 0.040, 0.026), { p => let q = v_scale(v_sub(p, mid), size); let at = v3(q.x + 0.06, q.y + 7.606, q.z + 153.455); beard_at(at) * std.f32.lerp(0.42, 1.0, sstep(144.9, 143.6, at.z) * sstep(5.0, 7.0, at.y)) })
 }
 
 priv fn short_lashes(face: Part) -> Strands { lid_lashes(face, [felix_eye(face, 2), felix_eye(face, 3)], v3(0.016, 0.010, 0.008)) }
@@ -492,7 +498,7 @@ pub fn Strands.clone_strands(s: Strands) -> Strands {
 priv fn fair_cut() -> Cut {
     Cut { strands: 40000, locks: 420, waves: 130, line: felix_hairline(), soft: 1.3, part: -0.6, fringe: false, lift: 0.15, wave: 0.10, flick: 0.1,
         ends: [(0.0, 3.0), (30.0, 2.0), (50.0, 0.6), (72.0, 1.6), (88.0, 0.2), (102.0, -2.3), (120.0, -4.3), (180.0, -4.8)],
-        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.86, 0.445, 0.232), root: v3(0.062, 0.066, 0.076), grown: 0.0 }
+        layer: 5.0, ragged: 0.8, cap: [], base: v3(0.88, 0.448, 0.242), root: v3(0.050, 0.056, 0.074), grown: 0.0 }
 }
 
 /// Fair hair with dark roots, parted near the middle, in layers down to the nape.

@@ -142,7 +142,7 @@ pub fn lid_lashes(face: Part, balls: [Eyeball], tone: Vec3) -> Strands {
                 let a = if q.0 { o.over[j] } else { o.under[j] }
                 let d = v_sub(a, ball.c)
                 let fan = (d.x / ball.r) * 0.55 + 0.10 * rnd_n(id, 92)
-                let long = (if q.0 { 0.62 } else { 0.30 }) * (0.65 + 0.5 * rnd(id, 93)) * sstep(0.10, 0.45, inner) * (if q.0 { 1.0 } else { 0.9 })
+                let long = (if q.0 { 0.50 } else { 0.30 }) * (0.65 + 0.5 * rnd(id, 93)) * sstep(0.10, 0.45, inner) * (if q.0 { 1.0 } else { 0.9 })
                 let way = v_norm(v3(fan, 1.0, if q.0 { -0.12 + 0.22 * rnd_n(id, 94) } else { -0.55 }))
                 for m in 0..k {
                     let u = m.to_f32() / (k - 1).to_f32()
@@ -150,7 +150,7 @@ pub fn lid_lashes(face: Part, balls: [Eyeball], tone: Vec3) -> Strands {
                     out.pts.push(v3(p.x + fan * 0.12 * u * u, p.y, p.z + (if q.0 { 0.52 * long } else { 0.10 * long }) * u * u))
                 }
                 out.tone.push(tone)
-                out.wide.push(if q.0 { 0.0075 } else { 0.005 })
+                out.wide.push(if q.0 { 0.0095 } else { 0.005 })
             }
         }
     }
