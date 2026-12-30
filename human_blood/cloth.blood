@@ -2,7 +2,7 @@ namespace human_blood
 
 // Cloth that hangs from where it is held and lies on the skin under it.
 //
-// Ported from Open Cloth Sim at 129885e, MIT licence: core/ClothSolver.h (one small step at a time, pairs that keep
+// Ported from Open Cloth Sim at 129885e, Apache-2.0: core/ClothSolver.h (one small step at a time, pairs that keep
 // their distance, tethers, contact with the real skin that adds no speed). Changes: it works on the points of the garment itself instead of a net
 // of handles, takes the skin from nearest.blood, and the body stands still while it runs.
 

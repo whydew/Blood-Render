@@ -1,29 +1,14 @@
 # Repos worth porting to Blood
 
-Checked on GitHub on 2026-12-30: licence files, activity and source layout. Sizes are of the source files named, before trimming. Seven are ported; [STATUS.md](STATUS.md) lists them.
+Checked on GitHub on 2026-12-30: licence files, activity and source layout. Sizes are of the source files named, before trimming. Ten, and two files of Unreal, are ported; [STATUS.md](STATUS.md) lists them.
 
 ## Port next
 
-Each closes a gap that is open now. Second survey, 2026-12-30.
+Nothing is waiting. The four repos and two Unreal files that stood here are ported, see STATUS.md.
 
-| Order | Repo, commit, licence | Take | Closes |
-|---|---|---|---|
-| 1 | None: Unreal's own Groom attribute names | Write `groom_root_uv`, `groom_closest_guides` and `groom_guide_weights` in `abc.blood` | Unreal reads all three and we write none, so hair cannot take colour from a scalp map and Unreal has to choose its guides itself. It uses ours only with the guide type set to Imported |
-| 2 | [GroomLab](https://github.com/thekesslereffect/groomlab) 2a830cf, Apache-2.0 | `engine/gpu/shaders/hair_bsdf.glsl` (15 KB): three highlights and light passed from hair to hair, matched to Arnold | `light_strands` in `studio.blood` uses highlights tuned by hand. Same repo and commit as `strand.blood` |
-| 3 | [Open Cloth Sim](https://github.com/ig-shadow-walker/openClothSim) 129885e, Apache-2.0 | `ClothSolver.h` and `Surface.h` in its Unreal plugin (51 and 47 KB): XPBD cloth that stays outside the bent skin | Skirts do not collide with the body |
-| 4 | [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic) 994deb4, MIT, by Epic | First the DNA reader and writer (`DNA.h`, `ReaderImpl.h`, `WriterImpl.h`, 60 to 78 KB each). Later `src/riglogic/rbf` (76 KB) | No way in or out for MetaHumans. The later part is a candidate for GNM's twist joints, which need a driver. Start from its `5.9` branch, to match our engine |
+`EpicGames/UnrealEngine` is not public: it needs a GitHub account linked to Epic, and the installed 5.9 has the same source. Code ported from it (`bind.blood` and `spread` in `studio.blood`) may only be shared with other Unreal licensees, so take the open repo where there is one.
 
-## From Unreal Engine itself
-
-`EpicGames/UnrealEngine` is not public: it needs a GitHub account linked to Epic. The installed 5.9 has the same source, and paths below are under its `Engine` folder. Code ported from it may only be shared with other Unreal licensees, so take the open repo where there is one.
-
-| Take | Why | When |
-|---|---|---|
-| `Plugins/Runtime/GeometryProcessing/Source/DynamicMesh/Private/Operations/SkinWeightBinding.cpp` (30 KB) | Weights by distance through the body, so an arm does not pull on the waist beside it. `rig.blood` measures straight through the air | automatic weights on your own `base_mesh` go wrong |
-| `Shaders/Private/BurleyNormalizedSSSCommon.ush` (12 KB) | The skin scattering Unreal uses | sheets should match skin in the engine |
-| `Plugins/Runtime/HairStrands/Source/HairStrandsCore/Private/HairCardsBuilder.cpp` (67 KB) | Unreal's own cards from hairs | GroomLab's cards are not good enough |
-
-Already covered: `TransferBoneWeights.cpp` does the job of `transfer.blood`, and `MeshSimplify.cpp` that of `simplify.blood`.
+Not needed from Unreal: `HairCardsBuilder.cpp` makes cards from hairs, which `strand.blood` already does with GroomLab's method. `TransferBoneWeights.cpp` does the job of `transfer.blood`, and `MeshSimplify.cpp` that of `simplify.blood`.
 
 ## Use as they are
 
@@ -47,7 +32,8 @@ Tools and test data, not code to port.
 | [tinybvh](https://github.com/jbikker/tinybvh), MIT | BVH build and traversal | before any path tracing, or for cloth against the body |
 | [Ten Minute Physics](https://github.com/matthias-research/pages) (the cloth demo's file is MIT) and [PositionBasedDynamics](https://github.com/InteractiveComputerGraphics/PositionBasedDynamics), MIT | XPBD cloth, self-collision | Open Cloth Sim is not enough, or cloth must not pass through itself |
 | [GarmentCode](https://github.com/maria-korosteleva/GarmentCode), MIT | parametric sewing patterns | we make new clothes instead of fitting old ones |
-| [MetaHuman Maker](https://github.com/TREE-Ind/MetahumanMaker), MIT | `mesh_ops.py`, `constrained_surface_fit.py` (70 and 53 KB): any head or body wrapped onto MetaHuman's mesh | after OpenRigLogic, to turn our sculpts into MetaHumans |
+| [MetaHuman Maker](https://github.com/TREE-Ind/MetahumanMaker), MIT | `mesh_ops.py`, `constrained_surface_fit.py` (70 and 53 KB): any head or body wrapped onto MetaHuman's mesh | GNM sculpts must become MetaHumans. `dna` only writes shapes that started from the same DNA file |
+| [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic), MIT | `src/riglogic/rbf` (76 KB): bones driven by the pose of others | GNM's twist joints must move |
 | [Anny](https://github.com/naver/anny), Apache-2.0 with CC0 MakeHuman data | `phenotype.py` (22 KB) | we want age, weight and muscle sliders. `target.blood` already reads the shapes |
 | [ufbx](https://github.com/ufbx/ufbx), MIT or public domain | FBX reading | characters must come in from FBX |
 | [xatlas](https://github.com/jpcy/xatlas), MIT | UV unwrapping | we make meshes that have no UVs |

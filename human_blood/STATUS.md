@@ -1,5 +1,20 @@
 # Status
 
+## 2026-12-30: three more repos and two Unreal files ported
+
+| Source, commit, licence | Now in | What it does here |
+|---|---|---|
+| [GroomLab](https://github.com/thekesslereffect/groomlab) 2a830cf, Apache-2.0 | `fiber.blood` | Hair light in `studio`: three highlights, and light passed from hair to hair |
+| [Open Cloth Sim](https://github.com/ig-shadow-walker/openClothSim) 129885e, Apache-2.0 | `cloth.blood` | Skirts hang, lie on the body and follow the legs |
+| [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic) 994deb4, MIT | `dna.blood` | MetaHuman DNA in, sculpted shapes back out |
+| Unreal 5.9 `SkinWeightBinding.cpp` | `bind.blood` | Weights by distance through the body |
+| Unreal 5.9 `BurleyNormalizedSSSCommon.ush` | `spread` in `studio.blood` | The skin scattering Unreal uses |
+
+- `abc.blood` also writes root UVs and guide hairs under Unreal's names. In the Unreal 5.9 editor all 1,017 guides of Maya's groom import, a material reads the root UVs, and a sculpted DNA attaches to a skeletal mesh.
+- Checked: all tests and all 13 checks of `carry` pass, 22 of Unreal's own DNA files read, and one written back unchanged is the same byte for byte.
+- Fixed: numbers with an exponent (`5e-05`) in `.obj` files and options were read as the fallback value.
+- Open: on a stride the longest thread of a skirt grows 1.3 to 1.7 times (bones alone: 4.6 to 8.4), ruffled ones 2.3 times with up to 4 points in the body. `studio --sheet bust` takes 10 s instead of 6. The bones of a DNA do not follow a new shape.
+
 ## 2026-12-30: second survey of outside repos
 
 - `PORTS.md` now says what to port next, what Unreal's own source offers and which tools to use as they are. Nothing was ported, and the seven ported repos have no newer commits.
