@@ -120,38 +120,14 @@ pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
 }
 
 pub fn parse_f32_or(s: str, fallback: f32) -> f32 {
-    let bytes = std.bytes.of_str(s)
-    if bytes.len() == 0 { return fallback }
-    let i: u64 = 0
-    let neg = false
-    if bytes[0] == '-' { neg = true; i = 1 }
-    else if bytes[0] == '+' { i = 1 }
-    let acc: f32 = 0.0
-    let frac: f32 = 0.0
-    let div: f32 = 1.0
-    let in_frac = false
-    let saw_digit = false
-    while i < bytes.len() {
-        let b = bytes[i]
-        if b == '.' && !in_frac {
-            in_frac = true
-        } else if b >= '0' && b <= '9' {
-            let d = (b - '0').to_f32()
-            saw_digit = true
-            if in_frac {
-                div = div * 10.0
-                frac = frac + d / div
-            } else {
-                acc = acc * 10.0 + d
-            }
-        } else {
-            return fallback
-        }
-        i += 1
-    }
-    if !saw_digit { return fallback }
-    let val = acc + frac
-    if neg { -val } else { val }
+    let x = std.num.parse_f64(s) catch { _ => return fallback }
+    if x.abs() < 3.4e38 { x.to_f32() } else { fallback }
+}
+
+test "numbers are read in every form files write them" {
+    assert parse_f32_or("-1.25", 9.0) == -1.25 && parse_f32_or("5e-05", 9.0) == 5e-5 && parse_f32_or("1.5E2", 9.0) == 150.0
+    assert parse_f32_or("+2", 9.0) == 2.0 && parse_f32_or(".5", 9.0) == 0.5 && parse_f32_or("3.", 9.0) == 3.0
+    assert parse_f32_or("", 9.0) == 9.0 && parse_f32_or("nan", 9.0) == 9.0 && parse_f32_or("1x", 9.0) == 9.0
 }
 
 priv fn hex_val(b: u8) -> i32 {
