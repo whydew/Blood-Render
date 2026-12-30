@@ -42,6 +42,8 @@ For manual folder monitoring, run `.\review\Review.cmd .\review\live` with the d
 
 Drag to orbit a project through 360° on both axes, or drag the timeline under the render. Hover the timeline to preview an angle. Its yellow ticks are angles with a reference picture. Drag the X/Y/Z compass to orbit, or click one of its ends to look from that side. Right-drag to pan, scroll to zoom, and press **F** to fit. **R**, **P** and **D** pick Rotate, Pan and Draw, and **Space** turns the character all the way round. Drag the gaps between panels to resize them. Blood streams 384 px frames while dragging, 640 px while spinning and 1280 px at rest. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch.
 
+Press **←** and **→** to go through the tabs, or **Ctrl+Tab** while you type a note. When the tabs do not fit, scroll over them with the mouse wheel, or press **All** at their right end to see every picture at once and pick one.
+
 Pick a pose in the row under the render, or step with **[** and **]**, to see where skin or cloth gives. The line above the render names each part that stretches by more than 1 cm and the closest joint; hover it for the exact places. You can orbit in every pose. A character opens at rest, and a note records the pose it was sent from. Characters that only exist as a rigged glTF come as a picture of all poses, see [Trial poses](#trial-poses).
 
 Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, your note keeps the earlier picture, shown under the note field. Send it, or press **×** there to use the new render.

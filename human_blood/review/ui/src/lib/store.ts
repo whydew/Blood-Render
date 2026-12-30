@@ -4,6 +4,7 @@ import {
   drawCell,
   newSheet,
   portrait,
+  thumbnail,
   sheet,
   toPng,
   type Point,
@@ -72,6 +73,8 @@ export type Item = {
   preferBody: boolean
   /** The face in the character list, and the revision it shows. */
   face: string | null
+  /** The whole picture, for the overview. */
+  thumb: string | null
   faceRevision: string
   /** How much of the frame's width the character needs, from 0 to 1. */
   reach: number
@@ -199,6 +202,7 @@ class Store {
         wipe: 0.5,
         preferBody: false,
         face: null,
+        thumb: null,
         faceRevision: "",
         reach: 0.5,
         previews: null,
@@ -311,23 +315,23 @@ class Store {
       (o) => o.faceRevision !== o.source.revision
     )
     if (!faceless) return false
-    const { path, project, revision, poses } = faceless.source
+    const { path, project, revision, poses, strip } = faceless.source
     try {
       const { image } = project
         ? await host.frame(path, 0, 0, 0, "play")
         : await host.still(path)
       // Each panel of a picture of poses holds the view from ahead, then the one from the side.
-      const front =
-        !project && poses.length > 1
-          ? await createImageBitmap(
-              image,
-              0,
-              0,
-              image.width / poses.length / 2,
-              image.height
-            )
-          : image
-      Object.assign(faceless, portrait(front))
+      const sheet = !project && poses.length > 1
+      const width = sheet
+        ? image.width / poses.length / 2
+        : strip
+          ? Math.min(image.width, Math.floor((image.height * 5) / 8))
+          : image.width
+      const front = await createImageBitmap(image, 0, 0, width, image.height)
+      faceless.thumb = thumbnail(front)
+      // A plain picture can show anything on any background, so there is no head to look for.
+      if (project || sheet || strip) Object.assign(faceless, portrait(front))
+      else faceless.face = faceless.thumb
       front.close()
       image.close()
     } catch {
@@ -404,6 +408,12 @@ class Store {
     this.notice = null
     if (this.current?.snapshot && this.mode === "draw") this.mode = "rotate"
     this.changed()
+  }
+  /** Opens the next tab, or the one before. */
+  cycle(by: number) {
+    if (this.items.length < 2 || this.drawing || this.turning) return
+    const at = this.items.findIndex((i) => i === this.current)
+    this.select(this.items[wrap(at + by, this.items.length)].source.path)
   }
   setMode(mode: Mode) {
     if (mode === "draw" && this.current?.snapshot) return
