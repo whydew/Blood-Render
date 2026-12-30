@@ -48,6 +48,13 @@ sealed class Source {
         source.MeshStamp = source.MeshNow;
         return source;
     }
+    // Left, top, right and bottom of everything drawn, in picture pixels, or null.
+    public static double[] Around(System.Collections.IEnumerable strokes) {
+        var points = (strokes ?? new object[0]).Cast<System.Collections.IEnumerable>()
+            .SelectMany(line => line.Cast<System.Collections.IEnumerable>())
+            .Select(point => point.Cast<object>().Select(Convert.ToDouble).ToArray()).ToArray();
+        return points.Length == 0 ? null : new[] { points.Min(p => p[0]), points.Min(p => p[1]), points.Max(p => p[0]), points.Max(p => p[1]) };
+    }
     public static bool Is(FileInfo file, string extension) {
         return file.Extension.Equals(extension, StringComparison.OrdinalIgnoreCase);
     }
@@ -73,6 +80,9 @@ sealed class Source {
     }
 }
 
+// One submission from the inbox. The agent moves handled pairs into inbox/addressed.
+sealed class Note { public string Image; public Dictionary<string,object> Data; public double[] Around; }
+
 // Only the active mesh stays resident. A changed project or mesh starts a fresh worker.
 sealed class OrbitRenderer {
     readonly string renderer;
@@ -94,7 +104,7 @@ sealed class OrbitRenderer {
         worker = null;
     }
     // Returns size * size BGR24 pixels, exactly as Blood streams them.
-    public byte[] Frame(Source source, int yaw, int pitch, bool drag) {
+    public byte[] Frame(Source source, int yaw, int pitch, string pace) {
         lock (this) {
             if (worker == null || worker.HasExited || project != source.Path || revision != source.Revision) {
                 Stop();
@@ -109,9 +119,9 @@ sealed class OrbitRenderer {
                 pictures = new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(header);
             }
             source.Pictures = pictures;
-            int size = drag ? 384 : 640;
+            int size = pace == "drag" ? 384 : pace == "play" ? 640 : 1280;
             var pixels = new byte[size * size * 3];
-            worker.StandardInput.WriteLine("yaw:" + yaw + ":" + pitch + (drag ? ":drag" : ""));
+            worker.StandardInput.WriteLine("yaw:" + yaw + ":" + pitch + (size == 1280 ? "" : ":" + pace));
             worker.StandardInput.Flush();
             for (int offset = 0; offset < pixels.Length;) {
                 int n = worker.StandardOutput.BaseStream.Read(pixels, offset, pixels.Length - offset);
@@ -139,6 +149,8 @@ sealed class Review : Form {
     readonly Dictionary<string,DateTime> ignored = new Dictionary<string,DateTime>(StringComparer.OrdinalIgnoreCase);
     readonly FileSystemWatcher watcher;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 50 };
+    // Feedback on disk by id. A sent file never changes, so each one is read once.
+    readonly Dictionary<string,Note> notes = new Dictionary<string,Note>();
     HashSet<string> pictures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     volatile bool dirty = true;
     // Unsent feedback lives in the page, so the page decides whether the window may close.
@@ -159,12 +171,12 @@ sealed class Review : Form {
             "AppsUseLightTheme", 1) ?? 1).Equals(0);
         Text = "Blood Review";
         Icon = Mark();
-        // Same value as --background in ui/src/index.css, so opening never flashes.
-        BackColor = web.DefaultBackgroundColor = dark ? Color.FromArgb(27, 27, 27) : Color.FromArgb(247, 247, 247);
+        // Same value as --color-sidebar in ui/src/index.css, so opening never flashes.
+        BackColor = web.DefaultBackgroundColor = dark ? Color.FromArgb(25, 25, 25) : Color.FromArgb(246, 246, 245);
         float scale = DeviceDpi / 96f;
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        ClientSize = new Size(Math.Min((int)(1240 * scale), area.Width - 40), Math.Min((int)(820 * scale), area.Height - 80));
-        MinimumSize = new Size((int)(820 * scale), (int)(560 * scale));
+        ClientSize = new Size(Math.Min((int)(1320 * scale), area.Width - 40), Math.Min((int)(860 * scale), area.Height - 80));
+        MinimumSize = new Size((int)(860 * scale), (int)(560 * scale));
         StartPosition = FormStartPosition.CenterScreen;
         Controls.Add(web);
         watcher = new FileSystemWatcher(folder);
@@ -245,10 +257,10 @@ sealed class Review : Form {
                     case "/frame": {
                         var source = sources[query["source"]];
                         int yaw = Int32.Parse(query["yaw"]), pitch = Int32.Parse(query["pitch"]);
-                        bool drag = query["drag"] == "1";
+                        string pace = query["pace"];
                         type = "application/octet-stream";
                         headers = Stamp(source);
-                        body = await Task.Run(() => orbit.Frame(source, yaw, pitch, drag));
+                        body = await Task.Run(() => orbit.Frame(source, yaw, pitch, pace));
                         dirty = true;
                         break;
                     }
@@ -257,6 +269,12 @@ sealed class Review : Form {
                         type = "image/png";
                         headers = Stamp(source);
                         body = await Task.Run(() => File.ReadAllBytes(source.Path));
+                        break;
+                    }
+                    case "/note": {
+                        string image = notes[query["id"]].Image;
+                        type = "image/png";
+                        body = await Task.Run(() => File.ReadAllBytes(image));
                         break;
                     }
                     case "/picture": {
@@ -277,11 +295,13 @@ sealed class Review : Form {
                         }));
                         break;
                     case "/submit":
-                        reply = new { path = Save(input) };
+                        reply = new { id = Save(input) };
+                        dirty = true;
                         break;
                     case "/notify":
-                        string note = Path.GetFullPath((string)input["path"]), level = (string)input["priority"];
-                        if (Path.GetDirectoryName(note) != inbox) throw new ArgumentException("Not in the inbox");
+                        string id = (string)input["id"], level = (string)input["priority"];
+                        if (Path.GetFileName(id) != id) throw new ArgumentException("Not a note");
+                        string note = Path.Combine(inbox, id + ".json");
                         await Task.Run(() => Notify(note, level));
                         break;
                     case "/guard":
@@ -348,15 +368,44 @@ sealed class Review : Form {
             var items = sources.Values.OrderBy(s => Path.GetFileName(s.Path), StringComparer.OrdinalIgnoreCase).Select(s => {
                 var references = s.References();
                 foreach (dynamic r in references) seen.Add((string)r.path);
-                return new { path = s.Path, name = s.Name, project = s.Project, strip = s.Strip, revision = s.Revision, references };
+                return new { path = s.Path, name = s.Name, project = s.Project, strip = s.Strip, revision = s.Revision,
+                    changedUtc = s.Stamp.ToString("o"), references };
             }).ToArray();
             pictures = seen;
-            string next2 = json.Serialize(new { type = "state", linked = thread != null, folder, problem, items });
+            string next2 = json.Serialize(new { type = "state", linked = thread != null, folder, problem, items, notes = Notes() });
             if (next2 == state) return;
             state = next2;
             if (web.CoreWebView2 != null) web.CoreWebView2.PostWebMessageAsJson(state);
         } catch (IOException) { dirty = true; }
           catch (UnauthorizedAccessException) { dirty = true; }
+    }
+
+    object[] Notes() {
+        var found = new SortedDictionary<string,object>(StringComparer.Ordinal);
+        foreach (bool done in new[] { false, true }) {
+            var files = new DirectoryInfo(done ? Path.Combine(inbox, "addressed") : inbox);
+            if (!files.Exists) continue;
+            foreach (var file in files.GetFiles("*.json").OrderByDescending(f => f.Name, StringComparer.Ordinal).Take(200)) {
+                string id = Path.GetFileNameWithoutExtension(file.Name);
+                Note note;
+                if (!notes.TryGetValue(id, out note)) {
+                    try { note = new Note { Data = json.Deserialize<Dictionary<string,object>>(File.ReadAllText(file.FullName)) }; }
+                    catch (ArgumentException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    if (note.Data == null) continue;
+                    object drawn;
+                    if (note.Data.TryGetValue("strokes", out drawn)) note.Around = Source.Around(drawn as System.Collections.IEnumerable);
+                    notes[id] = note;
+                }
+                note.Image = Path.ChangeExtension(file.FullName, ".png");
+                Func<string,object> get = key => { object value; note.Data.TryGetValue(key, out value); return value; };
+                var strokes = get("strokes") as System.Collections.ICollection;
+                found[id] = new { id, done, source = get("source"), priority = get("priority"), text = get("note"),
+                    createdUtc = get("createdUtc"), degrees = get("degrees"), pitch = get("pitch"),
+                    marks = strokes == null ? 0 : strokes.Count, around = note.Around };
+            }
+        }
+        return found.Values.ToArray();
     }
 
     string AddReference(Source source, Dictionary<string,object> input) {
@@ -391,7 +440,7 @@ sealed class Review : Form {
             frame = f["frame"], frames = f["frames"], degrees = f["degrees"], pitch = f["pitch"], reference = f["reference"],
             strokes = f["strokes"], image = id + ".png" }));
         File.Move(root + ".tmp", root + ".json");
-        return root + ".json";
+        return id;
     }
     void Notify(string path, string level) {
         if (thread == null) return;
@@ -422,16 +471,21 @@ sealed class Review : Form {
         DwmSetWindowAttribute(Handle, 20, ref on, 4);
         DwmSetWindowAttribute(Handle, 35, ref caption, 4);
     }
-    // A hand-drawn red ring, like a mark on a contact sheet.
+    // The same cube as ui/src/components/brand.tsx.
     static Icon Mark() {
-        using (var image = new Bitmap(64, 64))
+        using (var image = new Bitmap(68, 68))
         using (var g = Graphics.FromImage(image))
-        using (var pen = new Pen(Color.FromArgb(229, 40, 47), 4.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round }) {
+        using (var shape = new GraphicsPath())
+        using (var fill = new SolidBrush(Color.FromArgb(139, 69, 232)))
+        using (var pen = new Pen(Color.White, 2.2f) { LineJoin = LineJoin.Round }) {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.ScaleTransform(2, 2);
-            g.DrawBeziers(pen, new[] { new PointF(20.5f,5.5f), new PointF(12,3), new PointF(4.5f,8.5f), new PointF(4.5f,16.5f),
-                new PointF(4.5f,23.5f), new PointF(10,28), new PointF(16.5f,27.5f), new PointF(23.5f,27), new PointF(28,21.5f),
-                new PointF(27.5f,15), new PointF(27,8.5f), new PointF(21,4.5f), new PointF(13,6.5f) });
+            foreach (var corner in new[] { new[] { 0, 0, 180 }, new[] { 16, 0, 270 }, new[] { 16, 16, 0 }, new[] { 0, 16, 90 } })
+                shape.AddArc(corner[0], corner[1], 17, 17, corner[2], 90);
+            g.FillPath(fill, shape);
+            g.DrawPolygon(pen, new[] { new Point(17,7), new Point(26,12), new Point(26,22), new Point(17,27), new Point(8,22), new Point(8,12) });
+            g.DrawLines(pen, new[] { new Point(8,12), new Point(17,17), new Point(26,12) });
+            g.DrawLine(pen, 17, 17, 17, 27);
             IntPtr handle = image.GetHicon();
             try { return (Icon)Icon.FromHandle(handle).Clone(); }
             finally { DestroyIcon(handle); }

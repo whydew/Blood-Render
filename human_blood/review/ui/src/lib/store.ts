@@ -1,11 +1,20 @@
 import { useSyncExternalStore } from "react"
-import { toast } from "sonner"
 
-import { toPng, type Point, type Shot } from "./draw"
+import {
+  drawCell,
+  newSheet,
+  portrait,
+  sheet,
+  toPng,
+  type Point,
+  type Shot,
+} from "./draw"
 import {
   host,
+  restWidth,
   type HostMessage,
   type HostState,
+  type Note,
   type Rendered,
   type Source,
 } from "./host"
@@ -14,6 +23,7 @@ import { closestView, parseView, sameDirection, type View } from "./views"
 export const priorities = ["Low", "Normal", "High", "Urgent"] as const
 export type Priority = (typeof priorities)[number]
 export type Mode = "rotate" | "pan" | "draw"
+export type Compare = "beside" | "wipe" | "off"
 
 /** What the reviewer saw when they marked it. Kept whole if the render changes under a draft. */
 type Snapshot = Shot & {
@@ -42,9 +52,19 @@ export type Item = {
   note: string
   priority: Priority
   snapshot: Snapshot | null
-  hideReference: boolean
+  compare: Compare
+  /** Where the wipe divider sits, from 0 to 1. */
+  wipe: number
   preferBody: boolean
+  /** The face in the character list, and the revision it shows. */
+  face: string | null
+  faceRevision: string
+  /** How much of the frame's width the character needs, from 0 to 1. */
+  reach: number
+  /** Turn bar previews for one revision and pitch. `done` counts the frames drawn so far. */
+  previews: { key: string; canvas: HTMLCanvasElement; done: number } | null
 }
+export type Shown = Item & { image: ImageBitmap }
 
 const wrap = (n: number, by: number) => ((n % by) + by) % by
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -52,26 +72,35 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 export const isDraft = (i: Item) =>
   i.note !== "" || i.marks.length > 0 || i.snapshot !== null
 export const yawOf = (i: Item) => (i.frame * 360) / i.count
-export const shotOf = (i: Item & { image: ImageBitmap }): Shot => ({
+export const shotOf = (i: Shown): Shot => ({
   image: i.image,
   marks: i.marks,
   column: i.source.project ? 0 : i.frame,
   columns: i.source.project ? 1 : i.count,
 })
 export const canTurn = (i: Item) => i.count > 1 && i.marks.length === 0
+const previewKey = (i: Item) => `${i.source.revision} ${i.pitch}`
 
 class Store {
   items: Item[] = []
+  notes: Note[] = []
   current: Item | null = null
   mode: Mode = "rotate"
   linked = false
   folder = ""
   /** A project that cannot be read or rendered right now. */
   problem: string | null = null
+  /** One line above the note field, such as a picture that could not be added. */
+  notice: string | null = null
+  /** Notes saved to the inbox that T3 did not confirm. */
+  undelivered = new Set<string>()
   sending = false
   closing = false
   turning = false
   drawing = false
+  spinning = false
+  /** Whether the Feedback panel is open. */
+  feedback = true
   /** Reference pictures that failed to load. */
   broken = new Set<string>()
 
@@ -99,14 +128,12 @@ class Store {
 
   async start() {
     host.listen((m) => {
-      if (m.type === "state") this.receive(m)
-      else if (m.type === "reference") this.referenceAdded(m)
-      else if (this.sending)
-        toast.info("Still sending your feedback. Close again in a moment.")
-      else {
-        this.closing = true
-        this.changed()
-      }
+      if (m.type === "state") return this.receive(m)
+      if (m.type === "reference") return this.referenceAdded(m)
+      if (this.sending)
+        this.notice = "Still sending your note. Close again in a moment."
+      else this.closing = true
+      this.changed()
     })
     this.receive(await host.state())
   }
@@ -115,6 +142,7 @@ class Store {
     if (!state.items) return
     this.linked = state.linked
     this.folder = state.folder
+    this.notes = state.notes
     this.hostProblem = this.problem = state.problem
     const known = new Map(this.items.map((i) => [i.source.path, i]))
     const next = state.items.map((source) => {
@@ -140,12 +168,17 @@ class Store {
         note: "",
         priority: "Normal",
         snapshot: null,
-        hideReference: false,
+        compare: "beside",
+        wipe: 0.5,
         preferBody: false,
+        face: null,
+        faceRevision: "",
+        reach: 0.5,
+        previews: null,
       }
       return item
     })
-    // A deleted file keeps its tab while it still holds unsent feedback.
+    // A deleted file keeps its place while it still holds an unsent note.
     for (const gone of known.values()) {
       if (
         isDraft(gone) ||
@@ -167,46 +200,108 @@ class Store {
       i.source.project &&
       (i.wantedFrame !== i.frame ||
         i.wantedPitch !== i.pitch ||
-        (!this.turning && i.image.width !== 640))
+        (!this.turning && !this.spinning && i.image.width !== restWidth))
     )
   }
 
-  /** Renders the open tab until it matches what was asked for. One frame is in flight at a time. */
+  /** Keeps one request in flight: the open view first, then previews and faces while nothing moves. */
   private async render() {
     if (this.rendering) return
     this.rendering = true
     try {
-      for (let i = this.current; i && this.needsFrame(i); i = this.current) {
-        const { wantedFrame, wantedPitch } = i
-        const { path, project } = i.source
-        let next: Rendered
-        try {
-          next = project
-            ? await host.frame(path, wantedFrame, wantedPitch, this.turning)
-            : await host.still(path)
-          this.problem = this.hostProblem
-        } catch (e) {
-          if (!this.items.includes(i)) continue
-          this.problem = `${path.split(/[\\/]/).pop()}: ${message(e)}`
-          this.changed()
-          await new Promise((done) => setTimeout(done, 1000))
-          continue
-        }
-        // A stroke that began meanwhile belongs to the picture under it.
-        if (this.drawing || !this.items.includes(i)) next.image.close()
-        else this.show(i, next, wantedFrame, wantedPitch)
+      for (;;) {
+        const i = this.current
+        if (i && this.needsFrame(i)) await this.renderFrame(i)
+        else if (
+          this.turning ||
+          this.drawing ||
+          this.spinning ||
+          !(await this.renderExtra())
+        )
+          break
       }
     } finally {
       this.rendering = false
     }
   }
 
+  private async renderFrame(i: Item) {
+    const { wantedFrame, wantedPitch } = i
+    const { path, project } = i.source
+    let next: Rendered
+    try {
+      next = project
+        ? await host.frame(
+            path,
+            wantedFrame,
+            wantedPitch,
+            this.turning ? "drag" : this.spinning ? "play" : "rest"
+          )
+        : await host.still(path)
+      this.problem = this.hostProblem
+    } catch (e) {
+      if (!this.items.includes(i)) return
+      this.problem = `${path.split(/[\\/]/).pop()}: ${message(e)}`
+      this.changed()
+      await new Promise((done) => setTimeout(done, 1000))
+      return
+    }
+    // A stroke that began meanwhile belongs to the picture under it.
+    if (this.drawing || !this.items.includes(i)) next.image.close()
+    else this.show(i, next, wantedFrame, wantedPitch)
+  }
+
+  private async renderExtra() {
+    const i = this.current
+    if (i?.image && i.source.project) {
+      const key = previewKey(i)
+      if (i.previews?.key !== key)
+        i.previews = { key, canvas: newSheet(), done: 0 }
+      const { previews } = i
+      if (previews.done < sheet.frames) {
+        try {
+          const { image } = await host.frame(
+            i.source.path,
+            (previews.done * 360) / sheet.frames,
+            i.pitch,
+            "drag"
+          )
+          drawCell(previews.canvas, previews.done, image)
+          image.close()
+          previews.done++
+        } catch {
+          // The next change starts a new sheet.
+          previews.done = sheet.frames
+        }
+        if (previews.done === sheet.frames) this.changed()
+        return true
+      }
+    }
+    const faceless = this.items.find(
+      (o) => o.faceRevision !== o.source.revision
+    )
+    if (!faceless) return false
+    const { path, project, revision } = faceless.source
+    try {
+      const { image } = project
+        ? await host.frame(path, 0, 0, "play")
+        : await host.still(path)
+      Object.assign(faceless, portrait(image))
+      image.close()
+    } catch {
+      // The list falls back to an initial.
+    }
+    faceless.faceRevision = revision
+    this.changed()
+    return true
+  }
+
   private show(i: Item, next: Rendered, frame: number, pitch: number) {
     if (i.image) {
-      if (isDraft(i) && !i.snapshot) {
-        i.snapshot = this.capture(i as Item & { image: ImageBitmap })
+      if (isDraft(i) && !i.snapshot && next.revision !== i.revision) {
+        i.snapshot = this.capture(i as Shown)
         i.marks = []
-        if (this.mode === "draw") this.mode = "pan"
+        if (this.mode === "draw") this.mode = "rotate"
       } else i.image.close()
     }
     let count = i.count
@@ -222,7 +317,7 @@ class Store {
     this.changed()
   }
 
-  private capture = (i: Item & { image: ImageBitmap }): Snapshot => ({
+  private capture = (i: Shown): Snapshot => ({
     ...shotOf(i),
     revisionUtc: i.revisionUtc,
     frame: i.frame,
@@ -230,16 +325,16 @@ class Store {
     reference: this.reference(i)?.path ?? null,
   })
 
-  /** The picture shown beside the render, or null. */
+  /** The picture shown with the render, or null. */
   reference(i: Item): View | null {
-    return i.hideReference
+    return i.compare === "off"
       ? null
       : closestView(i.views, yawOf(i), i.pitch, i.preferBody)
   }
 
   set(
     i: Item,
-    change: Partial<Pick<Item, "priority" | "hideReference" | "preferBody">>
+    change: Partial<Pick<Item, "priority" | "compare" | "wipe" | "preferBody">>
   ) {
     Object.assign(i, change)
     this.changed()
@@ -247,12 +342,19 @@ class Store {
   select(path: string) {
     this.current =
       this.items.find((i) => i.source.path === path) ?? this.current
-    if (this.current?.snapshot && this.mode === "draw") this.mode = "pan"
+    this.spinning = false
+    this.notice = null
+    if (this.current?.snapshot && this.mode === "draw") this.mode = "rotate"
     this.changed()
   }
   setMode(mode: Mode) {
     if (mode === "draw" && this.current?.snapshot) return
+    if (mode === "draw") this.spinning = false
     this.mode = mode
+    this.changed()
+  }
+  toggleFeedback() {
+    this.feedback = !this.feedback
     this.changed()
   }
   turn(i: Item, frame: number, pitch = i.wantedPitch) {
@@ -264,6 +366,40 @@ class Store {
     if (!i.source.project) i.frame = i.wantedFrame
     this.changed()
   }
+  /** Turns to an angle in degrees and stops any spin. */
+  face(i: Item, yaw: number, pitch = 0) {
+    this.spinning = false
+    this.turn(i, (yaw * i.count) / 360, pitch)
+  }
+
+  /** Plays the character round, one turn in eight seconds, as fast as Blood can draw it. */
+  spin() {
+    if (this.spinning || !this.current || !canTurn(this.current)) {
+      this.spinning = false
+      return this.changed()
+    }
+    this.spinning = true
+    if (this.mode === "draw") this.mode = "rotate"
+    const item = this.current
+    const from = item.wantedFrame
+    const began = performance.now()
+    const step = (now: number) => {
+      if (!this.spinning || this.current !== item || !canTurn(item)) {
+        this.spinning = false
+        return this.changed()
+      }
+      const frame = from + ((now - began) / 8000) * item.count
+      const next = wrap(
+        item.source.project ? Math.round(frame) : Math.floor(frame),
+        item.count
+      )
+      if (!this.rendering && next !== item.wantedFrame) this.turn(item, next)
+      requestAnimationFrame(step)
+    }
+    requestAnimationFrame(step)
+    this.changed()
+  }
+
   zoomBy(i: Item, factor: number, fromCenterX = 0, fromCenterY = 0) {
     const zoom = Math.max(0.25, Math.min(16, i.zoom * factor))
     i.x += (fromCenterX - i.x) * (1 - zoom / i.zoom)
@@ -287,6 +423,7 @@ class Store {
   }
   write(i: Item, note: string) {
     i.note = note
+    this.notice = null
     // An unmarked snapshot existed only for the note.
     if (note === "" && i.snapshot?.marks.length === 0) this.discardSnapshot(i)
     else this.changed()
@@ -299,13 +436,13 @@ class Store {
   }
   private referenceAdded(m: Extract<HostMessage, { type: "reference" }>) {
     if (m.result === "taken")
-      toast.info(
+      this.notice =
         "This angle already has a picture. Replace it in the folder that just opened."
-      )
     if (m.result === "failed")
-      toast.error("Couldn't add the picture", { description: m.error })
+      this.notice = `Couldn't add the picture. ${m.error}`
     const item = this.items.find((i) => i.source.path === m.path)
-    if (m.result === "added" && item) this.set(item, { hideReference: false })
+    if (m.result === "added" && item?.compare === "off") item.compare = "beside"
+    this.changed()
   }
 
   canSend = (i: Item) =>
@@ -316,13 +453,13 @@ class Store {
   async send(i: Item) {
     if (!this.canSend(i)) return
     this.sending = true
+    this.notice = null
     this.changed()
     const { priority } = i
-    let path: string
+    let id: string
     try {
-      const shot =
-        i.snapshot ?? this.capture(i as Item & { image: ImageBitmap })
-      path = await host.submit({
+      const shot = i.snapshot ?? this.capture(i as Shown)
+      id = await host.submit({
         name: i.source.name,
         source: i.source.path,
         revisionUtc: shot.revisionUtc,
@@ -341,31 +478,31 @@ class Store {
       })
     } catch (e) {
       this.sending = false
-      this.changed()
-      toast.error(
-        "Couldn't save your feedback. It's still here, so you can try again.",
-        { description: message(e) }
-      )
-      return
+      this.notice = `Couldn't save your note, so it's still here. ${message(e)}`
+      return this.changed()
     }
     i.snapshot?.image.close()
-    Object.assign(i, { snapshot: null, marks: [], note: "" })
+    Object.assign(i, {
+      snapshot: null,
+      marks: [],
+      note: "",
+      priority: "Normal",
+    })
+    if (this.mode === "draw") this.mode = "rotate"
     this.changed()
-    if (this.linked) {
-      try {
-        await host.notify(path, priority)
-        toast.success("Sent to the agent", {
-          description: `${priority} priority. It's queued in the T3 thread.`,
-        })
-      } catch (e) {
-        toast.warning("Saved, but T3 didn't confirm it", {
-          description: `${message(e)}. Your feedback is in ${path}`,
-          duration: Infinity,
-          closeButton: true,
-        })
-      }
-    } else toast.success("Saved to the inbox", { description: path })
+    await this.deliver(id, priority)
     this.sending = false
+    this.changed()
+  }
+  /** Tells the T3 thread about a saved note. Also used to try again. */
+  async deliver(id: string, priority: string) {
+    if (!this.linked) return
+    this.undelivered.delete(id)
+    try {
+      await host.notify(id, priority)
+    } catch {
+      this.undelivered.add(id)
+    }
     this.changed()
   }
 }

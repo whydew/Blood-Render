@@ -37,15 +37,17 @@ New-Item -ItemType Directory -Force review/live
 
 For manual folder monitoring, run `.\review\Review.cmd .\review\live` with the directory you want to watch. Each saved Blood project gets a named tab. The viewer invokes Blood for the current angle on project or base mesh changes. Relative mesh paths resolve from `human_blood`. Use `--no-render` on edits to skip redundant preview sheets. Other pipelines can overwrite a PNG in the same folder. A `*_turntable_strip.png` from `frames --anim turntable` rotates through its panels. A single PNG supports pan, zoom and markup.
 
-Drag horizontally and vertically to orbit a project through 360° on both axes, or drag the turntable ruler under the render. Click **Front**, **Right**, **Back** or **Left** on the ruler to face that side at level pitch. The small frames above the ruler are angles with a reference picture; click one to go there. Right-drag to pan, scroll to zoom, and press **F** to fit. **R**, **P** and **D** pick Rotate, Pan and Draw. Blood streams 384 px frames while dragging and restores 640 px on release. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch. Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, the old view appears as a draft inset. Send it or choose **Discard view** before drawing on the new view.
+Drag to orbit a project through 360° on both axes, or drag the timeline under the render. Hover the timeline to preview an angle. Its yellow ticks are angles with a reference picture. Drag the X/Y/Z compass to orbit, or click one of its ends to look from that side. Right-drag to pan, scroll to zoom, and press **F** to fit. **R**, **P** and **D** pick Rotate, Pan and Draw, and **Space** turns the character all the way round. Drag the gaps between panels to resize them. Blood streams 384 px frames while dragging, 640 px while spinning and 1280 px at rest. The CLI accepts `render hero.json --view yaw:45:30` for 45° yaw and 30° pitch.
+
+Choose **Draw** to trace freehand and **Ctrl+Z** to remove the last stroke. A red ring on a tab means it holds feedback you have not sent. If a render changes mid-review, your note keeps the earlier picture, shown under the note field. Send it, or press **×** there to use the new render.
 
 Select Low, Normal, High or Urgent and send with the button or **Ctrl+Enter**. Each submission saves a JSON note and full-resolution marked PNG in `review/.review/<thread>/inbox/` for automatic windows or the watched folder's `inbox` for manual windows. The app uses the launching process's `T3CODE_THREAD_ID` or a thread GUID supplied as the second launcher argument. Without either it saves locally. T3 queues a busy thread's message for its next turn. Priority guides the agent's handling order. A delivery error leaves the files in place.
 
-Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`.
+Agents should read the note and matching image, check the revision against the current work, process pending notes for their thread in descending priority, and move handled pairs to `inbox/addressed/`. The viewer lists sent notes under the note field and marks a note **Handled** once its pair is moved.
 
 ### Change how it looks
 
-The page in `review/ui` is React with [shadcn/ui](https://ui.shadcn.com) components. `review/Review.cs` only watches files, runs Blood, saves feedback and notifies T3. Grey chrome has no tint, so it cannot shift how skin and cloth look, and red is kept for what the reviewer added.
+The page in `review/ui` is React with [shadcn/ui](https://ui.shadcn.com) components. Its greys, type and seek bar come from StreamBridge. `review/Review.cs` only watches files, runs Blood, saves feedback and notifies T3. Keep the greys untinted, so they cannot shift how skin and cloth look, and keep red for what the reviewer drew.
 
 ```powershell
 cd review/ui
@@ -57,7 +59,7 @@ npm run build      # writes dist/index.html. Commit it, so nobody needs Node to 
 
 ### Compare against pictures or drawings
 
-The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. The **×** on the picture hides it and gives the render the full width again. Feedback records the visible picture's local path.
+The agent records the PNGs or JPEGs it uses for modeling. Blood Review opens those originals next to the render and selects the nearest view as you rotate. Paths resolve relative to the model file. The reference panel can sit beside the render or wipe across it, and **×** closes it. Feedback records the visible picture's local path.
 
 ```powershell
 .\human_blood.exe new hero.json --picture front pictures/portrait.png --picture three pictures/angle.jpg --picture side pictures/profile.png
@@ -71,7 +73,7 @@ For an existing project, update its `pictures` object or pass a patch like this 
 
 Kit person files with literal `pictures = dict(front="...", three="...", side="...", body="...", body_side="...")` paths work directly. `three` means 45° and `side` means 90°. Use `left` or a numeric angle for the other side. When face and body views share a direction, use **Body** or **Face** to switch.
 
-For extra local images, rotate to the matching angle and choose **Add reference**. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
+For extra local images, rotate to the matching angle and choose **Add a picture for this angle** in the reference panel, or **Add reference** in the toolbar when there is none yet. The viewer also checks the source file's sibling folder, for example `hero.json.refs/`, about once a second. These copies are ignored by Git. Use this folder for standalone renders without a model file.
 
 | Filename stem | View |
 |---|---|

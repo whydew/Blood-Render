@@ -6,7 +6,22 @@ export type Source = {
   project: boolean
   strip: boolean
   revision: string
+  changedUtc: string
   references: Reference[]
+}
+/** Feedback already sent. `done` means the agent moved it to inbox/addressed. */
+export type Note = {
+  id: string
+  done: boolean
+  source: string
+  priority: string
+  text: string
+  createdUtc: string
+  degrees: number
+  pitch: number
+  marks: number
+  /** Left, top, right and bottom of the marks, in picture pixels. */
+  around: [number, number, number, number] | null
 }
 export type HostState = {
   type: "state"
@@ -14,6 +29,7 @@ export type HostState = {
   folder: string
   problem: string | null
   items: Source[]
+  notes: Note[]
 }
 export type HostMessage =
   | HostState
@@ -24,6 +40,9 @@ export type HostMessage =
       result: "added" | "taken" | "cancelled" | "failed"
       error: string | null
     }
+/** Small and quick while dragging, middling while spinning, sharp at rest. */
+export type Pace = "drag" | "play" | "rest"
+export const restWidth = 1280
 export type Rendered = {
   image: ImageBitmap
   revision: string
@@ -63,15 +82,15 @@ export const host = {
   },
   state: async () => (await ask("/state")).json() as Promise<HostState>,
 
-  /** One Blood frame. It arrives as raw BGR24, 384 px wide while dragging and 640 px at rest. */
+  /** One Blood frame, as raw BGR24. */
   async frame(
     source: string,
     yaw: number,
     pitch: number,
-    drag: boolean
+    pace: Pace
   ): Promise<Rendered> {
     const reply = await ask(
-      `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, drag: drag ? "1" : "0" })}`
+      `/frame?${new URLSearchParams({ source, yaw: `${yaw}`, pitch: `${pitch}`, pace })}`
     )
     const bgr = new Uint8Array(await reply.arrayBuffer())
     const size = Math.sqrt(bgr.length / 3)
@@ -97,9 +116,9 @@ export const host = {
   addReference: (source: string, yaw: number, pitch: number, taken: boolean) =>
     ask("/reference", { source, yaw, pitch, taken }),
   submit: async (feedback: object) =>
-    (await (await ask("/submit", feedback)).json()).path as string,
-  notify: (path: string, priority: string) =>
-    ask("/notify", { path, priority }),
+    (await (await ask("/submit", feedback)).json()).id as string,
+  notify: (id: string, priority: string) => ask("/notify", { id, priority }),
+  notePicture: (id: string) => `/note?${new URLSearchParams({ id })}`,
   guard: (on: boolean) => ask("/guard", { on }),
   close: () => ask("/close", {}),
 }

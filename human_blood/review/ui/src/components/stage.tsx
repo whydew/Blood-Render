@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { cn } from "cn"
 
 import {
   drawBackdrop,
@@ -14,8 +15,8 @@ import {
   useStore,
   type Item,
   type Mode,
+  type Shown,
 } from "@/lib/store"
-import { cn } from "cn"
 
 type Drag = {
   mode: Mode
@@ -24,33 +25,47 @@ type Drag = {
   item: Item
   from: { x: number; y: number; frame: number; pitch: number }
 }
-
 const cursors = {
   rotate: "cursor-grab active:cursor-grabbing",
   pan: "cursor-move",
   draw: "cursor-crosshair",
 }
 
-function place(item: Item & { image: ImageBitmap }, w: number, h: number): Box {
+/** Fills the height with the character, unless that would cut off its arms. */
+export function place(item: Shown, w: number, h: number): Box {
   const width = shotWidth(shotOf(item))
-  const scale = Math.min(w / width, h / item.image.height) * item.zoom
+  const needed = item.source.project ? width * item.reach : width
+  const scale = Math.min(w / needed, h / item.image.height) * item.zoom
   const box = { w: width * scale, h: item.image.height * scale }
-  return { ...box, x: (w - box.w) / 2 + item.x, y: (h - box.h) / 2 + item.y }
+  return {
+    ...box,
+    x: (w - box.w) / 2 + item.x,
+    y: (h - box.h) / 2 + item.y,
+  }
 }
 
-/** The render, with orbit, pan, zoom and freehand marks. */
-export function Stage({ item }: { item: Item & { image: ImageBitmap } }) {
-  const { mode } = useStore()
-  const canvas = useRef<HTMLCanvasElement>(null)
-  const drag = useRef<Drag | null>(null)
+export function useSize(ref: React.RefObject<HTMLElement | null>) {
   const [size, setSize] = useState({ w: 0, h: 0 })
-
   useEffect(() => {
-    const el = canvas.current!
+    const el = ref.current!
     const watch = new ResizeObserver(() =>
       setSize({ w: el.clientWidth, h: el.clientHeight })
     )
     watch.observe(el)
+    return () => watch.disconnect()
+  }, [ref])
+  return size
+}
+
+/** The render, with orbit, pan, zoom and freehand marks. */
+export function Stage({ item }: { item: Shown }) {
+  const { mode } = useStore()
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const size = useSize(canvas)
+  const drag = useRef<Drag | null>(null)
+
+  useEffect(() => {
+    const el = canvas.current!
     // React attaches wheel listeners as passive, which cannot stop the page from scrolling.
     const wheel = (e: WheelEvent) => {
       e.preventDefault()
@@ -64,10 +79,7 @@ export function Stage({ item }: { item: Item & { image: ImageBitmap } }) {
         )
     }
     el.addEventListener("wheel", wheel, { passive: false })
-    return () => {
-      watch.disconnect()
-      el.removeEventListener("wheel", wheel)
-    }
+    return () => el.removeEventListener("wheel", wheel)
   }, [])
 
   // The item is mutable, so this repaints after every store change.
@@ -86,29 +98,28 @@ export function Stage({ item }: { item: Item & { image: ImageBitmap } }) {
     drawShot(g, shotOf(item), box)
   })
 
-  const toPixel = (e: { clientX: number; clientY: number }): Point => {
+  const locate = (e: { clientX: number; clientY: number }) => {
     const r = canvas.current!.getBoundingClientRect()
     const box = place(item, r.width, r.height)
-    const width = shotWidth(shotOf(item))
-    const clamp = (n: number, max: number) => Math.max(0, Math.min(max, n))
-    return [
-      clamp(((e.clientX - r.x - box.x) * width) / box.w, width),
-      clamp(
-        ((e.clientY - r.y - box.y) * item.image.height) / box.h,
-        item.image.height
-      ),
-    ]
+    return {
+      x: (e.clientX - r.x - box.x) / box.w,
+      y: (e.clientY - r.y - box.y) / box.h,
+    }
+  }
+  const toPixel = (e: { clientX: number; clientY: number }): Point => {
+    const { x, y } = locate(e)
+    const clamp = (n: number) => Math.max(0, Math.min(1, n))
+    return [clamp(x) * shotWidth(shotOf(item)), clamp(y) * item.image.height]
   }
 
   const down = (e: React.PointerEvent) => {
     if (drag.current) return
+    store.spinning = false
     let to: Mode = e.button === 0 ? mode : "pan"
     if (to === "rotate" && !canTurn(item)) to = "pan"
     if (to === "draw") {
-      const r = canvas.current!.getBoundingClientRect()
-      const box = place(item, r.width, r.height)
-      const [x, y] = [e.clientX - r.x - box.x, e.clientY - r.y - box.y]
-      if (item.snapshot || x < 0 || y < 0 || x > box.w || y > box.h) return
+      const { x, y } = locate(e)
+      if (item.snapshot || x < 0 || y < 0 || x > 1 || y > 1) return
       item.marks.push([toPixel(e)])
       store.drawing = true
     }
@@ -132,14 +143,15 @@ export function Stage({ item }: { item: Item & { image: ImageBitmap } }) {
     const d = drag.current
     if (!d) return
     const [dx, dy] = [e.clientX - d.x, e.clientY - d.y]
-    if (d.mode === "pan") {
-      d.item.x = d.from.x + dx
-      d.item.y = d.from.y + dy
-    } else if (d.mode === "rotate") {
+    if (d.mode === "rotate") {
       if (d.item.source.project)
         store.turn(d.item, d.from.frame + dx / 2, d.from.pitch - dy / 2)
       else store.turn(d.item, d.from.frame + Math.trunc(dx / 14))
       return
+    }
+    if (d.mode === "pan") {
+      d.item.x = d.from.x + dx
+      d.item.y = d.from.y + dy
     } else {
       const stroke = d.item.marks[d.item.marks.length - 1]
       for (const p of e.nativeEvent.getCoalescedEvents())
@@ -170,30 +182,6 @@ export function Stage({ item }: { item: Item & { image: ImageBitmap } }) {
       onPointerMove={move}
       onLostPointerCapture={up}
       onContextMenu={(e) => e.preventDefault()}
-    />
-  )
-}
-
-/** The earlier picture that an unsent draft belongs to. */
-export function SnapshotInset({ item }: { item: Item }) {
-  const canvas = useRef<HTMLCanvasElement>(null)
-  const shot = item.snapshot!
-  const scale = 132 / Math.max(shotWidth(shot), shot.image.height)
-  const [w, h] = [shotWidth(shot) * scale, shot.image.height * scale]
-  useEffect(() => {
-    const el = canvas.current!
-    const dpr = window.devicePixelRatio
-    el.width = w * dpr
-    el.height = h * dpr
-    const g = el.getContext("2d")!
-    g.scale(dpr, dpr)
-    drawShot(g, shot, { x: 0, y: 0, w, h }, 0.5)
-  }, [shot, w, h])
-  return (
-    <canvas
-      ref={canvas}
-      style={{ width: w, height: h }}
-      className="block rounded-md"
     />
   )
 }

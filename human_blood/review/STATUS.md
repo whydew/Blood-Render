@@ -25,3 +25,9 @@
 - Blood check, lint and all 15 tests passed.
 - **Add reference** opened the test machine's own file picker (RustyFiles replaces the Windows one there). Adding a picture end to end was checked with the older Windows dialog in a throwaway build.
 - Open: picking a file through RustyFiles itself needs one try by hand.
+
+## Original layout, refined
+
+- Brought back the first viewer's arrangement (tabs, tools, render beside reference, compass, feedback on the right) as docked panels that resize and close. Took greys, type and the seek bar from StreamBridge.
+- Added a timeline with angle previews, a clickable compass, a reference wipe, a list of sent notes with Waiting and Handled, and 1280 px frames at rest.
+- Checked in the real window on copied projects: five 1280 px views match CLI PNGs pixel for pixel, about 95 frames in a 1.2 s drag, about 40 a second while spinning, retry after a failed T3 call, and notes turning Handled when their files move.
