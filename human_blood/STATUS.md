@@ -1,5 +1,9 @@
 # Status
 
+## 2026-12-30: second survey of outside repos
+
+- `PORTS.md` now says what to port next, what Unreal's own source offers and which tools to use as they are. Nothing was ported, and the seven ported repos have no newer commits.
+
 ## 2026-12-30: Blood Render repository rename
 
 - Updated the README and PR image links. AGENTS.md now requires an explicit user request for each merge or auto-merge.
