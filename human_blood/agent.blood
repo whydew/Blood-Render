@@ -19,6 +19,7 @@ pub fn schema_json() -> str {
     sb.push("  \"fields\": {\n")
     sb.push("    \"name\": \"str\",\n")
     sb.push("    \"preset\": \"str (default|walter|nora|omar)\",\n")
+    sb.push("    \"pictures\": \"object mapping camera views to source image paths relative to the model file\",\n")
     sb.push("    \"base_mesh\": \"str (optional .obj path; empty for procedural)\",\n")
     sb.push("    \"height_m\": \"f32 (0.15..3.0)\",\n")
     sb.push("    \"shoulder_scale\": \"f32\",\n")
@@ -69,6 +70,10 @@ pub fn apply_patch_file(mut c: Character, patch_path: str) -> u64 needs { std.sy
 
     let set_obj = doc.get_view("set")
     if set_obj is .Some(so) {
+        if so.get_view("pictures") is .Some(pics) {
+            read_pictures(mut c, pics)?
+            count += 1
+        }
         let keys = ["name", "preset", "base_mesh", "height_m", "shoulder_scale", "waist_scale", "hip_scale", "head_scale", "jaw_width", "nose_proj_mm", "chin_proj_mm", "brow_proj_mm", "hair", "clothes", "skirt", "hair_style", "accessory", "skin.color", "skin.rough", "skin.sss", "hair.color", "hair.rough", "eye.color", "shirt.color", "shirt.rough", "trousers.color", "trousers.rough", "shoes.color", "shoes.rough"]
         for k in keys {
             let fv = so.get_view(k)

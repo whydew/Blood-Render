@@ -67,6 +67,7 @@ pub struct Character {
     pub name: str
     pub preset: str
     pub base_mesh: str // optional .obj path; empty = procedural mannequin
+    pub pictures: Vec<(str, str)> // camera view and original modeling input
     pub height_m: f32
     pub shoulder_scale: f32
     pub waist_scale: f32
@@ -203,6 +204,7 @@ pub fn make_preset(preset: str, name: str) -> Character {
         name: name.clone(),
         preset: preset.clone(),
         base_mesh: "",
+        pictures: [],
         height_m: 1.76,
         shoulder_scale: 1.00,
         waist_scale: 1.00,
@@ -271,6 +273,10 @@ pub fn set_field(mut c: Character, key: str, val: str) fails { Err } {
     if key == "name" { c.name = val.clone() }
     else if key == "preset" { c.preset = val.clone() }
     else if key == "base_mesh" { c.base_mesh = if val == "none" || val == "" { "" } else { val.clone() } }
+    else if key == "pictures" {
+        let pics = std.json.Value.parse(val) catch { _ => fail Err { msg: "invalid pictures JSON" } }
+        read_pictures(mut c, pics)?
+    }
     else if key == "height_m" { c.height_m = parse_f32_or(val, c.height_m) }
     else if key == "shoulder_scale" { c.shoulder_scale = parse_f32_or(val, c.shoulder_scale) }
     else if key == "waist_scale" { c.waist_scale = parse_f32_or(val, c.waist_scale) }
@@ -340,6 +346,36 @@ priv fn j_mat_str(m: Material) -> str {
     "{ \"color\": [${m.r}, ${m.g}, ${m.b}], \"rough\": ${m.rough}, \"spec\": ${m.spec}, \"sss\": ${m.sss} }"
 }
 
+pub fn pictures_json(c: Character) -> str {
+    let sb = "{"
+    for i in 0..c.pictures.len() {
+        if i > 0 { sb.push(",") }
+        sb.push("\"${json_esc(c.pictures[i].0)}\":\"${json_esc(c.pictures[i].1)}\"")
+    }
+    sb.push("}")
+    sb
+}
+
+test "model picture paths survive project serialization" {
+    let c = make_preset("nora", "test")
+    c.pictures.push(("front", "images\\design A.jpg"))
+    c.pictures.push(("45_20", "../sketch.png"))
+    let json = to_project_json(c)
+    assert json.contains("\"pictures\": {\"front\":\"images\\\\design A.jpg\",\"45_20\":\"../sketch.png\"}")
+}
+
+pub fn read_pictures(mut c: Character, pictures: view std.json.Value) fails { Err } {
+    if pictures is .Object { keys, values } {
+        c.pictures = []
+        for i in 0..keys.len() {
+            let path = values.get(i).as_str() ?? fail Err { msg: "expected an image path in pictures" }
+            c.pictures.push((keys.get(i).clone(), path.clone()))
+        }
+    } else {
+        fail Err { msg: "pictures must map views to image paths" }
+    }
+}
+
 /// Serialize a Character project file (`human_blood.project/v1`).
 pub fn to_project_json(c: Character) -> str {
     let clothes_s = if c.has_clothes { "true" } else { "false" }
@@ -349,6 +385,7 @@ pub fn to_project_json(c: Character) -> str {
     sb.push("  \"name\": \"${json_esc(c.name)}\",\n")
     sb.push("  \"preset\": \"${json_esc(c.preset)}\",\n")
     sb.push("  \"base_mesh\": \"${json_esc(c.base_mesh)}\",\n")
+    if c.pictures.len() > 0 { sb.push("  \"pictures\": ${pictures_json(c)},\n") }
     sb.push("  \"height_m\": ${c.height_m},\n")
     sb.push("  \"shoulder_scale\": ${c.shoulder_scale},\n")
     sb.push("  \"waist_scale\": ${c.waist_scale},\n")
@@ -446,6 +483,7 @@ pub fn load_character(path: str) -> Character needs { std.sys.Fs } fails { std.s
     let name = j_str(doc, "name", "hero")
     let c = make_preset(preset, name)
     c.base_mesh = j_str(doc, "base_mesh", "")
+    if doc.get_view("pictures") is .Some(pics) { read_pictures(mut c, pics)? }
     c.height_m = j_f32(doc, "height_m", c.height_m)
     c.shoulder_scale = j_f32(doc, "shoulder_scale", c.shoulder_scale)
     c.waist_scale = j_f32(doc, "waist_scale", c.waist_scale)

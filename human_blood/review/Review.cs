@@ -17,6 +17,7 @@ using System.Windows.Forms;
 // Only the active mesh stays resident. A changed project or mesh starts a fresh worker.
 sealed class OrbitRenderer : IDisposable {
     Process worker;
+    public Dictionary<string,string> Pictures { get; private set; }
     string project, directory;
     DateTime revision, meshRevision;
     readonly Stopwatch idle = new Stopwatch();
@@ -34,11 +35,15 @@ sealed class OrbitRenderer : IDisposable {
         if (worker == null || worker.HasExited || project != file.FullName || directory != work ||
             revision != file.LastWriteTimeUtc || meshRevision != meshStamp) {
             Dispose();
-            var start = new ProcessStartInfo(renderer, "review-stream \"" + file.FullName + "\"") {
+            var start = new ProcessStartInfo(renderer, "review-stream \"" + file.FullName + "\" --pictures") {
                 WorkingDirectory = work, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true
             };
             worker = Process.Start(start);
+            // Read the model's source map once, before requesting any binary frames.
+            string header = worker.StandardOutput.ReadLine();
+            if (header == null) throw new IOException("Blood did not return the model's picture list");
+            Pictures = new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(header);
             project = file.FullName; directory = work;
             revision = file.LastWriteTimeUtc; meshRevision = meshStamp;
         }
@@ -63,6 +68,11 @@ sealed class OrbitRenderer : IDisposable {
 
 class Item : IDisposable {
     public string Path, Name, Mesh, Note = "";
+    public string ReferencePath;
+    public bool HideReferences;
+    public Dictionary<string,string> Pictures;
+    public bool PreferBody;
+    public double Yaw { get { return Frame * 360.0 / Count; } }
     public DateTime Stamp, MeshStamp;
     public int Requested, Pitch, RequestedPitch;
     public Item Snapshot;
@@ -83,7 +93,7 @@ class Item : IDisposable {
         } else Image.Dispose();
         Image = next.Image; Stamp = next.Stamp; Mesh = next.Mesh; MeshStamp = next.MeshStamp;
         Frame = next.Project ? next.Frame : (int)Math.Round((double)Frame * next.Count / Count) % next.Count;
-        Count = next.Count; Name = next.Name; Pitch = next.Pitch;
+        Count = next.Count; Name = next.Name; Pitch = next.Pitch; Pictures = next.Pictures;
     }
 
     public static Item Render(FileInfo file, int angle, int pitch, string renderer, string work, OrbitRenderer orbit, bool drag) {
@@ -96,6 +106,7 @@ class Item : IDisposable {
         var stamp = String.IsNullOrEmpty(mesh) ? DateTime.MinValue : File.GetLastWriteTimeUtc(mesh);
         var item = new Item { Path = file.FullName, Stamp = file.LastWriteTimeUtc,
             Image = orbit.Frame(file, stamp, angle, pitch, drag, renderer, work),
+            Pictures = orbit.Pictures,
             Name = data.ContainsKey("name") ? data["name"] as string : null,
             Mesh = mesh, MeshStamp = stamp, Pitch = pitch, RequestedPitch = pitch,
             Frame = angle, Requested = angle, Count = 360 };
@@ -144,7 +155,7 @@ class Item : IDisposable {
         }
         var entry = new { name = Name, source = Path, revisionUtc = Stamp.ToString("o"),
             createdUtc = DateTime.UtcNow.ToString("o"), priority, thread, note = Note.Trim(),
-            frame = Frame, frames = Count, degrees = Frame * 360.0 / Count, pitch = Pitch,
+            frame = Frame, frames = Count, degrees = Yaw, pitch = Pitch, reference = ReferencePath,
             strokes = Marks.Select(line => line.Select(p => new[] { p.X, p.Y }).ToArray()).ToArray(),
             image = id + ".png" };
         File.WriteAllText(root + ".tmp", new JavaScriptSerializer().Serialize(entry));
@@ -431,6 +442,55 @@ class NoteBox : Panel {
 
 
 
+// Match the rendered camera, including paths through either pole. The Windows
+// host also displays turntable strips, which have no running Blood worker.
+sealed class ReferenceView {
+    public string Path, Label;
+    public bool Body;
+    public DateTime Stamp;
+    double yaw, sinPitch, cosPitch;
+    const double Rad = Math.PI / 180;
+    static readonly string[] names = { "front", "right", "back", "left", "top", "bottom" };
+    public static ReferenceView Parse(FileInfo file, string view = null) {
+        if (!new[]{".png", ".jpg", ".jpeg"}.Contains(file.Extension, StringComparer.OrdinalIgnoreCase)) return null;
+        string name = (view ?? System.IO.Path.GetFileNameWithoutExtension(file.Name)).ToLowerInvariant();
+        bool body = name == "body" || name.StartsWith("body_");
+        if (body) name = name == "body" ? "front" : name.Substring(5);
+        if (name == "side") name = "right";
+        if (name == "three") name = "45_0";
+        int index = Array.IndexOf(names, name);
+        int y = 0, p = 0;
+        string label;
+        if (index >= 0) {
+            if (index < 4) y = 90 * index;
+            else p = index == 4 ? 90 : -90;
+            label = Char.ToUpperInvariant(name[0]) + name.Substring(1);
+        } else {
+            var parts = name.Split('_');
+            if (parts.Length != 2 || !Int32.TryParse(parts[0], out y) || !Int32.TryParse(parts[1], out p)) return null;
+            label = y + "° / " + p + "°";
+        }
+        return new ReferenceView { Path = file.FullName, Stamp = file.LastWriteTimeUtc, Label = label, Body = body,
+            yaw = y*Rad, sinPitch = Math.Sin(p*Rad), cosPitch = Math.Cos(p*Rad) };
+    }
+    public static ReferenceView Closest(IEnumerable<ReferenceView> views, double yaw, double pitch, bool exact = false, bool body = false) {
+        double s = Math.Sin(pitch*Rad), c = Math.Cos(pitch*Rad), best = -2;
+        ReferenceView match = null;
+        foreach (var view in views) {
+            double score = s*view.sinPitch + c*view.cosPitch*Math.Cos(yaw*Rad - view.yaw);
+            bool tie = Math.Abs(score-best) < 1e-10 && match != null && match.Body != body && view.Body == body;
+            if (score > best + 1e-10 || tie) { best = score; match = view; }
+        }
+        return exact && best < 1 - 1e-10 ? null : match;
+    }
+    public Bitmap Read() {
+        using (var src = new Bitmap(Path)) {
+            double scale = Math.Min(1, 1440.0 / Math.Max(src.Width,src.Height));
+            return new Bitmap(src, Math.Max(1,(int)(src.Width*scale)), Math.Max(1,(int)(src.Height*scale)));
+        }
+    }
+}
+
 class Review : Form {
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
@@ -450,6 +510,14 @@ class Review : Form {
     readonly string work = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
     readonly OrbitRenderer orbit = new OrbitRenderer();
     readonly Stage stage = new Stage { Dock = DockStyle.Fill };
+    readonly Panel comparison = new Panel { Dock = DockStyle.Right, Padding = new Padding(10,0,0,0) };
+    readonly PictureBox picture = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom };
+    readonly Label referenceLabel = Caption("", 38, 10, Theme.Accent, true);
+    readonly List<ReferenceView> views = new List<ReferenceView>();
+    readonly Dictionary<ReferenceView, Bitmap> thumbnails = new Dictionary<ReferenceView, Bitmap>();
+    ReferenceView wanted;
+    bool reading;
+    ReviewButton toggleReferences, addReference, switchSource;
     readonly FlowLayoutPanel tabs = Row(60), tools = Row(59);
     readonly TextBox note = new TextBox { Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.None };
     readonly string[] levelNames = { "Low", "Normal", "High", "Urgent" };
@@ -540,8 +608,32 @@ class Review : Form {
         header.Controls.Add(live);
         live.Width = 105; live.Dock = DockStyle.Right;
         var canvas = new Panel { Dock = DockStyle.Fill, Padding = new Padding(14,0,14,0) };
-        canvas.Controls.Add(stage); canvas.Controls.Add(details); canvas.Controls.Add(tools);
-        details.Dock = DockStyle.Bottom; details.Height = 40;
+        var bar = new Panel { Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(0,5,0,5) };
+        details.Dock = DockStyle.Fill;
+        bar.Controls.Add(details);
+        toggleReferences = Add(bar, "Hide reference", delegate {
+            current.HideReferences = !current.HideReferences;
+            MatchReference();
+        }, 143);
+        toggleReferences.Dock = DockStyle.Right;
+        addReference = Add(bar, "+ Reference", AddReference, 118);
+        addReference.Dock = DockStyle.Right;
+        picture.BackColor = stage.BackColor;
+        referenceLabel.Dock = DockStyle.None;
+        referenceLabel.Size = new Size(198,30);
+        referenceLabel.BackColor = Theme.Surface;
+        referenceLabel.TextAlign = ContentAlignment.MiddleCenter;
+        referenceLabel.Location = new Point(10,10);
+        picture.Controls.Add(referenceLabel);
+        switchSource = Add(picture, "Body", delegate {
+            current.PreferBody = !current.PreferBody;
+            MatchReference();
+        }, 76);
+        switchSource.Location = new Point(picture.Width-86,8);
+        switchSource.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        comparison.Controls.Add(picture);
+        canvas.Resize += delegate { comparison.Width = (canvas.ClientSize.Width - 28 + comparison.Padding.Left) / 2; };
+        canvas.Controls.Add(stage); canvas.Controls.Add(comparison); canvas.Controls.Add(bar); canvas.Controls.Add(tools);
         details.TextAlign = ContentAlignment.MiddleLeft;
         tools.Padding = new Padding(0,6,0,0);
         status.BackColor = Theme.Surface; status.Padding = new Padding(15,0,0,0);
@@ -590,6 +682,7 @@ class Review : Form {
             if (follow && ticks % 3 == 0) dirty = true;
             if (++ticks >= 60) {
                 if (!loading) orbit.ReleaseIdle();
+                RefreshReferences();
                 dirty = true; ticks = 0;
             }
             if (NeedsFrame() || (current != null && ticks % 3 == 0 && !String.IsNullOrEmpty(current.Mesh) &&
@@ -605,6 +698,7 @@ class Review : Form {
         FormClosed += delegate {
             timer.Dispose(); watcher.Dispose();
             stage.Item = null;
+            ClearReferences();
             if (!loading) orbit.Dispose();
             foreach (var i in items.Values) i.Dispose();
         };
@@ -617,8 +711,121 @@ class Review : Form {
         foreach (ReviewButton b in tools.Controls.OfType<ReviewButton>()) b.Active = b.Text == mode;
         UpdateView();
     }
+    void AddReference() {
+        var item = current;
+        if (item == null) return;
+        double yaw = Math.Round(item.Yaw);
+        int pitch = item.Pitch;
+        string angle = yaw + "_" + pitch;
+        using (var dialog = new OpenFileDialog {
+            Title = "Reference for " + item.Name + " at " + angle.Replace("_", "° / ") + "°",
+            Filter = "Pictures and drawings|*.png;*.jpg;*.jpeg"
+        }) {
+            if (dialog.ShowDialog(this) != DialogResult.OK || current != item) return;
+            try {
+                string folder = item.Path + ".refs";
+                string path = Path.Combine(folder, angle + Path.GetExtension(dialog.FileName));
+                using (var check = new Bitmap(dialog.FileName)) { }
+                Directory.CreateDirectory(folder);
+                RefreshReferences();
+                if (ReferenceView.Closest(views, yaw, pitch, true) != null) {
+                    Process.Start("explorer.exe", "\"" + folder + "\"");
+                    status.Text = "This angle already has a reference. Replace it in the opened folder.";
+                    return;
+                }
+                File.Copy(dialog.FileName, path);
+                item.HideReferences = false;
+                RefreshReferences();
+            } catch (Exception ex) {
+                status.Text = "Could not add reference • " + ex.Message;
+            }
+        }
+    }
+    void ClearReferences() {
+        picture.Image = null;
+        wanted = null;
+        views.Clear();
+        foreach (var image in thumbnails.Values) image.Dispose();
+        thumbnails.Clear();
+    }
+    void RefreshReferences() {
+        if (current == null) return;
+        var dir = new DirectoryInfo(current.Path + ".refs");
+        try {
+            var found = new List<ReferenceView>();
+            if (current.Pictures != null) {
+                foreach (var pair in current.Pictures) {
+                    if (String.IsNullOrWhiteSpace(pair.Value)) continue;
+                    string path;
+                    try { path = Path.Combine(Path.GetDirectoryName(current.Path), pair.Value); }
+                    catch (ArgumentException) { continue; }
+                    if (!File.Exists(path)) continue;
+                    var view = ReferenceView.Parse(new FileInfo(path), pair.Key);
+                    if (view != null) found.Add(view);
+                }
+            }
+            if (dir.Exists) found.AddRange(dir.GetFiles().OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(f => ReferenceView.Parse(f)).Where(v => v != null));
+            if (found.Count != views.Count || found.Where((v,n) => v.Path != views[n].Path ||
+                v.Stamp != views[n].Stamp || v.Label != views[n].Label || v.Body != views[n].Body).Any()) {
+                ClearReferences();
+                views.AddRange(found);
+            }
+            MatchReference();
+        } catch (IOException) { /* A directory rename will settle on the next scan. */ }
+          catch (UnauthorizedAccessException) { status.Text = "Cannot read the reference folder."; }
+    }
+    void MatchReference() {
+        var item = current;
+        addReference.Enabled = item != null;
+        toggleReferences.Visible = views.Count > 0;
+        bool show = item != null && views.Count > 0 && !item.HideReferences;
+        comparison.Visible = show;
+        toggleReferences.Text = show ? "Hide reference" : "Show reference";
+        var match = show ? ReferenceView.Closest(views, item.Yaw, item.Pitch, false, item.PreferBody) : null;
+        if (match == null && item != null) item.ReferencePath = null;
+        if (match == wanted) return;
+        wanted = match;
+        picture.Image = null;
+        if (item != null) item.ReferencePath = null;
+        if (match == null) return;
+        switchSource.Visible = ReferenceView.Closest(views, item.Yaw, item.Pitch, false, !match.Body) != match;
+        switchSource.Text = match.Body ? "Face" : "Body";
+        referenceLabel.Text = (match.Body ? "Body" : "Reference") + "   ·   " + match.Label;
+        Bitmap image;
+        if (thumbnails.TryGetValue(match, out image)) {
+            picture.Image = image;
+            item.ReferencePath = match.Path;
+        } else if (!reading) LoadReference(match);
+    }
+    async void LoadReference(ReferenceView view) {
+        reading = true;
+        try {
+            var image = await new WindowTask<Bitmap>(this, view.Read);
+            if (IsDisposed || !views.Contains(view)) { image.Dispose(); return; }
+            if (thumbnails.Count >= 6) {
+                var old = thumbnails.Keys.First(v => v != wanted);
+                thumbnails[old].Dispose();
+                thumbnails.Remove(old);
+            }
+            thumbnails.Add(view,image);
+            if (wanted == view) {
+                picture.Image = image;
+                current.ReferencePath = view.Path;
+            }
+        } catch (Exception ex) {
+            if (!(ex is IOException || ex is ArgumentException || ex is OutOfMemoryException ||
+                  ex is UnauthorizedAccessException || ex is ExternalException)) throw;
+            if (wanted == view) referenceLabel.Text = "Cannot read  " + Path.GetFileName(view.Path);
+        } finally {
+            reading = false;
+            if (!IsDisposed && wanted != null && wanted != view && !thumbnails.ContainsKey(wanted)) LoadReference(wanted);
+        }
+    }
     void SelectItem(Item item) {
+        ClearReferences();
         stage.Item = item;
+        RefreshReferences();
         switching = true;
         note.Text = item == null ? "" : item.Note;
         SetPriority(item == null ? 1 : item.Priority);
@@ -629,6 +836,7 @@ class Review : Form {
     }
     void UpdateView() {
         var i = current;
+        MatchReference();
         note.Enabled = i != null;
         send.Enabled = !sending && i != null && (i.Snapshot != null || i.Marks.Count > 0 || !String.IsNullOrWhiteSpace(i.Note));
         undo.Enabled = i != null && (i.Snapshot != null || i.Marks.Count > 0);
@@ -707,10 +915,12 @@ class Review : Form {
                     if (current == null) SelectItem(next);
                 } else {
                     bool renamed = i.Name != next.Name;
+                    bool changed = i.Stamp != next.Stamp;
                     i.Replace(next);
                     rendered = current == i || rendered;
                     if (renamed) tabs.Controls.Cast<Button>().First(b => b.Tag == i).Text = i.Name;
                     if (current == i) {
+                        if (changed) RefreshReferences();
                         if (renamed) Text = i.Name + "   •   Blood Review";
                         if (i.Snapshot != null && stage.Mode == "Draw") Mode("Pan");
                         else UpdateView();

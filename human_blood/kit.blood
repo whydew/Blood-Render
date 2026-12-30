@@ -218,6 +218,17 @@ pub fn load_person_py(path: str) -> Character needs { std.sys.Fs } fails { std.s
         else if preset == "Omar" || preset == "omar" { "omar" }
         else { preset.clone() }
     let c = make_preset(preset_key, who)
+    // Read literal image paths without executing the kit's Python file.
+    if extract_dict_body(text, "pictures = dict(") is .Some(body) {
+        for entry in body.split(",") {
+            let pair = entry.split("=")
+            if pair.len() == 2 {
+                let value = pair[1].trim()
+                let path = strip_quotes(value)
+                if path.len() < value.len() { c.pictures.push((pair[0].trim().clone(), path)) }
+            }
+        }
+    }
 
     // face = dict(...)
     if extract_dict_body(text, "face = dict(") is .Some(fb) {

@@ -12,3 +12,9 @@
 - UI refresh in progress. Keeping the native streaming viewport and moving feedback into a dedicated side panel.
 - Refreshed the WinForms header, viewport, priority controls and feedback sidebar. Checked two window sizes, confirmed Windows accepted dark caption colors, and verified an Urgent draft survived tab switching and saved locally.
 - Rebased onto the latest default branch. Blood check, 11 tests and the executable build passed. Captured sample orbit and feedback views for the PR.
+
+## Angle-matched references
+
+- No existing reference format was present. Adding per-object image folders, a side-by-side viewer and nearest camera-direction matching in the desktop host.
+- Verified 17 Windows interaction checks including all six named views, wrapped yaw, pitch past vertical, JPEG and PNG, tab changes, live replacement and feedback metadata. Local Sample Nora uses seven ignored Sample Omar renders for demonstration.
+- Replaced the sample references with model-driven loading. Blood projects and kit files now send their pictures map once per worker. All 12 Blood tests passed and 13 Windows checks verified input changes, face/body selection and missing-file recovery.
