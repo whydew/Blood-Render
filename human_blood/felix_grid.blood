@@ -10,13 +10,6 @@ priv fn grid_places() -> [(str, Vec3, f32, f32, f32); 4] {
      ("ear", v3(-7.6, 0.6, 151.2), 26.0, 36.0, 38.0)]
 }
 
-priv fn grid_px(mut img: Image, x: i64, y: i64, c: (f32, f32, f32), much: f32) {
-    if x < 0 || y < 0 || x >= img.w.to_i64() || y >= img.h.to_i64() { return }
-    let q = (y.to_u64() * img.w + x.to_u64()) * 3
-    let by: [f32; 3] = [c.0, c.1, c.2]
-    for k in 0..3 { img.data[q + k] = std.f32.lerp(img.data[q + k].to_f32(), by[k], much).to_u8() }
-}
-
 /// A whole number in little square digits, its middle at `x`.
 priv fn grid_number(mut img: Image, n: i64, x: i64, y: i64) {
     let shape: [u32; 10] = [31599, 11415, 29671, 29647, 23497, 31183, 31215, 29257, 31727, 31695]
@@ -31,15 +24,15 @@ priv fn grid_number(mut img: Image, n: i64, x: i64, y: i64) {
     }
 }
 
-priv fn grid_lum(img: Image, x: u64, y: u64) -> f32 {
+priv fn felix_lum(img: Image, x: u64, y: u64) -> f32 {
     let q = (y * img.w + x) * 3
     img.data[q].to_f32() * 0.30 + img.data[q + 1].to_f32() * 0.59 + img.data[q + 2].to_f32() * 0.11
 }
 
 /// Where the picture turns darker than `dark`, drawn as a line.
-priv fn grid_outline(mut onto: Image, from: Image, dark: f32, c: (f32, f32, f32)) {
+priv fn felix_outline(mut onto: Image, from: Image, dark: f32, c: (f32, f32, f32)) {
     for y in 1..(from.h - 1) { for x in 1..(from.w - 1) {
-        if grid_lum(from, x, y) < dark && (grid_lum(from, x + 1, y) >= dark || grid_lum(from, x - 1, y) >= dark || grid_lum(from, x, y + 1) >= dark || grid_lum(from, x, y - 1) >= dark) {
+        if felix_lum(from, x, y) < dark && (felix_lum(from, x + 1, y) >= dark || felix_lum(from, x - 1, y) >= dark || felix_lum(from, x, y + 1) >= dark || felix_lum(from, x, y - 1) >= dark) {
             for u in 0..4 { grid_px(mut onto, x.to_i64() + (u % 2).to_i64(), y.to_i64() + (u / 2).to_i64(), c, 1.0) }
         }
     } }
@@ -80,8 +73,8 @@ pub fn felix_grid(mut p: Sitter, model: FaceModel, work: str) -> str needs { std
                 }
             } }
             let both = make_image(w, h, 250, 246, 240)
-            grid_outline(mut both, theirs, 95.0, (20.0, 90.0, 230.0))
-            grid_outline(mut both, mine, 95.0, (220.0, 40.0, 30.0))
+            felix_outline(mut both, theirs, 95.0, (20.0, 90.0, 230.0))
+            felix_outline(mut both, mine, 95.0, (220.0, 40.0, 30.0))
             for r in 0..3 {
                 let pic = if r == 0 { theirs.clone() } else if r == 1 { mine.clone() } else { both.clone() }
                 for y in 0..h { for x in 0..w {
