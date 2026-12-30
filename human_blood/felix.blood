@@ -430,8 +430,18 @@ priv fn felix_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.
     // the wings come down further at the back, so that the opening is as short as the profile shows it
     for i in 0..out.len() {
         let p = out[i]
-        let w = v3(0.0, (p.y - 10.20) / 0.62, (p.z - 149.24) / 0.75)
-        out[i] = v3(p.x, p.y, p.z - 0.24 * sstep(1.0, 0.15, v_len(w)) * sstep(1.15, 1.6, (p.x + 0.15).abs()) * sstep(2.8, 2.3, (p.x + 0.15).abs()))
+        let w = v3(0.0, (p.y - 10.28) / 0.72, (p.z - 149.24) / 0.75)
+        out[i] = v3(p.x, p.y, p.z - 0.30 * sstep(1.0, 0.25, v_len(w)) * sstep(1.15, 1.6, (p.x + 0.15).abs()) * sstep(2.8, 2.3, (p.x + 0.15).abs()))
+    }
+    // the middle line as both profiles draw it: a straight bridge from a shallow root, the chin's end rounder
+    for i in 0..out.len() {
+        let p = out[i]
+        if p.y < 6.0 { continue }
+        let far = table_at([(142.4, -0.10), (142.9, -0.24), (143.4, -0.20), (144.2, 0.0), (145.5, 0.0), (145.9, -0.18), (146.3, 0.0), (149.3, 0.07), (149.8, 0.06), (150.2, 0.0), (150.7, -0.07), (151.4, -0.09), (152.2, -0.06), (152.9, 0.0), (153.4, 0.08), (153.8, 0.22), (154.2, 0.36), (154.6, 0.35), (155.0, 0.20), (155.7, 0.08), (156.5, 0.0)], p.z)
+        let wide = if p.z > 149.0 { sstep(1.5, 0.35, (p.x + 0.15).abs()) } else { sstep(3.2, 1.0, (p.x + 0.15).abs()) }
+        // the base of the nose lies higher in the profile, and its wing closes the opening behind
+        let base = sstep(148.1, 148.8, p.z) * sstep(151.2, 149.6, p.z) * sstep(3.2, 2.5, (p.x + 0.15).abs()) * sstep(9.20, 9.90, p.y)
+        out[i] = v3(p.x, p.y + far * wide, p.z + 0.18 * base)
     }
     throat_apple(mut out, 139.8)
     // his left ear hangs as low as the right one
