@@ -27,6 +27,7 @@ pub fn schema_json() -> str {
     sb.push("    \"grid\": \"grid <who|file> [--view VIEW,...] [--at X,Y,Z|LANDMARK] [--move RIGHT,UP] [--across MM] [--size PX] [--dark 0..255] [--out grid.png]\",\n")
     sb.push("    \"export\": \"export <file.json> --out DIR [--size PX]\",\n")
     sb.push("    \"compare\": \"compare <a.json> <b.json> --out cmp.png [--size PX]\",\n")
+    sb.push("    \"crop-compare\": \"crop-compare <drawing> <render> <x> <y> <w> <h> [--out crop_compare.png] [--gap 8] [--px-cm PX_PER_CM]\",\n")
     sb.push("    \"metahuman\": \"metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]\",\n")
     sb.push("    \"dna\": \"dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 ...'] [--out new.dna|model.gltf|model.obj]\",\n")
     sb.push("    \"pose\": \"pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\",\n")

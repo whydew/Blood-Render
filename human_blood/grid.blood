@@ -109,7 +109,7 @@ pub fn grid_steps(px_mm: f32) -> (f32, f32, f32) {
 }
 
 /// The grid over a panel, zero in its middle. Lines are light on dark and dark on light; amber when only approximate.
-priv fn grid_lines(mut pic: Image, px_mm: f32, sure: bool) {
+pub fn grid_lines(mut pic: Image, px_mm: f32, sure: bool) {
     let steps = grid_steps(px_mm)
     let mid = (pic.w.to_f32() * 0.5, pic.h.to_f32() * 0.5)
     let longest = std.f32.max(mid.0, mid.1)

@@ -124,6 +124,19 @@ The model's point `at` (metres) shows at pixel `x`, `y` from the picture's top l
 
 PNG (8-bit) and JPEG pictures work.
 
+### Side-by-side pixel crop
+
+```powershell
+.\human_blood.exe crop-compare drawing.png render.png 421 348 445 190 --out eyes.png
+.\human_blood.exe crop-compare drawing.png render.png 421 348 445 190 --px-cm 37.73 --out eyes_grid.png
+```
+
+Crops the rectangle `(x, y, w, h)` in drawing pixels and writes one PNG with the drawing on the left and the model render on the right, separated by `--gap` white pixels (default `8`). Both PNG (8-bit) and JPEG inputs work.
+
+- **Same size:** copies the exact `(x, y, w, h)` pixels from both images with no resampling.
+- **Different sizes:** maps `(x/W, y/H, (x+w)/W, (y+h)/H)` to the matching normalized rectangle in the render and resamples it to `w x h` so both halves line up pixel for pixel. The output prints the mapped render rectangle. This assumes both images share the same framing; if framing or scale differs, align them first or use `grid`.
+- **Millimetre grid:** pass `--px-cm PX_PER_CM` (drawing pixels per centimetre, e.g. from `picture_cameras`) to overlay `grid.blood`'s millimetre grid centered on both panels, with matching zero crosshairs and millimetre labels.
+
 ## Project characters
 
 ```powershell
@@ -328,6 +341,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `jpeg.blood` | JPEG in (baseline and progressive), rotated upright from EXIF |
 | `raster.blood` | Preview renderer: GGX, skin scattering, ACES, turnarounds, filmstrips |
 | `grid.blood` | `grid`: millimetre grid over source pictures and model from matching cameras |
+| `crop_compare.blood` | `crop-compare`: side-by-side pixel crop of a drawing and render (normalized when sizes differ) |
 | `live.blood` | Compact geometry stream for Blood Review's GPU orbit viewer |
 | `review.blood` | Optional launcher that opens Blood Review on Windows |
 | `paint.blood` | Procedural skin, face, eye, hair and cloth maps |
