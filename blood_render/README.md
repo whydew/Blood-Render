@@ -1,6 +1,6 @@
 # blood_render
 
-A character creator, editor, sculptor, rigger, texture baker and renderer in **Blood 0.0.25**, built for AI agents that make people for Unreal Engine 5. Modeling needs no Unreal, Blender or Python. Unreal comes in once, at the end, to import the result.
+A character creator, editor, sculptor, rigger, texture baker and renderer in **Blood 0.0.28**, built for AI agents that make people for Unreal Engine 5. Modeling needs no Unreal, Blender or Python. Unreal comes in once, at the end, to import the result.
 
 - [STATUS.md](STATUS.md): what was done last and what is open.
 - [PORTS.md](PORTS.md): outside repos worth porting to Blood, their licences and the order to do them in.
@@ -20,7 +20,7 @@ Fitted people, slider people and any rigged glTF can then become MetaHumans with
 
 ```powershell
 $env:BLOOD_CC = 'D:\Tools\llvm-20.1.8\bin\clang.exe'
-$env:PATH = "D:\Tools\llvm-20.1.8\bin;D:\Tools\blood-0.0.25\bin;$env:PATH"
+$env:PATH = "D:\Tools\llvm-20.1.8\bin;D:\Tools\blood-0.0.28\bin;$env:PATH"
 cd blood_render
 blood check --all-errors
 blood build blood_render.cli.main -o blood_render.exe
