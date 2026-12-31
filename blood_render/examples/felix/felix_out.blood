@@ -298,11 +298,11 @@ pub fn felix_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out
 
     let face: (Vec<Morph>, str) = if faces == "" { ([], "") } else { face_shapes(load_faces(faces)?, mut m) }
     let path = std.path.join(out, "$who.gltf")
-    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, face.0, [])?
+    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, [], face.0, [])?
     let near = felix_lighter(m, rig, d, o, head, 50, 8, 0.95, 0.40, true)
     let far = felix_lighter(m, rig, d, o, head, 130, 5, 1.55, 0.12, false)
-    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, face.0, [])?
-    write_gltf_with(std.path.join(out, "${who}_lod2.gltf"), "${who}_lod2.bin", std.path.join(out, "${who}_lod2.bin"), who, mats, far.0, far.1, [], [])?
+    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, [], face.0, [])?
+    write_gltf_with(std.path.join(out, "${who}_lod2.gltf"), "${who}_lod2.bin", std.path.join(out, "${who}_lod2.bin"), who, mats, far.0, far.1, [], [], [])?
     std.sys.Fs.write(std.path.join(out, "${who}_hair.abc"), groom_abc(d.hair, 24, root_uvs(d.hair, m, [SLOT_FACE])))?
 
     let checks: Vec<MeasureResult> = []

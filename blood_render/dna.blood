@@ -310,7 +310,7 @@ pub fn write_dna_gltf(path: str, bin_name: str, bin_path: str, name: str, d: Dna
         }
         base += p.mesh.pos.len().to_u32()
     }
-    write_gltf_with(path, bin_name, bin_path, name, mats, dna_mesh(d, true), rig, morphs, [])?
+    write_gltf_with(path, bin_name, bin_path, name, mats, dna_mesh(d, true), rig, [], morphs, [])?
 }
 
 priv fn dna_put(mut b: Vec<u8>, at: u64, x: f32) {

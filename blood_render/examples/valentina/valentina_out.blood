@@ -1,7 +1,8 @@
 namespace blood_render
 
-// Valentina leaves the studio: one rigged glTF for every outfit, with the pose of her sheets as a clip named `stand`,
-// and her hair as a groom. `ue_bridge/line_up.py` brings them into Unreal.
+// Valentina leaves the studio: one rigged glTF for every outfit with her clips and the shapes of her face, her hair
+// as a groom, and what `ue_bridge/BloodMotion` needs to move her helper joints and soft bones. `ue_bridge/line_up.py`
+// brings it all into Unreal.
 
 const MOST_CLOTH: u64 = 40000       // triangles of one piece
 
@@ -23,16 +24,6 @@ priv fn four_of(h: Hold) -> Hold {
     o
 }
 
-/// The turn that takes the body's axes to those of `f`.
-priv fn frame_turn(f: Frame) -> Quat {
-    let t = f.x.x + f.y.y + f.z.z
-    let q = if t > 0.0 { Quat { x: f.y.z - f.z.y, y: f.z.x - f.x.z, z: f.x.y - f.y.x, w: 1.0 + t } }
-        else if f.x.x > f.y.y && f.x.x > f.z.z { Quat { x: 1.0 + f.x.x - f.y.y - f.z.z, y: f.y.x + f.x.y, z: f.z.x + f.x.z, w: f.y.z - f.z.y } }
-        else if f.y.y > f.z.z { Quat { x: f.y.x + f.x.y, y: 1.0 + f.y.y - f.x.x - f.z.z, z: f.z.y + f.y.z, w: f.z.x - f.x.z } }
-        else { Quat { x: f.z.x + f.x.z, y: f.z.y + f.y.z, z: 1.0 + f.z.z - f.x.x - f.y.y, w: f.x.y - f.y.x } }
-    q_unit(q)
-}
-
 /// `f` without stretch or shear, as a bone of a game moves; its joint `rest` stays where `f` puts it.
 priv fn stiff(f: Frame, rest: Vec3) -> Frame {
     let x = v_norm(f.x)
@@ -40,23 +31,6 @@ priv fn stiff(f: Frame, rest: Vec3) -> Frame {
     let g = Frame { x, y, z: v_cross(x, y), at: v3(0.0, 0.0, 0.0) }
     g.at = v_sub(framed(f, rest), framed(g, rest))
     g
-}
-
-/// The pose `f` as a clip of one moment, in metres.
-priv fn still_clip(name: str, rig: Rig, f: [Frame]) -> Clip {
-    let turns: Vec<Quat> = []
-    let places: Vec<Vec3> = []
-    for i in 0..rig.bones.len() {
-        let q = frame_turn(f[i])
-        let at = framed(f[i], rig.bones[i].rest)
-        if rig.bones[i].parent < 0 { turns.push(q); places.push(v_scale(at, 0.01)); continue }
-        let up = rig.bones[i].parent.to_u64()
-        let g = f[up]
-        let d = v_scale(v_sub(at, framed(g, rig.bones[up].rest)), 0.01)
-        turns.push(q_mul(q_back(frame_turn(g)), q))
-        places.push(v3(v_dot(d, g.x), v_dot(d, g.y), v_dot(d, g.z)))
-    }
-    Clip { name: name.clone(), seconds: 1.0, root: [places[0]], turns: [turns], places: [places], first: .None }
 }
 
 /// Whether two corners of a triangle lie in one place.
@@ -76,8 +50,34 @@ priv fn rests_at(q: Part, held: [Hold], soft: [Frame], f: [Frame]) -> (Part, Vec
     (bent(q, unstood_by(f, four, at)), [Held { b: [h.b[0], h.b[1], h.b[2], h.b[3]], w: [h.w[0], h.w[1], h.w[2], h.w[3]] } for h in four], at)
 }
 
+/// Everything turned to look along -Y here, which is +Y in Unreal, as its own people do.
+priv fn faced_about(mut m: Mesh, mut rig: Rig, mut spun: Vec<Quat>, mut shapes: Vec<Morph>, mut clips: Vec<Clip>) {
+    let a: fn(Vec3) -> Vec3 = { v => v3(-v.x, -v.y, v.z) }
+    for i in 0..m.pos.len() { m.pos[i] = a(m.pos[i]); m.nrm[i] = a(m.nrm[i]) }
+    for b in 0..rig.bones.len() {
+        rig.bones[b].rest = a(rig.bones[b].rest)
+        spun[b] = q_mul(Quat { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }, spun[b])
+    }
+    for s in 0..shapes.len() { for i in 0..shapes[s].by.len() { shapes[s].by[i] = a(shapes[s].by[i]) } }
+    for c in 0..clips.len() { for k in 0..clips[c].turns.len() {
+        clips[c].root[k] = a(clips[c].root[k])
+        for b in 0..clips[c].turns[k].len() {
+            let q = clips[c].turns[k][b]
+            clips[c].turns[k][b] = Quat { x: -q.x, y: -q.y, z: q.z, w: q.w }
+            clips[c].places[k][b] = a(clips[c].places[k][b])
+        }
+    } }
+}
+
+priv fn hair_about(s: Strands) -> Strands {
+    let out = s.clone()
+    for i in 0..out.pts.len() { out.pts[i] = v3(-out.pts[i].x, -out.pts[i].y, out.pts[i].z) }
+    out
+}
+
 /// Write outfit `outfit` into `out`: `valentina_NN.gltf` with its pictures, her skin and hair beside it, and check it.
-pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+/// `faces`: what `pack-faces` made, or "" for a face that keeps still.
+pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out: str, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = vale_dress(mut p, model, work, outfit)?
     let s = vale_studio(p, work)?
     s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
@@ -97,8 +97,12 @@ pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out:
         big.bones.push(Bone { parent: q.b[0].to_i32(), rest: d.bust[k].rest })
     }
     let soft = vale_frames(p.rig, d, pose, .None)?
+    // the engine moves the helper joints as they move here; only the soft bones are rigid there
     let f: Vec<Frame> = []
-    for i in 0..soft.len() { f.push(stiff(soft[i], big.bones[i].rest)) }
+    for i in 0..soft.len() { f.push(if i < p.rig.bones.len() { soft[i] } else { stiff(soft[i], big.bones[i].rest) }) }
+    // as she stands the soft bones are level, so that the engine knows their out and down
+    let spun = soft_rests(big, d.soft)
+    for i in p.rig.bones.len()..spun.len() { spun[i] = q_back(frame_turn(f[i])) }
     let rig = Rig { names: big.names.clone(), bones: [], held: [] }
     for b in big.bones { rig.bones.push(Bone { parent: b.parent, rest: v_scale(b.rest, 0.01) }) }
 
@@ -111,6 +115,13 @@ pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out:
     for q in [(8u32, SLOT_FACE), (2, SLOT_EYE_L), (3, SLOT_EYE_R), (0, SLOT_MOUTH)] { mesh_part(mut m, mut rig.held, face.0, face.1, [q.0], q.1, 0.0) }
     mesh_part(mut m, mut rig.held, skin.0, skin.1, [1], SLOT_BODY, 1.0)
     mesh_part(mut m, mut rig.held, bent(d.rims, d.rims.pos.clone()), hung(d.rims.pos.len(), head), [], SLOT_RIM, 0.0)
+    // before she is dressed: anything else would pass for lashes
+    let mimic: (Vec<Morph>, str) = if faces == "" { ([], "") } else { face_shapes(load_faces(faces)?, mut m) }
+    let moves_face = face_check(m, mimic.0, mimic.1)
+    // the edge of her upper teeth belongs a little below where the lips meet, not above it
+    let inside: Vec<bool> = Vec.filled(m.pos.len(), false)
+    for t in m.tris { if t.mat == SLOT_MOUTH || t.mat == SLOT_TEETH { for i in [t.a, t.b, t.c] { inside[i.to_u64()] = true } } }
+    for i in 0..inside.len() { if inside[i] { m.pos[i].z -= 0.005 } }
     for i in 0..d.wears.len() {
         let w = rests_at(d.wears[i].part, d.worn[i], soft, f)
         mesh_part(mut m, mut rig.held, w.0, w.1, [], SLOT_WORN + i.to_u32(), 0.0)
@@ -138,7 +149,7 @@ pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out:
         slot("M_Mouth", 0.09, 0.018, 0.014, 0.50, "", false, false),
         slot("M_EyeRim", 0.40, 0.15, 0.115, 0.28, "", false, false),
         slot("M_Unused10", 1.0, 1.0, 1.0, 0.8, "", false, false),
-        slot("M_Unused11", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Teeth", 0.80, 0.73, 0.62, 0.25, "", false, false),
     ]
     for i in 0..d.wears.len() {
         let w = d.wears[i]
@@ -165,11 +176,17 @@ pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out:
         write_png(std.path.join(out, "valentina_eye_r_c.png"), bake_eye(s, 1, 1024))?
     }
     // the lashes are a groom too: as cards they would break up into dots
-    if outfit == 1 { std.sys.Fs.write(std.path.join(out, "valentina_lashes.abc"), groom_abc(d.lashes, 12, []))? }
+    if outfit == 1 { std.sys.Fs.write(std.path.join(out, "valentina_lashes.abc"), groom_abc(hair_about(d.lashes), 12, []))? }
     // the hat presses her hair down; with everything else it is the same
-    if outfit == 1 || outfit == 11 { std.sys.Fs.write(std.path.join(out, "${if outfit == 1 { "valentina" } else { who }}_hair.abc"), groom_abc(d.hair, 24, root_uvs(d.hair, m, [SLOT_FACE])))? }
+    if outfit == 1 || outfit == 11 { std.sys.Fs.write(std.path.join(out, "${if outfit == 1 { "valentina" } else { who }}_hair.abc"), groom_abc(hair_about(d.hair), 24, root_uvs(d.hair, m, [SLOT_FACE])))? }
     let path = std.path.join(out, "$who.gltf")
-    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, [], [still_clip("stand", big, f)])?
+    // all of her share one skeleton, so one set of clips is enough
+    let names = [s.name.clone() for s in mimic.0]
+    let clips: Vec<Clip> = if outfit == 1 { vale_clips(p, d, big, names)? } else { Vec.new() }
+    faced_about(mut m, mut rig, mut spun, mut mimic.0, mut clips)
+    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, spun, mimic.0, clips)?
+    std.sys.write_text(std.path.join(out, "$who.json"), "{ \"bones\": [\"bust_r\", \"bust_l\"], \"hz\": ${d.spring.hz}, \"calm\": ${d.spring.calm}, \"most\": ${d.spring.most} }\n")?
+    if outfit == 1 { std.sys.Fs.write(std.path.join(out, "valentina_body.dna"), soft_file(p.rig, d.soft, VALE_BENDS)?)? }
 
     let checks: Vec<MeasureResult> = []
     let loose: u64 = 0
@@ -184,17 +201,9 @@ pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out:
         let now = stood(f, q.2, q.1)
         for i in 0..now.len() { let off = v_len(v_sub(now[i], q.3[i])); if off > worst { worst = off; where_ = q.0.clone() } }
     }
+    if faces != "" { checks.push(moves_face) }
     checks.push(MeasureResult { what: "stands as in the studio", ok: worst < 0.05, says: "$worst cm off at most, on her ${where_}" })
     let back = load_gltf(path, 0)?
     checks.push(MeasureResult { what: "reads back", ok: back.tris.len() == m.tris.len(), says: "${back.tris.len()} of ${m.tris.len()} triangles" })
     checks
-}
-
-test "a bone's turn survives the way into a clip" {
-    let up = v3(0.0, 0.0, 1.0)
-    for deg in [0.0f32, 35.0, -120.0, 179.0] { for axis in [v3(1.0, 0.0, 0.0), v3(0.3, -0.8, 0.5), up] {
-        let f = Frame { x: about(v3(1.0, 0.0, 0.0), axis, deg), y: about(v3(0.0, 1.0, 0.0), axis, deg), z: about(up, axis, deg), at: v3(0.0, 0.0, 0.0) }
-        let q = frame_turn(f)
-        assert(v_len(v_sub(q_turned(q, v3(1.0, 0.0, 0.0)), f.x)) < 1e-3 && v_len(v_sub(q_turned(q, up), f.z)) < 1e-3)
-    } }
 }

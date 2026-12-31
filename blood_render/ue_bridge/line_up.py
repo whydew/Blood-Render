@@ -4,7 +4,10 @@ Not Blood: it must run inside Unreal's own Python.
 
   UnrealEditor.exe MyProject.uproject -ExecCmds="py ue_bridge/line_up.py --who valentina --folder export"
 
---folder  what `valentina export` wrote: <who>_NN.gltf with pictures, <who>_hair.abc, <who>_lashes.abc, and <who>_NN_hair.abc where a hat changes it
+Copy ue_bridge/BloodMotion into the project's Plugins folder and build it first: it moves helper joints and soft bones.
+
+--folder  what `valentina export` wrote: <who>_NN.gltf with pictures, <who>_NN.json, <who>_body.dna, <who>_hair.abc, <who>_lashes.abc, and <who>_NN_hair.abc where a hat changes it
+--play    the clip they all play (stand); one glTF has the clips of all
 --space   centimetres from one to the next (80)
 Everything lands in /Game/Humans/<who>, the level is /Game/Humans/<who>/LineUp. Assets already there are kept unless --again.
 """
@@ -46,6 +49,7 @@ def master(name, home, model, **flags):
     m = made(name, home, unreal.Material, unreal.MaterialFactoryNew())
     m.set_editor_property("shading_model", model)
     m.set_editor_property("used_with_skeletal_mesh", True)
+    m.set_editor_property("used_with_morph_targets", True)
     for key, value in flags.items():
         m.set_editor_property(key, value)
 
@@ -117,7 +121,7 @@ def looks_of(folder, stem, home, masters, only):
     for q in d["materials"]:
         if q["name"] not in only:
             continue
-        shared = q["name"] in ("M_Skin", "M_Body", "M_Eye", "M_EyeR", "M_Mouth", "M_EyeRim")
+        shared = q["name"] in ("M_Skin", "M_Body", "M_Eye", "M_EyeR", "M_Mouth", "M_EyeRim", "M_Teeth")
         place = f"{home}/Materials" if shared else f"{home}/{stem}/Materials"
         name = "MI_" + q["name"][2:]
         if shared and LIB.does_asset_exist(f"{place}/{name}"):
@@ -139,15 +143,17 @@ def looks_of(folder, stem, home, masters, only):
     return out
 
 
-def outfit(folder, stem, home, masters, skeleton):
-    """One dressed copy: its mesh and the pose it stands in."""
+def outfit(folder, stem, home, masters, first):
+    """One dressed copy. `first`, brought in before the others, has the skeleton, the clips and the DNA of all."""
     place = f"{home}/{stem}"
     if not found(place, unreal.SkeletalMesh):
         way = unreal.InterchangeGenericAssetsPipeline()
         way.get_editor_property("material_pipeline").set_editor_property("import_materials", False)
         way.get_editor_property("material_pipeline").get_editor_property("texture_pipeline").set_editor_property("import_textures", False)
-        if skeleton:
-            way.get_editor_property("common_skeletal_meshes_and_animations_properties").set_editor_property("skeleton", skeleton)
+        if first:
+            way.get_editor_property("common_skeletal_meshes_and_animations_properties").set_editor_property("skeleton", first.skeleton)
+        clips = way.get_editor_property("animation_pipeline")
+        clips.set_editor_property("use30_hz_to_bake_bone_animation", True)
         ways = unreal.InterchangePipelineStackOverride()
         ways.add_pipeline(way)
         bring(f"{folder}/{stem}.gltf", place, ways)
@@ -157,18 +163,70 @@ def outfit(folder, stem, home, masters, skeleton):
         for s in slots:
             s.material_interface = look[str(s.material_slot_name)]
         mesh.set_editor_property("materials", slots)
-        LIB.save_loaded_asset(mesh)
-    return found(place, unreal.SkeletalMesh)[0], found(place, unreal.AnimSequence)[0]
+        if not first:
+            unreal.DNAImporterLibrary.import_and_attach_dna(f"{folder}/{stem.rsplit('_', 1)[0]}_body.dna", mesh, True)
+        s = json.load(open(f"{folder}/{stem}.json", encoding="utf-8"))
+        if not first:
+            # Epic's own people have the same bones, so what plays on them plays on her
+            for a in unreal.AssetRegistryHelpers.get_asset_registry().get_assets_by_class(unreal.TopLevelAssetPath("/Script/Engine", "Skeleton")):
+                if str(a.asset_name) in ("SK_Mannequin", "metahuman_base_skel"):
+                    mesh.skeleton.add_compatible_skeleton(a.get_asset())
+        if not unreal.BloodMotionLibrary.set_up(mesh, first or mesh, s["bones"], s["hz"], s["calm"], s["most"]):
+            raise RuntimeError(f"{stem} has no DNA to move by")
+        LIB.save_directory(place)
+    return found(place, unreal.SkeletalMesh)[0]
 
 
-def groom(path, home):
+def bound(strands, mesh, place):
+    """The lashes `strands` held by the skin of `mesh`, so that they go with the lids."""
+    name = f"{place}/{strands.get_name()}_on"
+    if not LIB.does_asset_exist(name):
+        unreal.GroomLibrary.create_new_groom_binding_asset_with_path(name, strands, mesh, 0)
+        LIB.save_asset(name)
+    return unreal.load_asset(name)
+
+
+def changed(thing, **values):
+    """A copy with other values. What Unreal hands to Python is a copy too, so changing it in place is lost."""
+    out = thing.copy()
+    for key, value in values.items():
+        out.set_editor_property(key, value)
+    return out
+
+
+def groom(path, home, swings=False):
     name = os.path.splitext(os.path.basename(path))[0]
     if not LIB.does_asset_exist(f"{home}/Hair/{name}"):
         bring(path, f"{home}/Hair")
+        g = unreal.load_asset(f"{home}/Hair/{name}")
+        g.set_editor_property("hair_groups_physics", [
+            changed(q, solver_settings=changed(q.get_editor_property("solver_settings"), enable_simulation=swings, sub_steps=10, iteration_count=10),
+                    strands_parameters=changed(q.get_editor_property("strands_parameters"), strands_size=unreal.GroomStrandsSize.SIZE4))
+            for q in g.get_editor_property("hair_groups_physics")])
+        LIB.save_asset(f"{home}/Hair/{name}", False)
     return unreal.load_asset(f"{home}/Hair/{name}")
 
 
-def line_up(who, folder, space, again=False):
+def swing(k, c):
+    """Hair hangs on the head bone and swings. Bound to the skin instead, the roots at the nape would turn with the neck
+    and stand off; with the solver's own numbers it frays in a run, the more points a guide has the worse."""
+    t, bone = unreal.Transform(), unreal.Name("head")
+    while str(bone) != "None":
+        t = unreal.MathLibrary.compose_transforms(t, c.get_ref_pose_transform(c.get_bone_index(bone)))
+        bone = c.get_parent_bone(bone)
+    here = unreal.AttachmentRule.KEEP_RELATIVE
+    k.attach_to_component(c, "head", here, here, here, False)
+    k.set_relative_transform(unreal.MathLibrary.invert_transform(t), False, True)
+    s = k.get_editor_property("simulation_settings")
+    get = s.get_editor_property
+    k.set_editor_property("simulation_settings", changed(
+        s, override_settings=True, solver_settings=changed(get("solver_settings"), enable_simulation=True),
+        simulation_setup=changed(get("simulation_setup"), local_bone="head", linear_velocity_scale=0.3, angular_velocity_scale=0.3),
+        external_forces=changed(get("external_forces"), air_drag=0.4),
+        material_constraints=changed(get("material_constraints"), strands_viscosity=0.0, bend_stiffness=0.03, bend_damping=0.1)))
+
+
+def line_up(who, folder, space, again=False, play="stand"):
     """Does its work a step at a time and yields between: Unreal gives video memory back only between two frames, and
     fourteen people in one frame ran a card of 12 GB full."""
     home = f"/Game/Humans/{who}"
@@ -195,15 +253,19 @@ def line_up(who, folder, space, again=False):
             "skin": master("M_Skin", f"{home}/Materials", unreal.MaterialShadingModel.MSM_SUBSURFACE_PROFILE, subsurface_profile=light),
             "worn": master("M_Worn", f"{home}/Materials", unreal.MaterialShadingModel.MSM_DEFAULT_LIT, two_sided=True),
             "hair": hair_material(f"{home}/Materials")}
-    people, skeleton = [], None
-    for stem in stems:
-        mesh, pose = outfit(folder, stem, home, masters, skeleton)
-        skeleton = skeleton or mesh.skeleton
+    people, first = [], None
+    lashes = groom(f"{folder}/{who}_lashes.abc", home)
+    lead = next(s for s in stems if json.load(open(f"{folder}/{s}.gltf", encoding="utf-8")).get("animations"))
+    for stem in sorted(stems, key=lambda s: s != lead):
+        mesh = outfit(folder, stem, home, masters, first)
+        first = first or mesh
         own = f"{folder}/{stem}_hair.abc"
-        people.append((stem, mesh, pose, groom(own if os.path.exists(own) else f"{folder}/{who}_hair.abc", home)))
+        hair = groom(own if os.path.exists(own) else f"{folder}/{who}_hair.abc", home, True)
+        people.append((stem, mesh, hair, bound(lashes, mesh, f"{home}/{stem}")))
         unreal.log(f"BLOOD_RENDER {stem} is in")
         yield
-    lashes = groom(f"{folder}/{who}_lashes.abc", home)
+    people.sort(key=lambda p: p[0])
+    clip = next(a for a in found(f"{home}/{lead}", unreal.AnimSequence) if a.get_name().lower().endswith(play))
     if LIB.does_asset_exist(f"{home}/LineUp"):
         LEVELS.load_level(f"{home}/LineUp")
         for a in ACTORS.get_all_level_actors():
@@ -211,27 +273,32 @@ def line_up(who, folder, space, again=False):
                 ACTORS.destroy_actor(a)
     else:
         LEVELS.new_level(f"{home}/LineUp")
-    for i, (stem, mesh, pose, hair) in enumerate(people):
-        # they face -Y: the first stands on the left of who looks at them, which is +X
+    keep = unreal.AttachmentRule.KEEP_WORLD
+    for i, (stem, mesh, hair, roots) in enumerate(people):
+        # turned to face -Y: the first stands on the left of who looks at them, which is +X
         at = unreal.Vector(((len(people) - 1) / 2 - i) * space, 0, 0)
-        a = ACTORS.spawn_actor_from_class(unreal.SkeletalMeshActor, at)
+        about = unreal.Rotator(roll=0, pitch=0, yaw=180)
+        a = ACTORS.spawn_actor_from_class(unreal.SkeletalMeshActor, at, about)
         a.set_actor_label(stem)
         c = a.skeletal_mesh_component
         c.set_skinned_asset_and_update(mesh)
         # this also sets the mode; were that set before, the clip would not be loaded
-        c.override_animation_data(pose, True, True, 0.0, 1.0)
+        c.override_animation_data(clip, True, True, 0.0, 1.0)
         c.set_update_animation_in_editor(True)
         a.set_folder_path(who)
-        for name, strands in (("hair", hair), ("lashes", lashes)):
-            g = ACTORS.spawn_actor_from_class(unreal.GroomActor, at)
+        for name, hairs in (("hair", hair), ("lashes", lashes)):
+            g = ACTORS.spawn_actor_from_class(unreal.GroomActor, at, about)
             g.set_actor_label(f"{stem}_{name}")
             g.set_folder_path(who)
             k = g.get_component_by_class(unreal.GroomComponent)
-            k.set_groom_asset(strands)
+            k.set_groom_asset(hairs)
+            if name == "hair":
+                swing(k, c)
+            else:
+                g.attach_to_component(c, "", keep, keep, keep, False)
+                k.set_binding_asset(roots)
             k.set_material(0, masters["hair"])
             k.set_cast_shadow(name == "hair")   # that of the lashes is too coarse and blackens her eyes
-            keep = unreal.AttachmentRule.KEEP_WORLD
-            g.attach_to_component(c, "head", keep, keep, keep, False)
         yield
     LEVELS.save_current_level()
     unreal.log(f"BLOOD_RENDER lined up {len(people)}")
@@ -261,6 +328,7 @@ if __name__ == "__main__":
     ask.add_argument("--who", required=True)
     ask.add_argument("--folder", required=True)
     ask.add_argument("--space", type=float, default=80.0)
+    ask.add_argument("--play", default="stand")
     ask.add_argument("--again", action="store_true")
     a = ask.parse_args(sys.argv[1:])
-    step_by_step(line_up(a.who, a.folder, a.space, a.again))
+    step_by_step(line_up(a.who, a.folder, a.space, a.again, a.play))

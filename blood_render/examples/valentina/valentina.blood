@@ -286,12 +286,12 @@ pub fn vale_run(mut p: Sitter, model: FaceModel, work: str, cmd: str, more: [str
     }
     else if cmd == "export" {
         let says = "".clone()
-        for c in vale_export(mut p, model, work, if more.len() > 0 { parse_f32_or(more[0], 1.0).to_u64() } else { 1 }, if more.len() > 1 { more[1].clone() } else { std.path.join(work, "export") })? { says.push("${if c.ok { "ok  " } else { "BAD " }} ${c.what}: ${c.says}\n") }
+        for c in vale_export(mut p, model, work, if more.len() > 0 { parse_f32_or(more[0], 1.0).to_u64() } else { 1 }, if more.len() > 1 { more[1].clone() } else { std.path.join(work, "export") }, if more.len() > 2 { more[2].clone() } else { "" })? { says.push("${if c.ok { "ok  " } else { "BAD " }} ${c.what}: ${c.says}\n") }
         says
     }
     else if cmd == "sway" { vale_sway(mut p, model, work)? }
     else if cmd == "hair" { vale_hair_look(mut p, model, work)? }
-    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]|trials [outfit [pose 0-7]]|sway|export [outfit [folder]]|film outfit act from to skip [height [camera degrees]]" } }
+    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]|trials [outfit [pose 0-7]]|sway|export [outfit [folder [faces.bin]]]|film outfit act from to skip [height [camera degrees]]" } }
 }
 
 /// The bald portraits: the first guess of each camera and the last row above the choker.

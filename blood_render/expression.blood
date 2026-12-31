@@ -380,13 +380,18 @@ pub fn face_shapes(lib: FaceLib, mut m: Mesh) -> (Vec<Morph>, str) needs { std.t
     let on_teeth = nearby(met.0, lib_teeth, 0.5)
     let jaw = jaw_of(lib)
     let hold = jaw_hold(m, pos, on_teeth, jaw, met.0)
+    let bite = her_bite(pos, hold)
     for i in 0..m.tris.len() {
         let t = m.tris[i]
-        if t.mat != SLOT_MOUTH || hold.1[t.a.to_u64()] > 1.8 { continue }
+        if t.mat != SLOT_MOUTH { continue }
+        // the nearest of their triangles would tell tooth from gum in patches; crowns are about this tall
         let mid = v_scale(v_add(pos[t.a.to_u64()], v_add(pos[t.b.to_u64()], pos[t.c.to_u64()])), 0.3333333)
-        // her gums end a little further from the bite than theirs
-        mid.z += if hold.0[t.a.to_u64()] > 0.5 { 0.25 } else { -0.40 }
-        if nearest_spot(on_teeth, mid, 0.8) is .Some(h) { if h.tri.a.to_u64() >= LIB_GUMS { m.tris[i].mat = SLOT_TEETH } }
+        let up = mid.z - bite.z
+        // neither the walls of the mouth, which are tall, nor palate and tongue, which lie well behind the front teeth
+        let tall = false
+        for k in [t.a, t.b, t.c] { if (pos[k.to_u64()].z - bite.z).abs() > 1.5 { tall = true } }
+        if tall || (mid.y < bite.y - 1.3 && (mid.x - bite.x).abs() < 1.0) || (mid.y < bite.y - 2.2 && (mid.x - bite.x).abs() < 1.7) || nearest_spot(on_teeth, mid, 0.45) is .None { continue }
+        if up > -0.62 && up < 0.88 { m.tris[i].mat = SLOT_TEETH }
     }
     let kind: Vec<u32> = Vec.filled(nv, 99)
     for t in m.tris { for i in [t.a, t.b, t.c] { kind[i.to_u64()] = t.mat } }
@@ -624,6 +629,23 @@ priv fn jaw_hold(m: Mesh, pos: [Vec3], on_teeth: Nearby, jaw: [bool], met: [Vec3
     let way: Vec<f32> = []
     for i in 0..nv { way.push(std.f32.min(far[0][i], far[1][i])) }
     (out, way)
+}
+
+/// Where the front teeth meet.
+priv fn her_bite(pos: [Vec3], hold: (Vec<f32>, Vec<f32>)) -> Vec3 {
+    let ahead: f32 = -1e9
+    for i in 0..pos.len() { if hold.1[i] < 1.8 { ahead = std.f32.max(ahead, pos[i].y) } }
+    let up: f32 = 1e9
+    let low: f32 = -1e9
+    let x: f32 = 0.0
+    let n: f32 = 0.0
+    for i in 0..pos.len() {
+        if hold.1[i] > 1.8 || pos[i].y < ahead - 0.6 { continue }
+        x += pos[i].x
+        n += 1.0
+        if hold.0[i] > 0.5 { low = std.f32.max(low, pos[i].z) } else { up = std.f32.min(up, pos[i].z) }
+    }
+    v3(x / std.f32.max(1.0, n), ahead, (up + low) * 0.5)
 }
 
 /// `p` turned as `a` must be to point along `b`.

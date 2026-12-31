@@ -52,6 +52,17 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 | Unreal crashes, out of video memory | All outfits were brought in within one frame; Unreal gives video memory back only between frames. Shorts had 177,000 triangles | One outfit a step, frames in between; no piece over 40,000 triangles | `step_by_step` in `line_up.py`, `valentina_out.blood` |
 | Building one mesh takes 45 seconds | 7,000 triangles without an area, at the tips of studs and buckles: each is held against all others when tangents are made | Leave them out | `same_spot` in `valentina_out.blood` |
 | Prints on the clothes are a blur; face and chest differ in sharpness where they meet | Pictures that stream stayed at their smallest size | They never stream | `picture` in `line_up.py` |
+| Lumps on the thighs in Unreal, helper joints up to 18 cm off | Unreal took the DNA file for one with other axes, because the file has a shape in it | Tell the DNA asset to read it the old way | `SetUp` in `BloodMotion.cpp` |
+| Epic's animations would turn her limbs | Her bones were all level at rest; Epic's are turned along the limbs, and their people face the other way | Write the rest turns of Epic's skeleton, and turn her about | `soft_rests` in `dna_pose.blood`, `faced_about` in `valentina_out.blood` |
+| A dressed face gets wrong lashes | Clothes were taken for lashes | Make the face shapes before she is dressed | `vale_export` in `valentina_out.blood` |
+| The mouth opens and shows only lower teeth, ragged at the gums | Her teeth met 4 mm above the line of her lips; tooth and gum were told apart by the nearest triangle of another face | Lower the teeth 5 mm; tell them apart by height from the bite | `valentina_out.blood`, `her_bite` in `expression.blood` |
+| The hair never swings, without any error | Unreal hands Python a **copy** of a struct in a list. Changing it in place is lost | Change a copy and set the whole list; save even if Unreal thinks nothing changed | `changed` and `groom` in `line_up.py` |
+| Swinging hair frays into frizz in a run | The solver's own numbers, and `local_bone` was `root`, so slowing the head's motion had no effect | Set `local_bone` to `head` with 0.3 of its speed; 4 points to a guide, 10 substeps, no push between strands | `groom` and `swing` in `line_up.py` |
+| Streaks across the wall: strands shot off to nowhere | Only seen when a groom is swapped in play to try settings | Try settings on a fresh start, several times: whether it bursts is chance | |
+| Soft parts travel 20 % further in Unreal than in the studio | The filter that stands in for legs and spine was too weak, at any frame rate | Time constant 0.033 s, measured on all outfits | `Swing` in `BloodMotion.cpp` |
+| Strands at the nape stand off when she leans | Hair bound to the skin turns with the neck | Hang hair on the head bone; bind only the lashes | `swing` in `line_up.py` |
+| A halo of loose strands on one side, even standing still | The hair began to swing before she had taken her first pose | Start its simulation again 0.2 s later | `NativeUpdateAnimation` in `BloodMotion.cpp` |
+| Pictures show the same moment again and again, and the face seems dead | The editor's clock hardly runs between two screenshots | Judge motion with `-game -UseFixedTimeStep -FPS=30`, a picture a frame | |
 
 ## Tried and dropped
 
