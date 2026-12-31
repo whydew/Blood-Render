@@ -1,5 +1,7 @@
 # Outdoor and organic integrations
 
+Follow-up animation research in blood_render/PORTS.md covers seven source projects and glTF end-frame and morph-track limitations. No runtime edits in this pass.
+
 Parallel ownership of sky, animals, terrain, trees and hulls. Integration covers metal packing, EXR, CLI, docs, scenes and combined verification.
 
 Two delegated jobs hit quota. Integrated trees and hulls locally and resumed daylight, terrain and fox work with Astra.
