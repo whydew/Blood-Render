@@ -1,0 +1,269 @@
+namespace human_blood
+
+/// A pixel rectangle with top-left `(x, y)` and size `(w, h)`.
+@derive(Copy)
+pub struct CropRect {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Parse a non-negative base-10 integer, failing cleanly on empty or invalid input.
+pub fn parse_u64_strict(s: str, label: str) -> u64 fails { Err } {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 {
+        fail Err { msg: "crop-compare: invalid $label '$s' (expected non-negative integer)" }
+    }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' {
+            fail Err { msg: "crop-compare: invalid $label '$s' (expected non-negative integer)" }
+        }
+        let d = (b - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10 {
+            fail Err { msg: "crop-compare: $label '$s' overflows u64" }
+        }
+        acc = acc * 10 + d
+    }
+    acc
+}
+
+/// Parse a strictly positive finite float (for `--px-cm`).
+pub fn parse_pos_f32_strict(s: str, label: str) -> f32 fails { Err } {
+    let x = std.num.parse_f64(s) catch {
+        _ => fail Err { msg: "crop-compare: invalid $label '$s' (expected positive number)" }
+    }
+    if !(x > 0.0 && x < 1.0e6) {
+        fail Err { msg: "crop-compare: $label '$s' must be a finite number greater than zero" }
+    }
+    x.to_f32()
+}
+
+/// Exact pixel copy of `[x..x+w, y..y+h]` from `img`.
+priv fn crop_exact(img: Image, x: u64, y: u64, w: u64, h: u64) -> Image {
+    let out = make_image(w, h, 0, 0, 0)
+    let row_bytes = w * 3
+    for dy in 0..h {
+        let src = ((y + dy) * img.w + x) * 3
+        let dst = dy * row_bytes
+        for i in 0..row_bytes {
+            out.data[dst + i] = img.data[src + i]
+        }
+    }
+    out
+}
+
+/// Sample pixel rectangle `[sx0..sx1, sy0..sy1]` from `img` into an `out_w x out_h` image.
+/// Uses pixel-center mapping with bilinear interpolation and box supersampling when downscaling.
+priv fn crop_region_scaled(img: Image, sx0: f32, sy0: f32, sx1: f32, sy1: f32, out_w: u64, out_h: u64) -> Image {
+    let out = make_image(out_w, out_h, 0, 0, 0)
+    let rw = sx1 - sx0
+    let rh = sy1 - sy0
+    let sx_ratio = rw / out_w.to_f32()
+    let sy_ratio = rh / out_h.to_f32()
+    let fine_x = std.f32.max(1.0, std.f32.min(6.0, (sx_ratio - 1e-4).ceil())).to_u64()
+    let fine_y = std.f32.max(1.0, std.f32.min(6.0, (sy_ratio - 1e-4).ceil())).to_u64()
+    let inv_n = 1.0 / (fine_x * fine_y).to_f32()
+    let max_x = (img.w - 1).to_f32()
+    let max_y = (img.h - 1).to_f32()
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let sr: f32 = 0.0
+            let sg: f32 = 0.0
+            let sb: f32 = 0.0
+            for ky in 0..fine_y {
+                let fy_out = (y.to_f32() + (ky.to_f32() + 0.5) / fine_y.to_f32()) / out_h.to_f32()
+                let py = std.f32.max(0.0, std.f32.min(max_y, sy0 + fy_out * rh - 0.5))
+                let y0 = py.to_u64()
+                let y1 = std.num.min(y0 + 1, img.h - 1)
+                let ty = py - y0.to_f32()
+                for kx in 0..fine_x {
+                    let fx_out = (x.to_f32() + (kx.to_f32() + 0.5) / fine_x.to_f32()) / out_w.to_f32()
+                    let px = std.f32.max(0.0, std.f32.min(max_x, sx0 + fx_out * rw - 0.5))
+                    let x0 = px.to_u64()
+                    let x1 = std.num.min(x0 + 1, img.w - 1)
+                    let tx = px - x0.to_f32()
+                    let q00 = (y0 * img.w + x0) * 3
+                    let q10 = (y0 * img.w + x1) * 3
+                    let q01 = (y1 * img.w + x0) * 3
+                    let q11 = (y1 * img.w + x1) * 3
+                    let ar = std.f32.lerp(img.data[q00].to_f32(), img.data[q10].to_f32(), tx)
+                    let br = std.f32.lerp(img.data[q01].to_f32(), img.data[q11].to_f32(), tx)
+                    sr += std.f32.lerp(ar, br, ty)
+                    let ag = std.f32.lerp(img.data[q00 + 1].to_f32(), img.data[q10 + 1].to_f32(), tx)
+                    let bg = std.f32.lerp(img.data[q01 + 1].to_f32(), img.data[q11 + 1].to_f32(), tx)
+                    sg += std.f32.lerp(ag, bg, ty)
+                    let ab = std.f32.lerp(img.data[q00 + 2].to_f32(), img.data[q10 + 2].to_f32(), tx)
+                    let bb = std.f32.lerp(img.data[q01 + 2].to_f32(), img.data[q11 + 2].to_f32(), tx)
+                    sb += std.f32.lerp(ab, bb, ty)
+                }
+            }
+            let dst = (y * out_w + x) * 3
+            out.data[dst] = std.f32.max(0.0, std.f32.min(255.0, sr * inv_n + 0.5)).to_u8()
+            out.data[dst + 1] = std.f32.max(0.0, std.f32.min(255.0, sg * inv_n + 0.5)).to_u8()
+            out.data[dst + 2] = std.f32.max(0.0, std.f32.min(255.0, sb * inv_n + 0.5)).to_u8()
+        }
+    }
+    out
+}
+
+/// Crop `(x, y, w, h)` in drawing pixel coordinates from `drawing`, and the matching
+/// region from `render` (exact pixels when sizes match, or the matching normalized
+/// rectangle resampled to `w x h` when sizes differ). When `px_cm > 0`, overlays the
+/// millimetre grid from `grid.blood` centered on both panels at `px_cm` drawing pixels
+/// per centimetre. Returns `(side_by_side, render_rect)` with the drawing on the left
+/// and a white gap of `gap` pixels between panels.
+pub fn crop_compare_images(drawing: Image, render: Image, x: u64, y: u64, w: u64, h: u64, gap: u64, px_cm: f32) -> (Image, CropRect) fails { Err } {
+    if drawing.w == 0 || drawing.h == 0 {
+        fail Err { msg: "crop-compare: drawing image is empty" }
+    }
+    if render.w == 0 || render.h == 0 {
+        fail Err { msg: "crop-compare: render image is empty" }
+    }
+    if w == 0 || h == 0 {
+        fail Err { msg: "crop-compare: crop width and height must be greater than zero" }
+    }
+    if x >= drawing.w || y >= drawing.h || w > drawing.w - x || h > drawing.h - y {
+        fail Err { msg: "crop-compare: rectangle ($x,$y ${w}x${h}) exceeds drawing size (${drawing.w}x${drawing.h})" }
+    }
+    if px_cm < 0.0 || !(px_cm == px_cm) {
+        fail Err { msg: "crop-compare: --px-cm must be positive" }
+    }
+    let left = crop_exact(drawing, x, y, w, h)
+    let right_rect = CropRect { x, y, w, h }
+    let right = if render.w == drawing.w && render.h == drawing.h {
+        crop_exact(render, x, y, w, h)
+    } else {
+        let sx0 = (x.to_f32() * render.w.to_f32()) / drawing.w.to_f32()
+        let sy0 = (y.to_f32() * render.h.to_f32()) / drawing.h.to_f32()
+        let sx1 = ((x + w).to_f32() * render.w.to_f32()) / drawing.w.to_f32()
+        let sy1 = ((y + h).to_f32() * render.h.to_f32()) / drawing.h.to_f32()
+        let rx0 = (sx0 + 0.5).to_u64()
+        let ry0 = (sy0 + 0.5).to_u64()
+        let rx1 = (sx1 + 0.5).to_u64()
+        let ry1 = (sy1 + 0.5).to_u64()
+        right_rect = CropRect {
+            x: std.num.min(rx0, render.w - 1),
+            y: std.num.min(ry0, render.h - 1),
+            w: std.num.max(1u64, if rx1 > rx0 { rx1 - rx0 } else { 1u64 }),
+            h: std.num.max(1u64, if ry1 > ry0 { ry1 - ry0 } else { 1u64 }),
+        }
+        crop_region_scaled(render, sx0, sy0, sx1, sy1, w, h)
+    }
+    if px_cm > 0.0 {
+        let px_mm = px_cm * 0.1
+        grid_lines(mut left, px_mm, true)
+        grid_lines(mut right, px_mm, true)
+    }
+    let out = make_image(w * 2 + gap, h, 255, 255, 255)
+    let row_bytes = w * 3
+    let right_off = (w + gap) * 3
+    for dy in 0..h {
+        let src = dy * row_bytes
+        let dst_l = dy * out.w * 3
+        let dst_r = dst_l + right_off
+        for i in 0..row_bytes {
+            out.data[dst_l + i] = left.data[src + i]
+            out.data[dst_r + i] = right.data[src + i]
+        }
+    }
+    (out, right_rect)
+}
+
+priv fn test_set_px(mut img: Image, x: u64, y: u64, r: u8, g: u8, b: u8) {
+    let p = (y * img.w + x) * 3
+    img.data[p] = r
+    img.data[p + 1] = g
+    img.data[p + 2] = b
+}
+
+priv fn test_px(img: Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let p = (y * img.w + x) * 3
+    (img.data[p], img.data[p + 1], img.data[p + 2])
+}
+
+test "crop-compare copies exact pixels when sizes match with drawing on the left" {
+    let drawing = make_image(10, 8, 10, 20, 30)
+    let render = make_image(10, 8, 40, 50, 60)
+    test_set_px(mut drawing, 2, 3, 201, 10, 20)
+    test_set_px(mut drawing, 5, 4, 202, 30, 40)
+    test_set_px(mut render, 2, 3, 15, 211, 25)
+    test_set_px(mut render, 5, 4, 35, 212, 45)
+    let (out, rect) = crop_compare_images(drawing, render, 2, 3, 4, 2, 3, 0.0)?
+    assert out.w == 11 && out.h == 2
+    assert rect.x == 2 && rect.y == 3 && rect.w == 4 && rect.h == 2
+    // drawing crop on left
+    assert test_px(out, 0, 0) == (201, 10, 20)
+    assert test_px(out, 3, 1) == (202, 30, 40)
+    assert test_px(out, 1, 0) == (10, 20, 30)
+    // white gap in middle
+    assert test_px(out, 4, 0) == (255, 255, 255)
+    assert test_px(out, 6, 1) == (255, 255, 255)
+    // render crop on right
+    assert test_px(out, 7, 0) == (15, 211, 25)
+    assert test_px(out, 10, 1) == (35, 212, 45)
+    assert test_px(out, 8, 0) == (40, 50, 60)
+    // round-trips through PNG encoding cleanly
+    let png = encode_png(out)?
+    let dec = decode_png(png.view_of())?
+    assert dec.w == 11 && dec.h == 2
+    assert test_px(dec, 0, 0) == (201, 10, 20)
+    assert test_px(dec, 7, 0) == (15, 211, 25)
+}
+
+test "crop-compare maps normalized region across different image sizes" {
+    let drawing = make_image(10, 10, 10, 10, 10)
+    for y in 2..6 { for x in 2..6 { test_set_px(mut drawing, x, y, 220, 80, 40) } }
+    let render = make_image(20, 40, 0, 0, 0)
+    // normalized [0.2..0.6, 0.2..0.6] on 20x40 is [4..12, 8..24]
+    for y in 8..24 { for x in 4..12 { test_set_px(mut render, x, y, 30, 140, 230) } }
+    let (out, rect) = crop_compare_images(drawing, render, 2, 2, 4, 4, 0, 0.0)?
+    assert out.w == 8 && out.h == 4
+    assert rect.x == 4 && rect.y == 8 && rect.w == 8 && rect.h == 16
+    for y in 0..4 {
+        for x in 0..4 {
+            assert test_px(out, x, y) == (220, 80, 40)
+            assert test_px(out, 4 + x, y) == (30, 140, 230)
+        }
+    }
+}
+
+test "crop-compare draws matching mm grid over both panels when px_cm is set" {
+    let drawing = make_image(200, 120, 240, 240, 240)
+    let render = make_image(200, 120, 240, 240, 240)
+    let (out, _) = crop_compare_images(drawing, render, 0, 0, 200, 120, 8, 80.0)?
+    assert out.w == 408 && out.h == 120
+    // teal zero crosshair runs through the center of both panels (x = 100 and x = 308)
+    let l_mid = test_px(out, 100, 60)
+    let r_mid = test_px(out, 308, 60)
+    assert l_mid == r_mid
+    assert l_mid.1 > l_mid.0 && l_mid.0 < 60
+    // strong 5 mm line at 8 px/mm -> 40 px right of center (x = 140 and x = 348)
+    let l_5 = test_px(out, 140, 40)
+    let r_5 = test_px(out, 348, 40)
+    assert l_5 == r_5
+    assert l_5.0 < 150
+    // gap stays untouched white
+    assert test_px(out, 204, 60) == (255, 255, 255)
+}
+
+test "crop-compare rejects out-of-bounds, zero-size, and invalid numeric inputs" {
+    let img = make_image(10, 10, 0, 0, 0)
+    let oob = try { let _ = crop_compare_images(img, img, 8, 0, 4, 4, 0, 0.0)?; false } catch { Err { .. } => true }
+    assert oob
+    let zero = try { let _ = crop_compare_images(img, img, 0, 0, 0, 4, 0, 0.0)?; false } catch { Err { .. } => true }
+    assert zero
+    let bad_pxcm = try { let _ = crop_compare_images(img, img, 0, 0, 4, 4, 0, -1.0)?; false } catch { Err { .. } => true }
+    assert bad_pxcm
+    let bad_num = try { let _ = parse_u64_strict("-5", "x")?; false } catch { Err { .. } => true }
+    assert bad_num
+    let bad_txt = try { let _ = parse_u64_strict("12px", "w")?; false } catch { Err { .. } => true }
+    assert bad_txt
+    let bad_f = try { let _ = parse_pos_f32_strict("0", "--px-cm")?; false } catch { Err { .. } => true }
+    assert bad_f
+    let bad_nan = try { let _ = parse_pos_f32_strict("nan", "--px-cm")?; false } catch { Err { .. } => true }
+    assert bad_nan
+    assert parse_u64_strict("421", "x")? == 421
+    assert parse_pos_f32_strict("37.5", "--px-cm")? == 37.5
+}

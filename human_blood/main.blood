@@ -18,6 +18,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  grid <who|file> [--view VIEW,...] [--at X,Y,Z|LANDMARK] [--move RIGHT,UP] [--across MM] [--size PX] [--dark 0..255] [--out grid.png]\n")?
     std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
+    std.sys.Stdio.write_out("  crop-compare <drawing> <render> <x> <y> <w> <h> [--out crop_compare.png] [--gap 8] [--px-cm PX_PER_CM]\n")?
     std.sys.Stdio.write_out("  metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]\n")?
     std.sys.Stdio.write_out("  dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--out new.dna|model.gltf|model.obj]\n")?
     std.sys.Stdio.write_out("  pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\n")?
@@ -611,6 +612,43 @@ pub fn main() -> u8 {
                 let img = human_blood.render_compare(ma, ca, mb, cb, size)
                 human_blood.write_png(out_path, img)?
                 std.sys.Stdio.write_out("compared ${ca.name} vs ${cb.name} -> $out_path (${img.w}x${img.h})\n")?
+                return 0
+            }
+
+            if cmd == "crop-compare" {
+                let usage = "usage: crop-compare <drawing> <render> <x> <y> <w> <h> [--out crop_compare.png] [--gap 8] [--px-cm PX_PER_CM]"
+                if args.len() < 7 { fail human_blood.Err { msg: usage } }
+                let drawing_path = args[1]
+                let render_path = args[2]
+                let x = human_blood.parse_u64_strict(args[3], "x")?
+                let y = human_blood.parse_u64_strict(args[4], "y")?
+                let w = human_blood.parse_u64_strict(args[5], "w")?
+                let h = human_blood.parse_u64_strict(args[6], "h")?
+                let out_path = "crop_compare.png"
+                let gap = human_blood.grid_gap()
+                let px_cm: f32 = 0.0
+                let i: u64 = 7
+                while i < args.len() {
+                    if i + 1 >= args.len() { fail human_blood.Err { msg: "crop-compare: ${args[i]} needs a value" } }
+                    if args[i] == "--out" { out_path = args[i + 1].clone() }
+                    else if args[i] == "--gap" { gap = human_blood.parse_u64_strict(args[i + 1], "gap")? }
+                    else if args[i] == "--px-cm" { px_cm = human_blood.parse_pos_f32_strict(args[i + 1], "--px-cm")? }
+                    else { fail human_blood.Err { msg: usage } }
+                    i += 2
+                }
+                let drawing = human_blood.read_picture(drawing_path)?
+                let render = human_blood.read_picture(render_path)?
+                let (out, rrect) = human_blood.crop_compare_images(drawing, render, x, y, w, h, gap, px_cm)?
+                human_blood.write_png(out_path, out)?
+                let grid_note = if px_cm > 0.0 {
+                    let steps = human_blood.grid_steps(px_cm * 0.1)
+                    "; mm grid ${px_cm} px/cm (lines ${steps.0.to_i64()} mm, strong ${steps.1.to_i64()} mm)"
+                } else { "" }
+                if drawing.w == render.w && drawing.h == render.h {
+                    std.sys.Stdio.write_out("cropped ($x,$y ${w}x${h}) from ${drawing.w}x${drawing.h} drawing and render$grid_note -> $out_path (${out.w}x${out.h})\n")?
+                } else {
+                    std.sys.Stdio.write_out("cropped ($x,$y ${w}x${h}) from ${drawing.w}x${drawing.h} drawing and normalized (${rrect.x},${rrect.y} ${rrect.w}x${rrect.h}) from ${render.w}x${render.h} render$grid_note -> $out_path (${out.w}x${out.h})\n")?
+                }
                 return 0
             }
 
