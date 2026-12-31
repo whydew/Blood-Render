@@ -1,5 +1,15 @@
 # Status
 
+## 2026-12-30: evolved-bra integrated in Blood
+
+| Source, commit, licence | Now in | What it does here |
+|---|---|---|
+| [evolved-bra](https://github.com/Yu-muimi/evolved-bra) 6668001, MIT | `bra.blood` | `bra`: parametric sports (53) and regular (34) bra patterns, tissue/fabric constants, tightness scoring, Pareto + GP surrogate, Q1/P0 Mooney-Rivlin + ligament FEM and 2-stage membrane kernels, stiffness map PNG render |
+
+- Built-in published presets: `sports_standard` (#0), `sports_evolved` (#306), `regular_standard` (#0), `regular_evolved` (#368).
+- Checked: `blood check --all-errors` ok, `blood test` 50/50 passed (including analytical Mooney-Rivlin + slack ligament tension, 2-stage skin membrane tension, preset decode/selection, and Pareto/GP checks). Decoded dimensions and tightness/score match upstream Python `evolved-bra`.
+- Open: full dynamic GPU bra-on-body contact simulation and evolutionary search loop (`solver.py` `k_contact`/`k_self`, `run.py`, `evolve.py` `propose`) are not yet connected to a character mesh.
+
 ## 2026-12-30: a millimetre grid over pictures and model
 
 - `grid` and the **Grid** switch in Blood Review measure any project against its source pictures (`grid.blood`). `picture_cameras` records a picture's true scale; agents get it with every `render`, `set` and `apply` as `<name>_grid.png`; without a camera the scale is fitted by outline and marked approximate. `jpeg.blood` reads JPEG pictures.

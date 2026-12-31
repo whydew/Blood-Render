@@ -325,7 +325,11 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `npz.blood` | NumPy `.npz` in |
 | `nearest.blood` | Nearest place on a surface, and a surface seen from in front |
 | `png.blood` | PNG in and out |
+| `jpeg.blood` | JPEG in (baseline and progressive), rotated upright from EXIF |
 | `raster.blood` | Preview renderer: GGX, skin scattering, ACES, turnarounds, filmstrips |
+| `grid.blood` | `grid`: millimetre grid over source pictures and model from matching cameras |
+| `live.blood` | Compact geometry stream for Blood Review's GPU orbit viewer |
+| `review.blood` | Optional launcher that opens Blood Review on Windows |
 | `paint.blood` | Procedural skin, face, eye, hair and cloth maps |
 | `gnm.blood` | Makes, loads and shapes GNM packs, with their joints and weights |
 | `target.blood` | Loads and applies MakeHuman `.target` shapes |
@@ -343,7 +347,18 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `look.blood` | The look file: what is particular to one fitted person |
 | `fiber.blood` | How hair scatters light |
 | `studio.blood` | Renderer for `studio`: area lights, shadows, skin, eyes, hair, cloth, nails |
+| `studio_view.blood` | Opens any fitted `studio` character in Blood Review |
 | `sheet.blood` | The body and portrait sheets: parts, the look applied to them, cameras |
+| `drawn_hair.blood` | Single hairs grown over outlines read from head drawings |
+| `layered.blood` | Loose untied hair falling in locks over the skull |
+| `shag.blood` | Layered hair laid out lock by lock in tapered tiers |
+| `stubble.blood` | Short beard hairs over jaw, chin, lip and throat |
+| `lids.blood` | Eyelids opened to match drawings and lashes along their edges |
+| `mould.blood` | Shapes a MetaHuman head after drawings using landmarks and outlines |
+| `person.blood` | MetaHuman head and body loaded from Unreal 5.9 DNA files |
+| `skinpaint.blood` | Carries drawing shading/colour back onto a surface's texture map |
+| `tailor.blood` | Clothes cut from a body's own surface with ease, folds and copied weights |
+| `felix.blood`, `felix_skin.blood`, `felix_wear.blood`, `felix_folds.blood`, `felix_grid.blood`, `felix_out.blood`, `felix_view.blood` | Felix character build: MetaHuman shaping, painted skin, four outfits, folds, grid, stride/glTF export and Blood Review view |
 | `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
 | `transfer.blood` | Clothes take their weights from the skin under them |
 | `expression.blood` | Face shapes carried over from another face |
@@ -353,6 +368,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `wrap.blood`, `rigged.blood` | `metahuman`: Epic's meshes laid onto a person; rigged glTFs from elsewhere |
 | `anny.blood` | `person`: age, sex, weight, muscle and build from MakeHuman's shapes |
 | `sewing.blood` | Clothes sewn from GarmentCode's pattern files |
+| `bra.blood` | `bra`: parametric sports/regular bra patterns (`evolved-bra`), measured fabric/tissue constants, tightness scoring, Pareto + GP surrogate, Q1/P0 Mooney-Rivlin + ligament FEM and 2-stage membrane kernels |
 | `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
 | `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
 | `ue_bridge/import_human.py` | Brings a person into Unreal: rigged mesh, materials, hair, MetaHuman |
