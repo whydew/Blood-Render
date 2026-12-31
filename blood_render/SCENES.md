@@ -65,3 +65,41 @@ From the renderer folder, run `blood_render.exe validate file.gltf` on a triangl
 With a local [Khronos sample checkout](https://github.com/KhronosGroup/glTF-Sample-Assets), pass its Models directory to `validate --samples Models` for NormalTangentTest, NormalTangentMirrorTest and Fox. Run `motion --fox-test Models/Fox/glTF/Fox.gltf DIR` for six pose samples and OBJ reload checks. Source assets remain external.
 
 `flip reference.png test.png heatmap.png` compares aligned equal-size LDR PNGs at 67.02 pixels per degree and prints mean and maximum error. Keep camera, lights, exposure and resolution fixed. The CPU implementation ignores alpha and does not score HDR.
+
+## Daylight and the garden
+
+After the shared example, run these commands from `skills/place`. The garden uses the same walls, bench, cabinet and floor.
+
+```bash
+br=../../blood_render/blood_render.exe
+mkdir -p example/out/smooth
+"$br" fauna fox example/out/smooth --surface 48
+"$br" motion example/out/smooth/fox.gltf Walk 0.25 example/out/smooth/walk.obj
+./place.exe stage example/out/smooth/walk.obj example/out/smooth.pm m ground
+./place.exe tree example/out/oak.pm 4.6 47
+./place.exe tree example/out/oak_far.pm 4.6 47 far
+./place.exe terrain example/out/field.pm -12 -8 24 0.32 0.025 7
+./place.exe terrain example/out/hill.pm -40 0 80 4 0.18 33
+./place.exe terrain example/out/base.pm -400 -400 800 0 0 1
+./place.exe shot example/garden.txt garden example/out/garden.png w=900 looks=96 clean=1 exr=example/out/garden.exr film=example/out/garden.film
+./place.exe shot example/garden.txt orchard example/out/orchard.png w=900 looks=48 clean=1 only=field,hill,oak,base
+./place.exe collision example/out/bench.pm example/out/bench_hulls hulls
+```
+
+- Add `sun=.27,1,.94 turbidity=3 sunlight=6 skylight=.54` to a view. The vector points toward the sun and needs positive Z. This replaces sky and background colours with a Preetham sky and sampled sun disk. Turbidity ranges from 2 to 10. Sunlight controls the red component of the direct beam and skylight controls zenith luminance. The warm tint is approximate. Cover the lower hemisphere with ground to avoid black gaps. Scene JSON includes the daylight settings for downstream tools.
+- Tree arguments are nominal height in metres, unsigned 32-bit seed and optional near or far detail. Both levels use the same branch junctions. Leaf tips can exceed the nominal crown height.
+- Terrain arguments are lower-left world X and Y, width, height amplitude, vertical error tolerance in metres and seed. Place neighbouring tiles with the same width, amplitude and seed at adjacent world coordinates. Each starts with 257 by 257 samples. A greater tolerance removes interior detail. Nonflat tiles retain all boundary samples.
+- `collision in.pm folder hulls` fits one convex envelope per connected component. Leave gaps between disconnected parts. A single concave component loses its recesses. Flat components and unstable hulls are rejected. Prefer the original box mode for orthogonal walls with openings.
+- `shot` and `mix` accept `exr=output.exr`. This writes uncompressed, single-part FLOAT RGB scanlines after optional cleanup and before tone mapping. Use `clean=0` on shot for unfiltered samples. Convert an existing film with `place.exe exr input.film output.exr`.
+
+### Fit a fox to corrected poses
+
+`--surface 24..96` fuses the torso, neck and upper legs. Higher resolutions cost more. The paws, lower legs and head remain separate. Without observations the mesh uses distance-based weights. The optional fixed-transform fit adjusts existing two-bone blends using one or more edited Walk frames.
+
+```bash
+"$br" fauna fox example/out/smooth --surface 48 --walk-frame 8
+# Edit fox-walk-8.obj in metres, Z up. Save a separate corrected.obj.
+"$br" fauna fox example/out/smooth --surface 48 --walk-fit 8=corrected.obj --walk-frame 12
+```
+
+Frame numbers are 0 through 31. Keep the same generator settings, vertex order and triangle order. Repeat --walk-fit for additional observations. Use --walk-frame output for corrections because the glTF pipeline can reorder vertices. The solver leaves rigid vertices alone and keeps prior weights where both transforms agree. It does not infer new bones.

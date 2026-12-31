@@ -7,7 +7,8 @@ pub struct Daylight {
     pub sun: Vec3 = v3(0.0, 0.0, 0.0)
     pub beam: Vec3 = v3(0.0, 0.0, 0.0)
     norm_xyY: Vec3 = v3(0.0, 0.0, 0.0)
-    haze: f32 = 3.0
+    pub haze: f32 = 3.0
+    pub zenith: f32 = 0.0
 }
 
 priv fn perez(z: f32, gamma: f32, cc: f32, a: f32, b: f32, c: f32, d: f32, e: f32) -> f32 {
@@ -34,7 +35,7 @@ fn make_daylight(direction: Vec3, t: f32, power: f32, zenith: f32) -> Daylight f
     let y = (0.00275*c-0.00610*b+0.00316*a)*t*t + (-0.04214*c+0.08970*b-0.04153*a+0.00515)*t + 0.15346*c-0.26756*b+0.06669*a+0.26688
     let den = sky_fit(t, 1.0, s.z)
     let tint = mix3(v3(1.0, 0.42, 0.15), v3(1.0, 0.96, 0.9), step(0.0, 0.45, s.z))
-    Daylight { sun: s, haze: t, beam: scale(tint, power), norm_xyY: v3(x / den.x, y / den.y, zenith / den.z) }
+    Daylight { sun: s, haze: t, zenith, beam: scale(tint, power), norm_xyY: v3(x / den.x, y / den.y, zenith / den.z) }
 }
 
 // A 0.266 degree angular radius. Uniform solid angle in the cone.

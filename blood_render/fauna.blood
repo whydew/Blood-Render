@@ -291,17 +291,29 @@ priv fn animal_size(n: u64) -> AnimalSize {
 }
 
 pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
-    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface N] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
+    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface 24..96 (fox)] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
     let kind = args[1]
     if kind != "fox" && kind != "deer" && kind != "bird" && kind != "fish" && kind != "lizard" && kind != "beetle" { fail Err { msg: "unknown animal $kind" } }
     let size = animal_size(if kind == "fox" || kind == "deer" { 1200 } else { 0 })
     let mask = Image { w: 0, h: 0, data: [] }
+    let observations: Vec<(u64,Mesh)> = []
+    let preview: u64 = 32
     let i: u64 = 3
     while i < args.len() {
         let key = args[i]
         let value = args[i + 1]
         i += 2
         if key == "--coat-map" { mask = read_png(value)?; continue }
+        if key == "--walk-frame" || key == "--walk-fit" {
+            let pair = value.split("=")
+            let frame = parse_u64_or(pair[0],32)
+            if kind != "fox" || frame >= 32 || pair.len() != (if key == "--walk-fit" { 2 } else { 1 }) {
+                fail Err { msg: "fox expects --walk-frame 0..31 or --walk-fit frame=pose.obj" }
+            }
+            if key == "--walk-frame" { preview = frame }
+            else { observations.push((frame,load_obj(pair[1],0)?)) }
+            continue
+        }
         if key == "--surface" {
             size.surface = parse_u64_or(value, 97)
             if kind != "fox" || size.surface < 24 || size.surface > 96 { fail Err { msg: "--surface requires fox and a resolution of 24..96" } }
@@ -331,6 +343,14 @@ pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     let path = "${args[2]}/$kind"
     let clips: Vec<Clip> = [fauna_idle(a.rig)]
     if kind == "fox" || kind == "deer" { clips.push(fauna_walk(a.rig)) }
+    if observations.len() > 0 {
+        if size.surface == 0 { fail Err { msg: "walk fitting needs --surface" } }
+        fit_walk(mut a,clips[1],observations)?
+    }
+    if preview < 32 {
+        let posed = walk_frame(a,clips[1],preview)
+        fauna_obj("$path-walk-$preview.obj",posed,mats)?
+    }
     write_gltf_with("$path.gltf", "$kind.bin", "$path.bin", kind, mats, a.mesh, a.rig, [], clips)?
     fauna_obj("$path.obj", a.mesh, mats)?
     std.sys.Stdio.write_out("$path.gltf and $path.obj: ${a.rig.bones.len()} joints, ${a.mesh.tris.len()} triangles\n")?
@@ -434,4 +454,74 @@ test "fauna walk holds stance height and speed and clears paws in swing" {
             }
         }
     }
+}
+
+// Rotate about rest pivots from child to root. Walk has no root translation.
+priv fn walk_point(r: Rig, turns: [Quat], bone: u32, p: Vec3) -> Vec3 {
+    let j = bone.to_i32()
+    let q = p
+    while j >= 0 {
+        let b = r.bones[j.to_u64()]
+        q = v_add(b.rest,fauna_rotate(turns[j.to_u64()],v_sub(q,b.rest)))
+        j = b.parent
+    }
+    q
+}
+
+priv fn walk_frame(a: Animal, clip: Clip, frame: u64) -> Mesh {
+    let mesh = a.mesh.clone()
+    for i in 0..mesh.pos.len() {
+        let h = a.rig.held[i]
+        let p = a.mesh.pos[i]
+        mesh.pos[i] = v_mix(walk_point(a.rig,clip.turns[frame],h.b[0],p),walk_point(a.rig,clip.turns[frame],h.b[1],p),h.w[1])
+    }
+    mesh
+}
+
+priv fn fit_walk(mut a: Animal, clip: Clip, observations: [(u64,Mesh)]) fails { Err } {
+    let bad = "walk target needs the same vertex and triangle order as --walk-frame"
+    for obs in observations {
+        if obs.1.pos.len() != a.mesh.pos.len() || obs.1.tris.len() != a.mesh.tris.len() { fail Err { msg: bad } }
+        for i in 0..a.mesh.tris.len() {
+            let u = a.mesh.tris[i]
+            let v = obs.1.tris[i]
+            if u.a != v.a || u.b != v.b || u.c != v.c { fail Err { msg: bad } }
+        }
+    }
+    let rows: Vec<(Vec3,Vec3,Vec3)> = []
+    for i in 0..a.mesh.pos.len() {
+        let h = a.rig.held[i]
+        if h.w[0] == 0.0 || h.w[1] == 0.0 { continue }
+        rows.clear()
+        let p = a.mesh.pos[i]
+        for obs in observations {
+            rows.push((walk_point(a.rig,clip.turns[obs.0],h.b[0],p),walk_point(a.rig,clip.turns[obs.0],h.b[1],p),obs.1.pos[i]))
+        }
+        a.rig.held[i] = fit_bone_pair(h.b[0].to_u64(),h.b[1].to_u64(),h.w[1],rows)
+    }
+}
+
+test "walk corrections recover weights on an unseen frame" {
+    let size = animal_size(0)
+    size.surface = 24
+    let a = animal_build("fox",size,make_image(1,1,0,128,128))
+    let clip = fauna_walk(a.rig)
+    let original = walk_frame(a,clip,12)
+    for i in 0..a.rig.held.len() {
+        let h = a.rig.held[i]
+        if h.w[0] > 0.0 && h.w[1] > 0.0 && a.rig.names[h.b[1].to_u64()].starts_with("upper_") {
+            a.rig.held[i] = held_by(0,0.25,h.b[1].to_u64(),0.75)
+        }
+    }
+    let target = walk_frame(a,clip,12)
+    let examples: Vec<(u64,Mesh)> = [(0,walk_frame(a,clip,0)),(8,walk_frame(a,clip,8))]
+    let b = animal_build("fox",size,make_image(1,1,0,128,128))
+    fit_walk(mut b,clip,examples)?
+    let got = walk_frame(b,clip,12)
+    let change: f32 = 0.0
+    for i in 0..target.pos.len() {
+        change = std.f32.max(change,v_len(v_sub(target.pos[i],original.pos[i])))
+        assert v_len(v_sub(target.pos[i],got.pos[i])) < 0.0001
+    }
+    assert change > 0.001
 }

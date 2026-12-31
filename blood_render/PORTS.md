@@ -2,28 +2,28 @@
 
 The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports.
 
-## Next experiments after the shared scene
+## Daylight, terrain, organic meshes and export
 
-These are source checks and proposed tests. Start with the export bug, then try daylight and a continuous fox body independently. The [room](../assets/pr/t3/find-renderer-repos-additions/habitat.jpg) and [animal sheet](../assets/pr/t3/find-renderer-repos-additions/species.jpg) are the baselines.
+See [the garden walkthrough](SCENES.md#daylight-and-the-garden) and [verification results](../maintenance/2026-12-31/outdoors/STATUS.md).
 
-### Fix the metal before adding more materials
+### Metal texture packing
 
-[Place shading](../skills/place/engine/light.blood#L227) reads roughness from red. [GLB export](../skills/place/engine/file.blood#L194) reuses that image unchanged. [glTF metallic-roughness](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#metallic-roughness-material) uses green for roughness and blue for metalness. A grey 0.25 texel therefore turns a metal factor of 1 into 0.25 on export. This affects textured metal, not the demo's constant brass.
+[GLB export](../skills/place/engine/file.blood) now copies [Place roughness](../skills/place/engine/light.blood) from red to green and sets blue to 1 for the [glTF metallic-roughness model](https://github.com/KhronosGroup/glTF/blob/main/specification/2.0/Specification.adoc#metallic-roughness-material). Scalar roughness and metal factors are preserved.
 
-Pack a separate linear texture with green copied from source red and blue set to 1. Keep the scalar factors. Test a polished and a brushed strip on one metal handle, unpack the GLB and assert both strips stay fully metallic. Check that the source image remains unchanged if another material uses it for colour.
+The packed texture has a separate cache key so the same source can also be used for colour.
 
-### Eight sources to investigate
+### Source mapping
 
-| Priority | Source | First Blood experiment and acceptance check |
+| Order | Source | Blood implementation |
 |---|---|---|
-| 1 | [sun-sky](https://github.com/andrewwillmott/sun-sky/blob/main/SunSky.cpp) (Unlicense) | [Place](../skills/place/engine/light.blood#L417) uses constant sky and background colours on a miss. Try the Preetham sky and a directly sampled sun disk. Keep existing scenes unchanged by default. Rotate the sun across the room and check the window shadow against the projected frame. Avoid counting the disk twice. |
-| 2 | [fast-surface-nets-rs](https://github.com/bonsairobo/fast-surface-nets-rs/blob/main/src/lib.rs) (MIT option) | Blend signed distances for the fox torso, neck and upper legs, then extract one surface. Keep eyes, hooves and other intentional boundaries separate. Check open edges, silhouette and triangle count at two grid sizes. Rebuild coat roots on the final mesh. Surface extraction does not provide skin weights. |
-| 3 | [Dem Bones](https://github.com/electronicarts/dem-bones/blob/master/include/DemBones/DemBones.h) (BSD-3-Clause) | [Animal binding](fauna.blood#L27) assigns one joint per vertex. First try distance-based weights on the fused mesh. Use the upstream weight solver as a benchmark only once matching deformed examples with identical topology exist. Compare shoulder collapse and paw drift on held-out poses. |
-| 4 | [ez-tree](https://github.com/dgreenheck/ez-tree/blob/main/src/lib/tree.js) (MIT) | Generate a seeded branch skeleton once, then build near and far geometry from it. Start with solid leaf shapes to avoid depending on texture cutouts. Place a tree outside the window. Check that branch junctions stay fixed when detail changes. |
-| 5 | [FastNoiseLite](https://github.com/Auburn/FastNoiseLite/blob/master/Cpp/FastNoiseLite.h) (MIT) | Place has [noise and fBm](../skills/place/engine/vec.blood#L97). Take only domain warping and cellular distances for stone, bark and terrain breakup. Verify adjacent pieces sample the same pattern at a shared world coordinate. |
-| 6 | [MARTINI](https://github.com/mapbox/martini/blob/main/index.js) (ISC) | Adapt its error-driven terrain triangulation to 257 by 257 height samples. Test flat and ridged tiles at several error limits. Synchronize shared boundary splits across detail levels and check for cracks. Use a different mesh for caves and overhangs. |
-| 7 | [Jolt ConvexHullBuilder](https://github.com/jrouwe/JoltPhysics/blob/master/Jolt/Geometry/ConvexHullBuilder.h) (MIT) | Fit hulls to individual angled chair legs and braces. [Current collision boxes](../skills/place/engine/solids_collision.blood) require orthogonal faces. Verify every source vertex is enclosed and a probe still passes between the legs. A single hull around the chair would fill that gap. |
-| 8 | [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) (BSD-3-Clause) and [file layout](https://openexr.com/en/latest/OpenEXRFileLayout.html) | Export [Place film](../skills/place/engine/light.blood#L578) as single-part uncompressed FLOAT RGB scanlines before tone mapping. Read it with the reference library and compare a highlight above 1, a dark patch and asymmetric corners to catch clipping and flipped rows. |
+| 1 | [sun-sky](https://github.com/andrewwillmott/sun-sky/blob/main/SunSky.cpp) (Unlicense) | Preetham daylight and a directly sampled sun disk with complementary weighting on bounce hits. |
+| 2 | [fast-surface-nets-rs](https://github.com/bonsairobo/fast-surface-nets-rs/blob/main/src/lib.rs) (MIT option) | Surface Nets extraction on the fox torso, neck and upper legs with coat roots sampled on the fused mesh. |
+| 3 | [Dem Bones](https://github.com/electronicarts/dem-bones/blob/master/include/DemBones/DemBones.h) (BSD-3-Clause) | Constrained weights for two fixed transforms. Corrected Walk frames are optional. |
+| 4 | [ez-tree](https://github.com/dgreenheck/ez-tree/blob/main/src/lib/tree.js) (MIT) | Seeded branch skeleton with solid foliage and two detail levels. |
+| 5 | [FastNoiseLite](https://github.com/Auburn/FastNoiseLite/blob/master/Cpp/FastNoiseLite.h) (MIT) | Cellular distance and domain warping using the Place hash, without upstream table parity. |
+| 6 | [MARTINI](https://github.com/mapbox/martini/blob/main/index.js) (ISC) | Error-driven binary triangles on a 257 by 257 grid with fixed shared boundaries. |
+| 7 | [Jolt ConvexHullBuilder](https://github.com/jrouwe/JoltPhysics/blob/master/Jolt/Geometry/ConvexHullBuilder.h) (MIT) | Incremental convex hulls per component using visible faces and horizon edges. No convex radius. |
+| 8 | [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) (BSD-3-Clause) and [file layout](https://openexr.com/en/latest/OpenEXRFileLayout.html) | Single-part uncompressed FLOAT RGB output for Place films. |
 
 ## Implemented subsets
 

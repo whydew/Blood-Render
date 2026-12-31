@@ -330,6 +330,10 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 |---|---|
 | `main.blood` | The commands |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
+| `organic.blood` | Surface Nets fox body and two-bone fitting from edited Walk poses |
+| Place `daylight.blood` | Preetham sky and sun disk sampling |
+| Place `terrain.blood`, `grove.blood` | Warped cellular terrain, adaptive triangulation and seeded trees |
+| Place `hull.blood`, `exr.blood` | Per-component collision hulls and linear OpenEXR output |
 | `fox_motion.blood` | Sample skinned glTF animations into static OBJ poses |
 | `tangent.blood` | Indexed triangle tangents and mirrored UV splits for normal-mapped exports |
 | `validate.blood` | Export checks and Khronos sample checks |
