@@ -700,7 +700,7 @@ priv fn gusset(mut w: Wear, f: [Frame]) needs { std.tasks.Tasks } {
     } }
 }
 
-pub struct ValeDressed { size: f32, hair: Strands, lashes: Strands, rims: Part, wears: Vec<Wear>, h: Head, seam: Vec<(u32, u32)>, soft: SoftRig, skin: Vec<Hold>, worn: Vec<Vec<Hold>>, bust: [Bust; 2], spring: SoftSpring }
+pub struct ValeDressed { size: f32, hair: Strands, lashes: Strands, rims: Part, wears: Vec<Wear>, h: Head, seam: Vec<(u32, u32)>, soft: SoftRig, skin: Vec<Hold>, face: Vec<Hold>, worn: Vec<Vec<Hold>>, bust: [Bust; 2], spring: SoftSpring }
 
 /// The body of the engine itself: how its small bones follow a bend.
 const VALE_BENDS: str = "D:/Epic Games/UE_5.9/Engine/Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA/SKM_Body.dna"
@@ -741,13 +741,14 @@ pub fn vale_dress(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> Va
     let soft = soft_rig(VALE_BENDS)?
     let g = stand_soft(p.rig, soft, vale_pose(p.rig)?)
     let holds = hold_her(mut p, mut wears, f, g, stand_soft(p.rig, soft, felix_trials(p.rig)?[1].1), outfit == 2 || outfit == 3 || outfit == 5 || outfit == 8)
-    let bust = hang_bust(mut p, mut wears, mut holds.0, mut holds.1, g)
     p.face.pos = unstood(g, p.face_held, stood(f, p.face_held, p.face.pos))
+    let face = [hold_of(h) for h in p.face_held]
+    let bust = hang_bust(mut p, mut wears, mut holds.0, mut holds.1, mut face, g)
     let head = joint_of(p.rig, "head")?
     hair.pts = unstood(g, hung(hair.pts.len(), head), stood(f, hung(hair.pts.len(), head), hair.pts))
     lashes.pts = unstood(g, hung(lashes.pts.len(), head), stood(f, hung(lashes.pts.len(), head), lashes.pts))
     rims.pos = unstood(g, hung(rims.pos.len(), head), stood(f, hung(rims.pos.len(), head), rims.pos))
-    ValeDressed { size, hair, lashes, rims, wears, h, seam, soft, skin: holds.0, worn: holds.1, bust, spring: soft_spring(vale_support(outfit)?) }
+    ValeDressed { size, hair, lashes, rims, wears, h, seam, soft, skin: holds.0, face, worn: holds.1, bust, spring: soft_spring(vale_support(outfit)?) }
 }
 
 priv fn tie_cube(p: Vec3) -> u64 {
@@ -1070,7 +1071,7 @@ priv fn add_solid(mut p: Part, q: Part) {
 priv fn vale_enters(mut s: Studio, p: Sitter, d: ValeDressed, bends: [Bend], sway: Option<[Vec3; 2]>) fails { Err } {
     let f = vale_frames(p.rig, d, bends, sway)?
     let head = joint_of(p.rig, "head")?
-    let face = bent(p.face, stood(f, p.face_held, p.face.pos))
+    let face = bent(p.face, stood_by(f, d.face, p.face.pos))
     let skin = bent(p.skin, stood_by(f, d.skin, p.skin.pos))
     sew(mut face, mut skin, d.seam)
     s.surf = Surf { verts: [], tris: [] }

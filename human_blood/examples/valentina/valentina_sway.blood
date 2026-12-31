@@ -21,13 +21,16 @@ priv fn vale_support(outfit: u64) -> f32 fails { Err } {
     else { cups }                                                       // close jersey tops
 }
 
-/// How much a place goes with the bust whose middle is `tip`.
+/// How much a place goes with the bust whose middle is `tip`: all of the breast alike, from its foremost point back to
+/// the ribs, fading out only where it is grown on: below the collarbones, under the arm, at the fold and on the ribs.
+/// Between the two the skin goes with both, half as far.
 priv fn bust_share(q: Vec3, tip: Vec3) -> f32 {
-    if (q.x > 0.0) != (tip.x > 0.0) { return 0.0 }
-    let x = (q.x - tip.x).abs() / (if q.x.abs() < tip.x.abs() { tip.x.abs() } else { 7.0 })
-    let y = std.f32.max(0.0, tip.y - 1.5 - q.y) / 8.5
-    let z = (q.z - tip.z).abs() / (if q.z > tip.z { 11.0 } else { 7.5 })
-    0.92 * sstep(1.0, 0.12, (x * x + y * y + z * z).sqrt())
+    let x = if tip.x > 0.0 { q.x } else { -q.x }
+    let wide = tip.x.abs()
+    let mine = sstep(-2.5, 2.5, x) * (0.5 + 0.5 * sstep(0.0, 4.0, x.abs()))
+    let across = mine * sstep(wide + 7.5, wide + 3.5, x)
+    let upright = sstep(tip.z + 13.5, tip.z + 3.0, q.z) * sstep(tip.z - 13.5, tip.z - 5.5, q.z)
+    0.95 * across * upright * sstep(tip.y - 13.3, tip.y - 7.3, q.y)
 }
 
 /// The middle of each side as she stands, as far ahead as its foremost point: right, left.
@@ -60,13 +63,16 @@ priv fn with_share(held: [Hold], at: [Vec3], tips: [Vec3; 2], first: u32) -> Vec
     let out: Vec<Hold> = []
     for i in 0..at.len() {
         let h = held[i]
-        for s in 0..2 {
-            let k = bust_share(at[i], tips[s])
-            if k <= 0.0 { continue }
-            let one = Hold { b: [0; 8], w: [0.0; 8] }
-            one.b[0] = first + s.to_u32()
-            one.w[0] = 1.0
-            h = hold_mean([(h, 1.0 - k), (one, k)])
+        let a = bust_share(at[i], tips[0])
+        let b = bust_share(at[i], tips[1])
+        if a + b > 0.0 {
+            let right = Hold { b: [0; 8], w: [0.0; 8] }
+            let left = right
+            right.b[0] = first
+            right.w[0] = 1.0
+            left.b[0] = first + 1
+            left.w[0] = 1.0
+            h = hold_mean([(h, 1.0 - a - b), (right, a), (left, b)])
         }
         out.push(h)
     }
@@ -78,8 +84,9 @@ priv fn turned_with(now: Frame, up: Frame, v: Vec3) -> Vec3 {
     v_norm(v_add(v_add(v_scale(now.x, v_dot(up.x, v)), v_scale(now.y, v_dot(up.y, v))), v_scale(now.z, v_dot(up.z, v))))
 }
 
-/// Give the soft bones their share of skin and clothes. `g`: as she stands on the sheets, where nothing moves by it.
-priv fn hang_bust(mut p: Sitter, mut wears: Vec<Wear>, mut skin: Vec<Hold>, mut worn: Vec<Vec<Hold>>, g: [Frame]) -> [Bust; 2] needs { std.tasks.Tasks } {
+/// Give the soft bones their share of skin, the head's down to her chest too, and clothes. `g`: as she stands on the
+/// sheets, where nothing moves by it.
+priv fn hang_bust(mut p: Sitter, mut wears: Vec<Wear>, mut skin: Vec<Hold>, mut worn: Vec<Vec<Hold>>, mut face: Vec<Hold>, g: [Frame]) -> [Bust; 2] needs { std.tasks.Tasks } {
     let now = stood_by(g, skin, p.skin.pos)
     let tips = bust_tips(now)
     let bust: [Bust; 2] = [Bust { hold: skin[0], rest: tips[0] }, Bust { hold: skin[0], rest: tips[1] }]
@@ -102,6 +109,9 @@ priv fn hang_bust(mut p: Sitter, mut wears: Vec<Wear>, mut skin: Vec<Hold>, mut 
     all = with_bust(move all, bust, [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)])
     skin = with_share(skin, now, tips, first)
     p.skin.pos = unstood_by(all, skin, now)
+    let bare = stood_by(g, face, p.face.pos)
+    face = with_share(face, bare, tips, first)
+    p.face.pos = unstood_by(all, face, bare)
     for k in 0..wears.len() {
         let at = stood_by(g, worn[k], wears[k].part.pos)
         let near = false
@@ -181,4 +191,15 @@ pub fn vale_sway(mut p: Sitter, model: FaceModel, work: str) -> str needs { std.
         says.push("\n")
     }
     says
+}
+
+test "all of a breast moves alike, not its tip alone, and the ribs keep still" {
+    let tip = v3(6.7, 15.8, 110.0)
+    let most = bust_share(tip, tip)
+    for q in [v3(6.0, 14.0, 113.0), v3(9.0, 10.0, 110.0), v3(5.0, 13.0, 105.0), v3(10.0, 9.0, 108.0)] { assert(bust_share(q, tip) > 0.85 * most) }
+    for q in [v3(7.0, 2.0, 110.0), v3(6.0, 10.0, 124.0), v3(6.0, 12.0, 96.0), v3(15.0, 9.0, 110.0)] { assert(bust_share(q, tip) < 0.01) }
+    // the two sides take over from each other without a step
+    let left = v3(-6.7, 15.8, 110.0)
+    let mid = v3(0.0, 14.0, 110.0)
+    assert((bust_share(mid, tip) - bust_share(mid, left)).abs() < 1e-4 && bust_share(mid, tip) > 0.2)
 }
