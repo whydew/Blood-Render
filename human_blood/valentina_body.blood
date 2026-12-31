@@ -218,7 +218,9 @@ priv fn skin_life(c: Vec3, p: Vec3) -> Vec3 {
 /// Each point's way to the seam between head and body, as a direction `near_seam` reads.
 priv fn by_seam(p: Part, slot: u32) -> Vec<Vec3> {
     let tris: Vec<(u32, u32, u32)> = []
-    for t in 0..p.slot.len() { if p.slot[t] == slot || slot == 0 { tris.push((p.tri[t * 3], p.tri[t * 3 + 1], p.tri[t * 3 + 2])) } }
+    // the mesh is doubled along the seams of its picture: those are no edges
+    let one = same_place(p.pos)
+    for t in 0..p.slot.len() { if p.slot[t] == slot || slot == 0 { tris.push((one[p.tri[t * 3].to_u64()], one[p.tri[t * 3 + 1].to_u64()], one[p.tri[t * 3 + 2].to_u64()])) } }
     let out: Vec<Vec3> = []
     for d in from_edge(tris, p.pos) { out.push(v3(d, 5.0, 0.0)) }
     out
