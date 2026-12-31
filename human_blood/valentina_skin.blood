@@ -105,7 +105,7 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
             // (the inner corner is drawn)
             let rim = if eye > 0.0 && lid.holds(look, 0.6) { sstep(66.0, 76.0, (look.0 - 643.0).abs()) } else { 0.0f32 }
             let high = sstep(0.34, 0.12, (look.1 - table_at(lid.up, look.0)) / std.f32.max(1.0, table_at(lid.low, look.0) - table_at(lid.up, look.0)))
-            base = v_mix(base, v_mix(v3(0.34, 0.27, 0.255), v3(0.020, 0.014, 0.014), high), rim)
+            base = v_mix(base, v_mix(v3(0.34, 0.27, 0.255), v3(0.009, 0.007, 0.007), high), rim)
             let ear = on_ear(x.to_f32() / VSKIN_N.to_f32(), y.to_f32() / VSKIN_N.to_f32())
             // the inside of the nose and of the ear's folds
             let hole = soft_at(shut, SHUT_N, x.to_f32() / VSKIN_N.to_f32(), y.to_f32() / VSKIN_N.to_f32())
@@ -150,7 +150,7 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
                 let crease = table_at([(63.0, 449.0), (73.0, 441.0), (83.0, 437.0), (93.0, 434.0), (113.0, 433.0), (123.0, 433.5), (133.0, 435.0), (143.0, 439.0), (153.0, 446.0), (163.0, 440.0), (190.0, 440.0)], out_x)
                 mix = v_mix(mix, v_mul(tone, v3(0.82, 0.76, 0.77)), sstep(-0.3, 1.2, line - look.1) * sstep(1.5, 4.5, look.1 - crease) * sstep(64.0, 78.0, out_x) * sstep(200.0, 190.0, out_x) * (1.0 - rim))
                 mix = v_mix(mix, v_mul(tone, v3(0.82, 0.76, 0.77)), sstep(0.3, 1.8, look.1 - foot_of) * sstep(15.0, 12.0, look.1 - foot_of) * sstep(140.0, 146.0, out_x) * sstep(200.0, 190.0, out_x) * (1.0 - rim))
-                mix = v_mix(mix, v3(0.020, 0.014, 0.014), sstep(-0.6, 0.6, look.1 - line) * sstep(0.6, -0.6, look.1 - foot_of) * sstep(66.0, 80.0, out_x) * sstep(178.5, 176.5, out_x))
+                mix = v_mix(mix, v3(0.009, 0.007, 0.007), sstep(-0.6, 0.6, look.1 - line) * sstep(0.6, -0.6, look.1 - foot_of) * sstep(66.0, 80.0, out_x) * sstep(178.5, 176.5, out_x))
                 // nothing is left of the drawn wing beyond its tip
                 mix = v_mix(mix, v_mul(tone, v3(0.90, 0.86, 0.85)), sstep(0.85, 0.60, lum(mix) / lum(tone)) * sstep(176.5, 178.5, out_x) * sstep(202.0, 192.0, out_x) * sstep(440.0, 444.0, look.1) * sstep(488.0, 480.0, look.1) * (1.0 - rim))
                 // the lashes drawn below the outer corner are hairs here, no paint
@@ -276,7 +276,7 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
                 let fade = sstep(125.0, 136.0, u) * sstep(211.0, 190.0, u) * sstep(432.0, 447.0, v) * sstep(502.0, 477.0, v)
                 let haze = v_mul(tone, v_mix(v3(0.91, 0.87, 0.87), v3(0.58, 0.49, 0.50), sstep(12.0, 0.0, gap) * sstep(184.0, 166.0, u)))
                 mix = v_mix(mix, haze, fade * (0.78 + 0.22 * sstep(13.0, 1.0, gap)))
-                mix = v_mix(mix, v3(0.026, 0.019, 0.018), 0.96 * sstep(118.0, 129.0, u) * sstep(174.0, 165.0, u) * sstep(1.0, -0.65, gap))
+                mix = v_mix(mix, v3(0.009, 0.007, 0.007), 0.96 * sstep(118.0, 129.0, u) * sstep(174.0, 165.0, u) * sstep(1.0, -0.65, gap))
             }
             // no streak runs down from the inner eye
             if t.p.y > 4.0 && t.p.x.abs() > 0.75 {
@@ -293,7 +293,7 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
             if edge_on > 0.0 {
                 let c = color_at(soft[0], lin, look.0 / 1254.0, look.1 / 1254.0)
                 let l = light_on(list[0].d, t.n)
-                mix = v_mix(mix, v_mul(v3(c.x / std.f32.max(0.7, l.x), c.y / std.f32.max(0.7, l.y), c.z / std.f32.max(0.7, l.z)), v_mul(if e.x > 0.2 { e } else { far }, v_mix(v3(1.0, 1.0, 1.0), color_at(detail[0], table, look.0 / 1254.0, look.1 / 1254.0), 1.15))), 0.80 * edge_on)
+                mix = v_mix(mix, v_mul(v3(c.x / std.f32.max(0.7, l.x), c.y / std.f32.max(0.7, l.y), c.z / std.f32.max(0.7, l.z)), v_mul(if e.x > 0.2 { e } else { far }, v_mix(v3(1.0, 1.0, 1.0), color_at(detail[0], table, look.0 / 1254.0, look.1 / 1254.0), 1.30))), 0.80 * edge_on)
             }
             // the blush ends softly towards the nose
             let flush = sstep(1.7, 2.6, t.p.x.abs()) * sstep(5.2, 4.2, t.p.x.abs()) * sstep(148.0, 149.0, t.p.z) * sstep(152.8, 152.0, t.p.z) * sstep(5.5, 7.0, t.p.y) * (1.0 - eye)
@@ -303,6 +303,9 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
             let groove = (beside.0 - 910.0 - 0.09 * (beside.1 - 500.0)) / 11.0
             let fill = sstep(478.0, 505.0, beside.1) * sstep(604.0, 560.0, beside.1) * sstep(4.8, 3.8, t.p.x.abs()) * sstep(1.1, 2.3, t.p.x.abs())
             mix = v_scale(mix, 1.0 + 0.12 * fill * std.f32.exp(-groove * groove))
+            // nor is it mauve
+            let mauve = fill * std.f32.exp(-0.3 * groove * groove) * (1.0 - eye)
+            mix = v_mix(mix, v_scale(v_mul(tone, v3(1.0, 0.97, 0.95)), lum(mix) / lum(tone)), 0.6 * mauve)
             // down in the fold behind each wing no portrait sees her: even skin, shaded towards its bottom
             if t.p.y > 5.0 && t.p.x.abs() > 0.8 && t.p.x.abs() < 2.9 && t.p.z > 146.5 && t.p.z < 152.0 {
                 let a = (beside.0 - 965.0) / 24.0
@@ -313,6 +316,12 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
                 let deep = (r - 1.08) / (if r < 1.08 { 0.20 - 0.06 * low } else { 0.30 - 0.14 * low })
                 // the back of the wing itself is as pink as the rest of it
                 mix = v_mix(mix, v_mul(mix, v3(0.95, 0.86, 0.90)), 0.85 * sstep(1.15, 0.65, r) * sstep(0.7, -0.6, a) * sstep(0.95, 1.35, t.p.x.abs()) * (1.0 - nose))
+                // it reaches further out than the drawn one: past the drawn outline its own skin goes on, turning into shade
+                let off = (look.0 - 643.0).abs()
+                let inner = color_at(soft[0], lin, (643.0 + (if look.0 > 643.0 { 44.0 } else { -44.0 })) / 1254.0, look.1 / 1254.0)
+                let li = light_on(list[0].d, v3(t.n.x * 0.5, t.n.y, t.n.z))
+                let own = v_mul(v3(inner.x / std.f32.max(0.7, li.x), inner.y / std.f32.max(0.7, li.y), inner.z / std.f32.max(0.7, li.z)), v_mul(v3(0.95, 0.96, 1.03), v_mul(far, plain)))
+                mix = v_mix(mix, v_scale(own, 1.0 - 0.14 * sstep(52.0, 63.0, off)), 0.92 * sstep(45.0, 52.0, off) * sstep(1.12, 0.98, r) * sstep(0.75, 0.35, a) * sstep(0.9, 1.2, t.p.x.abs()) * (1.0 - nose))
                 let even = v_mul(v_mul(tone, v3(0.97, 0.88, 0.86)), v_mul(far, plain))
                 mix = v_mix(mix, v_mix(even, v_mul(even, v3(0.60, 0.42, 0.38)), (0.80 + 0.18 * low) * std.f32.exp(-deep * deep)), 0.92 * k)
             }
@@ -326,11 +335,12 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
                 // under the nostrils nothing is lighter than her skin
                 let nick = sstep(5.5, 6.5, t.p.y) * sstep(1.75, 1.45, t.p.x.abs()) * sstep(604.0, 609.0, look.1) * sstep(626.0, 621.0, look.1)
                 mix = v_scale(mix, std.f32.lerp(1.0, std.f32.min(1.0, 0.86 * lum(tone) / std.f32.max(0.01, lum(mix))), nick * (1.0 - nose)))
+                mix = v_mix(mix, v_scale(v_mul(tone, v_mix(v3(1.0, 0.95, 0.93), v3(1.12, 0.82, 0.76), sstep(0.82, 0.50, lum(mix) / lum(tone)))), lum(mix) / lum(tone)), 0.75 * nick * (1.0 - nose))
             }
             // Small, irregular freckles across the nose and cheeks.
             let near = sstep(4.0, 6.0, t.p.y) * sstep(146.5, 148.5, t.p.z) * std.f32.max(sstep(153.6, 152.0, t.p.z), sstep(155.0, 153.8, t.p.z) * sstep(1.5, 1.0, t.p.x.abs())) * (1.0 - eye) * (1.0 - mouth)
             let fine = if near > 0.0 { near * std.f32.max(dots(t.p), sstep(148.6, 150.0, t.p.z) * sstep(5.0, 3.6, t.p.x.abs()) * dots(v3(t.p.x + 3.07, t.p.y + 1.31, t.p.z + 2.23))) } else { 0.0 }
-            mix = v_mix(mix, v_mul(mix, v3(0.76, 0.46, 0.38)), std.f32.min(1.0, 0.29 * turned + 0.16 + 0.48 * sstep(149.0, 150.6, t.p.z) * sstep(5.0, 3.4, t.p.x.abs()) + 0.45 * sstep(1.6, 1.0, t.p.x.abs()) * sstep(149.8, 150.8, t.p.z)) * fine)
+            mix = v_mix(mix, v_mul(mix, v3(0.76, 0.46, 0.38)), std.f32.min(1.0, 0.29 * turned + 0.16 + 0.42 * sstep(149.0, 150.6, t.p.z) * sstep(5.0, 3.4, t.p.x.abs()) + 0.45 * sstep(1.6, 1.0, t.p.x.abs()) * sstep(149.8, 150.8, t.p.z)) * fine)
             // her lips are rose, not orange
             mix = v_mix(mix, v_mul(mix, v3(0.97, 1.02, 1.08)), mouth * sstep(2.0, 2.9, mix.x / std.f32.max(0.001, mix.y)))
             // her brows are darker than their hairs drawn from near
@@ -429,7 +439,7 @@ priv fn dots(p: Vec3) -> f32 {
         let id = x.to_u64() * 73856093 + y.to_u64() * 19349663 + z.to_u64() * 83492791
         if rnd(id, 611) > 0.80 { continue }
         let d = v_len(v_sub(q, v3(x + rnd(id, 612), y + rnd(id, 613), z + rnd(id, 614))))
-        let r = 0.24 + 0.34 * rnd(id, 615) * rnd(id, 616)
+        let r = 0.28 + 0.34 * rnd(id, 615) * rnd(id, 616)
         best = std.f32.max(best, sstep(r, 0.20 * r, d) * (0.45 + 0.55 * rnd(id, 617)))
     }
     best

@@ -486,6 +486,11 @@ priv fn drawn_maps(piece: Piece, f: [Frame], s: ValeSheet, weave: Weave, base: V
     let ts = texels(up, 0, 0.0, n, up.pos, up.nrm)
     let seen: Vec<(Vec3, f32)> = Vec.filled(n * n, (base, 0.0))
     std.tasks.par_for_chunks_mut(mut seen, n, { y, mut row => for x in 0..n { let t = ts[y * n + x]; if t.on { row[x] = sheet_tone(s, lin, t.p, t.n, loud, layer) } } })
+    // her arm drawn beside a dark sleeve is no part of it
+    if layer == 1 && s.print && s.sleeves { std.tasks.par_for_chunks_mut(mut seen, n, { y, mut row => for x in 0..n {
+        let c = row[x].0
+        if row[x].1 > 0.0 && ts[y * n + x].p.x.abs() > 15.0 && c.x > 0.045 && c.x > 1.7 * c.z { row[x] = (c, 0.0) }
+    } }) }
     // the belt drawn on blue cloth is built
     if layer == 0 && weave is .Denim && !s.straight { std.tasks.par_for_chunks_mut(mut seen, n, { y, mut row => for x in 0..n {
         let c = row[x].0
