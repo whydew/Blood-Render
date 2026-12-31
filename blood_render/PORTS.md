@@ -4,7 +4,20 @@ Checked on GitHub on 2026-12-30: licence files, activity and source layout. Size
 
 ## Port next
 
-Nothing is waiting. The four repos and two Unreal files that stood here are ported, see STATUS.md.
+### Renderer shortlist, 2026-12-31
+
+Start with a normal-mapped export and the Khronos checks below. These are proposals. No visual defect or speedup has been measured yet.
+
+1. **Keep normal maps consistent from Studio to Unreal.** [Studio](studio.blood#L489) uses interpolated tangents and bitangents. [glTF export](gltf.blood#L217) writes UVs and normals and can attach a [normal map](gltf.blood#L290), but leaves tangent generation to the importer. Compare the current basis with [MikkTSpace](https://github.com/mmikk/MikkTSpace/blob/master/mikktspace.h) (zlib licence). If they agree, export the existing basis. Otherwise port the [generator](https://github.com/mmikk/MikkTSpace/blob/master/mikktspace.c) once in Blood for both paths. Emit a four-component tangent including handedness after coordinate conversion. Split vertices where corners disagree and carry weights and morph deltas through the split. Test a mirrored seam on a posed mesh in Studio and Unreal with imported tangents. Check the normal direction on each side and verify the pose and expressions survive.
+2. **Sample the studio lights directly in the path tracer.** [traced](trace.blood#L367) picks up the studio environment when a ray escapes. Study [pbrt-v4's light sampling](https://github.com/mmp/pbrt-v4/blob/master/src/pbrt/lights.cpp) and [PathIntegrator](https://github.com/mmp/pbrt-v4/blob/master/src/pbrt/cpu/integrators.cpp) (Apache-2.0). First try one visibility ray on diffuse cloth, sampling directions by studio brightness and solid angle. Combine it with the existing bounce using multiple importance sampling on both paths to avoid counting the sky twice. Leave hair and skin alone initially. Compare several seeds at equal wall time against a long render. Require lower error in shadowed folds and unchanged mean brightness within sampling uncertainty. The extra ray may cost more than it saves under broad lights.
+
+### Checks to use before porting
+
+| Repo | First check |
+|---|---|
+| [Khronos glTF-Validator](https://github.com/KhronosGroup/glTF-Validator) (Apache-2.0) | Run the CLI on the full rig and both LODs with their buffers and textures. Save the JSON reports. Check [diagnostics](https://github.com/KhronosGroup/glTF-Validator/blob/main/ISSUES.md) for non-normalized weights and runtime-generated tangent space. The latter warning should disappear on normal-mapped primitives with explicit tangents. |
+| [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) | Use [NormalTangentTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/NormalTangentTest) (CC0) for generated tangents and [NormalTangentMirrorTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/NormalTangentMirrorTest) (Analytical Graphics, Inc., CC BY 4.0) for supplied tangents. Compare the mapped shapes to their geometric counterparts in a viewer before testing Blood exports. |
+| [NVlabs FLIP](https://github.com/NVlabs/flip) (BSD-3-Clause) | Compare aligned, tone-mapped previews with LDR-FLIP. Lock camera, lights, exposure and resolution. Keep the error heatmap and separate face, hair and cloth crops so the paper background cannot hide local changes. Use linear pixels for the brightness check above. |
 
 `EpicGames/UnrealEngine` is not public: it needs a GitHub account linked to Epic, and the installed 5.9 has the same source. Code ported from it (`bind.blood` and `spread` in `studio.blood`) may only be shared with other Unreal licensees, so take the open repo where there is one.
 

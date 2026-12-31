@@ -1,5 +1,9 @@
 # Status
 
+## 2026-12-31: renderer research
+
+Added five candidates and acceptance checks to [PORTS.md](PORTS.md#renderer-shortlist-2026-12-31). Verified ten upstream links and checked Studio, glTF export and tracing code. No renders or benchmarks run.
+
 ## 2026-12-30: evolved-bra integrated in Blood
 
 | Source, commit, licence | Now in | What it does here |
