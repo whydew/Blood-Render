@@ -197,7 +197,8 @@ priv fn run_lift(lifts: [f32], t: f32) -> f32 {
     std.f32.lerp(lifts[i], lifts[(i + 1) % 48], u * 48.0 - (u * 48.0).floor()) + run_leap(t)
 }
 
-/// `from_side`: the camera stays there, so many degrees round from the front, and shows her from the hips up.
+/// `from_side`: the camera stays there, so many degrees round from the front, shows her from the hips up
+/// and rides along with her chest, so that only what moves on her body moves in the picture.
 /// Pictures `from` to `to` of an act (0 squat, 360 long; 1 run, 180; 2 dance, 180), every `skip`th: `film/act_NNN.png`.
 pub fn vale_film(mut p: Sitter, model: FaceModel, work: str, outfit: u64, act: u64, from: u64, to: u64, skip: u64, high: f32, from_side: Option<f32>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = vale_dress(mut p, model, work, outfit)?
@@ -209,6 +210,7 @@ pub fn vale_film(mut p: Sitter, model: FaceModel, work: str, outfit: u64, act: u
     let head = joint_of(p.rig, "head")?
     let nape = p.rig.bones[joint_of(p.rig, "neck_01")?].rest
     let back = joint_of(p.rig, "spine_04")?
+    let chest = p.rig.bones[back].rest
     // long hair lies on the back: below the nape it goes with that, not with the head
     let held: Vec<Held> = []
     for q in d.hair.pts { let k = 0.9 * sstep(nape.z + 4.0, nape.z - 16.0, q.z); held.push(held_by(head, 1.0 - k, back, k)) }
@@ -248,6 +250,7 @@ pub fn vale_film(mut p: Sitter, model: FaceModel, work: str, outfit: u64, act: u
         let hat: f32 = if outfit == 11 { 12.0 } else { 0.0 }
         let tall = if from_side is .Some(_) { 88.0 + hat } else { 172.0 + hat }
         let whole = v3(if act == 2 { 0.35 * gone.x } else { 0.0 }, 0.0, floor + (if from_side is .Some(_) { 72.0 } else { 0.0 }) + tall * 0.5)
+        if from_side is .Some(_) { whole = v_add(whole, v_add(v_sub(framed(f[back], chest), framed(f0[back], chest)), gone)) }
         let at = v_mix(whole, face, near)
         let far_px = high * 0.86 / tall
         let near_px = high * (if act == 0 { 0.0335 + 0.0015 * t } else { 0.0330 })
