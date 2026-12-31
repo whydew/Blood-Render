@@ -19,7 +19,7 @@ pub fn schema_json() -> str {
     sb.push("    \"check\": \"check <who|file.py|file.json> [--json]\",\n")
     sb.push("    \"import\": \"import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]\",\n")
     sb.push("    \"presets\": \"presets\",\n")
-    sb.push("    \"valentina\": \"valentina look|mould|near|paint|match|paintbody|hair|wear|trials|sway|film <work> <face-model-dir> [outfit 0-13] [trials: pose 0-7 from near] [film: act 0 squat, 1 run, 2 dance; from; to; skip; height; camera degrees from the front]\",\n")
+    sb.push("    \"valentina\": \"valentina look|mould|near|paint|match|paintbody|hair|wear|trials|sway|export|film <work> <face-model-dir> [outfit 0-13] [trials: pose 0-7 from near] [film: act 0 squat, 1 run, 2 dance; from; to; skip; height; camera degrees from the front]\",\n")
     sb.push("    \"info\": \"info <file.json>\",\n")
     sb.push("    \"set\": \"set <file.json> <key> <value> [--no-render]\",\n")
     sb.push("    \"lm\": \"lm list <file.json> | lm add <file.json> <name> <ax> <ay> <az> <dx_mm> <dy_mm> <dz_mm> <radius_m> | lm rm <file.json> <name>\",\n")

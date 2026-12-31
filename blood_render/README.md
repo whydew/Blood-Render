@@ -261,6 +261,13 @@ UnrealEditor.exe MyGame.uproject -ExecCmds="py C:/full/path/ue_bridge/import_hum
 
 `--carry` is a folder of `carry` or `export`, `--metahuman` one of `metahuman`; either may be left out. The project needs the plugins `PythonScriptPlugin` and `EditorScriptingUtilities`, and for hair and MetaHumans `HairStrands`, `AlembicHairImporter`, `RigLogic` and `MetaHumanCharacter`. Everything lands in `/Game/Humans/<who>`.
 
+Several outfits of one person, side by side in the level `/Game/Humans/<who>/LineUp`:
+
+```powershell
+0..13 | % { .\blood_render.exe valentina export <work> <face-model-dir> $_ C:/full/path/export }
+UnrealEditor.exe MyGame.uproject -ExecCmds="py C:/full/path/ue_bridge/line_up.py --who valentina --folder C:/full/path/export"
+```
+
 ## Fitted characters
 
 Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their painted maps. The folder can be anywhere and is not in this repository.
@@ -374,7 +381,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `tailor.blood` | Clothes cut from a body's own surface with ease, folds and copied weights |
 | `examples/felix/felix.blood`, `examples/felix/felix_skin.blood`, `examples/felix/felix_wear.blood`, `examples/felix/felix_folds.blood`, `examples/felix/felix_grid.blood`, `examples/felix/felix_out.blood`, `examples/felix/felix_view.blood` | Felix character build: MetaHuman shaping, painted skin, four outfits, folds, grid, stride/glTF export and Blood Review view |
 | `outline_fit.blood` | Gives a standing body the outline of a drawn turnaround |
-| `examples/valentina/valentina.blood`, `examples/valentina/valentina_body.blood`, `examples/valentina/valentina_skin.blood`, `examples/valentina/valentina_detail.blood`, `examples/valentina/valentina_hair.blood`, `examples/valentina/valentina_wear.blood`, `examples/valentina/valentina_hold.blood` (what moves skin and clothes in a pose), `examples/valentina/valentina_sway.blood` (soft bones on springs), `examples/valentina/valentina_things.blood`, `examples/valentina/valentina_shoes.blood`, `examples/valentina/valentina_film.blood` | `valentina` ([lessons learned](examples/valentina/LESSONS.md)): Valentina from her approved sheets: moulded head and fitted body, painted skin, hair, 13 outfits, hardware and footwear; `valentina trials` photographs her in eight poses that test joints and cloth; `valentina sway` lists how far soft flesh moves in each outfit; `valentina film` writes the frames of a squat, a run or a dance under a moving camera, or from one side |
+| `examples/valentina/valentina.blood`, `examples/valentina/valentina_body.blood`, `examples/valentina/valentina_skin.blood`, `examples/valentina/valentina_detail.blood`, `examples/valentina/valentina_hair.blood`, `examples/valentina/valentina_wear.blood`, `examples/valentina/valentina_hold.blood` (what moves skin and clothes in a pose), `examples/valentina/valentina_sway.blood` (soft bones on springs), `examples/valentina/valentina_things.blood`, `examples/valentina/valentina_shoes.blood`, `examples/valentina/valentina_film.blood`, `examples/valentina/valentina_out.blood` | `valentina` ([lessons learned](examples/valentina/LESSONS.md)): Valentina from her approved sheets: moulded head and fitted body, painted skin, hair, 13 outfits, hardware and footwear; `valentina trials` photographs her in eight poses that test joints and cloth; `valentina sway` lists how far soft flesh moves in each outfit; `valentina export` writes one outfit as a rigged glTF for `ue_bridge/line_up.py`; `valentina film` writes the frames of a squat, a run or a dance under a moving camera, or from one side |
 | `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
 | `transfer.blood` | Clothes take their weights from the skin under them |
 | `expression.blood` | Face shapes carried over from another face |
@@ -389,3 +396,4 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
 | `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
 | `ue_bridge/import_human.py` | Brings a person into Unreal: rigged mesh, materials, hair, MetaHuman |
+| `ue_bridge/line_up.py` | Brings every outfit of a person into Unreal and stands them side by side in a level |

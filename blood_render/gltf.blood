@@ -76,6 +76,7 @@ pub struct Clip {
     pub seconds: f32
     pub turns: Vec<Vec<Quat>>
     pub root: Vec<Vec3>
+    pub places: Vec<Vec<Vec3>>      // where each bone is, seen from its parent; none: as at rest
     pub first: Option<u64>
 }
 
@@ -235,6 +236,14 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
             channels.push("{ \"sampler\": ${samplers.len()}, \"target\": { \"node\": ${b + 1}, \"path\": \"rotation\" } }")
             samplers.push("{ \"input\": $when, \"output\": $a }")
         }
+        if c.places.len() > 0 { for b in 1..nb {
+            off = p.bin.len()
+            for i in 0..=n { let r = c.places[i % n][b]; for x in [r.x, r.z, -r.y] { push_f32_le(mut p.bin, x) } }
+            v = end_view(mut p, off, 0)
+            let a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${n + 1}, \"type\": \"VEC3\"")
+            channels.push("{ \"sampler\": ${samplers.len()}, \"target\": { \"node\": ${b + 1}, \"path\": \"translation\" } }")
+            samplers.push("{ \"input\": $when, \"output\": $a }")
+        } }
         off = p.bin.len()
         for i in 0..=n { let r = c.root[i % n]; for x in [r.x, r.z, -r.y] { push_f32_le(mut p.bin, x) } }
         v = end_view(mut p, off, 0)

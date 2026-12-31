@@ -1,0 +1,200 @@
+namespace blood_render
+
+// Valentina leaves the studio: one rigged glTF for every outfit, with the pose of her sheets as a clip named `stand`,
+// and her hair as a groom. `ue_bridge/line_up.py` brings them into Unreal.
+
+const MOST_CLOTH: u64 = 40000       // triangles of one piece
+
+/// The four strongest bones of a hold; Unreal's glTF reader takes no more.
+priv fn four_of(h: Hold) -> Hold {
+    let o = Hold { b: [0; 8], w: [0.0; 8] }
+    let left = h.w
+    let sum: f32 = 0.0
+    for k in 0..4 {
+        let best: u64 = 0
+        for m in 0..8 { if left[m] > left[best] { best = m } }
+        if left[best] <= 0.0 { break }
+        o.b[k] = h.b[best]
+        o.w[k] = left[best]
+        sum += left[best]
+        left[best] = 0.0
+    }
+    for k in 0..4 { o.w[k] = o.w[k] / std.f32.max(1e-6, sum) }
+    o
+}
+
+/// The turn that takes the body's axes to those of `f`.
+priv fn frame_turn(f: Frame) -> Quat {
+    let t = f.x.x + f.y.y + f.z.z
+    let q = if t > 0.0 { Quat { x: f.y.z - f.z.y, y: f.z.x - f.x.z, z: f.x.y - f.y.x, w: 1.0 + t } }
+        else if f.x.x > f.y.y && f.x.x > f.z.z { Quat { x: 1.0 + f.x.x - f.y.y - f.z.z, y: f.y.x + f.x.y, z: f.z.x + f.x.z, w: f.y.z - f.z.y } }
+        else if f.y.y > f.z.z { Quat { x: f.y.x + f.x.y, y: 1.0 + f.y.y - f.x.x - f.z.z, z: f.z.y + f.y.z, w: f.z.x - f.x.z } }
+        else { Quat { x: f.z.x + f.x.z, y: f.z.y + f.y.z, z: 1.0 + f.z.z - f.x.x - f.y.y, w: f.x.y - f.y.x } }
+    q_unit(q)
+}
+
+/// `f` without stretch or shear, as a bone of a game moves; its joint `rest` stays where `f` puts it.
+priv fn stiff(f: Frame, rest: Vec3) -> Frame {
+    let x = v_norm(f.x)
+    let y = v_norm(v_sub(f.y, v_scale(x, v_dot(f.y, x))))
+    let g = Frame { x, y, z: v_cross(x, y), at: v3(0.0, 0.0, 0.0) }
+    g.at = v_sub(framed(f, rest), framed(g, rest))
+    g
+}
+
+/// The pose `f` as a clip of one moment, in metres.
+priv fn still_clip(name: str, rig: Rig, f: [Frame]) -> Clip {
+    let turns: Vec<Quat> = []
+    let places: Vec<Vec3> = []
+    for i in 0..rig.bones.len() {
+        let q = frame_turn(f[i])
+        let at = framed(f[i], rig.bones[i].rest)
+        if rig.bones[i].parent < 0 { turns.push(q); places.push(v_scale(at, 0.01)); continue }
+        let up = rig.bones[i].parent.to_u64()
+        let g = f[up]
+        let d = v_scale(v_sub(at, framed(g, rig.bones[up].rest)), 0.01)
+        turns.push(q_mul(q_back(frame_turn(g)), q))
+        places.push(v3(v_dot(d, g.x), v_dot(d, g.y), v_dot(d, g.z)))
+    }
+    Clip { name: name.clone(), seconds: 1.0, root: [places[0]], turns: [turns], places: [places], first: .None }
+}
+
+/// Whether two corners of a triangle lie in one place.
+priv fn same_spot(m: Mesh, t: Tri) -> bool {
+    let a = m.pos[t.a.to_u64()]
+    let b = m.pos[t.b.to_u64()]
+    let c = m.pos[t.c.to_u64()]
+    let near: f32 = 1e-6       // metres
+    v_len(v_sub(a, b)) < near || v_len(v_sub(b, c)) < near || v_len(v_sub(c, a)) < near
+}
+
+/// A part as it has to rest on the bones `f`, four to a point, to stand as it does on `soft` with all its bones; those
+/// four, and where it stands.
+priv fn rests_at(q: Part, held: [Hold], soft: [Frame], f: [Frame]) -> (Part, Vec<Held>, Vec<Vec3>) needs { std.tasks.Tasks } {
+    let four = [four_of(h) for h in held]
+    let at = stood_by(soft, held, q.pos)
+    (bent(q, unstood_by(f, four, at)), [Held { b: [h.b[0], h.b[1], h.b[2], h.b[3]], w: [h.w[0], h.w[1], h.w[2], h.w[3]] } for h in four], at)
+}
+
+/// Write outfit `outfit` into `out`: `valentina_NN.gltf` with its pictures, her skin and hair beside it, and check it.
+pub fn vale_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = vale_dress(mut p, model, work, outfit)?
+    let s = vale_studio(p, work)?
+    s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
+    // she has her hair in Unreal with the sportswear too
+    under_hair(mut s.maps[0].color, p.face, d.h)
+    for w in d.wears { s.maps.push(Maps { gain: w.maps.gain, color: w.maps.color.clone(), normal: w.maps.normal.clone() }) }
+    let pose = vale_pose(p.rig)?
+    vale_enters(mut s, p, d, pose, .None)?
+    let who = "valentina_${two(outfit)}"
+    std.sys.Fs.make_dir_all(out)?
+
+    // the soft bones hang on the bone that carries most of them
+    let big = Rig { names: p.rig.names.clone(), bones: p.rig.bones.clone(), held: [] }
+    for k in 0..2 {
+        let q = four_of(d.bust[k].hold)
+        big.names.push(if k == 0 { "bust_r" } else { "bust_l" })
+        big.bones.push(Bone { parent: q.b[0].to_i32(), rest: d.bust[k].rest })
+    }
+    let soft = vale_frames(p.rig, d, pose, .None)?
+    let f: Vec<Frame> = []
+    for i in 0..soft.len() { f.push(stiff(soft[i], big.bones[i].rest)) }
+    let rig = Rig { names: big.names.clone(), bones: [], held: [] }
+    for b in big.bones { rig.bones.push(Bone { parent: b.parent, rest: v_scale(b.rest, 0.01) }) }
+
+    // every point goes to where it has to rest for her to stand as she does in the studio
+    let m = empty_mesh()
+    let head = joint_of(p.rig, "head")?
+    let face = rests_at(p.face, d.face, soft, f)
+    let skin = rests_at(p.skin, d.skin, soft, f)
+    sew(mut face.0, mut skin.0, d.seam)
+    for q in [(8u32, SLOT_FACE), (2, SLOT_EYE_L), (3, SLOT_EYE_R), (0, SLOT_MOUTH)] { mesh_part(mut m, mut rig.held, face.0, face.1, [q.0], q.1, 0.0) }
+    mesh_part(mut m, mut rig.held, skin.0, skin.1, [1], SLOT_BODY, 1.0)
+    mesh_part(mut m, mut rig.held, bent(d.rims, d.rims.pos.clone()), hung(d.rims.pos.len(), head), [], SLOT_RIM, 0.0)
+    for i in 0..d.wears.len() {
+        let w = rests_at(d.wears[i].part, d.worn[i], soft, f)
+        mesh_part(mut m, mut rig.held, w.0, w.1, [], SLOT_WORN + i.to_u32(), 0.0)
+    }
+
+    // Unreal holds every triangle without an area, as at the tip of a stud, against all others: 45 seconds an outfit
+    m.tris = [t for t in m.tris if same_spot(m, t) == false]
+    // cloth has far more triangles than its folds need; fourteen of her have to fit on one card
+    for i in 0..d.wears.len() {
+        let k = SLOT_WORN + i.to_u32()
+        let many: u64 = 0
+        for t in m.tris { if t.mat == k { many += 1 } }
+        if many > MOST_CLOTH { m.tris = thinned(m, [k], MOST_CLOTH) }
+    }
+
+    let mats: Vec<GltfMaterial> = [
+        slot("M_Skin", 1.0, 1.0, 1.0, 0.50, "valentina_face", true, false),
+        slot("M_Unused1", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Eye", 1.0, 1.0, 1.0, 0.08, "valentina_eye_l", true, false),
+        slot("M_Unused3", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Unused4", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Unused5", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Body", 1.0, 1.0, 1.0, 0.50, "valentina_body", true, true),
+        slot("M_EyeR", 1.0, 1.0, 1.0, 0.08, "valentina_eye_r", true, false),
+        slot("M_Mouth", 0.09, 0.018, 0.014, 0.50, "", false, false),
+        slot("M_EyeRim", 0.40, 0.15, 0.115, 0.28, "", false, false),
+        slot("M_Unused10", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Unused11", 1.0, 1.0, 1.0, 0.8, "", false, false),
+    ]
+    for i in 0..d.wears.len() {
+        let w = d.wears[i]
+        // names repeat, so each piece has its number
+        let name = "${two(i)}_${w.name.replace(" ", "_")}"
+        let stem = "${who}_$name"
+        let rough: f32 = if w.kind == SURF_CLOTH { 0.85 } else if w.kind == SURF_METAL { 0.34 } else if w.name == "lenses" { 0.10 } else { 0.55 }
+        if w.maps.color.w < 64 {
+            let c = v_mul(color_at(w.maps.color, s.lin, 0.5, 0.5), w.maps.gain)
+            mats.push(slot("M_$name", c.x, c.y, c.z, rough, "", false, false))
+        } else {
+            let relief = w.maps.normal.w >= 64
+            write_png(std.path.join(out, "${stem}_c.png"), bake_color(s, i + 2, w.maps.color.w))?
+            if relief { write_png(std.path.join(out, "${stem}_n.png"), bake_normal(w.maps.normal, w.maps.color.w))? }
+            mats.push(slot("M_$name", 1.0, 1.0, 1.0, rough, stem, true, relief))
+        }
+        mats[mats.len() - 1].metal = w.kind == SURF_METAL
+    }
+    if outfit == 1 {
+        write_png(std.path.join(out, "valentina_face_c.png"), bake_color(s, 0, 4096))?
+        write_png(std.path.join(out, "valentina_body_c.png"), bake_color(s, 1, 4096))?
+        write_png(std.path.join(out, "valentina_body_n.png"), bake_normal(s.maps[1].normal, 4096))?
+        write_png(std.path.join(out, "valentina_eye_l_c.png"), bake_eye(s, 0, 1024))?
+        write_png(std.path.join(out, "valentina_eye_r_c.png"), bake_eye(s, 1, 1024))?
+    }
+    // the lashes are a groom too: as cards they would break up into dots
+    if outfit == 1 { std.sys.Fs.write(std.path.join(out, "valentina_lashes.abc"), groom_abc(d.lashes, 12, []))? }
+    // the hat presses her hair down; with everything else it is the same
+    if outfit == 1 || outfit == 11 { std.sys.Fs.write(std.path.join(out, "${if outfit == 1 { "valentina" } else { who }}_hair.abc"), groom_abc(d.hair, 24, root_uvs(d.hair, m, [SLOT_FACE])))? }
+    let path = std.path.join(out, "$who.gltf")
+    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, [], [still_clip("stand", big, f)])?
+
+    let checks: Vec<MeasureResult> = []
+    let loose: u64 = 0
+    for h in rig.held { let sum = h.w[0] + h.w[1] + h.w[2] + h.w[3]; if !((sum - 1.0).abs() < 0.01) || h.b[0].to_u64() >= rig.bones.len() { loose += 1 } }
+    checks.push(MeasureResult { what: "every point is held", ok: loose == 0, says: "$loose of ${rig.held.len()} points whose weights do not add up to 1; ${m.tris.len()} triangles, ${rig.bones.len()} bones" })
+    // what Unreal will show against what the studio shows
+    let worst: f32 = 0.0
+    let where_ = "".clone()
+    let look: Vec<(str, Vec<Vec3>, Vec<Held>, Vec<Vec3>)> = [("face", face.0.pos.clone(), face.1.clone(), face.2.clone()), ("skin", skin.0.pos.clone(), skin.1.clone(), skin.2.clone())]
+    for i in 0..d.wears.len() { let w = rests_at(d.wears[i].part, d.worn[i], soft, f); look.push((d.wears[i].name.clone(), w.0.pos.clone(), w.1.clone(), w.2.clone())) }
+    for q in look {
+        let now = stood(f, q.2, q.1)
+        for i in 0..now.len() { let off = v_len(v_sub(now[i], q.3[i])); if off > worst { worst = off; where_ = q.0.clone() } }
+    }
+    checks.push(MeasureResult { what: "stands as in the studio", ok: worst < 0.05, says: "$worst cm off at most, on her ${where_}" })
+    let back = load_gltf(path, 0)?
+    checks.push(MeasureResult { what: "reads back", ok: back.tris.len() == m.tris.len(), says: "${back.tris.len()} of ${m.tris.len()} triangles" })
+    checks
+}
+
+test "a bone's turn survives the way into a clip" {
+    let up = v3(0.0, 0.0, 1.0)
+    for deg in [0.0f32, 35.0, -120.0, 179.0] { for axis in [v3(1.0, 0.0, 0.0), v3(0.3, -0.8, 0.5), up] {
+        let f = Frame { x: about(v3(1.0, 0.0, 0.0), axis, deg), y: about(v3(0.0, 1.0, 0.0), axis, deg), z: about(up, axis, deg), at: v3(0.0, 0.0, 0.0) }
+        let q = frame_turn(f)
+        assert(v_len(v_sub(q_turned(q, v3(1.0, 0.0, 0.0)), f.x)) < 1e-3 && v_len(v_sub(q_turned(q, up), f.z)) < 1e-3)
+    } }
+}

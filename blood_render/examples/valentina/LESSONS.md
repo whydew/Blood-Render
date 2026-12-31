@@ -37,6 +37,22 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 | Freckles in rows | A weak random number | Mix the cell's three numbers with large, unrelated factors | `valentina_skin.blood` |
 | Ankle and knee shading vanished after blending the neck seam | Points doubled along the seams of the skin picture were taken for mesh edges | Join points at the same place before looking for edges | `valentina_body.blood` |
 
+## Into Unreal
+
+`valentina export` writes an outfit, `ue_bridge/line_up.py` brings all of them in.
+
+| What you see | Cause | Fix | Where |
+|---|---|---|---|
+| Points would lose half their bones | Unreal's glTF reader takes four bones a point, she has eight | Keep the four strongest and work out anew where each point rests, so that the standing pose stays exact (under 0.001 cm off) | `rests_at` in `valentina_out.blood` |
+| She keeps her arms out, though the clip is right | `set_animation_mode` before `override_animation_data`: the mode does not change any more, so the clip is never loaded | Call only `override_animation_data` | `line_up.py` |
+| Black hair looks grey | Unreal's hair scatters more light than the studio's | 0.3 of the colour, hardly any specular | `hair_material` in `line_up.py` |
+| Lashes break up into dots | They were cards 0.14 mm wide | A groom of their own | `valentina_out.blood` |
+| Lashes smear black over the eyes | A groom's shadow is coarse | No shadow from the lashes | `line_up.py` |
+| Red along the hairline | The usual subsurface profile scatters red nearly 3 cm deep | A mean free path of 0.8 cm, less red | `line_up` in `line_up.py` |
+| Unreal crashes, out of video memory | All outfits were brought in within one frame; Unreal gives video memory back only between frames. Shorts had 177,000 triangles | One outfit a step, frames in between; no piece over 40,000 triangles | `step_by_step` in `line_up.py`, `valentina_out.blood` |
+| Building one mesh takes 45 seconds | 7,000 triangles without an area, at the tips of studs and buckles: each is held against all others when tangents are made | Leave them out | `same_spot` in `valentina_out.blood` |
+| Prints on the clothes are a blur; face and chest differ in sharpness where they meet | Pictures that stream stayed at their smallest size | They never stream | `picture` in `line_up.py` |
+
 ## Tried and dropped
 
 - **Rounding the sports bra's corners under the arms.** Tried twice, and both times the edge tore into tongues of skin, because the cloth came closer than 2 mm. The corners stay square.

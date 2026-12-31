@@ -691,7 +691,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "valentina" {
-                if args.len() < 4 { fail blood_render.Err { msg: "usage: valentina look|mould|near|paint|match|paintbody|hair|wear|trials|sway|film <work> <face-model-dir> [outfit 0-13] [trials: pose 0-7 from near] [film: act 0 squat, 1 run, 2 dance; from; to; skip; height; camera degrees from the front]" } }
+                if args.len() < 4 { fail blood_render.Err { msg: "usage: valentina look|mould|near|paint|match|paintbody|hair|wear|trials|sway|export|film <work> <face-model-dir> [outfit 0-13] [trials: pose 0-7 from near] [film: act 0 squat, 1 run, 2 dance; from; to; skip; height; camera degrees from the front]" } }
                 let p = blood_render.vale_sits()?
                 let model = blood_render.vale_face(args[3])?
                 let says = provide { std.tasks.PoolTasks } { blood_render.vale_run(mut p, model, args[2], args[1], args[4..])? }
