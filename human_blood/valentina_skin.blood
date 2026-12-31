@@ -10,7 +10,11 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
     let lin = srgb_table()
     let cams = vale_sights(work)
     // where neck and chest lie once the head stands on her body
+    let portrait = p.face.pos.clone()
+    vale_shape(mut p, work)?
     let below = texels(p.face, 8, 0.0, VSKIN_N, p.face.pos, p.face.nrm)
+    p.face.pos = portrait
+    part_normals(mut p.face)
     take_head(mut p, model, work)
     let tri: Vec<u32> = []
     for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 { for c in 0..3 { tri.push(p.face.tri[t * 3 + c]) } } }
@@ -57,12 +61,11 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
         set.push(old)
         detail.push(detail_of(drawn, lin))
     }
+    let profile = read_png(std.path.join(work, "in/portrait-bald-side.png"))?
     let usual = usual_of(set[2])
     let soft: [Image; 2] = [shrunk(list[0].d.img, lin), shrunk(list[2].d.img, lin)]
     let tone = list[0].d.tone
-    let marks = read_png(std.path.join(work, "in/mask-marks.png"))?
     let own = read_png(std.path.join(work, "in/face-albedo.png"))?
-    let red = read_png(std.path.join(work, "in/mask-blush.png"))?
     let sum = v3(0.0, 0.0, 0.0)
     let n: f32 = 0.0
     for i in 0..(ts.len() / 101) { let t = ts[i * 101]; if t.on {
@@ -167,7 +170,7 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
             let shade = sstep(0.0, 26.0, under) * sstep(150.0, 40.0, under) * sstep(1.0, 5.0, t.p.y)
             mix = v_mix(mix, v_scale(v_mul(tone, v3(0.93, 0.93, 0.87)), 1.0 - 0.10 * shade), 0.94 * std.f32.max(sstep(-14.0, 12.0, under), std.f32.max(sstep(138.5, 135.0, t.p.z), sstep(11.0, 13.0, t.p.x.abs()))))
             mix = v_mix(mix, v_mul(tone, VALE_TAN), sstep(136.0, 130.0, t.p.z))
-            mix = v_mix(mix, skin_life(mix, t.p), sstep(139.0, 134.0, t.p.z))
+            mix = v_mix(mix, skin_life(mix, below[y * VSKIN_N + x].p), sstep(139.0, 134.0, t.p.z))
             if !(mix.x >= 0.0) { mix = v_mul(tone, v3(0.93, 0.93, 0.87)) }
             // the cleaned portraits keep a smear of lashes and brow at the temple: skin from nearer the ear goes there
             let ox = (t.p.x.abs() - 5.0) / 2.5
@@ -248,66 +251,98 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
                 let off = line_off([(526.0, 472.0), (520.0, 489.0), (524.0, 517.0), (535.0, 544.0), (552.0, 566.0), (574.0, 580.0)], beside)
                 mix = v_mix(mix, v_mul(mix, v3(0.62, 0.44, 0.40)), 0.75 * sstep(5.0, 0.5, off))
             }
-            // the tail of her liner, which the front view stretches into a notched bar: one curved wing on even skin
-            if t.p.y > 1.5 && t.p.x.abs() > 3.0 {
-                let u = (beside.0 - 763.0) * 3.333
-                let v = (beside.1 - 371.0) * 3.333
-                if u > 200.0 && u < 410.0 && v > 215.0 && v < 365.0 {
-                    let up = table_at([(250.0, 256.0), (285.0, 268.0), (330.0, 276.0), (370.0, 272.0), (410.0, 264.0)], u)
-                    let low = table_at([(250.0, 259.0), (262.0, 275.0), (280.0, 291.0), (305.0, 303.0), (340.0, 311.0), (410.0, 315.0)], u)
-                    let here = sstep(410.0, 392.0, u)
-                    let round = sstep(380.0, 345.0, u) * sstep(205.0, 240.0, u) * sstep(218.0, 240.0, v) * sstep(362.0, 335.0, v)
-                    let c = color_at(soft[1], lin, (beside.0 - 9.0) / 1254.0, (beside.1 + 15.0) / 1254.0)
-                    let l = light_on(list[2].d, v3(t.n.x.abs(), t.n.y, t.n.z))
-                    let even = v_mul(v3(c.x / std.f32.max(0.6, l.x), c.y / std.f32.max(0.6, l.y), c.z / std.f32.max(0.6, l.z)), v_mul(far, plain))
-                    // smoky close to the line
-                    let near_it = sstep(32.0, 4.0, std.f32.max(up - v, v - low))
-                    mix = v_mix(mix, v_mul(even, v_mix(v3(0.86, 0.72, 0.74), v3(0.70, 0.54, 0.54), near_it)), 0.80 * round)
-                    let line = here * sstep(248.0, 254.0, u) * sstep(-2.5, 1.5, v - up) * sstep(-2.5, 1.5, low - v)
-                    mix = v_mix(mix, v3(0.018, 0.014, 0.014), 0.96 * line)
+            // the front view draws the tail of one brow as a box: it gets that of the other
+            if t.p.y > 3.0 && t.p.x > 4.0 {
+                let there = sstep(474.0, 467.0, look.0) * sstep(438.0, 446.0, look.0) * sstep(380.0, 387.0, look.1) * sstep(420.0, 413.0, look.1)
+                if there > 0.0 {
+                    let q = v3(11.0 / cams[0].k - t.p.x, t.p.y, t.p.z - 6.0 / cams[0].k)
+                    let at = seen_at(cams[0], q)
+                    let c = color_at(list[0].d.img, lin, at.0 / 1254.0, at.1 / 1254.0)
+                    let l = light_on(list[0].d, t.n)
+                    mix = v_mix(mix, v_mul(v3(c.x / std.f32.max(0.92, l.x), c.y / std.f32.max(0.92, l.y), c.z / std.f32.max(0.92, l.z)), far), there)
                 }
             }
+            // The two temples turn at different depths. Place both wings in the front portrait.
+            let across = (look.0 - 643.0).abs()
+            if t.p.y > 1.5 && across > 117.0 && across < 211.0 && look.1 > 432.0 && look.1 < 502.0 {
+                let u = across
+                let v = look.1
+                let up = table_at([(118.0, 452.0), (135.0, 454.0), (145.0, 457.0), (155.0, 458.0), (164.0, 457.0), (174.0, 452.0)], u)
+                let low = table_at([(118.0, 455.0), (135.0, 466.0), (145.0, 467.0), (155.0, 465.0), (164.0, 460.0), (174.0, 452.0)], u)
+                let gap = std.f32.max(up - v, v - low)
+                let fade = sstep(125.0, 136.0, u) * sstep(211.0, 190.0, u) * sstep(432.0, 447.0, v) * sstep(502.0, 477.0, v)
+                let haze = v_mul(tone, v_mix(v3(0.88, 0.78, 0.77), v3(0.51, 0.36, 0.34), sstep(12.0, 0.0, gap) * sstep(184.0, 166.0, u)))
+                mix = v_mix(mix, haze, fade * (0.78 + 0.22 * sstep(13.0, 1.0, gap)))
+                mix = v_mix(mix, v3(0.026, 0.019, 0.018), 0.96 * sstep(118.0, 129.0, u) * sstep(174.0, 165.0, u) * sstep(1.0, -0.65, gap))
+            }
             // no streak runs down from the inner eye
-            if t.p.y > 4.0 && t.n.x.abs() > 0.2 && t.p.x.abs() > 1.2 {
-                let k = sstep(894.0, 904.0, beside.0) * sstep(930.0, 918.0, beside.0) * sstep(484.0, 500.0, beside.1) * sstep(570.0, 545.0, beside.1) * sstep(0.2, 0.45, t.n.x.abs())
+            if t.p.y > 4.0 && t.p.x.abs() > 0.75 {
+                let k = sstep(875.0, 893.0, beside.0) * sstep(954.0, 935.0, beside.0) * sstep(475.0, 493.0, beside.1) * sstep(615.0, 568.0, beside.1) * sstep(0.75, 1.1, t.p.x.abs()) * sstep(2.5, 1.85, t.p.x.abs()) * sstep(0.03, 0.34, t.n.x.abs())
                 if k > 0.0 {
                     let c = color_at(soft[1], lin, beside.0 / 1254.0, beside.1 / 1254.0)
                     let l = light_on(list[2].d, v3(t.n.x.abs(), t.n.y, t.n.z))
                     let even = v_mul(v3(c.x / std.f32.max(0.6, l.x), c.y / std.f32.max(0.6, l.y), c.z / std.f32.max(0.6, l.z)), v_mul(far, plain))
-                    mix = v_mix(mix, v3(std.f32.max(mix.x, even.x), std.f32.max(mix.y, even.y), std.f32.max(mix.z, even.z)), 0.7 * k)
+                    mix = v_mix(mix, v3(std.f32.max(mix.x, even.x), std.f32.max(mix.y, even.y), std.f32.max(mix.z, even.z)), 0.53 * k)
                 }
             }
+            // A shallow groove below the tear duct catches more reflected light than the direct lamps give it.
+            let groove = (beside.0 - 910.0 - 0.09 * (beside.1 - 500.0)) / 11.0
+            let fill = sstep(478.0, 505.0, beside.1) * sstep(604.0, 560.0, beside.1) * sstep(4.8, 3.8, t.p.x.abs()) * sstep(1.1, 2.3, t.p.x.abs())
+            mix = v_scale(mix, 1.0 + 0.12 * fill * std.f32.exp(-groove * groove))
             // the round of the wing as the profile draws it
             if t.p.y > 5.0 && t.p.x.abs() > 0.9 && t.p.x.abs() < 2.7 && t.p.z < 151.5 {
-                let off = line_off([(949.0, 566.0), (941.0, 575.0), (940.0, 586.0), (944.0, 597.0), (957.0, 604.0), (969.0, 599.0)], beside)
-                mix = v_mix(mix, v_mul(mix, v3(0.66, 0.46, 0.42)), 0.6 * sstep(0.45, 0.75, t.n.x.abs()) * sstep(4.0, 0.5, off))
+                let off = line_off([(945.0, 563.0), (936.0, 573.0), (935.0, 586.0), (942.0, 596.0), (955.0, 601.0), (969.0, 596.0)], beside)
+                mix = v_mix(mix, v_mul(mix, v3(0.66, 0.46, 0.42)), 0.80 * sstep(0.3, 0.65, t.n.x.abs()) * sstep(5.0, 0.6, off))
             }
             // the pencil line about each wing of the nose
             if t.p.y > 5.0 && look.1 > 555.0 && look.1 < 625.0 {
                 let far_off = std.f32.min(line_off(VALE_WINGS[0], look), line_off(VALE_WINGS[1], look))
                 mix = v_mix(mix, v_mul(tone, v3(0.50, 0.36, 0.33)), 0.62 * sstep(3.2, 0.4, far_off))
             }
-            // freckles
-            let spot = lin[marks.data[i].to_u64()] * sstep(2.0, 4.0, t.p.y) * sstep(147.4, 148.6, t.p.z)
-            mix = v_mix(mix, v3(0.300, 0.067, 0.022), 0.0 * std.f32.min(1.0, 2.0 * spot))
-            // many more, small and pale, over nose and cheeks
-            let near = sstep(4.0, 6.0, t.p.y) * sstep(146.5, 148.5, t.p.z) * sstep(153.6, 152.0, t.p.z) * (1.0 - eye) * (1.0 - mouth)
+            // Small, irregular freckles across the nose and cheeks.
+            let near = sstep(4.0, 6.0, t.p.y) * sstep(146.5, 148.5, t.p.z) * std.f32.max(sstep(153.6, 152.0, t.p.z), sstep(155.0, 153.8, t.p.z) * sstep(1.5, 1.0, t.p.x.abs())) * (1.0 - eye) * (1.0 - mouth)
             let fine = if near > 0.0 { near * dots(t.p) } else { 0.0 }
-            mix = v_mix(mix, v_mul(mix, v3(0.76, 0.46, 0.38)), std.f32.min(1.0, 0.60 * turned + 0.15) * fine)
-            mix = v_mix(mix, v_mul(tone, v3(1.0, 0.62, 0.60)), 0.0 * lin[red.data[i].to_u64()] * (1.0 - eye))
+            mix = v_mix(mix, v_mul(mix, v3(0.76, 0.46, 0.38)), std.f32.min(1.0, 0.29 * turned + 0.12 + 0.35 * sstep(149.6, 151.0, t.p.z) * sstep(4.4, 3.0, t.p.x.abs()) + 0.45 * sstep(1.6, 1.0, t.p.x.abs()) * sstep(149.8, 150.8, t.p.z)) * fine)
             // her lips are rose, not orange
             mix = v_mix(mix, v_mul(mix, v3(0.97, 1.02, 1.08)), mouth * sstep(2.0, 2.9, mix.x / std.f32.max(0.001, mix.y)))
             // her brows are darker than their hairs drawn from near
             let brow = sstep(1.3, 1.7, t.p.z - ball.c.z) * sstep(4.6, 4.0, t.p.z - ball.c.z) * sstep(4.0, 5.0, t.p.y) * sstep(0.80, 0.55, lum(mix) / lum(tone))
             mix = v_mix(mix, v_mul(mix, v3(0.70, 0.74, 0.78)), brow)
             // the crown and the back of the head, which the portraits see aslant or not at all, are of one tone
-            let scalp = std.f32.max(sstep(157.2, 160.8, t.p.z), sstep(-2.0, -6.5, t.p.y) * sstep(137.0, 143.0, t.p.z)) * (1.0 - ear)
+            let scalp = std.f32.max(sstep(157.2, 163.2, t.p.z), sstep(-2.0, -6.5, t.p.y) * sstep(137.0, 143.0, t.p.z)) * (1.0 - ear)
             mix = v_mix(mix, v_mul(tone, v3(0.78, 0.92, 1.01)), scalp)
+            // Use the side portrait directly on the temple. A front projection stretches
+            // the skin into stripes here. Carry the grain around the corner of the orbit.
+            let sx = beside.0
+            let sy = beside.1
+            let side_skin = sstep(633.0, 700.0, sx) * sstep(935.0, 855.0, sx) * sstep(304.0, 370.0, sy) * sstep(579.0, 512.0, sy) * sstep(3.45, 4.45, t.p.x.abs())
+            if side_skin > 0.0 {
+                let bare_side = sstep(855.0, 821.0, sx)
+                let brows = sstep(376.0, 393.0, sy) * sstep(423.0, 405.0, sy) * sstep(785.0, 817.0, sx)
+                let makeup = sstep(826.0, 844.0, sx) * sstep(436.0, 453.0, sy) * sstep(483.0, 466.0, sy)
+                let grain = color_at(detail[2], table, (680.0 + (sx - 670.0) * 0.68) / 1254.0, sy / 1254.0)
+                let base = v_mul(tone, v3(0.95, 0.94, 0.92))
+                let clean = v_mix(v_mix(mix, base, 0.48), base, bare_side)
+                mix = v_mix(mix, v_mul(clean, grain), side_skin * (1.0 - brows) * (1.0 - makeup))
+            }
+            // Use the short, split brow tail from the profile instead of stretching the front tip.
+            let tail = sstep(790.0, 808.0, sx) * sstep(851.0, 841.0, sx) * sstep(377.0, 390.0, sy) * sstep(422.0, 407.0, sy) * sstep(3.6, 4.8, t.p.x.abs())
+            if tail > 0.0 {
+                let hairs = color_at(profile, lin, (sx + 14.0) / 1254.0, (sy - 5.0) / 1254.0)
+                mix = v_mix(mix, if t.p.x > 0.0 { v_mul(hairs, v3(1.05, 1.02, 1.0)) } else { v_mul(tone, plain) }, tail)
+            }
+            let brow_bone = sstep(820.0, 855.0, sx) * sstep(920.0, 890.0, sx) * sstep(393.0, 404.0, sy) * sstep(438.0, 422.0, sy)
+            if brow_bone > 0.0 {
+                let clean = v_mul(tone, color_at(detail[2], table, (sx - 120.0) / 1254.0, sy / 1254.0))
+                mix = v_mix(mix, clean, 0.87 * brow_bone * sstep(0.32, 0.65, lum(mix) / lum(tone)))
+            }
             // pores and a little unevenness
             let bare = (1.0 - eye) * (1.0 - mouth) * (1.0 - rim)
             let pore = noise3(v_scale(v3(t.p.x + 20.0, t.p.y, t.p.z), 17.0), 92) + 0.6 * noise3(v_scale(v3(t.p.x + 20.0, t.p.y, t.p.z), 33.0), 93)
             mix = v_scale(mix, 1.0 + 0.020 * pore * bare)
-            mix = collar_bones(mix, below[y * VSKIN_N + x].p)
+            let chest = below[y * VSKIN_N + x].p
+            let seam = sstep(121.0, 117.0, chest.z) * sstep(17.0, 10.0, chest.x.abs())
+            mix = collar_bones(v_mix(mix, skin_life(v_mul(tone, VALE_TAN), chest), seam), chest)
             let mottle = noise3(v_scale(v3(t.p.x + 20.0, t.p.y, t.p.z), 5.5), 94) * bare
             mix = v3(mix.x, mix.y * (1.0 - 0.075 * mottle), mix.z * (1.0 - 0.085 * mottle))
             row[x * 3] = srgb_byte(mix.x * WARMTH.x)
@@ -356,7 +391,7 @@ priv fn line_off(at: [(f32, f32)], q: (f32, f32)) -> f32 {
 
 /// Round freckles strewn through space, small and of many sizes: 1 inside one.
 priv fn dots(p: Vec3) -> f32 {
-    let cell: f32 = 0.17
+    let cell: f32 = 0.19
     let q = v_scale(v3(p.x + 20.0, p.y + 20.0, p.z), 1.0 / cell)
     let best: f32 = 0.0
     for i in 0..27u64 {
@@ -364,10 +399,10 @@ priv fn dots(p: Vec3) -> f32 {
         let y = q.y.floor() + (i / 3 % 3).to_f32() - 1.0
         let z = q.z.floor() + (i / 9).to_f32() - 1.0
         let id = x.to_u64() * 73856093 + y.to_u64() * 19349663 + z.to_u64() * 83492791
-        if rnd(id, 611) > 0.62 { continue }
+        if rnd(id, 611) > 0.80 { continue }
         let d = v_len(v_sub(q, v3(x + rnd(id, 612), y + rnd(id, 613), z + rnd(id, 614))))
-        let r = 0.20 + 0.34 * rnd(id, 615) * rnd(id, 616)
-        best = std.f32.max(best, sstep(r, 0.45 * r, d) * (0.45 + 0.55 * rnd(id, 617)))
+        let r = 0.24 + 0.34 * rnd(id, 615) * rnd(id, 616)
+        best = std.f32.max(best, sstep(r, 0.20 * r, d) * (0.45 + 0.55 * rnd(id, 617)))
     }
     best
 }

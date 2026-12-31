@@ -541,7 +541,7 @@ priv fn drawn_maps(piece: Piece, f: [Frame], s: ValeSheet, weave: Weave, base: V
             // the sportswear is one plain grey; seams and shading of the drawing stay faint
             let l = std.num.clamp(lum(c) / std.f32.max(0.001, lum(plain_tone)), 0.35, 1.5)
             let d = ts[i].p.z - 103.4
-            let g = 0.088 * std.f32.lerp(1.0, l, 0.45) * (if layer == 1 { 1.0 - 0.45 * sstep(0.16, 0.05, d.abs()) } else { 1.0 })
+            let g = 0.088 * std.f32.lerp(1.0, l, 0.45) * (if layer == 1 { 1.0 - 0.24 * sstep(0.16, 0.05, d.abs()) } else { 1.0 })
             // the stitched band over the hem of the shorts
             let e = ts[i].p.z - short_hem(ts[i].p)
             if layer == 0 && ts[i].p.z < 78.0 { g = g * (1.0 - 0.40 * sstep(0.13, 0.04, (e - 1.45).abs()) - 0.22 * sstep(0.09, 0.03, (e - 1.10).abs())) }
@@ -625,7 +625,7 @@ priv fn drawn_wear(name: str, c: Shell, f: [Frame], s: ValeSheet, layer: u64, we
 /// The grey sportswear of the body sheet.
 priv fn sportswear(body: Shell, f: [Frame], s: ValeSheet) -> Vec<Wear> needs { std.tasks.Tasks } {
     let grey = v3(0.16, 0.16, 0.165)
-    let bra = drawn_cloth(body, f, s, 1, { p, arm, down => arm < 0.98 && p.z > 92.0 && p.z < 134.0 }, { p, n, arm, down => 0.24 }, 24, false, { p, d => if p.z < 105.0 { p.z - 101.0 } else { d } })
+    let bra = drawn_cloth(body, f, s, 1, { p, arm, down => arm < 0.98 && p.z > 92.0 && p.z < 134.0 }, { p, n, arm, down => 0.24 + 0.20 * sstep(0.08, 0.35, arm) }, 24, false, { p, d => if p.z < 105.0 { p.z - 101.0 } else { d } })
     // its band is tight about the ribs
     for i in 0..bra.pos.len() {
         let d = v_sub(bra.pos[i], bra.under[i])
@@ -633,6 +633,7 @@ priv fn sportswear(body: Shell, f: [Frame], s: ValeSheet) -> Vec<Wear> needs { s
         let q = v_mix(bra.pos[i], v_add(bra.under[i], v_scale(d, 0.3 / std.f32.max(0.3, far))), sstep(107.5, 103.5, bra.pos[i].z))
         bra.pos[i] = v3(q.x, q.y, bra.pos[i].z)
     }
+    even_rim(mut bra, 90, 105.0)
     even_hem(mut bra, 0.16)
     let shorts = drawn_cloth(body, f, s, 0, { p, arm, down => arm < 0.05 && p.z > 58.0 && p.z < 98.0 }, { p, n, arm, down => 0.12 }, 12, false, { p, d =>
         // the waistband runs in one line, low in front
@@ -685,15 +686,16 @@ priv fn gusset(mut w: Wear, f: [Frame]) needs { std.tasks.Tasks } {
     for i in 0..ts.len() { if ts[i].on {
         let q = ts[i].p
         let k = sstep(9.0, 6.0, q.x.abs()) * sstep(79.5, 77.0, q.z) * (if q.y > 0.0 { sstep(0.55, 0.25, ts[i].n.y) } else { 1.0 })
+        let band = 0.36 * sstep(0.16, 0.04, (q.z - short_hem(q) - 1.45).abs())
         let seam = if q.y > -2.0 { sstep(86.0, 84.5, q.z) * (0.24 * sstep(0.12, 0.03, q.x.abs()) - 0.10 * sstep(0.10, 0.02, (q.x.abs() - 0.30).abs())) } else { 0.0 }
         for c in 0..3 {
             let own = lin[w.maps.color.data[i * 3 + c].to_u64()]
-            w.maps.color.data[i * 3 + c] = srgb_byte(std.f32.lerp(own, sum[c] / std.f32.max(1.0, sum[3]), k) * (1.0 - seam))
+            w.maps.color.data[i * 3 + c] = srgb_byte(std.f32.lerp(own, sum[c] / std.f32.max(1.0, sum[3]) * (1.0 - band), k) * (1.0 - seam))
         }
     } }
 }
 
-pub struct ValeDressed { size: f32, hair: Strands, lashes: Strands, wears: Vec<Wear>, h: Head, seam: Vec<(u32, u32)>, soft: SoftRig, skin: Vec<Hold>, worn: Vec<Vec<Hold>> }
+pub struct ValeDressed { size: f32, hair: Strands, lashes: Strands, rims: Part, wears: Vec<Wear>, h: Head, seam: Vec<(u32, u32)>, soft: SoftRig, skin: Vec<Hold>, worn: Vec<Vec<Hold>> }
 
 /// The body of the engine itself: how its small bones follow a bend.
 const VALE_BENDS: str = "D:/Epic Games/UE_5.9/Engine/Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA/SKM_Body.dna"
@@ -727,8 +729,9 @@ pub fn vale_dress(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> Va
         for w in wears { if w.name == "sports bra" || w.name == "top" && !sleeves || w.name == "bottoms" || w.name == "sports shorts" { hide_in(mut p.skin, stood(f, p.skin_held, p.skin.pos), stood(f, w.held, w.part.pos), w.part.tri) } }
     }
     // as far off as on a sheet single lashes would break up into dots
+    let rims = vale_rims(p.face)
     let lashes = vale_lashes(p.face)
-    for i in 0..lashes.wide.len() { lashes.wide[i] *= 1.4 }
+    for i in 0..lashes.wide.len() { lashes.wide[i] *= 1.0 }
     // bent, she keeps her flesh as a MetaHuman does in Unreal; as she stands here nothing moves by that
     let soft = soft_rig(VALE_BENDS)?
     let g = stand_soft(p.rig, soft, vale_pose(p.rig)?)
@@ -737,7 +740,8 @@ pub fn vale_dress(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> Va
     let head = joint_of(p.rig, "head")?
     hair.pts = unstood(g, hung(hair.pts.len(), head), stood(f, hung(hair.pts.len(), head), hair.pts))
     lashes.pts = unstood(g, hung(lashes.pts.len(), head), stood(f, hung(lashes.pts.len(), head), lashes.pts))
-    ValeDressed { size, hair, lashes, wears, h, seam, soft, skin: holds.0, worn: holds.1 }
+    rims.pos = unstood(g, hung(rims.pos.len(), head), stood(f, hung(rims.pos.len(), head), rims.pos))
+    ValeDressed { size, hair, lashes, rims, wears, h, seam, soft, skin: holds.0, worn: holds.1 }
 }
 
 priv fn tie_cube(p: Vec3) -> u64 {
@@ -1067,6 +1071,7 @@ pub fn vale_enters(mut s: Studio, p: Sitter, d: ValeDressed, bends: [Bend]) fail
     add_part(mut s.surf, face, [8], SURF_SKIN, 0, 0.0)
     add_part(mut s.surf, face, [2], SURF_EYE, 0, 0.0)
     add_part(mut s.surf, face, [3], SURF_EYE, 1, 0.0)
+    add_part(mut s.surf, bent(d.rims, stood(f, hung(d.rims.pos.len(), head), d.rims.pos)), [], SURF_CARUNCLE, 0, 0.0)
     add_part(mut s.surf, face, [0], SURF_MOUTH, 0, 0.0)
     s.eyes = [vale_eye(face, 2), vale_eye(face, 3)]
     add_part(mut s.surf, skin, [1], SURF_SKIN, 1, 1.0)
@@ -1158,7 +1163,7 @@ priv fn leg_hole(p: Vec3, d: f32, short: bool) -> f32 {
 /// The hem of the sports shorts at a place.
 priv fn short_hem(p: Vec3) -> f32 {
     let x = p.x.abs()
-    std.f32.lerp(table_at([(0.0, 70.5), (0.7, 69.8), (1.5, 68.2), (2.6, 67.4), (5.0, 67.0), (8.0, 67.2), (12.0, 68.2), (17.0, 69.6)], x), table_at([(0.0, 70.5), (0.7, 70.1), (1.5, 69.2), (2.6, 68.8), (6.0, 69.6), (12.0, 71.0), (17.0, 71.7)], x), sstep(-5.0, 4.0, p.y))
+    std.f32.lerp(table_at([(0.0, 67.9), (0.7, 67.8), (1.5, 67.6), (2.6, 67.4), (5.0, 67.0), (8.0, 67.2), (12.0, 68.2), (17.0, 69.6)], x), table_at([(0.0, 70.5), (0.7, 70.1), (1.5, 69.2), (2.6, 68.8), (6.0, 69.6), (12.0, 71.0), (17.0, 71.7)], x), sstep(-5.0, 4.0, p.y))
 }
 
 /// Between her legs no view shows the cloth: there it is whole.

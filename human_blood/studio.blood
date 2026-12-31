@@ -55,6 +55,7 @@ pub struct Eyeball {
     pub gaze: Vec3
     pub r: f32
     pub iris: f32       // its radius, centimetres
+    pub portrait: bool  // fitted tear ducts and gaze-relative catchlights
 }
 
 /// One figure of a sheet: from where it is seen and where it stands on the paper (all in sheet pixels).
@@ -469,7 +470,7 @@ priv fn surface_look(s: Studio, t: SurfTri, hb: f32, hc: f32, v: Vec3) -> Shown 
     if t.kind == SURF_CARUNCLE {
         // wet pink rim; under the upper lashes it is dark
         let top = sstep(0.10, 0.30, p.z - s.eyes[0].c.z)
-        alb = v_mix(v3(0.46, 0.17, 0.13), v3(0.045, 0.022, 0.018), top)
+        alb = v_mix(if s.eyes[0].portrait { v3(0.32, 0.135, 0.11) } else { v3(0.46, 0.17, 0.13) }, v3(0.045, 0.022, 0.018), top)
         rough = 0.28
     } else if t.kind == SURF_METAL || t.kind == SURF_RUBBER {
         alb = color_at(s.maps[t.tex.to_u64()].color, s.lin, 0.5, 0.5)
@@ -1040,7 +1041,7 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
         // darker towards the outer corner and under the upper lid
         let inner = sstep(0.1, 0.4, if e.c.x > 0.0 { -n.x } else { n.x })
         let dim = std.f32.lerp(std.f32.lerp(0.66, 1.0, inner), 1.0, sstep(0.45, 0.88, v_dot(n, e.gaze))) * std.f32.lerp(1.0, 0.72, sstep(0.05, 0.42, n.z))
-        white = v3(white.x * 0.70 * dim, white.y * 0.65 * dim, white.z * 0.655 * dim)
+        white = if e.portrait { v3(white.x * 0.84 * dim, white.y * 0.78 * dim, white.z * 0.78 * dim) } else { v3(white.x * 0.70 * dim, white.y * 0.65 * dim, white.z * 0.655 * dim) }
     }
     let alb = white
     if front && rho < 1.12 {
@@ -1073,7 +1074,12 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64) -> L
         // a drawn eye is a ball between lids: shaded far down from the upper one and into both corners, pink in the inner
         let inward = if e.c.x > 0.0 { -n.x } else { n.x }
         alb = v_scale(alb, (1.0 - 0.42 * sstep(-0.05, 0.34, n.z - e.gaze.z)) * (1.0 - (if inward > 0.0 { 0.10 } else { 0.38 }) * sstep(0.62, 0.95, inward.abs())))
-        alb = v_mix(alb, v_mul(alb, v3(1.10, 0.72, 0.66)), sstep(0.50, 0.80, inward))
+        if e.portrait {
+            // The tear duct narrows the exposed white at the inner corner.
+            let duct = sstep(0.25, 0.54, inward + 0.48 * (n.z - e.gaze.z + 0.10).abs())
+            alb = v_mix(alb, v3(0.32, 0.135, 0.105), duct)
+            alb = v_scale(alb, 1.0 - 0.25 * sstep(0.65, 0.91, -inward))
+        } else { alb = v_mix(alb, v_mul(alb, v3(1.10, 0.72, 0.66)), sstep(0.50, 0.80, inward)) }
     }
     let irr = v3(0.0, 0.0, 0.0)
     let o = v_add(p, v_scale(n, 0.05))
@@ -1105,9 +1111,9 @@ priv fn eye_glint(e: Eyeball, view: View, n: Vec3, rho: f32, round: bool) -> Vec
     let rz = v_dot(r, view.d)
     let spec: f32 = 0.0
     if rz > 0.0 {
-        let a = (rx + (if round { 0.02 } else { 0.30 })).abs()
-        let b = (ry - (if round { 0.20 } else { 0.46 })).abs()
-        spec = if round { 0.50 * sstep(0.150, 0.05, (a * a + 0.7 * b * b).sqrt()) } else { 0.95 * sstep(0.14, 0.09, a) * sstep(0.17, 0.11, b) }
+        let a = (rx + (if round && e.portrait { 0.24 - 1.7 * v_dot(e.gaze, view.r) } else if round { 0.02 } else { 0.30 })).abs()
+        let b = (ry - (if round && e.portrait { 0.29 + 1.35 * e.gaze.z } else if round { 0.20 } else { 0.46 })).abs()
+        spec = if round && e.portrait { 0.46 * sstep(0.165, 0.04, (a * a + 0.7 * b * b).sqrt()) } else if round { 0.50 * sstep(0.150, 0.05, (a * a + 0.7 * b * b).sqrt()) } else { 0.95 * sstep(0.14, 0.09, a) * sstep(0.17, 0.11, b) }
         if !round { spec += 0.10 * sstep(0.22, 0.12, (rx - 0.5).abs()) * sstep(0.3, 0.2, (ry - 0.15).abs()) }
     }
     let sky = 0.018 * unit01(ry + 0.4)

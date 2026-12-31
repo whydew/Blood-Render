@@ -113,6 +113,9 @@ priv fn usual_of(img: Image) -> Vec3 {
 /// The skin of her forehead's detail spread over places no portrait shows, `size` of its pixels to the centimetre.
 priv fn grown_skin(img: Image, table: [f32], p: Vec3, n: Vec3, size: f32) -> Vec3 {
     let fold: fn(f32, f32) -> f32 = { v, w => let t = (v / w).abs() % 2.0; w * (if t > 1.0 { 2.0 - t } else { t }) }
+    // folded back and forth it would show its mirror: it runs in waves
+    let at = v_scale(v3(p.x + 40.0, p.y + 40.0, p.z), 0.22)
+    let p = v_add(p, v3(2.6 * noise3(at, 571), 2.6 * noise3(at, 572), 2.6 * noise3(at, 573)))
     let sum = v3(0.0, 0.0, 0.0)
     let all: f32 = 0.0
     for q in [(n.x * n.x, p.y + 60.0, p.z), (n.y * n.y, p.x + 60.0, p.z), (n.z * n.z, p.x + 60.0, p.y + 60.0)] {

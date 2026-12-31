@@ -42,7 +42,7 @@ priv fn eyeball(face: Part, slot: u32) -> Eyeball {
     }
     let r = (hi.x - lo.x + hi.z - lo.z) * 0.25
     let c = v3((lo.x + hi.x) * 0.5, lo.y + r, (lo.z + hi.z) * 0.5)
-    Eyeball { c, gaze: v_norm(v_sub(pole, c)), r, iris: 0.72 }
+    Eyeball { c, gaze: v_norm(v_sub(pole, c)), r, iris: 0.72, portrait: false }
 }
 
 /// Apply the look's `smooth` entries for one part.

@@ -231,8 +231,8 @@ priv fn off_the_arm(rig: Rig, held: [Hold], at: [Vec3]) -> Vec<Hold> needs { std
     })
 }
 
-/// Armholes are cut where the arm hides them in a fold. Draw their edge even as it lies with the arm up (`up`).
-priv fn round_armholes(mut w: Wear, rig: Rig, held: [Hold], up: [Frame]) needs { std.tasks.Tasks } {
+/// Armholes are cut where the arm hides them in a fold. Under the arm, where nobody sees it as she stands, draw their edge even as it lies with the arm up (`up`).
+priv fn round_armholes(mut w: Wear, rig: Rig, held: [Hold], up: [Frame], standing: bool) needs { std.tasks.Tasks } {
     let at = stood_by(up, held, w.part.pos)
     let one = same_place(w.part.pos)
     let times: Map<u64, u32> = Map.new<u64, u32>()
@@ -247,8 +247,8 @@ priv fn round_armholes(mut w: Wear, rig: Rig, held: [Hold], up: [Frame]) needs {
     } }
     let now = at.clone()
     let much: Vec<f32> = []
-    for i in 0..at.len() { much.push(0.5 * std.f32.max(sstep(0.04, 0.15, arm_in_hold(rig, held[i])), sstep(120.0, 123.0, w.part.pos[i].z))) }
-    for _ in 0..500 {
+    for i in 0..at.len() { much.push(if standing { 0.46 * sstep(105.0, 109.0, at[i].z) } else { 0.5 * sstep(0.04, 0.15, arm_in_hold(rig, held[i])) * sstep(118.5, 115.5, w.part.pos[i].z) }) }
+    for _ in 0..(if standing { 110u64 } else { 500 }) {
         let sum: Vec<Vec3> = Vec.filled(now.len(), v3(0.0, 0.0, 0.0))
         for e in rim { sum[e.0] = v_add(sum[e.0], now[e.1]); sum[e.1] = v_add(sum[e.1], now[e.0]) }
         for i in 0..now.len() { if on[i] >= 2.0 { now[i] = v_mix(now[i], v_scale(sum[i], 1.0 / on[i]), much[i]) } }
@@ -299,7 +299,7 @@ priv fn hold_her(mut p: Sitter, mut wears: Vec<Wear>, f: [Frame], g: [Frame], up
         let name = wears[k].name.clone()
         let at = stood(f, wears[k].held, wears[k].part.pos)
         let snug = name == "bottoms" || name == "sports shorts" || name == "belt" || name == "buckle and studs" || name == "stockings" || name == "suspenders" || name == "sports bra" || name == "corset buckle" || name == "straps" || name == "lace ends" || name == "top" && !loose
-        let held = worn_holds(wears[k], at, under, flesh, snug, if name == "top" || name == "sports bra" { 8 } else { 3 })
+        let held = worn_holds(wears[k], at, under, flesh, snug, if name == "top" || name == "sports bra" { 8 } else if name == "sports shorts" || name == "bottoms" && snug { 6 } else { 3 })
         if name == "bottoms" || name == "stockings" { held = legs_apart(wears[k], p.rig, held, at) }
         if name == "sports bra" || name == "top" && !loose { held = off_the_arm(p.rig, held, at)
             let half: Vec<f32> = Vec.filled(at.len(), 0.5)
@@ -317,7 +317,8 @@ priv fn hold_her(mut p: Sitter, mut wears: Vec<Wear>, f: [Frame], g: [Frame], up
             })
         } } }
         wears[k].part.pos = unstood_by(g, held, at)
-        if name == "sports bra" || name == "top" && !loose { round_armholes(mut wears[k], p.rig, held, up) }
+        if name == "sports bra" || name == "top" && !loose { round_armholes(mut wears[k], p.rig, held, up, false) }
+        if name == "sports bra" { round_armholes(mut wears[k], p.rig, held, g, true) }
         all.push(held)
     }
     p.skin.pos = unstood_by(g, skin, now)

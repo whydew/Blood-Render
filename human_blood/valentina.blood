@@ -18,6 +18,7 @@ pub fn vale_sits() -> Sitter needs { std.sys.Fs } fails { std.sys.IoError, Err }
         p.skin.pos[i] = v_mix(p.skin.pos[i], q.skin.pos[i], k)
     }
     part_normals(mut p.skin)
+    finer_where(mut p.skin, mut p.skin_held, { q => q.z < 4.0 })
     // the fold under her seat is finer than this mesh
     finer_where(mut p.skin, mut p.skin_held, { q => q.y < 1.0 && q.z > 60.0 && q.z < 82.0 && q.x.abs() < 21.0 })
     finer_where(mut p.skin, mut p.skin_held, { q => q.y < -1.5 && q.z > 64.5 && q.z < 75.0 && q.x.abs() < 17.0 })
@@ -164,11 +165,26 @@ priv fn vale_shape(mut p: Sitter, work: str) needs { std.sys.Fs } fails { std.sy
     }
     // the seat slopes down to its fold as the profiles draw it
     for _ in 0..3 { slope_seat(mut p, stood(stand(p.rig, vale_pose(p.rig)?), p.skin_held, p.skin.pos)) }
+    // Smooth the transitions into and out of the profile fit across the back of each thigh.
+    let home = same_place(p.skin.pos)
+    let links = beside(home, p.skin.tri)
+    for _ in 0..18 {
+        let old = p.skin.pos.clone()
+        for i in 0..old.len() {
+            let q = old[i]
+            let k = sstep(56.0, 63.0, q.z) * sstep(83.0, 76.0, q.z) * sstep(-3.0, -7.0, q.y) * sstep(20.0, 15.0, q.x.abs())
+            let j = home[i].to_u64()
+            if k <= 0.0 || links[j].len() == 0 { continue }
+            let y: f32 = 0.0
+            for b in links[j] { y += old[b.to_u64()].y }
+            p.skin.pos[i].y = std.f32.lerp(q.y, y / links[j].len().to_f32(), 0.43 * k)
+        }
+    }
     // it cuts in deeper towards the middle
     let folded = stood(stand(p.rig, vale_pose(p.rig)?), p.skin_held, p.skin.pos)
     for i in 0..folded.len() {
         let s = seat_fold(folded[i])
-        p.skin.pos[i].y += 0.32 * s.1 * sstep(10.0, 3.0, folded[i].x.abs()) * std.f32.exp(-s.0 * s.0 / 0.10)
+        p.skin.pos[i].y += 0.17 * s.1 * sstep(8.0, 3.0, folded[i].x.abs()) * std.f32.exp(-s.0 * s.0 / 0.10)
     }
     // the outlines do not tell how full her chest is above the neckline, nor of the cleft between
     let arms = arm_share(p.rig, p.skin_held)
@@ -191,7 +207,7 @@ priv fn moved_in(now: Outline, to: Outline, q: Vec3) -> Vec3 {
     v_sub(outlined(now, to, at, VALE_PITS, VALE_TOP), at)
 }
 
-/// Feet as long and as wide as drawn, their arch and toes unchanged.
+/// Fit the foot outline, rounding the pads into a common ground plane.
 priv fn set_feet(mut p: Sitter) {
     let ends = (1e9f32, -1e9f32, 1e9f32, -1e9f32)
     for q in p.skin.pos { if q.x > 0.0 && q.z < 4.0 { ends = (std.f32.min(ends.0, q.y), std.f32.max(ends.1, q.y), std.f32.min(ends.2, q.x), std.f32.max(ends.3, q.x)) } }
@@ -205,7 +221,24 @@ priv fn set_feet(mut p: Sitter) {
         v3(std.f32.lerp(q.x, side * (m.2 + (q.x.abs() - m.2) * m.3 - 0.9 * sstep(0.0, 14.0, y)), k * sstep(-3.0, 6.0, y)), std.f32.lerp(q.y, y, k), q.z)
     }
     let m = (ends.0, long, mid, wide, 0.0f32)
-    for i in 0..p.skin.pos.len() { if p.skin.pos[i].z < 11.0 { p.skin.pos[i] = set(p.skin.pos[i], m) } }
+    for i in 0..p.skin.pos.len() {
+        if p.skin.pos[i].z >= 11.0 { continue }
+        let q = set(p.skin.pos[i], m)
+        let n = p.skin.nrm[i]
+        let edge = sstep(1.45, 0.05, q.z) * sstep(-1.0, -0.1, n.z)
+        let pad = sstep(0.95, 0.0, q.z)
+        let big = sstep(13.65, 12.9, q.x.abs()) * sstep(10.5, 13.6, q.y)
+        let small = sstep(12.8, 14.0, q.x.abs()) * sstep(5.0, 7.0, q.y)
+        let behind = sstep(10.0, 6.0, q.y) * sstep(2.0, 5.0, q.y)
+        let down = sstep(13.2, 15.1, q.y) * sstep(0.0, 0.9, q.z)
+        let wide_toe = q.x + (if q.x < 0.0 { -1.0 } else { 1.0 }) * 0.10 * (q.x.abs() - 11.85) * big
+        let z = q.z + 0.36 * edge + 0.26 * behind * pad - 0.26 * down - big * 0.48 * sstep(1.5, 0.45, q.z) - small * (0.15 - 0.065 * sstep(16.0, 18.0, q.x.abs())) * sstep(2.5, 1.0, q.z)
+        // A small flat contact under each pad, rising between adjacent toes.
+        let pad_edge = table_at([(10.0, 0.46), (11.9, 0.0), (13.35, 0.38), (14.45, 0.0), (15.3, 0.32), (16.05, 0.0), (16.8, 0.28), (17.4, 0.0), (18.0, 0.27), (18.55, 0.0), (19.4, 0.40)], q.x.abs())
+        let gap = pad_edge * sstep(6.0, 9.0, q.y) * sstep(1.0, 0.05, q.z) * 0.76
+        let tip = sstep(13.45, 15.2, q.y) * sstep(0.55, 1.75, q.z)
+        p.skin.pos[i] = v3(wide_toe, q.y, 0.5 * (z + (z * z + 0.004).sqrt()) + gap - 0.37 * tip)
+    }
     for i in 0..p.rig.bones.len() { if p.rig.bones[i].rest.z < 11.0 && p.rig.bones[i].rest.x.abs() > 2.0 { p.rig.bones[i].rest = set(p.rig.bones[i].rest, m) } }
 }
 const FOOT: [f32; 3] = [-8.4, 15.0, 9.9]
@@ -214,8 +247,8 @@ const FOOT: [f32; 3] = [-8.4, 15.0, 9.9]
 priv fn bust_more(q: Vec3) -> f32 {
     // full on the inner side, where the two meet; the outlines settle the outer side
     let x = (q.x.abs() - 3.3) / (if q.x.abs() > 3.3 { 2.7 } else { 2.0 })
-    let z = (q.z - 111.6) / (if q.z > 111.6 { 4.6 } else { 5.6 })
-    1.65 * std.f32.exp(-(x * x + z * z)) - 1.7 * std.f32.exp(-(q.x * q.x) / 1.1) * sstep(103.0, 107.0, q.z) * sstep(118.5, 113.5, q.z)
+    let z = (q.z - 112.4) / (if q.z > 112.4 { 5.3 } else { 6.6 })
+    1.25 * std.f32.exp(-(x * x + z * z)) - 1.7 * std.f32.exp(-(q.x * q.x) / 1.1) * sstep(103.0, 107.0, q.z) * sstep(118.5, 113.5, q.z)
 }
 
 pub fn vale_face(dir: str) -> FaceModel needs { std.sys.Fs } fails { std.sys.IoError, Err } { with_bumps(load_face_model(dir)?, 220, 1.5, 0.25) }
@@ -267,7 +300,8 @@ priv fn vale_sights(work: str) -> Vec<Sight> needs { std.sys.Fs } {
 
 priv fn vale_eye(face: Part, slot: u32) -> Eyeball {
     let e = eyeball(face, slot)
-    e.iris = 0.620
+    e.iris = 0.650
+    e.portrait = true
     // she looks at whoever draws her: the irises stand where the front portrait has them,
     // half a millimetre further out: quite there she squints
     let look = if e.c.x > 0.0 { VALE_LOOK[0] } else { VALE_LOOK[1] }
@@ -278,14 +312,14 @@ priv fn vale_eye(face: Part, slot: u32) -> Eyeball {
 /// How far the outer ends of eyes and brows are set back, in centimetres.
 const VALE_ORBIT: f32 = 0.50
 
-const VALE_LOOK: [(f32, f32); 2] = [(0.155, -0.030), (-0.232, -0.155)]
+const VALE_LOOK: [(f32, f32); 2] = [(0.270, -0.030), (-0.248, -0.155)]
 
 /// The fit has her eyeballs too far out: from the side their whites would hide behind the lids.
 priv fn seat_eyes(mut p: Sitter, balls: [Eyeball; 2], s: f32, shift: Vec3) {
     for k in 0..2 {
         let slot: u32 = if k == 0 { 2 } else { 3 }
         let now = eyeball(p.face, slot)
-        let to = v_add(v_scale(v3(balls[k].c.x + (if balls[k].c.x > 0.0 { -VALE_EYES_IN } else { VALE_EYES_IN }), balls[k].c.y, balls[k].c.z), s), shift)
+        let to = v_add(v_scale(v3(balls[k].c.x + (if balls[k].c.x > 0.0 { -VALE_EYES_IN } else { 0.27 }), balls[k].c.y - (if balls[k].c.x < 0.0 { 0.28 } else { 0.0 }), balls[k].c.z), s), shift)
         let done: Vec<bool> = Vec.filled(p.face.pos.len(), false)
         for t in 0..p.face.slot.len() { if p.face.slot[t] == slot { for c in 0..3 {
             let i = p.face.tri[t * 3 + c].to_u64()
@@ -311,7 +345,7 @@ priv fn take_head(mut p: Sitter, m: FaceModel, work: str) needs { std.sys.Fs, st
     p.set_head(vale_head(p, m, work))
     seat_eyes(mut p, balls, 1.0, v3(0.0, 0.0, 0.0))
 }
-const VALE_EYES_IN: f32 = 0.29
+const VALE_EYES_IN: f32 = 0.46
 /// The middle of what is drawn about an eye, against the middle of the ball.
 const VALE_WIDER: f32 = 1.103
 
@@ -327,6 +361,34 @@ priv fn on_skin(face: Part, tri: [u32], p: Vec3) -> Vec3 {
     v3(p.x, best.y, p.z)
 }
 
+/// The wet lower lid sits between the globe and the lower lash roots.
+priv fn vale_rims(face: Part) -> Part {
+    let rim = empty_part()
+    let tri: Vec<u32> = []
+    for t in 0..face.slot.len() { if face.slot[t] == 8 { for c in 0..3 { tri.push(face.tri[t * 3 + c]) } } }
+    for slot in [2u32, 3] {
+        let ball = vale_eye(face, slot)
+        let o = opening_of(face.pos, tri, ball, Sight { yaw: 0.0, pitch: 0.0, k: 40.0, x: 0.0, y: 0.0 })
+        if o.x.len() < 80 { continue }
+        let line: Vec<Vec3> = []
+        for j in 0..65 {
+            let i = (o.x.len() - 1) * (j + 3) / 70
+            let q = o.under[i]
+            let dx = q.x - ball.c.x
+            let dz = q.z - ball.c.z
+            let surface = ball.c.y + std.f32.max(0.0, ball.r * ball.r - dx * dx - dz * dz).sqrt()
+            line.push(v3(q.x, surface, q.z - 0.018))
+        }
+        for _ in 0..5 {
+            let old = line.clone()
+            for j in 1..64 { line[j] = v_mix(old[j], v_mix(old[j - 1], old[j + 1], 0.5), 0.65) }
+        }
+        add_cord(mut rim, line, 0.034, 0.024, { _ => v3(0.0, 1.0, 0.0) }, false, false)
+    }
+    part_normals(mut rim)
+    rim
+}
+
 /// False lashes: spiky tufts, long and swept out at the outer corner, small ones on the lower lid.
 priv fn vale_lashes(face: Part) -> Strands {
     let k: u64 = 12
@@ -340,38 +402,34 @@ priv fn vale_lashes(face: Part) -> Strands {
         let way_out: f32 = if ball.c.x > 0.0 { 1.0 } else { -1.0 }
         let c = if way_out > 0.0 { o.over[0] } else { o.over[o.over.len() - 1] }
         for upper in [true, false] {
-            let tufts: u64 = if upper { 54 } else { 38 }
+            let tufts: u64 = if upper { 45 } else { 24 }
             for i in 0..tufts {
                 let id = w * 1000 + i + (if upper { 0 } else { 500 })
                 // 0 at the inner corner, 1 at the outer one; further out they stand on the wing of the liner
-                let t = (i.to_f32() + 0.5 + 0.34 * rnd_n(id, 91)) / tufts.to_f32() * (if upper { 1.17 } else { 1.12 })
-                if t < (if upper { 0.08 } else { 0.14 }) { continue }
-                // every third is long, the others fill in between
-                let long = if upper { table_at([(0.10, 0.42), (0.30, 0.74), (0.60, 1.00), (0.90, 1.16), (1.17, 1.00)], t) * (if i % 2 == 0 { 1.0 } else { 0.40 + 0.45 * rnd(id, 95) }) } else { table_at([(0.14, 0.16), (0.32, 0.32), (0.5, 0.48), (0.85, 0.60), (1.0, 0.54)], t) * (0.6 + 0.5 * rnd(id, 95)) }
-                long = long * (0.80 + 0.20 * rnd(id, 93))
-                let fan = way_out * (if upper { table_at([(0.0, -0.45), (0.25, -0.30), (0.42, -0.06), (0.60, 0.18), (0.80, 0.38), (1.0, 0.50), (1.17, 0.55)], t) } else { table_at([(0.0, -0.45), (0.35, -0.10), (0.6, 0.45), (1.0, 0.95)], t) }) + 0.17 * rnd_n(id, 92)
-                let ahead = table_at([(0.0, 0.70), (0.25, 1.20), (0.45, 1.40), (0.80, 0.80), (1.17, 0.22)], t)
+                let t = (i.to_f32() + 0.5 + 0.26 * rnd_n(id, 91)) / tufts.to_f32() * (if upper { 1.18 } else { 0.96 })
+                if t < (if upper { 0.24 } else { 0.23 }) { continue }
+                // A longer central lash in each group of three.
+                let long = if upper { table_at([(0.10, 0.0), (0.30, 0.65), (0.60, 1.10), (0.90, 1.26), (1.24, 1.05)], t) * (if i % 3 == 1 { 1.0 } else { 0.42 + 0.42 * rnd(id, 95) }) } else { table_at([(0.14, 0.22), (0.32, 0.36), (0.5, 0.48), (0.85, 0.60), (1.0, 0.54)], t) * (0.7 + 0.35 * rnd(id, 95)) }
+                long = long * (0.86 + 0.14 * rnd(id, 93))
+                let fan = way_out * (if upper { table_at([(0.0, -0.45), (0.25, -0.30), (0.42, -0.04), (0.60, 0.24), (0.80, 0.46), (1.0, 0.58), (1.24, 0.60)], t) } else { table_at([(0.0, -0.45), (0.35, -0.10), (0.6, 0.45), (1.0, 0.95)], t) }) + (if upper { 0.15 } else { 0.09 }) * rnd_n(id, 92)
+                let ahead = table_at([(0.0, 0.76), (0.25, 1.14), (0.45, 1.34), (0.80, 0.70), (1.0, 0.25), (1.24, -0.05)], t)
                 let col = std.num.min(o.x.len() - 1, ((if way_out > 0.0 { 1.0 - unit01(t) } else { unit01(t) }) * o.x.len().to_f32()).to_u64())
                 let a = if upper { o.over[col] } else { o.under[col] }
                 if t > 1.0 { a = on_skin(face, tri, v3(c.x + way_out * 3.1 * (t - 1.0), c.y, c.z + 0.7 * (t - 1.0))) }
-                // each is a spike: hairs which meet at its tip
-                let hairs: u64 = if upper { 5 } else { 3 }
-                // three and three lean together at their tips
-                let lean = -0.095 * ((i % 3).to_f32() - 1.0) * way_out
-                for h in 0..hairs {
-                    let s = (h.to_f32() + 0.5) / hairs.to_f32() - 0.5
-                    let l = long * (1.0 - 0.10 * s.abs() * rnd(id * 16 + h, 94))
-                    let broad = if upper { 0.066 + 0.050 * sstep(0.55, 0.9, t) } else { 0.034 }
+                // each is one soft spike: hairs side by side which meet at its tip
+                // and three neighbours draw together
+                let lean = if upper { ((i % 3).to_f32() - 1.0) * (if (rnd_n(id - i % 3, 97)) > -0.4 { 0.055 } else { -0.03 }) } else { 0.0 }
+                for h in 0..3 {
+                    let s = (h.to_f32() - 1.0) * (if upper { 0.022 } else { 0.012 })
                     for m in 0..k {
                         let u = m.to_f32() / (k - 1).to_f32()
                         // out along the lid first, then turning up, as a curl does
                         let first = 1.0 - (1.0 - u) * (1.0 - u)
-                        let along = 0.45 * first + 0.55 * u
-                        let off = if upper { v3(fan * 1.12 * along, ahead * first, 0.16 * u + 0.74 * u * u) } else { v3(fan * first * 0.75, 0.42 * first, -0.18 * u - 0.62 * u * u) }
-                        out.pts.push(v3(a.x + off.x * l + s * broad * (1.0 - u) + lean * u * u, a.y + off.y * l, a.z + off.z * l))
+                        let off = if upper { v3(fan * 1.28 * first, ahead * first - 0.32 * u * u, (0.33 * u + 0.48 * u * u) * (1.0 - 0.42 * sstep(0.72, 1.18, t))) } else { v3(fan * first * 0.75, 0.21 * first, -0.42 * u - 0.33 * u * u) }
+                        out.pts.push(v3(a.x + off.x * long + s * (1.0 - u) - way_out * lean * u * u, a.y + off.y * long, a.z + off.z * long))
                     }
-                    out.tone.push(if upper { v3(0.036, 0.030, 0.030) } else { v3(0.080, 0.058, 0.052) })
-                    out.wide.push(if upper { 0.026 + 0.006 * sstep(0.6, 0.9, t) } else { 0.020 })
+                    out.tone.push(if upper { v3(0.052, 0.042, 0.040) } else { v3(0.066, 0.048, 0.044) })
+                    out.wide.push(if upper { 0.018 + 0.025 * sstep(0.22, 0.43, t) + 0.014 * sstep(0.52, 0.86, t) } else { 0.022 })
                 }
             }
         }
@@ -416,24 +474,37 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
     // the inner part stays before the ball, the outer part lies down on it
     for e in balls {
         let way: f32 = if e.c.x > 0.0 { 1.0 } else { -1.0 }
-        let cx = e.c.x - way * VALE_EYES_IN
+        let cx = e.c.x - way * (if way > 0.0 { VALE_EYES_IN } else { 0.27 })
         let r = e.r + 0.09
         for i in 0..out.len() {
             let q = out[i]
             let dx = q.x - cx
             let dz = q.z - e.c.z
             let d = (dx * dx + dz * dz).sqrt()
-            if q.y < e.c.y - 0.3 || d > r + 1.2 { continue }
+            if q.y < e.c.y - 1.8 || d > r + 1.2 { continue }
             // beyond the ball's outer side the skin runs off to the temple in one slope: down its flank it would be a step
             let out_there = sstep(0.0, 0.7, dx * way)
-            let edge = r * std.f32.lerp(0.95, 0.80, out_there)
+            let edge = r * std.f32.lerp(0.95, 0.895, out_there)
             let top = (r * r - std.f32.min(d, edge) * std.f32.min(d, edge)).sqrt()
             let on = e.c.y + top - out_there * std.f32.max(0.0, d - edge) * edge / top
             let h = q.y - on
             if h < 0.0 { if d < r && h > -0.35 { out[i].y = on + 0.02 * h }; continue }
             let k = sstep(0.3, 1.2, dx * way) * sstep(2.6, 1.8, dx * way) * sstep(-1.5, -0.8, dz) * sstep(1.8, 0.9, dz)
-            out[i].y = q.y - 0.92 * k * h
+            out[i].y = q.y - 0.92 * k * std.f32.min(h, 1.25) * sstep(e.c.y - 1.8, e.c.y + 0.1, q.y) * sstep(r + 1.2, r + 0.65, d)
         }
+    }
+    // The lids meet at the tear duct. Taper their opening toward the common corner.
+    let front = vale_sights(work)[0]
+    for i in 0..out.len() {
+        let q = out[i]
+        if q.y < 3.5 || q.z < 151.0 || q.z > 155.0 { continue }
+        let film = seen_at(front, q)
+        let height = film.1 - 474.0
+        let k = sstep(91.0, 61.0, (film.0 - 643.0).abs()) * sstep(45.0, 58.0, (film.0 - 643.0).abs()) * sstep(29.0, 8.0, height.abs())
+        let x = (film.0 - 643.0).abs()
+        let outer = sstep(109.0, 139.0, x) * sstep(171.0, 148.0, x) * sstep(35.0, 10.0, (film.1 - 465.0).abs())
+        if q.x < 0.0 { out[i].y -= 0.28 * sstep(4.0, 7.0, q.y) * sstep(0.65, 1.75, x / front.k) * sstep(6.2, 4.7, x / front.k) * sstep(151.0, 152.4, q.z) * sstep(155.0, 154.1, q.z) }
+        out[i].z += (0.63 * k * height + (if q.x < 0.0 { 0.48 } else { 0.23 }) * outer * (film.1 - 465.0)) / front.k
     }
     // her nose is a tenth narrower than the fit leaves it, its nostrils half as high
     for i in 0..out.len() {
@@ -442,18 +513,23 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
         let wing = sstep(3.4, 1.7, q.x.abs()) * sstep(147.6, 148.8, q.z) * sstep(153.0, 150.6, q.z)
         let dx = (q.x.abs() - 0.86) / 0.50
         let dz = (q.z - 149.72) / 0.28
-        out[i] = v3(q.x * (1.0 - 0.095 * wing), q.y, q.z - 0.13 * (-(dx * dx + dz * dz)).exp())
+        out[i] = v3(q.x * (1.0 - 0.065 * wing), q.y, q.z - 0.13 * (-(dx * dx + dz * dz)).exp())
     }
-    // the drawn cheek runs into the nose without a fold: fill the valley under the inner eye
-    let valley: Vec<f32> = []
-    for q in out { let a = (q.x.abs() - 2.1) / 1.45; let b = (q.z - 150.9) / 2.3; valley.push(if q.y < 5.5 { 0.0 } else { sstep(1.0, 0.45, (a * a + b * b).sqrt()) }) }
-    for _ in 0..80 {
+    // Relax the cheek in both views. Moving only depth leaves a vertical wall in profile.
+    let blend: Vec<f32> = []
+    for q in out {
+        let x = q.x.abs()
+        let cheek = sstep(0.45, 1.15, x) * sstep(3.9, 2.6, x) * sstep(148.1, 149.7, q.z) * sstep(152.8, 152.1, q.z) * sstep(10.65, 9.55, q.y)
+        let temple = sstep(2.3, 3.75, x) * std.f32.max(sstep(152.7, 153.6, q.z), 0.78 * sstep(3.35, 4.32, x)) * sstep(7.5, 6.2, x) * sstep(150.2, 151.7, q.z) * sstep(158.5, 156.3, q.z) * sstep(0.36, 0.93, (q.z - level).abs())
+        blend.push(sstep(2.4, 4.2, q.y) * std.f32.max(cheek, temple))
+    }
+    for _ in 0..72 {
         let was = out.clone()
         for i in 0..out.len() {
-            if valley[i] <= 0.0 || near[i].len() == 0 { continue }
-            let y: f32 = 0.0
-            for j in near[i] { y += was[j.to_u64()].y / near[i].len().to_f32() }
-            out[i] = v3(was[i].x, was[i].y + std.f32.max(0.0, y - was[i].y) * valley[i], was[i].z)
+            if blend[i] <= 0.0 || near[i].len() == 0 { continue }
+            let avg = v3(0.0, 0.0, 0.0)
+            for j in near[i] { avg = v_add(avg, was[j.to_u64()]) }
+            out[i] = v_mix(was[i], v_scale(avg, 1.0 / near[i].len().to_f32()), 0.63 * blend[i])
         }
     }
     let side = vale_sights(work)[2]
@@ -476,11 +552,11 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
     for q in out {
         if q.x.abs() < 5.0 { rim.push(0.0); continue }
         let o = seen_at(side, v3(q.x.abs(), q.y, q.z))
-        let a = ((o.0 - 519.0) / 20.0, (o.1 - 536.0) / 30.0)
-        let b = ((o.0 - 566.0) / 24.0, (o.1 - 598.0) / 22.0)
+        let a = ((o.0 - 519.0) / 31.0, (o.1 - 536.0) / 45.0)
+        let b = ((o.0 - 566.0) / 33.0, (o.1 - 598.0) / 32.0)
         rim.push(std.f32.max(sstep(1.0, 0.4, (a.0 * a.0 + a.1 * a.1).sqrt()), sstep(1.0, 0.4, (b.0 * b.0 + b.1 * b.1).sqrt())))
     }
-    for _ in 0..14 {
+    for _ in 0..22 {
         let was = out.clone()
         for i in 0..out.len() {
             if rim[i] <= 0.0 || near[i].len() == 0 { continue }
@@ -495,8 +571,8 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
 /// Her ear in the profile: where the fit has a place of it and where the drawing does, in pixels.
 const VALE_EAR: [(f32, f32, f32, f32); 39] = [
     // the outer edge down to the lobe and up its front
-    (590.0, 445.0, 585.0, 447.0), (555.0, 437.0, 550.0, 435.0), (520.0, 455.0, 514.0, 455.0), (511.0, 480.0, 503.0, 490.0), (520.0, 515.0, 510.5, 520.0), (545.0, 545.0, 517.0, 550.0),
-    (570.0, 575.0, 540.0, 580.0), (595.0, 610.0, 575.0, 610.0), (622.0, 636.0, 600.0, 633.0), (645.0, 642.0, 623.0, 637.0), (664.0, 625.0, 636.0, 624.0), (664.0, 600.0, 637.0, 600.0),
+    (590.0, 445.0, 585.0, 447.0), (555.0, 437.0, 550.0, 435.0), (520.0, 455.0, 514.0, 455.0), (511.0, 480.0, 503.0, 490.0), (520.0, 515.0, 503.0, 520.0), (545.0, 545.0, 514.0, 550.0),
+    (570.0, 575.0, 544.0, 580.0), (595.0, 610.0, 575.0, 610.0), (622.0, 636.0, 600.0, 633.0), (645.0, 642.0, 623.0, 637.0), (664.0, 625.0, 636.0, 624.0), (664.0, 600.0, 637.0, 600.0),
     // the inner edge of the rim, the fork, the bowl, the notch and the tragus
     (523.0, 480.0, 520.0, 485.0), (530.0, 462.0, 525.0, 466.0), (558.0, 454.0, 552.0, 454.0), (590.0, 467.0, 578.0, 465.0), (611.0, 490.0, 588.0, 492.0), (614.0, 502.0, 590.0, 506.0),
     (577.0, 515.0, 557.0, 520.0), (585.0, 532.0, 556.0, 540.0), (598.0, 547.0, 562.0, 553.0), (612.0, 555.0, 575.0, 563.0), (627.0, 558.0, 600.0, 564.0), (645.0, 573.0, 615.0, 577.0),
@@ -523,15 +599,16 @@ priv fn vale_studio(p: Sitter, work: str) -> Studio needs { std.sys.Fs, std.task
     for q in move pics { maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: q, normal: flat_normal() }) }
     let surf = Surf { verts: [], tris: [] }
     add_face(mut surf, p)
+    add_part(mut surf, vale_rims(p.face), [], SURF_CARUNCLE, 0, 0.0)
     let eyes: Vec<Eyeball> = [vale_eye(p.face, 2), vale_eye(p.face, 3)]
-    Studio { rim: 0.42, surf, maps, iris: paint_iris(v3(72.0, 74.0, 76.0), 7), sclera: make_image(8, 8, 160, 134, 130), eyes, hair: no_hair(), lashes: vale_lashes(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    Studio { rim: 0.22, surf, maps, iris: paint_iris(v3(72.0, 74.0, 76.0), 7), sclera: make_image(8, 8, 160, 134, 130), eyes, hair: no_hair(), lashes: vale_lashes(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
 }
 
 /// Photograph the bald head from the portraits' cameras: `seen_front.png` and so on.
 priv fn vale_look(mut p: Sitter, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     take_head(mut p, model, work)
     let s = vale_studio(p, work)?
-    s.rim = 0.12
+    s.rim = 0.18
     let c = vale_sights(work)
     let views = vale_views()
     for i in 0..3 {
@@ -643,7 +720,7 @@ priv fn vale_pose(rig: Rig) -> Vec<Bend> fails { Err } {
         aim(mut out, rig, "upperarm${side.0}", "lowerarm${side.0}", v3(0.27 * side.1, 0.05, -0.96))?
         aim(mut out, rig, "lowerarm${side.0}", "hand${side.0}", v3(0.27 * side.1, 0.20, -0.94))?
         let way = v_norm(v3(0.12 * side.1, 0.10, -0.99))
-        let flat = v3(-0.93 * side.1, -0.36, 0.0)
+        let flat = v3(-0.82 * side.1, -0.57, 0.0)
         let f = stand(rig, out)[joint_of(rig, "hand${side.0}")?]
         let index = rig.bones[joint_of(rig, "index_01${side.0}")?].rest
         let pinky = rig.bones[joint_of(rig, "pinky_01${side.0}")?].rest
@@ -654,8 +731,8 @@ priv fn vale_pose(rig: Rig) -> Vec<Bend> fails { Err } {
         let roll = std.f32.atan2(v_dot(v_cross(p, q), way), v_dot(p, q)) * 57.29578
         for t in [("lowerarm_twist_02", 0.3f32), ("lowerarm_twist_01", 0.65), ("hand", 1.0)] { out.push(Bend { bone: "${t.0}${side.0}", axis: along, deg: roll * t.1 }) }
         aim(mut out, rig, "hand${side.0}", "middle_01${side.0}", way)?
-        aim(mut out, rig, "thumb_01${side.0}", "thumb_02${side.0}", v3(-0.02 * side.1, 0.42, -0.90))?
-        aim(mut out, rig, "thumb_02${side.0}", "thumb_03${side.0}", v3(0.05 * side.1, 0.22, -0.97))?
+        aim(mut out, rig, "thumb_01${side.0}", "thumb_02${side.0}", v3(-0.18 * side.1, 0.52, -0.78))?
+        aim(mut out, rig, "thumb_02${side.0}", "thumb_03${side.0}", v3(-0.16 * side.1, 0.32, -0.93))?
         out.push(Bend { bone: "thigh${side.0}", axis: ahead, deg: 1.9 * side.1 })
         out.push(Bend { bone: "foot${side.0}", axis: ahead, deg: -1.9 * side.1 })
         for f in ["index", "middle", "ring", "pinky"] {
@@ -665,9 +742,9 @@ priv fn vale_pose(rig: Rig) -> Vec<Bend> fails { Err } {
             let curl = v_cross(v_sub(b, a), v_sub(c, b))
             // the fingers hang side by side, a little bent
             let ahead_by: f32 = if f == "index" { -0.03 } else if f == "middle" { 0.06 } else if f == "ring" { 0.07 } else { 0.10 }
-            aim(mut out, rig, "${f}_01${side.0}", "${f}_02${side.0}", v3(-0.20 * side.1, ahead_by, -0.97))?
-            aim(mut out, rig, "${f}_02${side.0}", "${f}_03${side.0}", v3(-0.52 * side.1, ahead_by - 0.01, -0.85))?
-            out.push(Bend { bone: "${f}_03${side.0}", axis: curl, deg: 14.0 })
+            aim(mut out, rig, "${f}_01${side.0}", "${f}_02${side.0}", v3(-0.15 * side.1, ahead_by, -0.99))?
+            aim(mut out, rig, "${f}_02${side.0}", "${f}_03${side.0}", v3(-0.41 * side.1, ahead_by - 0.01, -0.95))?
+            out.push(Bend { bone: "${f}_03${side.0}", axis: curl, deg: 1.0 })
         }
     }
     out
