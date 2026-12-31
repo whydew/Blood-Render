@@ -1,0 +1,213 @@
+namespace place
+
+// The photograph as a ruler: from its pixels to metres and back, our outlines on top of it, and how far each thing is off in colour.
+
+/// Metres to pixels of the photograph; nothing when behind the lens.
+pub fn Lens.see(c: Lens, p: Vec3) -> Option<V2> {
+    let d = sub(p, c.at)
+    let z = dot(d, c.ahead)
+    if z <= 1e-6 { .None } else { .Some(v2(c.cx + c.f * dot(d, c.right) / z, c.cy - c.f * dot(d, c.up) / z)) }
+}
+/// The way a pixel of the photograph looks, one metre deep (not one metre long).
+pub fn Lens.way(c: Lens, q: V2) -> Vec3 { add(add(scale(c.right, (q.x - c.cx) / c.f), scale(c.up, (c.cy - q.y) / c.f)), c.ahead) }
+
+/// Out of the scene into the piece's own axes: undoes `Put.of`.
+pub fn Put.back(w: Put, p: Vec3) -> Vec3 {
+    let q = turned(turned(turned(sub(p, w.at), v3(0.0, 0.0, -w.turn.z)), v3(0.0, -w.turn.y, 0.0)), v3(-w.turn.x, 0.0, 0.0))
+    v3(q.x / w.size.x, q.y / w.size.y, q.z / w.size.z)
+}
+
+/// `name` or `name#2`: where that piece stands. "" is the scene itself.
+pub fn put_named(sc: Scene, name: str) -> Put fails { Err } {
+    if name == "" { return Put {} }
+    let q = name.split("#")
+    let want = if q.len() > 1 { std.num.parse_u64(q[1]) catch { _ => fail Err { msg: "own=$name: a number after #" } } } else { 1 }
+    let k: u64 = 0
+    for i in sc.items { if stem_of(i.file) == q[0] { k += 1; if k == want { return i.put } } }
+    fail Err { msg: "no piece $name in the scene" }
+}
+
+/// Where the ray from the lens through `q` meets the plane `axis` = `at` in the axes of `w`; the answer is in those axes too.
+pub fn on_plane(c: Lens, q: V2, w: Put, axis: u64, at: f32) -> Option<Vec3> {
+    let o = w.back(c.at)
+    let d = sub(w.back(add(c.at, c.way(q))), o)
+    let a: [f32; 3] = [o.x, o.y, o.z]
+    let b: [f32; 3] = [d.x, d.y, d.z]
+    if b[axis].abs() < 1e-7 { return .None }
+    let t = (at - a[axis]) / b[axis]
+    if t <= 0.0 { .None } else { .Some(add(o, scale(d, t))) }
+}
+
+/// What the lens has at `q`: which stuff of the world, and where. Panes are looked through.
+pub fn thing_at(w: World, c: Lens, q: V2) -> Option<(u32, Vec3)> {
+    let d = norm(c.way(q))
+    let o = c.at
+    let skip = NO
+    for _ in 0..24 {
+        let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
+        if h.far >= BVH_FAR { return .None }
+        let m = w.mat[h.id.to_u64()]
+        o = add(o, scale(d, h.far))
+        if w.surf[m.to_u64()].glass <= 0.0 { return .Some((m, o)) }
+        skip = h.id
+    }
+    .None
+}
+
+/// For each pixel of a picture `w` x `h` of the part: the stuff seen in its middle, NO for none.
+pub fn things_map(world: World, c: Lens, part: [f32; 4], w: u64, h: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    for y in 0..h { rows.push(y) }
+    let got = std.tasks.par_map_dynamic(rows, 4, { y =>
+        let row: Vec<u32> = Vec.with_capacity(w)
+        let v = (part[1] + (part[3] - part[1]) * (num(y) + 0.5) / num(h)) * c.h
+        for x in 0..w {
+            let u = (part[0] + (part[2] - part[0]) * (num(x) + 0.5) / num(w)) * c.w
+            row.push(if thing_at(world, c, v2(u, v)) is .Some(t) { t.0 } else { NO })
+        }
+        row
+    })
+    let out: Vec<u32> = Vec.with_capacity(w * h)
+    for r in got { for m in r { out.push(m) } }
+    out
+}
+
+priv fn piece_of(w: World, m: u32) -> str { if m == NO { "" } else { w.names[m.to_u64()].split("/")[0].clone() } }
+/// Our outlines on a picture: green where one piece ends, yellow between two stuffs of one piece.
+pub fn draw_lines(mut i: Image, world: World, map: [u32]) {
+    let piece: Vec<str> = []
+    for m in 0..world.names.len() { piece.push(piece_of(world, m.to_u32())) }
+    if i.w < 2 || i.h < 2 { return }
+    for y in 0..(i.h - 1) { for x in 0..(i.w - 1) {
+        let a = map[y * i.w + x]
+        for b in [map[y * i.w + x + 1], map[(y + 1) * i.w + x]] { if a != b {
+            let same = a != NO && b != NO && piece[a.to_u64()] == piece[b.to_u64()]
+            let k = (y * i.w + x) * 3
+            i.data[k] = if same { 255 } else { 0 }
+            i.data[k + 1] = if same { 215 } else { 255 }
+            i.data[k + 2] = if same { 0 } else { 90 }
+            if !same { break }
+        } }
+    } }
+}
+
+/// One thing in the picture: its share of it, the photograph's mean colour where it stands, ours, and how far off (0..255).
+pub struct Off { pub name: str, pub share: f32, pub photo: Vec3, pub ours: Vec3, pub off: f32 }
+/// Every thing that covers a thousandth of the picture or more, the ones that spoil most first. Rims are left out: there an outline
+/// that is a pixel off would count as a wrong colour.
+pub fn things_off(photo: Image, ours: Image, world: World, map: [u32]) -> Vec<Off> {
+    let n = world.names.len()
+    let a: Vec<Vec3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let b: Vec<Vec3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let k: Vec<f32> = Vec.filled(n, 0.0)
+    let e = std.num.max(ours.w / 360, 1)
+    if ours.w <= e * 2 || ours.h <= e * 2 { return [] }
+    for y in e..(ours.h - e) { for x in e..(ours.w - e) {
+        let at = y * ours.w + x
+        let m = map[at]
+        if m == NO || map[at - e] != m || map[at + e] != m || map[at - e * ours.w] != m || map[at + e * ours.w] != m { continue }
+        let q = m.to_u64()
+        a[q] = add(a[q], v3(photo.data[at * 3].to_f32(), photo.data[at * 3 + 1].to_f32(), photo.data[at * 3 + 2].to_f32()))
+        b[q] = add(b[q], v3(ours.data[at * 3].to_f32(), ours.data[at * 3 + 1].to_f32(), ours.data[at * 3 + 2].to_f32()))
+        k[q] += 1.0
+    } }
+    let out: Vec<Off> = []
+    for i in 0..n {
+        let share = k[i] / num(ours.w * ours.h)
+        if share < 0.001 { continue }
+        let p = scale(a[i], 1.0 / k[i])
+        let o = scale(b[i], 1.0 / k[i])
+        out.push(Off { name: world.names[i].clone(), share, photo: p, ours: o, off: ((p.x - o.x).abs() + (p.y - o.y).abs() + (p.z - o.z).abs()) / 3.0 })
+    }
+    out.sort_by({ x, y => if x.off * x.share > y.off * y.share { Ordering.Less } else if x.off * x.share < y.off * y.share { Ordering.Greater } else { Ordering.Equal } })
+    out
+}
+/// The whole picture in one number: how far fields of a 36th of its width are off in colour, 0..255.
+pub fn whole_off(a: Image, b: Image) -> f32 {
+    let s = std.num.max(std.num.min(a.w / 36, a.h), 1)
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for r in 0..(a.h / s) { for c in 0..(a.w / s) { for q in 0..3 {
+        let d: f32 = 0.0
+        for y in (r * s)..((r + 1) * s) { for x in (c * s)..((c + 1) * s) { let k = (y * a.w + x) * 3 + q; d += a.data[k].to_f32() - b.data[k].to_f32() } }
+        sum += d.abs() / num(s * s)
+        n += 1.0
+    } } }
+    sum / most(n, 1.0)
+}
+priv fn whole(x: f32) -> u64 { (x + 0.5).to_u64() }
+pub fn tenth(x: f32) -> str { let k = whole(x.abs() * 10.0); "${if x < 0.0 && k > 0 { "-" } else { "" }}${k / 10}.${k % 10}" }
+pub fn mm_of(x: f32) -> str { tenth(x * 1000.0) }
+priv fn rgb_text(c: Vec3) -> str { "${whole(c.x)},${whole(c.y)},${whole(c.z)}" }
+
+priv fn worse(best: Map<str, (f32, str)>, name: str, now: f32, slack: f32) -> str {
+    if best.get_view(name) is .Some(b) { if now > b.0 + slack { return "   WORSE: was ${tenth(b.0)} in ${b.1}" } }
+    ""
+}
+/// What marks a draft in the scores: its picture's name in one word.
+pub fn score_name(file: str) -> str { file.replace("\\", "/").replace(" ", "_").replace("=", "_") }
+/// The table in words, and what was better in an earlier draft: `past` holds a line a draft, `score_line` makes it.
+pub fn off_text(offs: [Off], total: f32, view: str, file: str, past: str) -> str {
+    let best: Map<str, (f32, str)> = Map.new()
+    // a file drawn over shows its last state only
+    let last: Map<str, str> = Map.new()
+    for l in past.lines() { let w = l.trim().split(" "); if w.len() > 2 { last.insert(w[1].clone(), l.trim()) } }
+    for l in past.lines() {
+        let w = l.trim().split(" ")
+        if w.len() < 3 || w[0] != view { continue }
+        for i in 2..w.len() {
+            let q = w[i].split("=")
+            if q.len() != 2 { continue }
+            let x = f_of(q[1])
+            let less = if best.get_view(q[0]) is .Some(b) { x < b.0 } else { true }
+            if less { best.insert(q[0].clone(), (x, "${w[1]}${if w[1] == file || (last.lookup(w[1]) ?? "") != l.trim() { ", drawn over since: take its source from was/" } else { "" }}")) }
+        }
+    }
+    let out = "colour off, 0..255: whole picture ${tenth(total)}${worse(best, "ALL", total, 0.7)}\n"
+    for i in 0..std.num.min(offs.len(), 14) {
+        let o = offs[i]
+        out.push("  ${o.name} ${tenth(o.share * 100.0)}% of it, off ${tenth(o.off)}: photo ${rgb_text(o.photo)} > ours ${rgb_text(o.ours)}${worse(best, o.name, o.off, 4.0)}\n")
+    }
+    out.push(verdict(offs))
+    out
+}
+/// Light or material? Most things too dark by the same share: the light. One thing out of step with the others: its own colour.
+pub fn verdict(offs: [Off]) -> str {
+    let k: Vec<(f32, f32, str, f32)> = []
+    let all: f32 = 0.0
+    // brightness as light, not as stored; what is burnt out or nearly black says nothing
+    for o in offs {
+        let p = lum(rgb(o.photo.x, o.photo.y, o.photo.z))
+        let q = lum(rgb(o.ours.x, o.ours.y, o.ours.z))
+        if p < 0.004 || p > 0.8 { continue }
+        let w = least(o.share, 0.15)
+        k.push((q / p, w, o.name.clone(), p))
+        all += w
+    }
+    if k.len() < 3 { return "too few things in the picture to tell light from material\n" }
+    k.sort_by({ x, y => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } })
+    let mid: f32 = 1.0
+    let sum: f32 = 0.0
+    for q in k { sum += q.1; if sum >= all * 0.5 { mid = q.0; break } }
+    let out = if mid < 0.85 || mid > 1.18 { "LIGHT: most of it ${share_text(mid)}\n" } else { "LIGHT: right on the whole\n" }
+    // four dark things out of step the same way are not four wrong materials
+    let deep: f32 = 0.0
+    let n: f32 = 0.0
+    for q in k { if q.3 < 0.1 && q.0 / mid < 0.7 { deep += q.0 / mid; n += 1.0 } }
+    if n >= 4.0 { out.push("SHADOWS: ${whole(n)} dark things together about ${share_text(deep / n)}: first contrast= and lift= of tone, or more light from the side they face, then materials\n") }
+    for q in k { let e = q.0 / mid; if n >= 4.0 && q.3 < 0.1 && e < 0.7 { continue }; if (e < 0.7 || e > 1.43) && q.1 >= 0.003 { out.push("MATERIAL or its own shadow: ${q.2} ${share_text(e)} beside the rest\n") } }
+    out
+}
+priv fn share_text(x: f32) -> str { if x < 1.0 { "${whole((1.0 - x) * 100.0)}% too dark" } else { "${whole((x - 1.0) * 100.0)}% too bright" } }
+pub fn score_line(offs: [Off], total: f32, view: str, file: str) -> str {
+    let out = "$view $file ALL=${tenth(total)}"
+    for o in offs { out.push(" ${o.name}=${tenth(o.off)}") }
+    out.push("\n")
+    out
+}
+pub fn metres(p: Vec3) -> str { "${mil(p.x)},${mil(p.y)},${mil(p.z)}" }
+priv fn mil(x: f32) -> str {
+    let k = whole(x.abs() * 1000.0)
+    let r = k % 1000
+    "${if x < 0.0 && k > 0 { "-" } else { "" }}${k / 1000}.${if r < 10 { "00" } else if r < 100 { "0" } else { "" }}$r"
+}

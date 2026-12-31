@@ -1,0 +1,94 @@
+namespace place
+
+// Shapes from Blender and other programs, as the .obj that kit/preview.sh takes: metres, z up. Shape and part names only, no pictures.
+
+/// Next word of a line: from the first byte that is no space to the next space or line end.
+@inline
+priv fn word_at(d: [u8], from: u64, end: u64) -> (u64, u64) {
+    let a = from
+    while a < end && (d[a] == ' ' || d[a] == '\t') { a += 1 }
+    let b = a
+    while b < end && d[b] != ' ' && d[b] != '\t' { b += 1 }
+    (a, b)
+}
+priv fn number(d: [u8], a: u64, b: u64) -> f32 {
+    let i = a
+    let less = i < b && d[i] == '-'
+    if i < b && (d[i] == '-' || d[i] == '+') { i += 1 }
+    let whole: f64 = 0.0
+    let small: f64 = 1.0
+    let dot = false
+    while i < b {
+        let c = d[i]
+        if c == '.' { dot = true } else if c >= '0' && c <= '9' { whole = whole * 10.0 + (c - '0').to_f64(); if dot { small *= 10.0 } } else { return f_of(std.text.from_utf8_slice(d[a..b]) catch { std.Malformed { .. } => "nan" }) }
+        i += 1
+    }
+    let x = whole / small
+    (if less { 0.0 - x } else { x }).to_f32()
+}
+/// The point a face corner names: 7, 7/1/3 or, counted from the last, -1.
+priv fn corner(d: [u8], a: u64, b: u64, n: u64) -> Option<u32> {
+    let i = a
+    let back = i < b && d[i] == '-'
+    if back { i += 1 }
+    let k: u64 = 0
+    while i < b && d[i] >= '0' && d[i] <= '9' && k <= n { k = k * 10 + (d[i] - '0').to_u64(); i += 1 }
+    if k == 0 || k > n { return .None }
+    .Some((if back { n - k } else { k - 1 }).to_u32())
+}
+/// Each object or material named in the file is a stuff, so that a clash says which part it is.
+pub fn piece_of_obj(d: [u8], name: str) -> Piece fails { Err } {
+    let p = new_piece(name)
+    let known: Map<str, u32> = Map.new()
+    let part = name.clone()
+    let mat = NONE
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < d.len() {
+        let end = at
+        while end < d.len() && d[end] != '\n' { end += 1 }
+        let stop = if end > at && d[end - 1] == '\r' { end - 1 } else { end }
+        line += 1
+        let w = word_at(d, at, stop)
+        let long = w.1 - w.0
+        let c: u8 = if long > 0 { d[w.0] } else { '#' }
+        if long == 1 && c == 'v' {
+            let x = word_at(d, w.1, stop)
+            let y = word_at(d, x.1, stop)
+            let z = word_at(d, y.1, stop)
+            if z.0 == z.1 { fail Err { msg: "$name line $line: a point wants three numbers" } }
+            p.solid.pos.push(v3(number(d, x.0, x.1), number(d, y.0, y.1), number(d, z.0, z.1)))
+        } else if long == 1 && c == 'f' {
+            if mat == NONE {
+                mat = known.get_cloned(part) ?? NONE
+                if mat == NONE { mat = p.stuff(Stuff { name: part.clone() }); known.insert(part.clone(), mat) }
+            }
+            let one = NONE
+            let last = NONE
+            let q = word_at(d, w.1, stop)
+            while q.1 > q.0 {
+                let .Some(k) = corner(d, q.0, q.1, p.solid.pos.len()) else { fail Err { msg: "$name line $line: a face names a point that is not there" } }
+                if one == NONE { one = k } else { if last != NONE { p.solid.tri.push([one, last, k]); p.solid.mat.push(mat) }; last = k }
+                q = word_at(d, q.1, stop)
+            }
+        } else if (long == 1 && c == 'o') || (long == 6 && c == 'u') {
+            let q = word_at(d, w.1, stop)
+            part = std.text.from_utf8_slice(d[q.0..q.1]) catch { std.Malformed { .. } => "part" }
+            part = part.replace("|", "_").replace(";", "_").replace(",", "_")
+            mat = NONE
+        }
+        at = end + 1
+    }
+    if p.solid.tri.len() == 0 { fail Err { msg: "$name has no faces" } }
+    let n = p.solid.pos.len()
+    p.solid.nrm = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    p.solid.uv = Vec.filled(n, v2(0.0, 0.0))
+    p.solid.tint = Vec.filled(n, v3(1.0, 1.0, 1.0))
+    for t in p.solid.tri {
+        let a = p.solid.pos[t[0].to_u64()]
+        let k = cross(sub(p.solid.pos[t[1].to_u64()], a), sub(p.solid.pos[t[2].to_u64()], a))
+        for c in t { p.solid.nrm[c.to_u64()] = add(p.solid.nrm[c.to_u64()], k) }
+    }
+    for i in 0..n { p.solid.nrm[i] = norm(p.solid.nrm[i]) }
+    p
+}

@@ -1,0 +1,57 @@
+---
+name: place
+description: Build a room, a place or a prop in Blood and hold it against a photograph, without Blender or Unreal. Path-traced pictures, shapes from code, hung cloth, outlines and colour numbers over the photograph, pixels to metres, clash check between pieces, export to glb and Unreal. Use when asked to model, light, render or check a room, furniture or a scene made of several pieces. For people, use blood_render.
+---
+
+# Place
+
+A place is a scene file plus pieces. Each piece is a small Blood program that writes a `.pm` file. `place.exe` renders them, compares them with the photograph and finds where they run into each other.
+
+## Build and try it
+
+Needs Blood 0.0.28 and clang on PATH; checked on Windows only. Run everything from this folder.
+
+```bash
+bash build.sh                                         # the tool: place.exe
+mkdir -p example/out && bash build.sh example/corner.blood example/out   # the example's pieces
+./place.exe shot example/scene.txt room example/out/r1.png looks=48 clean=1 lines=1 grid=1
+./place.exe metres example/scene.txt room 300,400 360,400 z=0
+./place.exe clash example/scene.txt example/out/clash
+```
+
+`example/photo.png` is itself a render of a slightly different room, made with `corner.blood`'s second word. Two faults are planted in ours: a stool 5 cm too narrow with too dark a seat. `shot` shows both, and `clash` finds the stool's legs in the floor.
+
+`./place.exe help` lists all commands. `BLOOD_THREADS=6` leaves cores free.
+
+## Steps
+
+1. **Camera.** The `view` line needs the lens: position, `right`, `up`, `ahead`, and `f` in pixels of the photograph. This tool does not solve it. Get it from known lines and sizes with any solver, and check `pixels` of a few known points against the photograph before you model.
+2. **Scene.** One `piece` line for each piece, also those not made yet: missing ones are named and left out. Lamps and `tone` go in a file of their own, joined with `use light.txt`. All words: top of [engine/scene.blood](engine/scene.blood).
+3. **Measure, don't guess.** `metres scene.txt <view> 232,403 312,352 z=0.02 own=<piece>` turns pixels of the photograph into metres in that piece's own axes, on a plane you know. Without a plane it says what of the model stands there.
+4. **Shapes.** Start from [engine/demo.blood](engine/demo.blood) or the example. The first line is `namespace place.<file name>`, and kit names want `place.` in front. Read the `pub fn` lines of `shape.blood`, `relief.blood` and `vec.blood`. Build and run: `bash build.sh my_piece.blood <its arguments>`. See one piece alone: `look my.pm out.png`.
+5. **Cloth.** `net_points` for the flat cut, `hang` with the points that are held, `sheet` for thickness and hem. Stretched cloth: `slack` 0. It lies on nothing: no collision.
+6. **Compare.** `shot ... pair=1 lines=1 grid=1`, always at the same `w=` and with a new file name for each draft.
+   - `lines=1`: our outlines on the photograph, green round a piece, yellow between its materials.
+   - `LIGHT` or `SHADOWS`: cure the light before any material.
+   - `MATERIAL`: that colour, unless the photograph has a shadow there that ours lacks.
+   - `WORSE: was 3.0 in r5.png`: an earlier draft had this better.
+7. **Clash.** Reports what stands in, hides in, flickers with, floats beside or is missing next to what. Write meant overlaps into `accepted.txt` in the clash folder: `a | b | reason`, `a | FLOATING | reason`, or `a | b | touch` where two must meet.
+8. **Finals.** `looks=256` or more. `glb` and `unreal` export.
+
+The numbers find faults, they do not judge. A contrast change once cut a chair's error from 14.9 to 3.7 and made the picture hazier. Look before you keep it.
+
+With several builders: one owner for each piece and one for the light. Hand in with `share`, which refuses broken parts and another owner's piece, and checks the new piece for clashes.
+
+## Learned
+
+- `noise` and `fbm` run from -1 to 1, not 0 to 1.
+- A lamp shines along u x v. Dark room and bright window jambs: swap the sign of v.
+- Put lamps where the photograph has its light. A bright patch on a floor mirrors one window pane.
+- Try a colour with a `gain` line before rebuilding a piece.
+- Textures over about 1000 px: `make_big_picture`, which uses all cores.
+- Sawtooth shadows on cloth in low light: finer net or softer folds.
+- A stored closure can't use anything from outside itself; make it a `fn`.
+
+## Work on the engine
+
+`cd engine && blood test`. The BVH comes from this repo's port of tinybvh (MIT); the cloth follows Open Cloth Sim (Apache-2.0).

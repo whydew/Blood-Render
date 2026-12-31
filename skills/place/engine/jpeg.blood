@@ -1,0 +1,327 @@
+namespace place
+
+// JPEG pictures, baseline and progressive, in grey or colour, turned upright as a phone's own tag says.
+
+priv struct Huff { count: Vec<i32>, sym: Vec<u8> }
+
+@derive(Copy)
+priv struct Bits { pos: u64, buf: u32, n: u32, eob: i32 }
+
+/// One colour of the picture: how finely it is sampled, its tables, and its numbers in blocks of 64.
+priv struct Plane {
+    id: u8
+    h: u64
+    v: u64
+    q: u64
+    wide: u64       // blocks in a row, whole units
+    dc: u64
+    ac: u64
+    last: i32
+    co: Vec<i32>
+}
+
+/// What one scan brings: the numbers from `ss` to `se`, `al` low bits still to come, `more` when it refines.
+@derive(Copy)
+priv struct Pass { ss: u64, se: u64, more: bool, al: u32, prog: bool }
+
+priv fn zigzag() -> [u64; 64] {
+    [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+}
+
+/// The next bit; zeros once a marker or the end is reached.
+priv fn jbit(d: [u8], mut b: Bits) -> i32 {
+    if b.n == 0 {
+        if b.pos >= d.len() { return 0 }
+        let v = d[b.pos]
+        if v == 0xff {
+            if b.pos + 1 >= d.len() || d[b.pos + 1] != 0 { return 0 }
+            b.pos += 1
+        }
+        b.pos += 1
+        b.buf = v.to_u32()
+        b.n = 8
+    }
+    b.n -= 1
+    ((b.buf >> b.n) & 1).to_i32()
+}
+
+priv fn jbits(d: [u8], mut b: Bits, n: i32) -> i32 {
+    let v: i32 = 0
+    for _ in 0..n { v = v * 2 + jbit(d, mut b) }
+    v
+}
+
+/// A signed number of `n` bits.
+priv fn jnumber(d: [u8], mut b: Bits, n: i32) -> i32 {
+    if n == 0 { return 0 }
+    let v = jbits(d, mut b, n)
+    if v < (1 << (n - 1)) { v - (1 << n) + 1 } else { v }
+}
+
+priv fn jsym(d: [u8], mut b: Bits, h: Huff) -> i32 {
+    let code: i32 = 0
+    let first: i32 = 0
+    let at: i32 = 0
+    for len in 1..17 {
+        code += jbit(d, mut b)
+        let n = h.count[len]
+        if code - first < n { return h.sym[(at + code - first).to_u64()].to_i32() }
+        at += n
+        first = (first + n) * 2
+        code *= 2
+    }
+    0
+}
+
+/// Read one block of a scan into `co` from `o`.
+priv fn jblock(d: [u8], mut b: Bits, mut co: Vec<i32>, o: u64, mut last: i32, dc: Huff, ac: Huff, s: Pass, zz: [u64; 64]) {
+    let one = 1 << s.al.to_i32()
+    let k = s.ss
+    if k == 0 {
+        if s.more { if jbit(d, mut b) == 1 { co[o] += one } }
+        else {
+            let n = jsym(d, mut b, dc) & 15
+            last += jnumber(d, mut b, n)
+            co[o] = last * one
+        }
+        k = 1
+        if s.prog { return }
+    }
+    if !s.more {
+        if b.eob > 0 { b.eob -= 1; return }
+        while k <= s.se {
+            let rs = jsym(d, mut b, ac)
+            let run = rs >> 4
+            let n = rs & 15
+            if n == 0 {
+                if run < 15 { b.eob = (1 << run) - 1 + jbits(d, mut b, run); return }
+                k += 16
+                continue
+            }
+            k += run.to_u64()
+            let v = jnumber(d, mut b, n) * one
+            if k > 63 { return }
+            co[o + zz[k]] = v
+            k += 1
+        }
+        return
+    }
+    if b.eob == 0 {
+        while k <= s.se {
+            let rs = jsym(d, mut b, ac)
+            let run = rs >> 4
+            let new: i32 = 0
+            if rs & 15 == 0 { if run < 15 { b.eob = (1 << run) + jbits(d, mut b, run); break } }
+            else { new = if jbit(d, mut b) == 1 { one } else { -one } }
+            while k <= s.se {
+                let q = o + zz[k]
+                k += 1
+                if co[q] != 0 { jrefine(d, mut b, mut co, q, one) }
+                else {
+                    if run == 0 { co[q] = new; break }
+                    run -= 1
+                }
+            }
+        }
+    }
+    if b.eob > 0 {
+        while k <= s.se {
+            if co[o + zz[k]] != 0 { jrefine(d, mut b, mut co, o + zz[k], one) }
+            k += 1
+        }
+        b.eob -= 1
+    }
+}
+
+priv fn jrefine(d: [u8], mut b: Bits, mut co: Vec<i32>, q: u64, one: i32) {
+    if jbit(d, mut b) == 1 && co[q].abs() & one == 0 { co[q] += if co[q] > 0 { one } else { -one } }
+}
+
+priv fn u16_at(d: [u8], at: u64) -> u64 { if at + 1 < d.len() { d[at].to_u64() * 256 + d[at + 1].to_u64() } else { 0 } }
+
+priv fn exif_two(d: [u8], little: bool, at: u64) -> u64 { let v = u16_at(d, at); if little { (v % 256) * 256 + v / 256 } else { v } }
+
+/// The turn a camera wrote into its Exif tag: 1 when there is none.
+priv fn exif_turn(d: [u8]) -> u64 {
+    if d.len() < 20 || d[0] != 'E' || d[1] != 'x' { return 1 }
+    let little = d[6] == 'I'
+    let dir = 6 + (if little { exif_two(d, little, 10) } else { exif_two(d, little, 12) })
+    for i in 0..exif_two(d, little, dir) { if exif_two(d, little, dir + 2 + i * 12) == 0x112 { return exif_two(d, little, dir + 10 + i * 12) } }
+    1
+}
+
+pub fn decode_jpeg(d: [u8]) -> Image fails { Err } {
+    let zz = zigzag()
+    let quant: Vec<Vec<i32>> = []
+    let huffs: Vec<Huff> = []       // four for the first number, four for the rest
+    for _ in 0..4 { quant.push(Vec.filled(64, 1)) }
+    for _ in 0..8 { huffs.push(Huff { count: Vec.filled(17, 0), sym: [] }) }
+    let planes: Vec<Plane> = []
+    let w: u64 = 0
+    let h: u64 = 0
+    let hm: u64 = 1
+    let vm: u64 = 1
+    let prog = false
+    let every: u64 = 0
+    let turn: u64 = 1
+    let plain_rgb = false
+    let at: u64 = 2
+    while at + 4 <= d.len() {
+        if d[at] != 0xff { at += 1; continue }
+        let m = d[at + 1]
+        if m == 0xff { at += 1; continue }
+        if m == 0xd9 { break }
+        if m == 0 || m == 1 || (m >= 0xd0 && m <= 0xd8) { at += 2; continue }
+        let end = at + 2 + u16_at(d, at + 2)
+        if end > d.len() || end < at + 4 { fail Err { msg: "truncated JPEG" } }
+        let p = at + 4
+        if m == 0xdb {
+            while p < end {
+                let wide = d[p] >= 16
+                let t = (d[p] & 3).to_u64()
+                p += 1
+                if p + (if wide { 128 } else { 64 }) > end { fail Err { msg: "broken JPEG table" } }
+                for i in 0..64 { quant[t][zz[i]] = (if wide { u16_at(d, p + i * 2) } else { d[p + i].to_u64() }).to_i32() }
+                p += if wide { 128 } else { 64 }
+            }
+        } else if m == 0xc4 {
+            while p + 17 <= end {
+                let t = (d[p] & 3).to_u64() + (if d[p] >= 16 { 4 } else { 0 })
+                let n: u64 = 0
+                for i in 1..17 { huffs[t].count[i] = d[p + i].to_i32(); n += d[p + i].to_u64() }
+                p += 17
+                if p + n > end { fail Err { msg: "broken JPEG table" } }
+                huffs[t].sym = []
+                for i in 0..n { huffs[t].sym.push(d[p + i]) }
+                p += n
+            }
+        } else if m == 0xdd { every = u16_at(d, p) }
+        else if m == 0xe1 { turn = exif_turn(d[p..end]) }
+        else if m == 0xee && end - p >= 12 && d[p] == 'A' { plain_rgb = d[p + 11] == 0 }
+        else if m >= 0xc0 && m <= 0xc2 {
+            prog = m == 0xc2
+            h = u16_at(d, p + 1)
+            w = u16_at(d, p + 3)
+            let n = d[p + 5].to_u64()
+            if d[p] != 8 || w == 0 || h == 0 || (n != 1 && n != 3) || p + 6 + n * 3 > end || planes.len() > 0 { fail Err { msg: "only 8-bit grey and colour JPEG pictures can be read" } }
+            for i in 0..n {
+                let q = p + 6 + i * 3
+                let one = Plane { id: d[q], h: (d[q + 1] >> 4).to_u64(), v: (d[q + 1] & 15).to_u64(), q: (d[q + 2] & 3).to_u64(), wide: 0, dc: 0, ac: 4, last: 0, co: [] }
+                if one.h == 0 || one.v == 0 || one.h > 4 || one.v > 4 { fail Err { msg: "broken JPEG header" } }
+                hm = std.num.max(hm, one.h)
+                vm = std.num.max(vm, one.v)
+                planes.push(one)
+            }
+            for i in 0..n {
+                planes[i].wide = (w + hm * 8 - 1) / (hm * 8) * planes[i].h
+                planes[i].co = Vec.filled(planes[i].wide * ((h + vm * 8 - 1) / (vm * 8) * planes[i].v) * 64, 0)
+            }
+        } else if m > 0xc2 && m < 0xd0 && m != 0xc8 && m != 0xcc { fail Err { msg: "this kind of JPEG cannot be read; save it again as a normal JPEG or PNG" } }
+        else if m == 0xda {
+            if planes.len() == 0 { fail Err { msg: "broken JPEG" } }
+            let n = d[p].to_u64()
+            let on: Vec<u64> = []
+            for i in 0..n { for j in 0..planes.len() { if planes[j].id == d[p + 1 + i * 2] {
+                planes[j].dc = (d[p + 2 + i * 2] >> 4).to_u64() & 3
+                planes[j].ac = 4 + (d[p + 2 + i * 2] & 3).to_u64()
+                on.push(j)
+            } } }
+            let q = p + 1 + n * 2
+            let s = Pass { ss: d[q].to_u64(), se: d[q + 1].to_u64(), more: d[q + 2] >= 16, al: (d[q + 2] & 15).to_u32(), prog }
+            if on.len() == 0 || s.se > 63 || s.ss > s.se || s.al > 13 { fail Err { msg: "broken JPEG scan" } }
+            let b = Bits { pos: end, buf: 0, n: 0, eob: 0 }
+            // a scan of one colour leaves out the blocks that only fill up a unit
+            let single = on.len() == 1
+            let across = if single { let k = on[0]; ((w * planes[k].h + hm - 1) / hm + 7) / 8 } else { (w + hm * 8 - 1) / (hm * 8) }
+            let down = if single { let k = on[0]; ((h * planes[k].v + vm - 1) / vm + 7) / 8 } else { (h + vm * 8 - 1) / (vm * 8) }
+            for j in on { planes[j].last = 0 }
+            for u in 0..(across * down) {
+                if every > 0 && u > 0 && u % every == 0 {
+                    b.n = 0
+                    b.eob = 0
+                    while b.pos + 1 < d.len() && !(d[b.pos] == 0xff && d[b.pos + 1] != 0 && d[b.pos + 1] != 0xff) { b.pos += 1 }
+                    if b.pos + 1 < d.len() && d[b.pos + 1] >= 0xd0 && d[b.pos + 1] <= 0xd7 { b.pos += 2 }
+                    for j in on { planes[j].last = 0 }
+                }
+                for j in on {
+                    let bw = if single { 1 } else { planes[j].h }
+                    let bh = if single { 1 } else { planes[j].v }
+                    for by in 0..bh { for bx in 0..bw {
+                        let o = ((u / across * bh + by) * planes[j].wide + u % across * bw + bx) * 64
+                        jblock(d, mut b, mut planes[j].co, o, mut planes[j].last, huffs[planes[j].dc], huffs[planes[j].ac], s, zz)
+                    } }
+                }
+            }
+            end = b.pos
+        }
+        at = end
+    }
+    if planes.len() == 0 { fail Err { msg: "not a JPEG picture" } }
+
+    // numbers to light: each block is a sum of waves
+    let wave: Vec<f32> = Vec.filled(64, 0.0)
+    for x in 0..8 { for u in 0..8 { wave[x * 8 + u] = (((x * 2 + 1) * u).to_f32() * 0.19634954).cos() * (if u == 0 { 0.35355339 } else { 0.5 }) } }
+    let out = make_image(w, h, 0, 0, 0)
+    let light: Vec<Vec<f32>> = []
+    for pl in planes {
+        let lit: Vec<f32> = Vec.filled(pl.co.len(), 0.0)
+        let half: Vec<f32> = Vec.filled(64, 0.0)
+        let row = pl.wide * 8
+        for n in 0..(pl.co.len() / 64) {
+            for v in 0..8 { for x in 0..8 {
+                let sum: f32 = 0.0
+                for u in 0..8 { let c = pl.co[n * 64 + v * 8 + u]; if c != 0 { sum += (c * quant[pl.q][v * 8 + u]).to_f32() * wave[x * 8 + u] } }
+                half[v * 8 + x] = sum
+            } }
+            let o = n / pl.wide * 8 * row + n % pl.wide * 8
+            for y in 0..8 { for x in 0..8 {
+                let sum: f32 = 128.0
+                for v in 0..8 { sum += half[v * 8 + x] * wave[y * 8 + v] }
+                lit[o + y * row + x] = sum
+            } }
+        }
+        light.push(lit)
+    }
+    for y in 0..h { for x in 0..w {
+        let c: [f32; 3] = [0.0, 0.0, 0.0]
+        for i in 0..planes.len() { c[i] = light[i][y * planes[i].v / vm * planes[i].wide * 8 + x * planes[i].h / hm] }
+        let o = (y * w + x) * 3
+        if planes.len() == 1 { c[1] = c[0]; c[2] = c[0] }
+        else if !plain_rgb {
+            let cb = c[1] - 128.0
+            let cr = c[2] - 128.0
+            c = [c[0] + 1.402 * cr, c[0] - 0.344136 * cb - 0.714136 * cr, c[0] + 1.772 * cb]
+        }
+        for i in 0..3 { out.data[o + i] = std.f32.max(0.0, std.f32.min(255.0, c[i] + 0.5)).to_u8() }
+    } }
+    if turn != 3 && turn != 6 && turn != 8 { return out }
+    let up = if turn == 3 { make_image(w, h, 0, 0, 0) } else { make_image(h, w, 0, 0, 0) }
+    for y in 0..up.h { for x in 0..up.w {
+        let from = if turn == 3 { (h - 1 - y) * w + w - 1 - x } else if turn == 6 { (h - 1 - x) * w + y } else { x * w + w - 1 - y }
+        for i in 0..3 { up.data[(y * up.w + x) * 3 + i] = out.data[from * 3 + i] }
+    } }
+    up
+}
+
+/// A PNG or JPEG picture, told apart by its first bytes.
+pub fn read_picture(path: str) -> Image needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read(path)?
+    if raw.len() > 3 && raw[0] == 0xff && raw[1] == 0xd8 { decode_jpeg(raw.view_of())? } else { decode_png(raw.view_of())? }
+}
+
+test "a progressive JPEG with halved colour opens" {
+    let hex = std.bytes.of_str("ffd8ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414ffc20011080008001003012200021101031101ffc400160001010100000000000000000000000000000506ffc40014010100000000000000000000000000000005ffda000c03010002100310000001cccd1857ffc40014100100000000000000000000000000000010ffda00080101000105023fffc40018110002030000000000000000000000000000064482c2ffda0008010301013f01738f6c9fffc40018110002030000000000000000000000000000064382c2ffda0008010201013f01509eba3fffc40014100100000000000000000000000000000010ffda0008010100063f023fffc40014100100000000000000000000000000000010ffda0008010100013f213fffda000c0301000200030000001087ffc40014110100000000000000000000000000000000ffda0008010301013f1017ffc40014110100000000000000000000000000000000ffda0008010201013f1027ffc40014100100000000000000000000000000000010ffda0008010100013f103fffd9")
+    let d: Vec<u8> = []
+    for i in 0..(hex.len() / 2) {
+        let v: u8 = 0
+        for k in 0..2 { let c = hex[i * 2 + k]; v = v * 16 + (if c >= 97 { c - 87 } else { c - 48 }) }
+        d.push(v)
+    }
+    let img = decode_jpeg(d.view_of())?
+    assert img.w == 16 && img.h == 8
+    let left = (4 * 16 + 2) * 3
+    let right = (4 * 16 + 13) * 3
+    assert img.data[left] > 185 && img.data[left + 2] < 60
+    assert img.data[right] < 50 && img.data[right + 2] > 190
+}

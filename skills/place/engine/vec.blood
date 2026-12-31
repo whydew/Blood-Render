@@ -1,0 +1,144 @@
+namespace place
+
+// Points and small numbers. Metres, z up.
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+
+@derive(Copy)
+pub struct V2 {
+    pub x: f32
+    pub y: f32
+}
+
+@inline
+pub fn v2(x: f32, y: f32) -> V2 { V2 { x, y } }
+@inline
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+@inline
+pub fn add(a: Vec3, b: Vec3) -> Vec3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline
+pub fn sub(a: Vec3, b: Vec3) -> Vec3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline
+pub fn scale(a: Vec3, s: f32) -> Vec3 { v3(a.x * s, a.y * s, a.z * s) }
+/// Each part of `a` times the same part of `b`: colours.
+@inline
+pub fn times(a: Vec3, b: Vec3) -> Vec3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+@inline
+pub fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+pub fn cross(a: Vec3, b: Vec3) -> Vec3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+@inline
+pub fn length(a: Vec3) -> f32 { dot(a, a).sqrt() }
+@inline
+pub fn norm(a: Vec3) -> Vec3 {
+    let l = length(a)
+    if l < 1e-12 { v3(0.0, 0.0, 1.0) } else { scale(a, 1.0 / l) }
+}
+@inline
+pub fn mix3(a: Vec3, b: Vec3, t: f32) -> Vec3 { add(scale(a, 1.0 - t), scale(b, t)) }
+@inline
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@inline
+pub fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline
+pub fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 { most(lo, least(hi, x)) }
+@inline
+pub fn sat(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+/// 0 below `a`, 1 above `b`, smooth between. Works with a > b too.
+@inline
+pub fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+@inline
+pub fn powf(b: f32, e: f32) -> f32 { if b <= 0.0 { 0.0 } else { std.f32.pow(b, e) } }
+/// A bell: 1 at 0, `w` wide.
+@inline
+pub fn bell(x: f32, w: f32) -> f32 { (-(x / w) * (x / w)).exp() }
+@inline
+pub fn num(i: u64) -> f32 { i.to_f32() }
+/// Degrees to radians.
+@inline
+pub fn deg(a: f32) -> f32 { a * 0.017453293 }
+@inline
+pub fn atan2f(y: f32, x: f32) -> f32 { std.f32.atan2(y, x) }
+
+/// A colour as a photograph's 0..255 numbers, turned into light.
+pub fn rgb(r: f32, g: f32, b: f32) -> Vec3 { v3(to_light(r / 255.0), to_light(g / 255.0), to_light(b / 255.0)) }
+pub fn to_light(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { powf((c + 0.055) / 1.055, 2.4) } }
+pub fn to_srgb(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * powf(c, 0.41666667) - 0.055 } }
+
+// ---------- chance and noise
+
+@overflow(wrap)
+pub fn hash_u(a: i32, b: i32, c: i32, s: u32) -> u32 {
+    let h = a.to_u32() * 374761393 + b.to_u32() * 668265263 + c.to_u32() * 2147483647 + s * 1274126177 + 1013904223
+    h = (h ^ (h >> 13)) * 1274126177
+    h = (h ^ (h >> 15)) * 2246822519
+    h ^ (h >> 16)
+}
+
+/// The same number 0..1 for the same `i` and `s`.
+pub fn chance(i: u64, s: u32) -> f32 { (hash_u(i.to_i32(), 7, 13, s) >> 8).to_f32() / 16777216.0 }
+
+priv fn grid_value(x: i32, y: i32, z: i32, s: u32) -> f32 { (hash_u(x, y, z, s) >> 8).to_f32() / 8388608.0 - 1.0 }
+
+/// Smooth noise, -1..1, one lump about 1 wide.
+pub fn noise(p: Vec3, s: u32) -> f32 {
+    let fx = p.x.floor()
+    let fy = p.y.floor()
+    let fz = p.z.floor()
+    let x = fx.to_i32()
+    let y = fy.to_i32()
+    let z = fz.to_i32()
+    let u = p.x - fx
+    let v = p.y - fy
+    let w = p.z - fz
+    u = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    v = v * v * v * (v * (v * 6.0 - 15.0) + 10.0)
+    w = w * w * w * (w * (w * 6.0 - 15.0) + 10.0)
+    let a = mix(mix(grid_value(x, y, z, s), grid_value(x + 1, y, z, s), u), mix(grid_value(x, y + 1, z, s), grid_value(x + 1, y + 1, z, s), u), v)
+    let b = mix(mix(grid_value(x, y, z + 1, s), grid_value(x + 1, y, z + 1, s), u), mix(grid_value(x, y + 1, z + 1, s), grid_value(x + 1, y + 1, z + 1, s), u), v)
+    mix(a, b, w)
+}
+
+/// Noise on noise, `n` times, each half as wide and half as strong. About -1..1.
+pub fn fbm(p: Vec3, n: u64, s: u32) -> f32 {
+    let sum: f32 = 0.0
+    let a: f32 = 0.5
+    let q = p
+    for k in 0..n {
+        sum += a * noise(q, s + k.to_u32())
+        q = scale(add(q, v3(17.3, 5.1, 9.7)), 2.03)
+        a *= 0.5
+    }
+    sum * 1.4
+}
+
+/// How far to the nearest of scattered points, one per unit cell (0 on a point), and which one (0..1).
+pub fn cells(x: f32, y: f32, s: u32) -> (f32, f32) {
+    let fx = x.floor().to_i32()
+    let fy = y.floor().to_i32()
+    let best: f32 = 9.0
+    let who: f32 = 0.0
+    for a in 0..3 { for b in 0..3 {
+        let cx = fx + a.to_i32() - 1
+        let cy = fy + b.to_i32() - 1
+        let h = hash_u(cx, cy, 5, s)
+        let px = cx.to_f32() + (h & 65535).to_f32() / 65536.0
+        let py = cy.to_f32() + (h >> 16).to_f32() / 65536.0
+        let d = ((px - x) * (px - x) + (py - y) * (py - y)).sqrt()
+        if d < best { best = d; who = (hash_u(cx, cy, 6, s) >> 8).to_f32() / 16777216.0 }
+    } }
+    (best, who)
+}

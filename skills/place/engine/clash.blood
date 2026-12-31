@@ -1,0 +1,538 @@
+namespace place
+
+// The clash check of a scene: which pieces stand in each other, hide in each other, flicker in one plane, float, are inside out, or miss a joint.
+// Pieces are read as files, so it says what is there, not what was promised. A pair is worked out again only when one of its two files or places
+// changed; the answers lie in <out>/pairs.txt. Things that no view shows together are not compared.
+// It works like clash.py: both skins are drawn in by half a depth each, and a clash is as deep as they still cut each other.
+
+const CLASH_VERSION: str = "4"
+
+pub struct Thing {
+    pub name: str           // file name without _ in front and _coarse behind; (views) and #2 where it stands more than once
+    pub file: str
+    pub put: Put
+    pub views: str
+    pub stamp: str          // file, its size and time, and the place: changes when the thing does
+}
+pub struct Found {
+    pub id: str
+    pub kind: str
+    pub a: str
+    pub b: str
+    pub at: Vec3
+    pub note: str
+    pub weight: f32
+    pub across: f32         // how wide the place is, metres
+    pub state: str
+}
+pub struct ClashJob {
+    pub out: str
+    pub only: str = ""      // just what this thing has to do with the others
+    pub with: str = ""      // a file that takes the place of the thing of the same name
+    pub accept: str = ""
+    pub tol: f32 = 0.005
+}
+
+/// What a thing is by itself.
+struct Fact { lo: Vec3, hi: Vec3, groups: u64, group: Vec<u32>, faults: Vec<(str, Vec3, str)>, names: Vec<(Vec3, str, f32)> }
+/// What two things have to do with each other.
+struct Pair { lines: Vec<(str, Vec3, f32, str, f32)>, on_a: Vec<u32>, on_b: Vec<u32> }
+
+pub fn name_of(file: str) -> str {
+    let s = stem_of(file).clone()
+    let from: u64 = 0
+    while from < s.len() && s.byte(from) == '_' { from += 1 }
+    let to = if s.ends_with("_coarse") { s.len() - 7 } else { s.len() }
+    s[from..to].clone()
+}
+priv fn stamp_of(file: str, p: Put) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.stat(file)?
+    "$file:${s.len}.${s.modified.ns}@${show3(p.at)}/${show3(p.turn)}/${show3(p.size)}"
+}
+/// What the scene names and is there. A piece not handed in yet is stood in for by its _coarse file, or left out and named in `missing`.
+pub fn things_of(sc: Scene, with: str, mut missing: Vec<str>) -> Vec<Thing> needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let out: Vec<Thing> = []
+    let many: Map<str, u64> = Map.new()
+    for i in sc.items { let n = name_of(i.file); many.insert(n.clone(), (many.get_cloned(n) ?? 0) + 1) }
+    let seen: Map<str, u64> = Map.new()
+    let used = with == ""
+    for i in sc.items {
+        let n = name_of(i.file)
+        let file = i.file.clone()
+        if with != "" && n == name_of(with) { file = with.clone(); used = true }
+        file = here(file)?
+        if file == "" { if !missing.contains(n) { missing.push(n) }; continue }
+        if (many.get_cloned(n) ?? 1) > 1 && i.views != "" { n = "$n(${i.views})" }
+        let k = (seen.get_cloned(n) ?? 0) + 1
+        seen.insert(n.clone(), k)
+        if k > 1 { n = "$n#$k" }
+        out.push(Thing { name: n, stamp: stamp_of(file, i.put)?, file, put: i.put, views: i.views.clone() })
+    }
+    if !used { fail Err { msg: "the scene has no place for ${name_of(with)}: add its piece line first" } }
+    out
+}
+priv fn together(a: str, b: str) -> bool {
+    if a == "" || b == "" { return true }
+    for v in a.split(",") { if in_view(b, v) { return true } }
+    false
+}
+/// `*` stands for anything.
+pub fn like(s: str, p: str) -> bool {
+    let q = p.trim().split("*")
+    if q.len() == 1 { return s == q[0] }
+    if !s.starts_with(q[0]) { return false }
+    let at = q[0].len()
+    for i in 1..q.len() {
+        if i + 1 == q.len() { return s.len() >= at + q[i].len() && s.ends_with(q[i]) }
+        at = (s.find_from(q[i], at) catch { std.NotFound {} => return false }) + q[i].len()
+    }
+    true
+}
+@inline
+priv fn middle(t: [Vec3; 3]) -> Vec3 { scale(add(t[0], add(t[1], t[2])), 0.33333334) }
+priv fn cm(x: f32) -> str { "${(x * 100.0).round().to_i64()}" }
+priv fn mm(x: f32) -> str { "${(x * 1000.0).round().to_i64()}" }
+/// One decimal of a millimetre is plenty for a place.
+pub fn at_text(v: Vec3) -> str { "${round3(v.x)},${round3(v.y)},${round3(v.z)}" }
+priv fn round3(x: f32) -> str {
+    let k = (x * 1000.0).round().to_i64()
+    let a = if k < 0 { 0 - k } else { k }
+    let r = "${a % 1000}"
+    while r.len() < 3 { r = "0$r" }
+    "${if k < 0 { "-" } else { "" }}${a / 1000}.$r"
+}
+
+/// Which stuff a thing's contacts are mostly made of: tells the trade where to look.
+priv fn stuff_at(p: Piece, b: Body, faces: [u32]) -> str {
+    let n: Vec<u64> = Vec.filled(p.stuffs.len(), 0)
+    for f in faces { n[b.mat[f.to_u64()].to_u64()] += 1 }
+    let best: u64 = 0
+    for i in 1..n.len() { if n[i] > n[best] { best = i } }
+    p.stuffs[best].name.clone()
+}
+
+/// A body with what was found out about its parts.
+pub struct Known { pub body: Body, pub wrong: Vec<bool>, pub group: Vec<u32>, pub groups: u64 }
+/// `group`: the grouping, if it was worked out before.
+pub fn know(p: Piece, put: Put, tol: f32, group: [u32]) -> Known needs { std.tasks.Tasks } {
+    let body = body_of(p, put)
+    let wrong = inside_out(body)
+    let group = if group.len() == body.parts.len() { group.to_vec() } else { groups_of(body, wrong, tol * 0.5) }
+    let n: u64 = 0
+    for g in group { if g.to_u64() + 1 > n { n = g.to_u64() + 1 } }
+    Known { body, wrong, group, groups: n }
+}
+/// Faults a piece has all by itself.
+pub fn own_faults(p: Piece, k: Known) -> Vec<(str, Vec3, str)> {
+    let out: Vec<(str, Vec3, str)> = []
+    let b = k.body
+    for i in 0..b.parts.len() { if k.wrong[i] {
+        let q = b.parts[i]
+        let e = sub(q.hi, q.lo)
+        out.push(("INSIDEOUT", scale(add(q.lo, q.hi), 0.5), "${p.stuffs[b.mat[q.face.to_u64()].to_u64()].name}, ${q.faces} faces, ${cm(e.x)}x${cm(e.y)}x${cm(e.z)} cm"))
+    } }
+    if b.broken > 0 { out.push(("BROKEN", scale(add(b.lo, b.hi), 0.5), "${b.broken} faces with bad numbers")) }
+    out
+}
+
+/// Parts of a piece that hang free of its largest group. Fine when another piece holds them (books on a shelf); the clash check says whether one does.
+pub fn loose_lines(p: Piece, k: Known, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if k.groups < 2 { return out }
+    let faces: Vec<u64> = Vec.filled(k.groups, 0)
+    for i in 0..k.group.len() { faces[k.group[i].to_u64()] += k.body.parts[i].faces.to_u64() }
+    let main: u64 = 0
+    for i in 1..faces.len() { if faces[i] > faces[main] { main = i } }
+    let b = group_boxes(k)
+    out.push("LOOSE: ${k.groups - 1} parts hang free of the rest")
+    for i in 0..b.len() { if i != main && out.len() <= n { let e = sub(b[i].1, b[i].0); out.push("  ${p.stuffs[k.body.mat[b[i].2.to_u64()].to_u64()].name}, ${faces[i]} faces, ${cm(e.x)}x${cm(e.y)}x${cm(e.z)} cm, at ${at_text(scale(add(b[i].0, b[i].1), 0.5))}") } }
+    out
+}
+
+/// Faces of `a` and `b` in one plane that look the same way and cover each other: they flicker. Area, and the middle of the largest.
+priv fn one_plane(a: Shape, b: Shape) -> (f32, Vec3, u32, u32) {
+    let sum: f32 = 0.0
+    let best: f32 = 0.0
+    let at = v3(0.0, 0.0, 0.0)
+    let fa: u32 = 0
+    let fb: u32 = 0
+    let seen: u64 = 0
+    let gap: f32 = 0.0005
+    walk(a, b, gap, { f, g =>
+        let s = a.tris[f.to_u64()]
+        let t = b.tris[g.to_u64()]
+        let n = norm(cross(sub(s[1], s[0]), sub(s[2], s[0])))
+        if dot(n, norm(cross(sub(t[1], t[0]), sub(t[2], t[0])))) <= 0.9999 { return true }
+        if dot(sub(t[0], s[0]), n).abs() >= gap || dot(sub(t[1], s[0]), n).abs() >= gap || dot(sub(t[2], s[0]), n).abs() >= gap { return true }
+        seen += 1
+        let u = norm(sub(s[1], s[0]))
+        let w = cross(n, u)
+        let r = shared(flat3(s, s[0], u, w), flat3(t, s[0], u, w))
+        sum += r.0
+        if r.0 > best { best = r.0; at = add(s[0], add(scale(u, r.1.x), scale(w, r.1.y))); fa = f; fb = g }
+        seen < 20000
+    })
+    (sum, at, fa, fb)
+}
+@inline
+priv fn flat3(t: [Vec3; 3], o: Vec3, u: Vec3, w: Vec3) -> [V2; 3] {
+    let a = sub(t[0], o)
+    let b = sub(t[1], o)
+    let c = sub(t[2], o)
+    [v2(dot(a, u), dot(a, w)), v2(dot(b, u), dot(b, w)), v2(dot(c, u), dot(c, w))]
+}
+/// The area two flat triangles share, both against the clock, and its middle.
+pub fn shared(a: [V2; 3], b: [V2; 3]) -> (f32, V2) {
+    let now: Vec<V2> = [a[0], a[1], a[2]]
+    for i in 0..3 {
+        let p = b[i]
+        let q = b[(i + 1) % 3]
+        let next: Vec<V2> = []
+        for j in 0..now.len() {
+            let x = now[j]
+            let y = now[(j + now.len() - 1) % now.len()]
+            let sx = (q.x - p.x) * (x.y - p.y) - (q.y - p.y) * (x.x - p.x)
+            let sy = (q.x - p.x) * (y.y - p.y) - (q.y - p.y) * (y.x - p.x)
+            if (sx >= 0.0) != (sy >= 0.0) { let k = sy / (sy - sx); next.push(v2(y.x + (x.x - y.x) * k, y.y + (x.y - y.y) * k)) }
+            if sx >= 0.0 { next.push(x) }
+        }
+        now = next
+        if now.len() < 3 { return (0.0, v2(0.0, 0.0)) }
+    }
+    let mid = v2(0.0, 0.0)
+    for q in now { mid = v2(mid.x + q.x / num(now.len()), mid.y + q.y / num(now.len())) }
+    (area(now).abs(), mid)
+}
+
+/// The middle of the smallest box side of each part, over four: drawn in further, the part would turn over.
+priv fn least_thin(b: Body, k: Skin) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(k.pos.len(), 0.0)
+    for i in 0..k.tri.len() {
+        let q = b.parts[b.part[k.ids[i].to_u64()].to_u64()]
+        let e = sub(q.hi, q.lo)
+        let t = least(e.x, least(e.y, e.z)) * 0.25
+        for c in 0..3 { out[k.tri[i][c].to_u64()] = t }
+    }
+    out
+}
+priv fn no_more(thin: [f32], d: f32) -> Vec<f32> { let v: Vec<f32> = Vec.with_capacity(thin.len()); for t in thin { v.push(least(d, t)) }; v }
+
+priv fn look_at_pair(pa: Piece, a: Known, pb: Piece, b: Known, tol: f32) -> Pair needs { std.tasks.Tasks } {
+    let out = Pair { lines: [], on_a: [], on_b: [] }
+    let wide = v3(tol, tol, tol)
+    let lo = sub(high3(a.body.lo, b.body.lo), wide)
+    let hi = add(low3(a.body.hi, b.body.hi), wide)
+    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return out }
+    let ka = skin_of(a.body, a.wrong, lo, hi)
+    let kb = skin_of(b.body, b.wrong, lo, hi)
+    if ka.tri.len() > 0 && kb.tri.len() > 0 {
+        // who touches: one of the two grown by the tolerance
+        let ta: Vec<bool> = Vec.filled(a.groups, false)
+        let tb: Vec<bool> = Vec.filled(b.groups, false)
+        let raw = kb.shape(0.0)
+        let ra = ka.shape(0.0)
+        walk(ra, raw, tol, { f, g =>
+            let ga = a.group[a.body.part[ka.ids[f.to_u64()].to_u64()].to_u64()].to_u64()
+            let gb = b.group[b.body.part[kb.ids[g.to_u64()].to_u64()].to_u64()].to_u64()
+            if (ta[ga] && tb[gb]) || !close(ra.tris[f.to_u64()], raw.tris[g.to_u64()], tol) { return true }
+            ta[ga] = true
+            tb[gb] = true
+            true
+        })
+        for i in 0..ta.len() { if ta[i] { out.on_a.push(i.to_u32()) } }
+        for i in 0..tb.len() { if tb[i] { out.on_b.push(i.to_u32()) } }
+        let z = one_plane(ra, raw)
+        if z.0 > 1e-4 { out.lines.push(("ZFIGHT", z.1, z.0, "${pa.stuffs[a.body.mat[ka.ids[z.2.to_u64()].to_u64()].to_u64()].name} and ${pb.stuffs[b.body.mat[kb.ids[z.3.to_u64()].to_u64()].to_u64()].name}, ${(z.0 * 10000.0).round().to_i64()} cm2 in one plane", z.0.sqrt())) }
+        if out.on_a.len() > 0 {
+            // how deep: twice as far drawn in each time, while they still cut
+            let ha = least_thin(a.body, ka)
+            let hb = least_thin(b.body, kb)
+            let deep: f32 = 0.0
+            let d = tol
+            let l = v3(0.0, 0.0, 0.0)
+            let h = l
+            let fa: Vec<u32> = []
+            let fb: Vec<u32> = []
+            // a part gives way by a quarter of its thickness at most: a contact proves as much depth as its two sides gave way
+            while d < 1.4 {
+                let na: Vec<u32> = []
+                let nb: Vec<u32> = []
+                let ml = v3(1e9, 1e9, 1e9)
+                let mh = v3(-1e9, -1e9, -1e9)
+                ra.moved(ka, no_more(ha, d * 0.5), 1.0)
+                raw.moved(kb, no_more(hb, d * 0.5), 1.0)
+                let proved: f32 = 0.0
+                meet(ra, raw, { f, g =>
+                    let p = least(d * 0.5, ha[ka.tri[f.to_u64()][0].to_u64()]) + least(d * 0.5, hb[kb.tri[g.to_u64()][0].to_u64()])
+                    if p <= deep { return true }
+                    proved = most(proved, p)
+                    na.push(ka.ids[f.to_u64()])
+                    nb.push(kb.ids[g.to_u64()])
+                    let s = ra.tris[f.to_u64()]
+                    let t = raw.tris[g.to_u64()]
+                    let one = low3(high3(s[0], high3(s[1], s[2])), high3(t[0], high3(t[1], t[2])))
+                    let two = high3(low3(s[0], low3(s[1], s[2])), low3(t[0], low3(t[1], t[2])))
+                    ml = low3(ml, low3(one, two))
+                    mh = high3(mh, high3(one, two))
+                    na.len() < 5000
+                })
+                if na.len() == 0 { break }
+                deep = proved
+                l = ml
+                h = mh
+                fa = na
+                fb = nb
+                d *= 2.0
+            }
+            if deep >= tol * 0.999 {
+                let e = sub(h, l)
+                out.lines.push(("HARD", scale(add(l, h), 0.5), deep, "${stuff_at(pa, a.body, fa)} in ${stuff_at(pb, b.body, fb)}, ${mm(deep)} mm deep or more, over ${cm(e.x)}x${cm(e.y)}x${cm(e.z)} cm", most(e.x, most(e.y, e.z))))
+            }
+        }
+    }
+    hidden(pa, a, b, out.on_a.view_of(), true, mut out.lines)
+    hidden(pb, b, a, out.on_b.view_of(), false, mut out.lines)
+    out
+}
+/// Groups of `a` that touch nothing of `b` and lie inside it.
+priv fn hidden(p: Piece, a: Known, b: Known, touched: [u32], first: bool, mut lines: Vec<(str, Vec3, f32, str, f32)>) {
+    let n: u64 = 0
+    let at = v3(0.0, 0.0, 0.0)
+    let what = ""
+    let big: f32 = 0.0
+    let boxes = group_boxes(a)
+    for g in 0..a.groups {
+        let hit = false
+        for t in touched { if t.to_u64() == g { hit = true } }
+        if hit { continue }
+        let q = boxes[g]
+        if !holds_box(b.body.lo, b.body.hi, q.0, q.1) { continue }
+        let t = a.body.tri[q.2.to_u64()]
+        if buried(b.body, b.wrong, middle([a.body.pos[t[0].to_u64()], a.body.pos[t[1].to_u64()], a.body.pos[t[2].to_u64()]]), q.0, q.1) {
+            n += 1
+            big = most(big, length(sub(q.1, q.0)))
+            if n == 1 { at = scale(add(q.0, q.1), 0.5); what = p.stuffs[a.body.mat[q.2.to_u64()].to_u64()].name.clone() }
+        }
+    }
+    if n > 0 { lines.push((if first { "INSIDE" } else { "INSIDE2" }, at, num(n), "$what, $n of ${a.groups} loose parts out of sight", big)) }
+}
+priv fn group_boxes(k: Known) -> Vec<(Vec3, Vec3, u32)> {
+    let out: Vec<(Vec3, Vec3, u32)> = Vec.filled(k.groups, (v3(1e9, 1e9, 1e9), v3(-1e9, -1e9, -1e9), 0u32))
+    for i in 0..k.group.len() { let g = k.group[i].to_u64(); let q = k.body.parts[i]; let o = out[g]; out[g] = (low3(o.0, q.lo), high3(o.1, q.hi), q.face) }
+    out
+}
+
+// ---------- what was worked out before, one line each, tabs between
+
+priv fn ids_text(v: [u32]) -> str { let s: Vec<str> = []; for i in v { s.push("$i") }; std.text.join(s, ",") }
+priv fn ids_of(s: str) -> Vec<u32> { let v: Vec<u32> = []; if s != "" { for w in s.split(",") { v.push((std.num.parse_u64(w) ?? 0).to_u32()) } }; v }
+priv fn fact_line(f: Fact) -> str {
+    let s = "${show3(f.lo)};${show3(f.hi)};${f.groups};${ids_text(f.group)}"
+    for q in f.faults { s.push("\tF;${q.0};${show3(q.1)};${q.2}") }
+    for q in f.names { s.push("\tG;${show3(q.0)};${q.1};${q.2}") }
+    s
+}
+priv fn fact_of(w: [str]) -> Fact {
+    let q = w[2].split(";")
+    let f = Fact { lo: v3_of(q[0]), hi: v3_of(q[1]), groups: std.num.parse_u64(q[2]) ?? 0, group: ids_of(q[3]), faults: [], names: [] }
+    for i in 3..w.len() { let r = w[i].split(";"); if r[0] == "F" { f.faults.push((r[1].clone(), v3_of(r[2]), r[3].clone())) } else { f.names.push((v3_of(r[1]), r[2].clone(), f_of(r[3]))) } }
+    f
+}
+priv fn pair_line(p: Pair) -> str {
+    let s = "${ids_text(p.on_a)};${ids_text(p.on_b)}"
+    for q in p.lines { s.push("\t${q.0};${show3(q.1)};${q.2};${q.3};${q.4}") }
+    s
+}
+priv fn pair_of(w: [str]) -> Pair {
+    let q = w[2].split(";")
+    let p = Pair { lines: [], on_a: ids_of(q[0]), on_b: ids_of(q[1]) }
+    for i in 3..w.len() { let r = w[i].split(";"); p.lines.push((r[0].clone(), v3_of(r[1]), f_of(r[2]), r[3].clone(), f_of(r[4]))) }
+    p
+}
+priv fn text_or(path: str, other: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    if path == "" || !std.sys.Fs.exists(path)? { return other.clone() }
+    std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Err { msg: "not text: $path" }, _ => ? }
+}
+priv fn worked_out(folder: str) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let m: Map<str, Vec<str>> = Map.new()
+    for l in text_or("$folder/pairs.txt", "")?.lines() { let w = l.split("\t"); if w.len() >= 3 && w[0] == CLASH_VERSION { m.insert(w[1].clone(), w) } }
+    m
+}
+priv fn id_of(kind: str, a: str, b: str) -> str {
+    let h: u32 = 0
+    for c in std.bytes.of_str("$kind|$a|$b") { h = hash_u((h >> 1).to_i32(), c.to_i32(), 3, 9) }
+    let s = std.enc.hex_str([(h >> 24).to_u8(), ((h >> 16) & 255).to_u8(), ((h >> 8) & 255).to_u8()])
+    "C-${s[..5]}"
+}
+
+priv fn tolv(x: f32) -> Vec3 { v3(x, x, x) }
+/// Read pieces and take them apart: big ones one by one on all threads, the others side by side.
+priv fn fetch(things: [Thing], facts: [Fact], which: [u64], tol: f32, mut held: Vec<Option<(Piece, Known)>>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let read: Vec<(Piece, Put, Vec<u32>)> = []
+    let small: Vec<u64> = []
+    for i in which {
+        let p = load_piece(things[i].file)?
+        if p.solid.tri.len() > 1500000 { let k = know(p, things[i].put, tol, facts[i].group); held[i] = .Some((p, k)); continue }
+        read.push((p, things[i].put, facts[i].group.clone()))
+        small.push(i)
+    }
+    let k = std.tasks.par_map_dynamic(read, 1, { q => provide { std.tasks.Tasks.Deterministic } { know(q.0, q.1, tol, q.2) } })
+    while small.len() > 0 {
+        let i = small[small.len() - 1]
+        small.truncate(small.len() - 1)
+        if read.try_pop() is .Some(p) { if k.try_pop() is .Some(q) { held[i] = .Some((p.0, q)) } }
+    }
+}
+priv fn is_one(name: str, focus: str) -> bool { focus == "" || name == focus || name.starts_with("$focus(") || name.starts_with("$focus#") }
+priv fn pair_key(t: [Thing], p: (u64, u64), tol: f32) -> str { "${t[p.0].stamp}|${t[p.1].stamp}|$tol" }
+priv fn there(t: [Thing], n: str) -> bool {
+    if n == "" || n.contains("*") { return true }
+    for q in t { if q.name == n { return true } }
+    false
+}
+priv fn order_of(k: str) -> u64 { match k { "HARD" => 0, "INSIDE" => 1, "GAP" => 2, "INSIDEOUT" => 3, "BROKEN" => 4, "ZFIGHT" => 5, _ => 6 } }
+priv fn agreed(rules: [Vec<str>], a: str, b: str) -> bool {
+    for w in rules { if w[2] != "touch" && ((like(a, w[0]) && like(b, w[1])) || (like(b, w[0]) && like(a, w[1]))) { return true } }
+    false
+}
+pub struct ClashResult { pub found: Vec<Found>, pub gone: Vec<Found>, pub agreed: u64, pub pairs: u64, pub fresh: u64, pub times: str, pub things: Vec<Thing>, pub missing: Vec<str> }
+
+pub fn clash(sc: Scene, job: ClashJob) -> ClashResult needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    std.sys.Fs.make_dir_all(job.out)?
+    let missing: Vec<str> = []
+    let things = things_of(sc, job.with, mut missing)?
+    let focus = if job.only != "" { job.only.clone() } else if job.with != "" { name_of(job.with) } else { "" }
+    let any = false
+    for t in things { if is_one(t.name, focus) { any = true } }
+    if !any { fail Err { msg: "nothing in the scene is called $focus, or it is not there yet" } }
+
+    let old = worked_out(job.out)?
+    let keep: Vec<str> = []
+
+    let t0 = std.perf.now_ns()
+    // each thing by itself; only what changed is read
+    let held: Vec<Option<(Piece, Known)>> = []
+    let facts: Vec<Fact> = []
+    let unread: Vec<u64> = []
+    for i in 0..things.len() {
+        held.push(.None)
+        if old.get_view(things[i].stamp) is .Some(w) { facts.push(fact_of(w.view_of())) } else { unread.push(i); facts.push(Fact { lo: tolv(0.0), hi: tolv(0.0), groups: 0, group: [], faults: [], names: [] }) }
+    }
+    fetch(things, facts, unread, job.tol, mut held)?
+    for i in unread { if held[i] is .Some(h) {
+        let f = Fact { lo: h.1.body.lo, hi: h.1.body.hi, groups: h.1.groups, group: h.1.group.clone(), faults: own_faults(h.0, h.1), names: [] }
+        for q in group_boxes(h.1) { f.names.push((scale(add(q.0, q.1), 0.5), h.0.stuffs[h.1.body.mat[q.2.to_u64()].to_u64()].name.clone(), length(sub(q.1, q.0)))) }
+        facts[i] = f
+    } }
+    // which pairs, and which of them are new
+    let pairs: Vec<(u64, u64)> = []
+    let tol = v3(job.tol, job.tol, job.tol)
+    for i in 0..things.len() { for j in (i + 1)..things.len() {
+        if !together(things[i].views, things[j].views) || !(is_one(things[i].name, focus) || is_one(things[j].name, focus)) { continue }
+        let a = facts[i]
+        let b = facts[j]
+        if apart(BvhNode { lo: sub(a.lo, tol), hi: add(a.hi, tol), first: 0, count: 0 }, BvhNode { lo: b.lo, hi: b.hi, first: 0, count: 0 }) { continue }
+        pairs.push((i, j))
+    } }
+    let todo: Vec<(u64, u64)> = []
+    for p in pairs { if !old.contains(pair_key(things, p, job.tol)) { todo.push(p) } }
+    unread.clear()
+    for p in todo { for i in [p.0, p.1] { if held[i].is_none() { let have = false; for u in unread { if u == i { have = true } }; if !have { unread.push(i) } } } }
+    fetch(things, facts, unread, job.tol, mut held)?
+    let tl = job.tol
+    let t1 = std.perf.now_ns()
+    let done = std.tasks.par_map_dynamic(todo, 1, { p =>
+        provide { std.tasks.Tasks.Deterministic } {
+            if held[p.0] is .Some(a) && held[p.1] is .Some(b) { look_at_pair(a.0, a.1, b.0, b.1, tl) } else { Pair { lines: [], on_a: [], on_b: [] } }
+        }
+    })
+
+    let t2 = std.perf.now_ns()
+    // gather
+    let rules: Vec<Vec<str>> = []
+    for l in text_or(if job.accept != "" { job.accept } else { "${job.out}/accepted.txt" }, "")?.lines() {
+        let w: Vec<str> = []
+        for q in l.split("|") { w.push(q.trim()) }
+        if w.len() >= 3 && !l.starts_with("#") { rules.push(w) }
+    }
+    let r = ClashResult { found: [], gone: [], agreed: 0, pairs: pairs.len(), fresh: todo.len(), times: "${(t1 - t0) / 1000000} ms taking apart, ${(t2 - t1) / 1000000} ms comparing", things: [], missing }
+    let on: Vec<Vec<bool>> = []
+    for f in facts { on.push(Vec.filled(f.groups, false)) }
+    let touching: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    for p in pairs {
+        let k = pair_key(things, p, job.tol)
+        let q = if old.get_view(k) is .Some(w) { pair_of(w.view_of()) } else { next += 1; done[next - 1].clone() }
+        keep.push("$CLASH_VERSION\t$k\t${pair_line(q)}")
+        for g in q.on_a { on[p.0][g.to_u64()] = true }
+        for g in q.on_b { on[p.1][g.to_u64()] = true }
+        if q.on_a.len() > 0 { touching.push(p) }
+        let a = things[p.0].name
+        let b = things[p.1].name
+        for l in q.lines {
+            if agreed(rules, a, b) { r.agreed += 1; continue }
+            let turn = l.0 == "INSIDE2"
+            r.found.push(Found { id: "", kind: if turn { "INSIDE" } else { l.0.clone() }, a: if turn { b.clone() } else { a.clone() }, b: if turn { a.clone() } else { b.clone() }, at: l.1, note: l.3.clone(), weight: l.2, across: l.4, state: "" })
+        }
+    }
+    for i in 0..things.len() {
+        let t = things[i]
+        let f = facts[i]
+        keep.push("$CLASH_VERSION\t${t.stamp}\t${fact_line(f)}")
+        if !is_one(t.name, focus) { continue }
+        for q in f.faults { if agreed(rules, t.name, q.0) { r.agreed += 1 } else { r.found.push(Found { id: "", kind: q.0.clone(), a: t.name.clone(), b: "", at: q.1, note: q.2.clone(), weight: 0.0, across: 0.0, state: "" }) } }
+        let n: u64 = 0
+        let first: u64 = 0
+        let big: f32 = -1.0
+        for g in 0..f.groups { if !on[i][g] { if f.names[g].2 > big { big = f.names[g].2; first = g }; n += 1 } }
+        if n > 0 && things.len() > 1 { if agreed(rules, t.name, "FLOATING") { r.agreed += 1 } else {
+            r.found.push(Found { id: "", kind: "FLOATING", a: t.name.clone(), b: "", at: f.names[first].0, note: "${f.names[first].1}, ${cm(big)} cm across, touches nothing within ${mm(job.tol)} mm${if n > 1 { ", nor do ${n - 1} smaller parts" } else { "" }}", weight: big, across: big, state: "" })
+        } }
+    }
+    for w in rules { if w[2] == "touch" {
+        let seen = false
+        let both = false
+        for i in 0..things.len() { for j in 0..things.len() { if i != j && like(things[i].name, w[0]) && like(things[j].name, w[1]) && together(things[i].views, things[j].views) && (is_one(things[i].name, focus) || is_one(things[j].name, focus)) {
+            both = true
+            for p in touching { if (p.0 == i && p.1 == j) || (p.0 == j && p.1 == i) { seen = true } }
+        } } }
+        if both && !seen { r.found.push(Found { id: "", kind: "GAP", a: w[0].clone(), b: w[1].clone(), at: v3(0.0, 0.0, 0.0), note: "should touch, nothing within ${mm(job.tol)} mm", weight: 0.0, across: 0.0, state: "" }) }
+    } }
+
+    // against the last time
+    let was: Map<str, Vec<str>> = Map.new()
+    for l in text_or("${job.out}/found.txt", "")?.lines() { let w = l.split("\t"); if w.len() == 7 { was.insert(w[0].clone(), w) } }
+    let now: Map<str, bool> = Map.new()
+    for i in 0..r.found.len() {
+        let f = r.found[i].clone()
+        f.id = id_of(f.kind, f.a, f.b)
+        while now.contains(f.id) { f.id = "${f.id}+" }
+        f.state = if was.contains(f.id) { "open" } else { "new" }
+        now.insert(f.id.clone(), true)
+        r.found[i] = f
+    }
+    for k in was.keys_view() { if !now.contains(k) { if was.get_view(k) is .Some(w) {
+        let seen = focus == "" || is_one(w[2], focus) || is_one(w[3], focus)
+        r.gone.push(Found { id: k.clone(), kind: w[1].clone(), a: w[2].clone(), b: w[3].clone(), at: v3_of(w[4]), note: w[6].clone(), weight: f_of(w[5]), across: 0.0, state: if !seen { "not looked at" } else if there(things, w[2]) && there(things, w[3]) { "cleared" } else { "gone from the scene" } })
+    } } }
+    r.found.sort_by({ a, b =>
+        let x = order_of(a.kind)
+        let y = order_of(b.kind)
+        if x != y { x.cmp(y) } else if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { a.id.cmp(b.id) }
+    })
+    let lines: Vec<str> = []
+    for f in r.found { lines.push(found_line(f)) }
+    for f in r.gone { if f.state == "not looked at" { lines.push(found_line(f)) } }
+    // a look at one thing keeps what others in this folder worked out, also since it began
+    if focus != "" {
+        let have: Map<str, bool> = Map.new()
+        for l in keep { have.insert(l.split("\t")[1].clone(), true) }
+        let now = worked_out(job.out)?
+        for k in now.keys_view() { if !have.contains(k) { if now.get_view(k) is .Some(w) { keep.push(std.text.join(w, "\t")) } } }
+    }
+    std.sys.Fs.write_atomic("${job.out}/pairs.txt", std.bytes.of_str(std.text.join(keep, "\n")))?
+    std.sys.Fs.write_atomic("${job.out}/found.txt", std.bytes.of_str(std.text.join(lines, "\n")))?
+    r.things = things
+    r
+}
+priv fn found_line(f: Found) -> str { "${f.id}\t${f.kind}\t${f.a}\t${f.b}\t${show3(f.at)}\t${f.weight}\t${f.note}" }

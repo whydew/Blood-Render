@@ -1,0 +1,264 @@
+namespace place.tool
+
+const HELP: str = """
+    place info <piece.pm>
+    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q]     one piece in studio light, no scene
+    place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1]
+          part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
+          lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
+          grid: colours in numbers, of 6 x 6 fields and of each thing, worst first. Whole pictures are kept in .scores beside the scene: WORSE names what an earlier draft of the same width had better
+    place metres <scene.txt> <view> <px,py> ... [x=|y=|z=<metres>] [own=<piece>]     pixels of the photograph to metres, and how far apart they are
+          with a plane, x=, y= or z=: where they meet it, no model needed. Without: where they meet our model. own: in that piece's own axes, chair#2 is the second chair
+    place pixels <scene.txt> <view> <x,y,z> ... [own=<piece>]     metres to pixels of the photograph
+    place check <piece.pm>                   inside-out, broken and loose parts of one piece. Fails when it is not fit to share
+    place clash <scene.txt> <folder> [only=<name>] [with=<file.pm>] [accept=<file>] [tol=5] [pics=12]
+          what stands in, hides in, flickers with, floats beside or is missing next to what. Only what changed is worked out again
+          only: just this piece against the others. with: as if this file were shared already. pics: the worst places on one sheet.png
+          accepted.txt in the folder: `a | b | reason` for a meant overlap, `a | FLOATING | reason`, `a | b | touch` where two must meet; * is anything
+    place share <my.pm> <shared/name.pm> <scene.txt> by=<me> [sheet=<sheet.md>]     check, hand in whole, then clash of it alone (kept in shared/clash)
+    place glb <piece.pm> <out.glb>
+    place unreal <scene.txt> <folder>        every piece as .glb and scene.json with places, stuffs, lamps and lenses
+    """
+
+priv fn opt(args: [str], key: str, or_else: str) -> str {
+    for a in args { if a.starts_with(key) && a.len() > key.len() && a.byte(key.len()) == '=' { return a[(key.len() + 1)..] } }
+    or_else.clone()
+}
+priv fn opt_f(args: [str], key: str, or_else: f32) -> f32 { let s = opt(args, key, ""); if s == "" { or_else } else { place.f_of(s) } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        try { run(a)?; 0 } catch {
+            place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot read or write $path"); 1 }
+        }
+    }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    if a.len() < 2 { say(HELP)?; return }
+    let t0 = std.perf.now_ns()
+    match a[0] {
+        "info" => {
+            let p = place.load_piece(a[1])?
+            say(place.describe(p))?
+            for s in p.stuffs { say("  ${s.name}  ${s.picture}")? }
+        }
+        "glb" => { if a.len() < 3 { fail place.Err { msg: "glb <piece.pm> <out.glb>" } }; place.save_glb(a[2], place.load_piece(a[1])?)? }
+        "look" => { if a.len() < 3 { fail place.Err { msg: "look <piece.pm> <out.png>" } }; look(a)? }
+        "shot" => { if a.len() < 4 { fail place.Err { msg: "shot <scene.txt> <view> <out.png>" } }; shot(a)? }
+        "metres" => { if a.len() < 4 { fail place.Err { msg: "metres <scene.txt> <view> <px,py> ..." } }; to_metres(a)? }
+        "pixels" => { if a.len() < 4 { fail place.Err { msg: "pixels <scene.txt> <view> <x,y,z> ..." } }; to_pixels(a)? }
+        "mix" => { if a.len() < 5 { fail place.Err { msg: "mix <scene.txt> <view> <out.png> <a.film>=r,g,b <b.film>=r,g,b .. [pair=1] [grid=1]" } }; mixed(a)? }
+        "clash" => { if a.len() < 3 { fail place.Err { msg: "clash <scene.txt> <folder>" } }; clashes(a)? }
+        "check" => checked(a)?
+        "share" => { if a.len() < 4 { fail place.Err { msg: "share <my.pm> <shared/name.pm> <scene.txt> by=<me> [sheet=<sheet.md>]" } }; share(a)? }
+        "unreal" => { if a.len() < 3 { fail place.Err { msg: "unreal <scene.txt> <folder>" } }; place.save_unreal(a[1], a[2])? }
+        _ => fail place.Err { msg: "no such command: ${a[0]}" }
+    }
+    say("good, ${(std.perf.now_ns() - t0) / 1000000} ms")?
+}
+
+fn clashes(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let r = place.clash(place.read_scene(a[1])?, place.ClashJob { out: a[2].clone(), only: opt(a, "only", ""), with: opt(a, "with", ""), accept: opt(a, "accept", ""), tol: opt_f(a, "tol", 5.0) * 0.001 })?
+    let lines: Vec<str> = []
+    let mix = place.sheet_mix(r.things)?
+    if mix != "" { lines.push(mix) }
+    for l in place.clash_lines(r) { lines.push(l.clone()) }
+    let pics = opt_f(a, "pics", 0.0).to_u64()
+    if pics > 0 { let p = place.clash_sheet(r, pics, "${a[2]}/sheet.png")?; if p.len() > 0 { lines.push("Pictures ${a[2]}/sheet.png:") }; for l in p { lines.push(l.clone()) } }
+    lines.push("${r.found.len()} found, ${r.agreed} agreed, ${r.pairs} pairs near each other, ${r.fresh} worked out now")
+    let text = std.text.join(lines, "\n")
+    std.sys.Fs.write("${a[2]}/clash.txt", std.bytes.of_str(text))?
+    say(text)?
+}
+fn checked(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let p = place.load_piece(a[1])?
+    say(place.describe(p))?
+    let k = place.know(p, place.Put {}, opt_f(a, "tol", 5.0) * 0.001, [])
+    let bad = place.own_faults(p, k)
+    for l in place.loose_lines(p, k, 6) { say(l)? }
+    for f in bad { say("${f.0}: ${f.2}, at ${place.at_text(f.1)}")? }
+    if bad.len() > 0 { fail place.Err { msg: "${bad.len()} faults, not fit to share" } }
+}
+fn share(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    if opt(a, "by", "") == "" { fail place.Err { msg: "say who hands it in: by=<me>" } }
+    let bad = place.share_piece(a[1], a[2], opt(a, "by", ""), opt(a, "sheet", ""))?
+    if bad.len() > 0 { for l in bad { say(l)? }; fail place.Err { msg: "NOT SHARED, ${bad.len()} faults of its own" } }
+    say("SHARED ${a[2]}")?
+    let r = place.clash(place.read_scene(a[3])?, place.ClashJob { out: opt(a, "out", "${std.path.parent(a[2]) ?? "."}/clash"), with: a[2].clone(), accept: opt(a, "accept", "") }) catch { place.Err { msg } => { say("no clash check: $msg")?; return }, _ => ? }
+    for l in place.clash_lines(r) { say(l)? }
+}
+
+fn look(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let p = place.load_piece(a[1])?
+    say(place.describe(p))?
+    let w = (opt_f(a, "w", 420.0)).to_u64()
+    let looks = opt_f(a, "looks", 24.0).to_u64()
+    let lo = place.v3(1e9, 1e9, 1e9)
+    let hi = place.v3(-1e9, -1e9, -1e9)
+    for q in p.solid.pos {
+        lo = place.v3(place.least(lo.x, q.x), place.least(lo.y, q.y), place.least(lo.z, q.z))
+        hi = place.v3(place.most(hi.x, q.x), place.most(hi.y, q.y), place.most(hi.z, q.z))
+    }
+    let mid = place.scale(place.add(lo, hi), 0.5)
+    let r = place.length(place.sub(hi, lo)) * 0.5
+    let world = place.new_world()
+    let known: Map<str, u32> = Map.new()
+    let none: Map<str, place.Vec3> = Map.new()
+    world.place(p, place.Put {}, none, mut known)?
+    world.sky = place.v3(0.45, 0.45, 0.45)
+    world.back = place.v3(0.30, 0.31, 0.33)
+    world.ready()
+    let all: Vec<place.Image> = []
+    for side in opt(a, "sides", "front,right,back,3q").split(",") {
+        let d = match side { "front" => place.v3(0.0, -1.0, 0.12), "right" => place.v3(1.0, 0.0, 0.12), "left" => place.v3(-1.0, 0.0, 0.12), "back" => place.v3(0.0, 1.0, 0.12), "top" => place.v3(0.0, -0.05, 1.0), "below" => place.v3(0.3, -0.6, -0.7), _ => place.v3(0.65, -0.8, 0.45) }
+        let n = place.norm(d)
+        let right = place.norm(place.cross(place.scale(n, -1.0), place.v3(0.0, 0.0, 1.0)))
+        let up = place.cross(right, place.scale(n, -1.0))
+        // a tight fit of this side
+        let ex: f32 = 1e-6
+        for q in p.solid.pos { let e = place.sub(q, mid); ex = place.most(ex, place.most(place.dot(e, right).abs(), place.dot(e, up).abs())) }
+        let far = r * 7.0
+        let lens = place.Lens { at: place.add(mid, place.scale(n, far)), right, up, ahead: place.scale(n, -1.0), f: 500.0 * far / (ex * 1.12 + r * 0.06), cx: 500.0, cy: 500.0, w: 1000.0, h: 1000.0, open: 0.0, focus: 1.0 }
+        // one big soft lamp from the upper left of the lens
+        let to = place.norm(place.add(place.add(n, place.scale(right, -0.8)), place.scale(up, 0.9)))
+        let u = place.norm(place.cross(place.v3(0.0, 0.0, 1.0), to))
+        let v = place.cross(to, u)
+        let big = r * 1.2
+        world.lamps = [place.Lamp { at: place.add(mid, place.scale(to, r * 5.0)), u: place.scale(u, -big), v: place.scale(v, big), power: place.v3(14.0, 13.5, 13.0), seen: false, shine: true }]
+        let f = place.shoot(world, lens, w, [0.0, 0.0, 1.0, 1.0], looks, 4, 4.0, 0.0)
+        place.clean(mut f, 0.8)
+        all.push(place.develop(f, place.Tone {}))
+    }
+    let out = all[0].clone()
+    for i in 1..all.len() { out = place.beside(out, all[i]) }
+    place.write_png(a[2], out)?
+}
+
+fn view_named(sc: place.Scene, a: [str]) -> place.View fails { place.Err } {
+    for v in sc.views { if v.name == a[2] { return v.clone() } }
+    fail place.Err { msg: "no view ${a[2]} in ${a[1]}" }
+}
+/// A ruler doesn't guess: what is no number stops it.
+fn number(s: str) -> f32 fails { place.Err } { (std.num.parse_f64(s.trim()) catch { _ => fail place.Err { msg: "not a number: $s" } }).to_f32() }
+fn to_metres(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let sc = place.read_scene(a[1])?
+    let v = view_named(sc, a)?
+    let own = opt(a, "own", "")
+    let put = place.put_named(sc, own)?
+    let axis: u64 = 9
+    let at: f32 = 0.0
+    for i in 0..3 { let s = opt(a, ["x", "y", "z"][i], ""); if s != "" { if axis != 9 { fail place.Err { msg: "one plane at a time: x=, y= or z=" } }; axis = i; at = number(s)? } }
+    let world: Option<place.World> = if axis == 9 { .Some(place.build_view(sc, v, "")?) } else { .None }
+    let last: Option<place.Vec3> = .None
+    for i in 3..a.len() {
+        if a[i].contains("=") { continue }
+        let q = pair_of(a[i], v)?
+        let name = ""
+        let hit: Option<place.Vec3> = if world is .Some(w) {
+            if place.thing_at(w, v.lens, q) is .Some(t) { name = "  ${w.names[t.0.to_u64()]}"; .Some(put.back(t.1)) } else { .None }
+        } else { place.on_plane(v.lens, q, put, axis, at) }
+        if hit is .Some(p) {
+            say("${a[i]} > ${place.metres(p)}$name${if last is .Some(l) { "  ${place.mm_of(place.length(place.sub(p, l)))} mm from the one before" } else { "" }}")?
+            last = .Some(p)
+        } else { say("${a[i]} > nothing there")?; last = .None }
+    }
+}
+fn pair_of(s: str, v: place.View) -> place.V2 fails { place.Err } {
+    let q = s.split(",")
+    if q.len() != 2 { fail place.Err { msg: "a pixel is px,py, not $s" } }
+    let p = place.v2(number(q[0])?, number(q[1])?)
+    if p.x < 0.0 || p.y < 0.0 || p.x > v.lens.w || p.y > v.lens.h { fail place.Err { msg: "$s is outside the photograph, ${v.lens.w} x ${v.lens.h}" } }
+    p
+}
+fn to_pixels(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { place.Err, std.sys.IoError } {
+    let sc = place.read_scene(a[1])?
+    let v = view_named(sc, a)?
+    let put = place.put_named(sc, opt(a, "own", ""))?
+    for i in 3..a.len() {
+        if a[i].contains("=") { continue }
+        let q = a[i].split(",")
+        if q.len() != 3 { fail place.Err { msg: "a point is x,y,z, not ${a[i]}" } }
+        say(if v.lens.see(put.of(place.v3(number(q[0])?, number(q[1])?, number(q[2])?))) is .Some(s) { "${a[i]} > ${place.tenth(s.x)},${place.tenth(s.y)}${if s.x < 0.0 || s.y < 0.0 || s.x > v.lens.w || s.y > v.lens.h { "  outside the picture" } else { "" }}" } else { "${a[i]} > behind the lens" })?
+    }
+}
+
+fn shot(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let sc = place.read_scene(a[1])?
+    let v = view_named(sc, a)?
+    let world = place.build_view(sc, v, opt(a, "only", ""))?
+    let w = opt_f(a, "w", v.w.to_f32()).to_u64()
+    let q = opt(a, "part", "0,0,1,1").split(",")
+    if q.len() != 4 { fail place.Err { msg: "part=x0,y0,x1,y1" } }
+    let part: [f32; 4] = [place.f_of(q[0]), place.f_of(q[1]), place.f_of(q[2]), place.f_of(q[3])]
+    // pixels of the photograph are understood too
+    if part[2] > 1.0 || part[3] > 1.0 { part = [part[0] / v.lens.w, part[1] / v.lens.h, part[2] / v.lens.w, part[3] / v.lens.h] }
+    if !(part[0] >= 0.0 && part[1] >= 0.0 && part[2] > part[0] && part[3] > part[1] && part[2] <= 1.001 && part[3] <= 1.001) { fail place.Err { msg: "part= wants x0,y0,x1,y1 inside the picture: 0..1, or pixels of the photograph (${v.lens.w} x ${v.lens.h})" } }
+    let looks = opt_f(a, "looks", 64.0).to_u64()
+    let high = (place.num(w) * v.lens.h / v.lens.w * (part[3] - part[1])).to_u64()
+    say("${world.tri.len()} faces, ${world.pics.len()} pictures, ${world.lamps.len()} lamps. ${(place.num(w) * (part[2] - part[0])).to_u64()} x $high pixels > ${a[3]}")?
+    if w * high > 40000000 { fail place.Err { msg: "a picture of $w x $high is too big: w= is the width of the whole view, part= cuts from it" } }
+    let f = place.shoot(world, v.lens, w, part, looks, v.bounces, v.cap, opt_f(a, "enough", 0.025))
+    place.clean(mut f, opt_f(a, "clean", 1.0))
+    if opt(a, "film", "") != "" { place.save_film(opt(a, "film", ""), f)? }
+    finish(a, v, f, part, .Some(world))?
+}
+/// Films of one view, each with its lamps, added with a colour factor each.
+fn mixed(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let sc = place.read_scene(a[1])?
+    let v = view_named(sc, a)?
+    if opt_f(a, "lines", 0.0) > 0.0 { fail place.Err { msg: "mix has no model to draw lines from: use shot" } }
+    let sum = place.Film { w: 0, h: 0, light: [], base: [], n: [], far: [], unsure: [] }
+    for w in a { if w.contains(".film=") {
+        let q = w.split("=")
+        let f = place.load_film(q[0])?
+        let by = place.v3_of(q[1])
+        if sum.w == 0 { sum.w = f.w; sum.h = f.h; for c in f.light { sum.light.push(place.times(c, by)) } } else {
+            if f.w != sum.w || f.h != sum.h { fail place.Err { msg: "films differ in size" } }
+            for i in 0..f.light.len() { sum.light[i] = place.add(sum.light[i], place.times(f.light[i], by)) }
+        }
+    } }
+    if sum.w == 0 { fail place.Err { msg: "mix wants at least one .film=" } }
+    finish(a, v, sum, [0.0, 0.0, 1.0, 1.0], .None)?
+}
+fn past_scores(book: str, kind: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in (std.sys.Fs.list(book) catch { std.sys.IoError { .. } => return "" }) { if e.name.starts_with("$kind ") { names.push(e.name.clone()) } }
+    names.sort()
+    let out = ""
+    for n in names { out.push(std.sys.Fs.read_text("$book/$n") catch { _ => "" }) }
+    out
+}
+fn finish(a: [str], v: place.View, f: place.Film, part: [f32; 4], world: Option<place.World>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let ours = place.develop(f, v.tone)
+    let lines = opt_f(a, "lines", 0.0) > 0.0
+    let grid = opt_f(a, "grid", 0.0) > 0.0
+    if opt_f(a, "pair", 0.0) > 0.0 || lines || grid {
+        if v.photo == "" { fail place.Err { msg: "view has no photo=" } }
+        let photo = place.part_of(place.read_picture(v.photo)?, part, ours.w, ours.h)
+        if grid { say(place.compare_text(photo, ours, 6))? }
+        if (lines || grid) && world is .Some(w) {
+            let map = place.things_map(w, v.lens, part, ours.w, ours.h)
+            if grid {
+                let offs = place.things_off(photo, ours, w, map)
+                let total = place.whole_off(photo, ours)
+                // only whole pictures of the whole scene, of one width, can be compared with each other
+                let all = opt(a, "only", "") == "" && part[0] <= 0.0 && part[1] <= 0.0 && part[2] >= 0.999 && part[3] >= 0.999
+                let book = std.path.join(std.path.parent(a[1]) ?? ".", ".scores")
+                let kind = "${v.name}@${ours.w}"
+                let name = place.score_name(a[3])
+                let past = if all { past_scores(book, kind) } else { "" }
+                say(place.off_text(offs, total, kind, name, past))?
+                // a file for each draft: many may write at once
+                if all { try { std.sys.Fs.make_dir_all(book)?; std.sys.write_text("$book/$kind ${std.sys.Clock.wall().ns}.txt", place.score_line(offs, total, kind, name))? } catch { std.sys.IoError { .. } => say("this draft is not in the scores: cannot write in $book")? } }
+            }
+            if lines { place.draw_lines(mut photo, w, map) }
+        }
+        if lines || opt_f(a, "pair", 0.0) > 0.0 { ours = place.beside(photo, ours) }
+    }
+    place.write_png(a[3], ours)?
+}

@@ -8,3 +8,7 @@ A standalone character creator for Unreal Engine 5, written in Blood and made fo
 - [Watch live renders and send marked feedback](blood_render/README.md#live-review-on-windows)
 - [What is done and what is open](blood_render/STATUS.md)
 - [Repos to port next](blood_render/PORTS.md)
+
+## Rooms and places
+
+- [Place skill](skills/place/SKILL.md): build and render a room or prop in Blood, hold it against a photograph and check the pieces for clashes. A separate program from the character creator.

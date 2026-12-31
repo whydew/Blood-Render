@@ -1,0 +1,79 @@
+namespace place
+
+priv fn lens_of() -> Lens { Lens { at: v3(3.0, -4.0, 1.2), right: norm(v3(0.8, 0.6, 0.0)), up: v3(0.0, 0.0, 1.0), ahead: norm(v3(-0.6, 0.8, 0.0)), f: 360.0, cx: 180.0, cy: 230.0, w: 365.0, h: 470.0, open: 0.0, focus: 1.0 } }
+
+test "a point goes to its pixel and back, in the axes of a turned, mirrored piece" {
+    let c = lens_of()
+    let w = Put { at: v3(1.0, -1.0, 0.0), turn: v3(10.0, -20.0, 77.0), size: v3(-1.0, 1.5, 2.0) }
+    let p = v3(0.1, -0.2, 0.3)
+    assert length(sub(w.back(w.of(p)), p)) < 1e-4
+    let .Some(q) = c.see(w.of(p)) else { assert false; return }
+    let .Some(r) = on_plane(c, q, w, 2, 0.3) else { assert false; return }
+    assert length(sub(r, p)) < 1e-3
+    assert c.see(v3(4.0, -6.0, 1.0)).is_none()
+    assert on_plane(c, v2(180.0, 100.0), Put {}, 2, 0.0).is_none()       // above the horizon there is no floor
+}
+test "metres are written with their sign and three places" {
+    assert metres(v3(-0.05, 1.2345, -0.0001)) == "-0.050,1.235,0.000"
+    assert mm_of(0.0123) == "12.3"
+}
+test "each thing gets its own colour error, and what got worse is named with the draft that had it better" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let known: Map<str, u32> = Map.new()
+        let none: Map<str, Vec3> = Map.new()
+        let p = new_piece("box")
+        let m = p.stuff(Stuff { name: "red" })
+        p.solid.join(block(v3(-1.0, 0.0, -1.0), v3(0.0, 0.5, 1.0), 0.0, 0, m), Put {})
+        let n = p.stuff(Stuff { name: "blue" })
+        p.solid.join(block(v3(0.0, 0.0, -1.0), v3(1.0, 0.5, 1.0), 0.0, 0, n), Put {})
+        provide { std.sys.MemFs } { w.place(p, Put {}, none, mut known)? }
+        w.ready()
+        let c = Lens { at: v3(0.0, -10.0, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 200.0, cx: 40.0, cy: 40.0, w: 80.0, h: 80.0, open: 0.0, focus: 1.0 }
+        let map = things_map(w, c, [0.0, 0.0, 1.0, 1.0], 80, 80)
+        assert map[40 * 80 + 30] == 0 && map[40 * 80 + 50] == 1 && map[0] == NO
+        let photo = make_image(80, 80, 100, 100, 100)
+        let ours = make_image(80, 80, 100, 100, 100)
+        for y in 0..80 { for x in 40..80 { ours.data[(y * 80 + x) * 3] = 160 } }
+        let o = things_off(photo, ours, w, map)
+        assert o.len() == 2 && o[0].name == "box/blue" && (o[0].off - 20.0).abs() < 0.01 && o[1].off < 0.01
+        let t = off_text(o, 10.0, "v", "r9.png", "v r1.png ALL=9.9 box/blue=3.0 box/red=0.0\nother r2.png ALL=1.0 box/red=0.0\nv r3.png ALL=12.0 box/blue=8.0\n")
+        assert t.contains("WORSE: was 3.0 in r1.png")
+        assert !t.contains("r2.png") && !t.contains("ALL")
+        // what is written can be read again
+        assert off_text(o, 30.0, "v", "r9.png", score_line(o, 10.0, "v", "r4.png")).contains("WORSE: was 10.0 in r4.png\n")
+        assert off_text(o, 30.0, "v", "r4.png", score_line(o, 10.0, "v", "r4.png")).contains("drawn over since")
+        // a strip too thin to judge breaks nothing
+        let thin = make_image(80, 1, 9, 9, 9)
+        assert things_off(thin, thin, w, map).len() == 0 && whole_off(thin, thin) == 0.0
+        draw_lines(mut photo, w, map)
+        assert photo.data[(40 * 80 + 39) * 3] == 255 && photo.data[(40 * 80 + 39) * 3 + 2] == 0
+    }
+}
+test "the light can stand in a file of its own, and its tone wins over the view line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("job")?
+        std.sys.write_text("job/scene.txt", "use light.txt   # the light\nview a exposure=1.1 contrast=1.3 sky=1,1,1\nview b exposure=2\npiece x.pm\n")?
+        std.sys.write_text("job/light.txt", "tone a exposure=1.5 sky=0,0,2\nlamp all at=1,2,3 power=4,4,4\ngain all wall=.5,.5,.5\n")?
+        let sc = read_scene("job/scene.txt")?
+        assert sc.lamps.len() == 1 && sc.gains.len() == 1 && sc.items.len() == 1
+        assert sc.views[0].tone.exposure == 1.5 && sc.views[0].tone.contrast == 1.3 && sc.views[0].sky.z == 2.0
+        assert sc.views[1].tone.exposure == 2.0 && sc.views[0].back.z == 2.0
+    }
+}
+test "a picture made on all cores is the same as on one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        make_picture("a.png", 37, 23, { x, y => v3(x, y, 0.5 + 0.5 * noise(v3(x * 9.0, y * 9.0, 0.0), 3)) })?
+        make_big_picture("b.png", 37, 23, { q => v3(q.x, q.y, 0.5 + 0.5 * noise(v3(q.x * 9.0, q.y * 9.0, 0.0), 3)) })?
+        assert std.sys.Fs.read("a.png")? == std.sys.Fs.read("b.png")?
+    }
+}
+priv fn o(name: str, p: f32, q: f32) -> Off { Off { name: name.clone(), share: 0.1, photo: v3(p, p, p), ours: v3(q, q, q), off: (p - q).abs() } }
+test "everything half as bright is the light, one thing half as bright is its material" {
+    let a = verdict([o("a", 150.0, 110.0), o("b", 100.0, 73.0), o("c", 200.0, 147.0)])
+    assert a.contains("LIGHT: most of it") && a.contains("too dark") && !a.contains("MATERIAL")
+    let b = verdict([o("a", 150.0, 150.0), o("b", 100.0, 60.0), o("c", 200.0, 200.0)])
+    assert b.contains("LIGHT: right") && b.contains("b 6") && b.contains("too dark")
+    let c = verdict([o("w", 200.0, 200.0), o("w2", 150.0, 150.0), o("w3", 160.0, 160.0), o("w4", 170.0, 170.0), o("w5", 180.0, 180.0), o("a", 40.0, 20.0), o("b", 50.0, 25.0), o("c", 60.0, 30.0), o("d", 45.0, 22.0)])
+    assert c.contains("SHADOWS: 4 dark things") && !c.contains("MATERIAL")
+}
