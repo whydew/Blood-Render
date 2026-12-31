@@ -148,26 +148,46 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
     let n_prims: u64 = 0
     for mid in 0..mats.len() {
         // the vertices of this material, in the mesh's order
-        let mine: Vec<u32> = Vec.filled(m.pos.len(), 0)
+        let mapped = mats[mid].normal.len() > 0
+        let stride: u64 = if mapped { 2 } else { 1 }
+        let mine: Vec<u32> = Vec.filled(m.pos.len() * stride, 0)
+        let sums: Vec<Vec3> = Vec.filled(if mapped { mine.len() } else { 0 }, v3(0.0,0.0,0.0))
         for t in m.tris {
             if t.mat != mid.to_u32() { continue }
-            mine[t.a.to_u64()] = 1
-            mine[t.b.to_u64()] = 1
-            mine[t.c.to_u64()] = 1
+            let side = if mapped { tangent_side(m, t) } else { 0 }
+            if mapped { tangent_face(mut sums, m, t, side) }
+            mine[t.a.to_u64() * stride + side] = 1
+            mine[t.b.to_u64() * stride + side] = 1
+            mine[t.c.to_u64() * stride + side] = 1
         }
         let pos: Vec<Vec3> = []
         let nrm: Vec<Vec3> = []
         let from: Vec<u32> = []
         for i in 0..mine.len() {
             if mine[i] == 0 { continue }
-            from.push(i.to_u32())
-            pos.push(m.pos[i])
-            nrm.push(m.nrm[i])
+            from.push((i / stride).to_u32())
+            pos.push(m.pos[i / stride])
+            nrm.push(m.nrm[i / stride])
             mine[i] = from.len().to_u32()       // new number + 1
         }
         if from.len() == 0 { continue }
         let a_pos = put_points(mut p, pos)
         let a_nrm = put_points(mut p, nrm)
+        let tangent = ""
+        if mapped {
+            let start = p.bin.len()
+            for i in 0..mine.len() {
+                if mine[i] == 0 { continue }
+                let u = tangent_dir(sums[i], m.nrm[i / stride])
+                push_f32_le(mut p.bin, u.x)
+                push_f32_le(mut p.bin, u.z)
+                push_f32_le(mut p.bin, -u.y)
+                push_f32_le(mut p.bin, if i % 2 == 1 { -1.0 } else { 1.0 })
+            }
+            let tv = end_view(mut p, start, 34962)
+            let ta = add_accessor(mut p, "\"bufferView\": $tv, \"componentType\": 5126, \"count\": ${from.len()}, \"type\": \"VEC4\"")
+            tangent = ", \"TANGENT\": $ta"
+        }
         let off = p.bin.len()
         for i in from {
             let u = m.uv[i.to_u64()]
@@ -190,9 +210,10 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
         let cnt: u64 = 0
         for t in m.tris {
             if t.mat != mid.to_u32() { continue }
-            p.bin.push_u32_le(mine[t.a.to_u64()] - 1)
-            p.bin.push_u32_le(mine[t.b.to_u64()] - 1)
-            p.bin.push_u32_le(mine[t.c.to_u64()] - 1)
+            let side = if mapped { tangent_side(m, t) } else { 0 }
+            p.bin.push_u32_le(mine[t.a.to_u64() * stride + side] - 1)
+            p.bin.push_u32_le(mine[t.b.to_u64() * stride + side] - 1)
+            p.bin.push_u32_le(mine[t.c.to_u64() * stride + side] - 1)
             cnt += 3
         }
         let i_view = end_view(mut p, off, 34963)
@@ -204,8 +225,10 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
             let by: Vec<Vec3> = Vec.filled(from.len(), v3(0.0, 0.0, 0.0))
             let any = false
             for q in 0..mo.at.len() {
-                let i = mine[mo.at[q].to_u64()]
-                if i > 0 { by[(i - 1).to_u64()] = mo.by[q]; any = true }
+                for side in 0..stride {
+                    let i = mine[mo.at[q].to_u64() * stride + side]
+                    if i > 0 { by[(i - 1).to_u64()] = mo.by[q]; any = true }
+                }
             }
             let a = if any { put_points(mut p, by) } else {
                 if still is .None { still = .Some(put_still(mut p, from.len())) }
@@ -214,7 +237,7 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
             targets.push("${if targets.len() > 0 { ", " } else { "" }}{ \"POSITION\": $a }")
         }
         let shapes = if targets.len() > 0 { ", \"targets\": [$targets]" } else { "" }
-        prims.push("${if n_prims > 0 { ",\n" } else { "" }}    { \"attributes\": { \"POSITION\": $a_pos, \"NORMAL\": $a_nrm, \"TEXCOORD_0\": $a_uv, \"JOINTS_0\": $a_jnt, \"WEIGHTS_0\": $a_wgt }, \"indices\": $a_idx, \"material\": $mid$shapes }")
+        prims.push("${if n_prims > 0 { ",\n" } else { "" }}    { \"attributes\": { \"POSITION\": $a_pos, \"NORMAL\": $a_nrm$tangent, \"TEXCOORD_0\": $a_uv, \"JOINTS_0\": $a_jnt, \"WEIGHTS_0\": $a_wgt }, \"indices\": $a_idx, \"material\": $mid$shapes }")
         n_prims += 1
     }
 
