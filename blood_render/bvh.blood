@@ -1,0 +1,364 @@
+namespace blood_render
+
+// What does a ray hit first? Things are sorted into boxes inside boxes, so a ray looks at a few dozen of millions.
+//
+// Ported from tinybvh at 58439ef (MIT licence): BVH::Build (split where the boxes on both sides cost least, 8 bins an axis)
+// and BVH::Intersect (nearer child first) of tiny_bvh_base.h. Changes: large parts are built side by side, and only
+// this one layout is here, none of the wide or GPU ones.
+
+const BVH_BINS: u64 = 8
+const BVH_FAR: f32 = 1e30
+
+@derive(Copy)
+pub struct BvhNode {
+    lo: Vec3
+    first: u32          // the first of two children, or of `count` things
+    hi: Vec3
+    count: u32          // 0 for a node with children
+}
+
+pub struct Bvh {
+    nodes: Vec<BvhNode>
+    pub order: Vec<u32>     // things in the order of the leaves
+}
+
+@inline
+priv fn v_least(a: Vec3, b: Vec3) -> Vec3 { v3(std.f32.min(a.x, b.x), std.f32.min(a.y, b.y), std.f32.min(a.z, b.z)) }
+
+@inline
+priv fn v_most(a: Vec3, b: Vec3) -> Vec3 { v3(std.f32.max(a.x, b.x), std.f32.max(a.y, b.y), std.f32.max(a.z, b.z)) }
+
+@inline
+priv fn axis_of(v: Vec3, k: u64) -> f32 { if k == 0 { v.x } else if k == 1 { v.y } else { v.z } }
+
+priv fn half_area(lo: Vec3, hi: Vec3) -> f32 {
+    let e = v_sub(hi, lo)
+    e.x * e.y + e.y * e.z + e.z * e.x
+}
+
+@inline
+priv fn bin_of(lo: Vec3, hi: Vec3, k: u64, from: f32, per: f32) -> u64 {
+    std.num.min(std.f32.max(0.0, ((axis_of(lo, k) + axis_of(hi, k)) * 0.5 - from) * per).to_u64(), BVH_BINS - 1)
+}
+
+/// Where to divide `ids`: how many go left (they are moved there) and the boxes of both sides. 0 when it is not worth it.
+priv fn bvh_split(lo: [Vec3], hi: [Vec3], mut ids: Vec<u32>, from: u64, n: u64, node: BvhNode) -> (u64, BvhNode, BvhNode) {
+    let none = (0u64, node, node)
+    if n < 2 { return none }
+    let e = v_sub(node.hi, node.lo)
+    let nothing = BvhNode { lo: v3(BVH_FAR, BVH_FAR, BVH_FAR), first: 0, hi: v3(-BVH_FAR, -BVH_FAR, -BVH_FAR), count: 0 }
+    let bins: [BvhNode; 24] = [nothing; 24]
+    for i in from..(from + n) {
+        let q = ids[i].to_u64()
+        let a = lo[q]
+        let b = hi[q]
+        for k in 0..3 {
+            let w = axis_of(e, k)
+            if w <= 1e-12 { continue }
+            let at = k * BVH_BINS + bin_of(a, b, k, axis_of(node.lo, k), BVH_BINS.to_f32() / w)
+            let was = bins[at]
+            bins[at] = BvhNode { lo: v_least(was.lo, a), hi: v_most(was.hi, b), first: 0, count: was.count + 1 }
+        }
+    }
+    let best = BVH_FAR
+    let axis: u64 = 0
+    let cut: u64 = 0
+    let left = nothing
+    let right = nothing
+    for k in 0..3 {
+        if axis_of(e, k) <= 1e-12 { continue }
+        let after: [BvhNode; 8] = [nothing; 8]
+        let sum = nothing
+        for i in 0..(BVH_BINS - 1) {
+            let j = BVH_BINS - 1 - i
+            let b = bins[k * BVH_BINS + j]
+            sum = BvhNode { lo: v_least(sum.lo, b.lo), hi: v_most(sum.hi, b.hi), first: 0, count: sum.count + b.count }
+            after[j] = sum
+        }
+        sum = nothing
+        for i in 0..(BVH_BINS - 1) {
+            let b = bins[k * BVH_BINS + i]
+            sum = BvhNode { lo: v_least(sum.lo, b.lo), hi: v_most(sum.hi, b.hi), first: 0, count: sum.count + b.count }
+            let r = after[i + 1]
+            if sum.count == 0 || r.count == 0 { continue }
+            let cost = half_area(sum.lo, sum.hi) * sum.count.to_f32() + half_area(r.lo, r.hi) * r.count.to_f32()
+            if cost < best { best = cost; axis = k; cut = i; left = sum; right = r }
+        }
+    }
+    if best == BVH_FAR || 1.0 + best / std.f32.max(half_area(node.lo, node.hi), 1e-20) >= n.to_f32() { return none }
+    let i = from
+    let j = from + n
+    let start = axis_of(node.lo, axis)
+    let per = BVH_BINS.to_f32() / axis_of(e, axis)
+    while i < j {
+        let q = ids[i].to_u64()
+        if bin_of(lo[q], hi[q], axis, start, per) <= cut { i += 1 } else { j -= 1; ids[i] = ids[j]; ids[j] = q.to_u32() }
+    }
+    (i - from, left, right)
+}
+
+/// Divide everything below node `root` of `nodes`, until parts of at most `stop` things are left; those are returned.
+priv fn bvh_grow(lo: [Vec3], hi: [Vec3], mut ids: Vec<u32>, mut nodes: Vec<BvhNode>, root: u64, stop: u64) -> Vec<u64> {
+    let later: Vec<u64> = []
+    let todo: Vec<u64> = [root]
+    while todo.len() > 0 {
+        let at = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let node = nodes[at]
+        let n = node.count.to_u64()
+        if n <= stop { later.push(at); continue }
+        let s = bvh_split(lo, hi, mut ids, node.first.to_u64(), n, node)
+        if s.0 == 0 { continue }
+        let k = nodes.len()
+        nodes.push(BvhNode { first: node.first, ..s.1 })
+        nodes.push(BvhNode { first: node.first + s.0.to_u32(), ..s.2 })
+        nodes[at] = BvhNode { first: k.to_u32(), count: 0, ..node }
+        todo.push(k + 1)
+        todo.push(k)
+    }
+    later
+}
+
+/// Sort things with the boxes `lo`..`hi`.
+pub fn build_bvh(lo: Vec<Vec3>, hi: Vec<Vec3>) -> Bvh needs { std.tasks.Tasks } {
+    let ids: Vec<u32> = Vec.with_capacity(lo.len())
+    let a = v3(BVH_FAR, BVH_FAR, BVH_FAR)
+    let b = v3(-BVH_FAR, -BVH_FAR, -BVH_FAR)
+    for i in 0..lo.len() { ids.push(i.to_u32()); a = v_least(a, lo[i]); b = v_most(b, hi[i]) }
+    let nodes: Vec<BvhNode> = [BvhNode { lo: a, first: 0, hi: b, count: lo.len().to_u32() }]
+    let parts = bvh_grow(lo, hi, mut ids, mut nodes, 0, std.num.max(4096, lo.len() / 64))
+    let grown = std.tasks.par_map_dynamic(parts, 1, { at =>
+        let top = nodes[at]
+        let from = top.first.to_u64()
+        let mine = ids[from..(from + top.count.to_u64())].to_vec()
+        let own: Vec<BvhNode> = [BvhNode { first: 0, ..top }]
+        bvh_grow(lo, hi, mut mine, mut own, 0, 0)
+        (mine, own)
+    })
+    for q in 0..parts.len() {
+        let from = nodes[parts[q]].first
+        for i in 0..grown[q].0.len() { ids[from.to_u64() + i] = grown[q].0[i] }
+        // the part's first node takes the place it was made from
+        let base = nodes.len().to_u32() - 1
+        for i in 0..grown[q].1.len() {
+            let n = grown[q].1[i]
+            let moved = BvhNode { first: if n.count == 0 { n.first + base } else { n.first + from }, ..n }
+            if i == 0 { nodes[parts[q]] = moved } else { nodes.push(moved) }
+        }
+    }
+    Bvh { nodes, order: ids }
+}
+
+/// How far along the ray a box starts, `BVH_FAR` if it is missed or further than `most`. `inv` is one over the direction.
+@inline
+priv fn box_at(n: BvhNode, o: Vec3, inv: Vec3, most: f32) -> f32 {
+    let x0 = (n.lo.x - o.x) * inv.x
+    let x1 = (n.hi.x - o.x) * inv.x
+    let y0 = (n.lo.y - o.y) * inv.y
+    let y1 = (n.hi.y - o.y) * inv.y
+    let z0 = (n.lo.z - o.z) * inv.z
+    let z1 = (n.hi.z - o.z) * inv.z
+    let near = std.f32.max(std.f32.max(std.f32.min(x0, x1), std.f32.min(y0, y1)), std.f32.max(std.f32.min(z0, z1), 0.0))
+    let far = std.f32.min(std.f32.min(std.f32.max(x0, x1), std.f32.max(y0, y1)), std.f32.min(std.f32.max(z0, z1), most))
+    if near <= far { near } else { BVH_FAR }
+}
+
+priv fn one_over(d: Vec3) -> Vec3 {
+    v3(over_safe(d.x), over_safe(d.y), over_safe(d.z))
+}
+
+@inline
+priv fn over_safe(x: f32) -> f32 { if x.abs() > 1e-12 { 1.0 / x } else if x < 0.0 { -1e12 } else { 1e12 } }
+
+@derive(Copy)
+pub struct RayHit {
+    pub far: f32        // BVH_FAR for nothing
+    pub id: u32
+    pub b: f32          // shares of the second and third corner; along and across for a hair
+    pub c: f32
+}
+
+/// Triangles that rays can hit, in the order of the leaves.
+pub struct Walls {
+    tree: Bvh
+    a: Vec<Vec3>
+    ab: Vec<Vec3>
+    ac: Vec<Vec3>
+}
+
+pub fn build_walls(tris: [[Vec3; 3]]) -> Walls needs { std.tasks.Tasks } {
+    let lo: Vec<Vec3> = Vec.with_capacity(tris.len())
+    let hi: Vec<Vec3> = Vec.with_capacity(tris.len())
+    for t in tris { lo.push(v_least(t[0], v_least(t[1], t[2]))); hi.push(v_most(t[0], v_most(t[1], t[2]))) }
+    let w = Walls { tree: build_bvh(lo, hi), a: [], ab: [], ac: [] }
+    for q in w.tree.order {
+        let t = tris[q.to_u64()]
+        w.a.push(t[0])
+        w.ab.push(v_sub(t[1], t[0]))
+        w.ac.push(v_sub(t[2], t[0]))
+    }
+    w
+}
+
+/// The first triangle from `o` along `d` nearer than `most`; `skip` is one that does not count (where the ray starts).
+pub fn hit_wall(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32) -> RayHit {
+    let best = RayHit { far: most, id: 0xFFFFFFFF, b: 0.0, c: 0.0 }
+    let inv = one_over(d)
+    let stack: [u32; 64] = [0; 64]
+    let up: u64 = 0
+    let at: u64 = 0
+    if w.a.len() == 0 { return RayHit { far: BVH_FAR, ..best } }
+    while true {
+        let n = w.tree.nodes[at]
+        if n.count > 0 {
+            for i in n.first.to_u64()..(n.first + n.count).to_u64() {
+                let e1 = w.ab[i]
+                let e2 = w.ac[i]
+                let h = v_cross(d, e2)
+                let det = v_dot(e1, h)
+                if det.abs() < 1e-14 { continue }
+                let f = 1.0 / det
+                let s = v_sub(o, w.a[i])
+                let u = f * v_dot(s, h)
+                if u < 0.0 || u > 1.0 { continue }
+                let q = v_cross(s, e1)
+                let v = f * v_dot(d, q)
+                if v < 0.0 || u + v > 1.0 { continue }
+                let t = f * v_dot(e2, q)
+                if t <= 1e-5 || t >= best.far { continue }
+                let id = w.tree.order[i]
+                if id == skip { continue }
+                best = RayHit { far: t, id, b: u, c: v }
+            }
+        } else {
+            let near = n.first
+            let away = n.first + 1
+            let d1 = box_at(w.tree.nodes[near.to_u64()], o, inv, best.far)
+            let d2 = box_at(w.tree.nodes[away.to_u64()], o, inv, best.far)
+            if d1 > d2 { let x = d1; d1 = d2; d2 = x; let y = near; near = away; away = y }
+            if d1 < BVH_FAR {
+                if d2 < BVH_FAR && up < 64 { stack[up] = away; up += 1 }
+                at = near.to_u64()
+                continue
+            }
+        }
+        if up == 0 { break }
+        up -= 1
+        at = stack[up].to_u64()
+    }
+    if best.id == 0xFFFFFFFF { RayHit { far: BVH_FAR, ..best } } else { best }
+}
+
+/// Single hairs that rays can hit: each piece between two points is flat and faces the ray.
+pub struct Threads {
+    tree: Bvh
+    a: Vec<Vec3>
+    ab: Vec<Vec3>
+    ra: Vec<f32>        // half its width at both ends
+    rb: Vec<f32>
+}
+
+pub fn build_threads(s: Strands) -> Threads needs { std.tasks.Tasks } {
+    let lo: Vec<Vec3> = []
+    let hi: Vec<Vec3> = []
+    let k = s.k
+    for i in 0..s.tone.len() { for j in 0..(k - 1) {
+        let r = width_along(s, i, j.to_f32() / (k - 1).to_f32()) * 0.5
+        let a = s.pts[i * k + j]
+        let b = s.pts[i * k + j + 1]
+        lo.push(v_sub(v_least(a, b), v3(r, r, r)))
+        hi.push(v_add(v_most(a, b), v3(r, r, r)))
+    } }
+    let w = Threads { tree: build_bvh(lo, hi), a: [], ab: [], ra: [], rb: [] }
+    for q in w.tree.order {
+        let i = q.to_u64() / (k - 1)
+        let j = q.to_u64() % (k - 1)
+        let a = s.pts[i * k + j]
+        w.a.push(a)
+        w.ab.push(v_sub(s.pts[i * k + j + 1], a))
+        w.ra.push(width_along(s, i, j.to_f32() / (k - 1).to_f32()) * 0.5)
+        w.rb.push(width_along(s, i, (j + 1).to_f32() / (k - 1).to_f32()) * 0.5)
+    }
+    w
+}
+
+/// The first hair between `least` and `most`: `id` counts the pieces of all strands, `b` is how far along its piece, `c`
+/// how far across, -1..1.
+pub fn hit_thread(w: Threads, o: Vec3, d: Vec3, least: f32, most: f32) -> RayHit {
+    let best = RayHit { far: most, id: 0xFFFFFFFF, b: 0.0, c: 0.0 }
+    if w.a.len() == 0 { return RayHit { far: BVH_FAR, ..best } }
+    let inv = one_over(d)
+    let stack: [u32; 64] = [0; 64]
+    let up: u64 = 0
+    let at: u64 = 0
+    while true {
+        let n = w.tree.nodes[at]
+        if n.count > 0 {
+            for i in n.first.to_u64()..(n.first + n.count).to_u64() {
+                // where ray and hair come nearest to each other
+                let e = w.ab[i]
+                let r = v_sub(w.a[i], o)
+                let ed = v_dot(e, d)
+                let ee = v_dot(e, e)
+                let den = ee - ed * ed
+                if den < 1e-12 * ee { continue }
+                let s = std.f32.max(0.0, std.f32.min(1.0, (ed * v_dot(r, d) - v_dot(r, e)) / den))
+                let p = v_add(r, v_scale(e, s))
+                let t = v_dot(p, d)
+                if t < least || t >= best.far { continue }
+                let off = v_sub(p, v_scale(d, t))
+                let wide = w.ra[i] + (w.rb[i] - w.ra[i]) * s
+                if v_dot(off, off) > wide * wide { continue }
+                let side = v_cross(e, d)
+                best = RayHit { far: t, id: w.tree.order[i], b: s, c: -v_dot(off, side) / std.f32.max(1e-12, v_len(side) * wide) }
+            }
+        } else {
+            let near = n.first
+            let away = n.first + 1
+            let d1 = box_at(w.tree.nodes[near.to_u64()], o, inv, best.far)
+            let d2 = box_at(w.tree.nodes[away.to_u64()], o, inv, best.far)
+            if d1 > d2 { let x = d1; d1 = d2; d2 = x; let y = near; near = away; away = y }
+            if d1 < BVH_FAR {
+                if d2 < BVH_FAR && up < 64 { stack[up] = away; up += 1 }
+                at = near.to_u64()
+                continue
+            }
+        }
+        if up == 0 { break }
+        up -= 1
+        at = stack[up].to_u64()
+    }
+    if best.id == 0xFFFFFFFF { RayHit { far: BVH_FAR, ..best } } else { best }
+}
+
+test "rays find the same first triangle and hair as looking at every one" {
+    provide { std.tasks.PoolTasks } {
+        let tris: Vec<[Vec3; 3]> = []
+        let hair = Strands { k: 5, pts: [], tone: [], wide: [], taper: 0.0, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+        for i in 0..3000 {
+            let p = v3(rnd(i, 1) * 10.0, rnd(i, 2) * 10.0, rnd(i, 3) * 10.0)
+            tris.push([p, v_add(p, v3(rnd(i, 4), rnd(i, 5), rnd(i, 6) - 0.5)), v_add(p, v3(rnd(i, 7) - 1.0, rnd(i, 8), rnd(i, 9)))])
+            for j in 0..5 { hair.pts.push(v_add(p, v_scale(v3(rnd(i, 10) - 0.5, rnd(i, 11), 1.0), j.to_f32() * 0.3))) }
+            hair.tone.push(p)
+            hair.wide.push(0.05)
+        }
+        let w = build_walls(tris)
+        let h = build_threads(hair)
+        let hits: u64 = 0
+        for i in 0..200 {
+            let o = v3(-3.0, rnd(i, 21) * 10.0, rnd(i, 22) * 10.0)
+            let d = v_norm(v3(1.0, rnd(i, 23) - 0.5, rnd(i, 24) - 0.5))
+            // all things in one leaf: the plain way
+            let flat = Walls { tree: Bvh { nodes: [BvhNode { count: 3000, first: 0, ..w.tree.nodes[0] }], order: w.tree.order.clone() }, a: w.a.clone(), ab: w.ab.clone(), ac: w.ac.clone() }
+            let a = hit_wall(w, o, d, BVH_FAR, NONE)
+            let b = hit_wall(flat, o, d, BVH_FAR, NONE)
+            assert a.id == b.id && a.far == b.far
+            let thin = Threads { tree: Bvh { nodes: [BvhNode { count: 12000, first: 0, ..h.tree.nodes[0] }], order: h.tree.order.clone() }, a: h.a.clone(), ab: h.ab.clone(), ra: h.ra.clone(), rb: h.rb.clone() }
+            let c = hit_thread(h, o, d, 0.0, BVH_FAR)
+            let e = hit_thread(thin, o, d, 0.0, BVH_FAR)
+            assert c.id == e.id && c.far == e.far
+            if a.id != NONE && c.id != NONE { hits += 1 }
+        }
+        assert hits > 50
+    }
+}

@@ -1,0 +1,114 @@
+namespace blood_render
+
+// Ready-made hair styles grown on a sculpted head (`hair` command). Curls, clumps and cards are strand.blood's.
+
+pub struct HairConfig {
+    pub style: str       // "short" | "bob" | "long" | "wavy" | "curly" | "buzz"
+    pub curl_kind: str   // "none" | "wave" | "helix" | "zigzag"
+    pub curl_turns: f32  // turns along a whole hair
+    pub curl_cm: f32     // radius of a turn
+    pub clump: f32       // 0..1 pull of a hair towards the middle of its lock
+    pub length_cm: f32
+    pub locks: u64       // each lock becomes one card
+    pub rows: u64        // points along a card
+}
+
+const PER_LOCK: u64 = 20
+
+pub fn hair_preset(style: str) -> HairConfig {
+    if style == "curly" {
+        return HairConfig { style: "curly", curl_kind: "helix", curl_turns: 4.0, curl_cm: 0.8, clump: 0.55, length_cm: 20.0, locks: 460, rows: 33 }
+    }
+    if style == "wavy" {
+        return HairConfig { style: "wavy", curl_kind: "wave", curl_turns: 2.6, curl_cm: 1.0, clump: 0.45, length_cm: 22.0, locks: 360, rows: 22 }
+    }
+    if style == "long" {
+        return HairConfig { style: "long", curl_kind: "wave", curl_turns: 1.4, curl_cm: 0.8, clump: 0.40, length_cm: 26.0, locks: 380, rows: 16 }
+    }
+    if style == "short" || style == "buzz" {
+        return HairConfig { style: style.clone(), curl_kind: "none", curl_turns: 0.0, curl_cm: 0.0, clump: 0.25, length_cm: 5.0, locks: 320, rows: 7 }
+    }
+    HairConfig { style: "bob", curl_kind: "none", curl_turns: 0.0, curl_cm: 0.0, clump: 0.50, length_cm: 15.0, locks: 360, rows: 11 }
+}
+
+/// Let the hairs hang: gravity, every piece keeping its length behind the one before it, nothing inside the skull
+/// (an ellipsoid round `c` with half axes `r`).
+priv fn hang(mut s: Strands, c: Vec3, r: Vec3, steps: u64) {
+    let k = s.k
+    let rest: Vec<f32> = Vec.filled(k, 0.0)
+    let a = v3(r.x + 0.6, r.y + 0.6, r.z + 0.6)
+    for i in 0..s.tone.len() {
+        for j in 1..k { rest[j] = v_len(v_sub(s.pts[i * k + j], s.pts[i * k + j - 1])) }
+        for _ in 0..steps {
+            for j in 1..k {
+                let before = s.pts[i * k + j - 1]
+                let p = v_add(s.pts[i * k + j], v3(0.0, 0.0, -1.2))
+                let d = v_sub(p, before)
+                p = v_add(before, v_scale(d, rest[j] / std.f32.max(1e-6, v_len(d))))
+                let e = v3((p.x - c.x) / a.x, (p.y - c.y) / a.y, (p.z - c.z) / a.z)
+                let l = v_len(e)
+                if l < 1.0 && l > 1e-3 { p = v3(c.x + e.x / l * a.x, c.y + e.y / l * a.y, c.z + e.z / l * a.z) }
+                s.pts[i * k + j] = p
+            }
+        }
+    }
+}
+
+pub struct Grown {
+    pub hair: Strands
+    pub locks: Vec<Vec<u32>>
+    pub centre: Vec3        // of the skull, centimetres
+}
+
+/// Hair of one of the styles on the cranium of `head` (metres).
+pub fn generate_hair_strands(head: Mesh, cfg: HairConfig) -> Grown {
+    let min_x: f32 = 1e9
+    let max_x: f32 = -1e9
+    let min_y: f32 = 1e9
+    let max_y: f32 = -1e9
+    let max_z: f32 = -1e9
+    for p in head.pos {
+        if p.z < 0.30 { continue }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z > max_z { max_z = p.z }
+    }
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5 - 0.005
+    let rx = (max_x - min_x) * 0.50
+    let ry = (max_y - min_y) * 0.50
+    let rz: f32 = 0.098
+    let cz = max_z - rz + 0.002
+    let pi: f32 = 3.14159265359
+
+    let k: u64 = 64
+    let s = Strands { k, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+    let c = v3(cx * 100.0, cy * 100.0, cz * 100.0)
+    let r = v3(rx * 100.0, ry * 100.0, rz * 100.0)
+    for i in 0..(cfg.locks * PER_LOCK) {
+        // over back, top and sides of the scalp, keeping the face open
+        let ang = 1.5 * pi + (rnd(i, 3) - 0.5) * (pi * 1.42)
+        let elev = rnd(i, 7) * (pi * 0.46)       // 0 crown .. nape and temples
+        let n = v3(elev.sin() * ang.cos(), elev.sin() * ang.sin(), elev.cos())
+        let p = v3(c.x + r.x * n.x, c.y + r.y * n.y, c.z + r.z * n.z)
+        s.pts.push(p)
+        let step = cfg.length_cm * (0.82 + 0.34 * rnd(i, 11)) / (k - 1).to_f32()
+        for j in 1..k {
+            let t = j.to_f32() / (k - 1).to_f32()
+            p = v_add(p, v_scale(v_norm(v3(n.x * 0.14 * (1.0 - t), n.y * 0.14 * (1.0 - t), -1.0)), step))
+            s.pts.push(p)
+        }
+        s.tone.push(hair_tone(half_up_style().base, i / PER_LOCK, i / PER_LOCK + 9000, i))
+        s.wide.push(0.009)
+    }
+    hang(mut s, c, r, 28)
+    let locks = clumps(s, PER_LOCK)
+    gather(mut s, locks, cfg.clump)
+    if cfg.curl_kind != "none" {
+        curl(mut s, locks, Curl { kind: cfg.curl_kind.clone(), turns: cfg.curl_turns / cfg.length_cm, radius: cfg.curl_cm, vary: 0.35, uneven: 0.4 })
+    }
+    uneven_ends(mut s, 0.7, 0.2)
+    Grown { hair: s, locks, centre: v3(c.x, c.y, c.z - 2.6) }
+}

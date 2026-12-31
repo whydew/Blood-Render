@@ -1,0 +1,213 @@
+namespace blood_render
+
+// Eyebrows as single hairs, grown where the face's picture shows a brow.
+//
+// Ported from Humanoit, github.com/azakhary/humanoit at c4ebe88, MIT licence: src/portrait/brow-fibers.js (follicles
+// in locks, the comb of upper over lower rows, strays, and hairs walked over the skin). Changes: the arch is read
+// off the face's own picture instead of sliders, and the skin is a height field.
+
+const BF_W: u64 = 300       // x -7.5 .. 7.5 cm
+const BF_H: u64 = 80        // from 0.6 to 4.6 cm over the eyes
+const BF_CM: f32 = 0.05
+
+/// The forehead seen from in front: how far ahead the skin lies, and how dark its picture is.
+priv struct Forehead {
+    z0: f32
+    ahead: Vec<f32>
+    dark: Vec<f32>
+}
+
+priv fn forehead(face: Part, img: Image, eye_z: f32) -> Forehead {
+    let skin: Vec<Tri> = []
+    for t in 0..(face.tri.len() / 3) { if face.slot[t] == 8 { skin.push(Tri { a: face.tri[t * 3], b: face.tri[t * 3 + 1], c: face.tri[t * 3 + 2], mat: t.to_u32() }) } }
+    let v = front_view(face.pos, skin, -7.5, eye_z + 0.6, BF_CM, BF_W, BF_H)
+    let dark: Vec<f32> = Vec.filled(BF_W * BF_H, 0.0)
+    for at in 0..dark.len() {
+        if v.ahead[at] < -90.0 { continue }
+        let t = skin[v.tri[at].to_u64()].mat.to_u64()
+        let k = v.part[at]
+        let u = face.uv[t * 6] * (1.0 - k.0 - k.1) + face.uv[t * 6 + 2] * k.0 + face.uv[t * 6 + 4] * k.1
+        let w = face.uv[t * 6 + 1] * (1.0 - k.0 - k.1) + face.uv[t * 6 + 3] * k.0 + face.uv[t * 6 + 5] * k.1
+        let i = (std.num.min((unit01(w) * img.h.to_f32()).to_u64(), img.h - 1) * img.w + std.num.min((unit01(u) * img.w.to_f32()).to_u64(), img.w - 1)) * 3
+        dark[at] = 255.0 - luma(img.data, i)
+    }
+    Forehead { z0: eye_z + 0.6, ahead: v.ahead.clone(), dark }
+}
+
+/// Skin at a place of the forehead: how far ahead (-99 off the face).
+priv fn ahead_at(f: Forehead, x: f32, z: f32) -> f32 {
+    let u = (x + 7.5) / BF_CM
+    let v = (z - f.z0) / BF_CM
+    if u < 0.0 || v < 0.0 || u >= (BF_W - 1).to_f32() || v >= (BF_H - 1).to_f32() { return -99.0 }
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let q = j * BF_W + i
+    if f.ahead[q] < -90.0 || f.ahead[q + 1] < -90.0 || f.ahead[q + BF_W] < -90.0 || f.ahead[q + BF_W + 1] < -90.0 { return -99.0 }
+    let fx = u - i.to_f32()
+    let fy = v - j.to_f32()
+    (f.ahead[q] * (1.0 - fx) + f.ahead[q + 1] * fx) * (1.0 - fy) + (f.ahead[q + BF_W] * (1.0 - fx) + f.ahead[q + BF_W + 1] * fx) * fy
+}
+
+/// A brow from the nose outwards: its middle and half its height at even steps.
+priv struct Arch {
+    x0: f32
+    x1: f32
+    mid: Vec<f32>
+    half: Vec<f32>
+}
+
+priv fn read_arch(f: Forehead, side: f32) -> Option<Arch> {
+    let mid: Vec<f32> = Vec.filled(BF_W / 2, 0.0)
+    let half: Vec<f32> = Vec.filled(BF_W / 2, 0.0)
+    let full: Vec<f32> = Vec.filled(BF_W / 2, 0.0)
+    for i in 12..(BF_W / 2 - 8) {
+        let x = if side > 0.0 { BF_W / 2 + i } else { BF_W / 2 - i }
+        // skin is what most of the column shows
+        let l: Vec<f32> = []
+        for j in 8..(BF_H - 8) { if f.ahead[j * BF_W + x] > -90.0 { l.push(f.dark[j * BF_W + x]) } }
+        if l.len() < 30 { continue }
+        l.sort_by { a, b => by_f32(a, b) }
+        let skin = l[l.len() * 35 / 100]
+        let sum: f32 = 0.0
+        let sz: f32 = 0.0
+        let sq: f32 = 0.0
+        for j in 9..(BF_H - 20) {
+            let w = std.f32.max(0.0, f.dark[j * BF_W + x] - skin - 28.0)
+            let z = f.z0 + j.to_f32() * BF_CM
+            sum += w
+            sz += w * (z - f.z0)
+            sq += w * (z - f.z0) * (z - f.z0)
+        }
+        if sum < 60.0 { continue }
+        full[i] = sum
+        mid[i] = f.z0 + sz / sum
+        half[i] = 1.25 * std.f32.max(0.0004, sq / sum - (sz / sum) * (sz / sum)).sqrt()
+    }
+    // the longest run without a gap over 2 mm
+    let best: (u64, u64) = (0, 0)
+    let from: u64 = 0
+    let last: u64 = 0
+    for i in 0..full.len() {
+        if full[i] <= 0.0 { continue }
+        if last == 0 || i - last > 4 { from = i }
+        last = i
+        if last - from > best.1 - best.0 { best = (from, last) }
+    }
+    if best.1 - best.0 < 40 { return .None }
+    let a = Arch { x0: best.0.to_f32() * BF_CM, x1: best.1.to_f32() * BF_CM, mid: [], half: [] }
+    for k in 0..=32 {
+        let c = best.0 + (best.1 - best.0) * k / 32
+        let m: f32 = 0.0
+        let h: f32 = 0.0
+        let n: f32 = 0.0
+        for i in (if c > 5 { c - 5 } else { 0 })..=(c + 5) { if i >= best.0 && i <= best.1 && full[i] > 0.0 { m += mid[i]; h += half[i]; n += 1.0 } }
+        if n == 0.0 { return .None }
+        a.mid.push(m / n)
+        a.half.push(std.f32.min(0.55, h / n))
+    }
+    .Some(a)
+}
+
+priv fn along_arch(l: [f32], t: f32) -> f32 {
+    let x = unit01(t) * 31.999
+    let i = x.to_u64()
+    l[i] + (l[i + 1] - l[i]) * (x - i.to_f32())
+}
+
+/// Grow both brows into `into` (strands of any length). `img` is the face's picture; a face without a painted brow
+/// gets none. Gives the number of hairs.
+pub fn grow_brows(mut into: Strands, face: Part, img: Image, eye_z: f32, tone: Vec3) -> u64 {
+    let f = forehead(face, img, eye_z)
+    let made: u64 = 0
+    for side in [-1.0f32, 1.0] {
+        let arch = read_arch(f, side)
+        if arch is .Some(a) {
+            let long = a.x1 - a.x0
+            for i in 0..520 {
+                let g = i + (if side > 0.0 { 700000 } else { 710000 })
+                let centre = 0.004 + 0.95 * (i.to_f32() + rnd(g, 1)) / 520.0
+                let turn = i.to_f32() * 0.618034 + rnd(g, 2) * 0.23
+                let band = 2.0 * (turn - turn.floor()) - 1.0
+                let phase = 6.2831853 * (centre * 17.0 + 0.18 * (26.0 * centre + side).sin())
+                let part = phase.sin()
+                let wave = (52.0 * centre + side).sin() + 0.55 * (88.0 * centre + band).sin()
+                let inner = sstep(0.24, 0.02, centre)
+                let outer = sstep(0.57, 0.99, centre)
+                let row = band - 0.15 * (1.0 + band) * inner + 0.11 * wave
+                let tilt = rnd(g, 3) - 0.5
+                let reach = rnd(g, 4) - 0.5
+                let second = (74.0 * centre + 2.1 * row + side + 0.7 * wave).sin()
+                let pair = tilt.abs() < 0.2
+                let first = (0.0f32, 0.0f32)
+                for k in 0..4 {
+                    let id = g * 4 + k
+                    let group: f32 = if k == 3 { 0.0 } else { 0.6 }
+                    let twin = pair && k == 1
+                    let t = if twin { first.0 + 0.006 * (rnd(id, 5) - 0.5) } else { centre + (rnd(id, 5) - 0.5) * 0.036 * (1.0 - 0.56 * group) - 0.008 * group * part }
+                    let y = if twin { first.1 + (if reach > 0.0 { 0.067 } else { -0.067 }) } else { row + (rnd(id, 6) - 0.5) * (0.66 + 0.24 * inner) * (1.0 - 0.46 * group) }
+                    if k == 0 { first = (t, y) }
+                    if t < 0.0 || t >= 1.0 || y.abs() > 1.3 { continue }
+                    let edge = sstep(0.72, 1.28, y.abs())
+                    let gap = sstep(0.25, 1.0, -phase.cos()) * group * (0.56 + 0.27 * inner)
+                    let cover = (1.0 - 0.78 * edge) * (1.0 - 0.59 * outer) * (0.35 + 0.65 * sstep(0.0, 0.12, t)) * (1.0 - gap)
+                    if (k.to_f32() + rnd(id, 7)) / 4.0 >= 0.28 * cover { continue }
+
+                    // which way it is combed: up at the nose, then into the arch, the upper row over the lower one
+                    let half = along_arch(a.half, t)
+                    let slope = std.f32.atan2(along_arch(a.mid, t + 0.09) - along_arch(a.mid, t), long * 0.09)
+                    let n1 = rnd(id, 8) - 0.5
+                    let stray = rnd(id, 9) < 0.05 + 0.05 * (inner + edge)
+                    let scatter: f32 = if pair && k < 2 { 0.11 } else { 0.29 }
+                    let weave = (if k % 2 == 1 { second } else { 0.0 }) * (1.0 - 0.47 * inner) * (1.0 - 0.4 * outer)
+                    let counter = sstep(0.08, 0.56, row - 0.13 * wave + 0.31 * tilt) * (1.0 - inner)
+                    let across = std.f32.atan2((0.19 * group * wave - y) * half, 1.0)
+                    let sweep = slope + across * (1.0 - 0.51 * outer) + (0.10 - 0.14 * counter) * (1.0 - 0.7 * outer)
+                    let rise = unit01(inner + group * inner * (1.0 - inner) * (1.3 * tilt - 0.84 * part))
+                    let lay = sweep + (0.965 - 0.06 * y - sweep) * rise
+                    let heading = lay + 0.23 * weave + group * (0.39 * tilt + 0.14 * wave + 0.24 * part * rise) + scatter * n1 * (if stray { 2.85 } else { 1.3 })
+                    let bend = 0.037 * (1.0 - y) + 0.12 * weave + (0.13 * wave - 0.025) * counter + scatter * (rnd(id, 10) - 0.5)
+                    let hook = scatter * (rnd(id, 11) - 0.5) * (if stray { 3.4 } else { 1.39 })
+                    let fringe = sstep(0.41, 1.13, y.abs()) * (0.31 + 0.69 * sstep(-0.36, 0.36, reach))
+                    let len = 0.60 * (1.0 - 0.28 * outer - 0.15 * inner) * (1.0 - 0.68 * fringe) * (if stray { 0.66 } else if twin { 0.71 } else { 1.0 }) * (1.0 + scatter * (0.67 * reach + 1.45 * (rnd(id, 12) - 0.5)))
+                    let lift = 0.30 * (1.0 + 0.17 * (counter - 0.5) - 0.25 * fringe + scatter * (rnd(id, 13) - 0.5)) + (if stray { 0.18 } else { 0.0 })
+
+                    // walk it over the skin in even steps, rising off it
+                    let x = side * (a.x0 + long * t)
+                    let z = along_arch(a.mid, t) + half * y
+                    let far = ahead_at(f, x, z)
+                    if far < -90.0 { continue }
+                    let step = len / (into.k - 1).to_f32()
+                    let high: f32 = 0.0
+                    let pts: Vec<Vec3> = [v3(x, far, z)]
+                    for j in 1..into.k {
+                        let s = (j.to_f32() - 0.5) / (into.k - 1).to_f32()
+                        let angle = heading + bend * (1.0 - 2.0 * s) + hook * sstep(0.48, 1.0, s)
+                        let up = lift * (0.425 + (0.104 - 0.425) * sstep(0.24, 0.96, s))
+                        // steps over slanting skin are shorter seen from in front
+                        let e = 0.05f32
+                        let gx = ahead_at(f, x + e, z)
+                        let gz = ahead_at(f, x, z + e)
+                        let dx = side * angle.cos()
+                        let dz = angle.sin()
+                        let tilt_y = if gx > -90.0 && gz > -90.0 { ((gx - far) * dx + (gz - far) * dz) / e } else { 0.0 }
+                        let go = step * up.cos() / (1.0 + tilt_y * tilt_y).sqrt()
+                        let nx = x + dx * go
+                        let nz = z + dz * go
+                        let nf = ahead_at(f, nx, nz)
+                        if nf < -90.0 { nf = far + tilt_y * go }
+                        x = nx
+                        z = nz
+                        far = nf
+                        high += step * up.sin()
+                        pts.push(v3(x, far + high + 0.004, z))
+                    }
+                    for p in pts { into.pts.push(p) }
+                    into.tone.push(v_scale(tone, (0.9 * (rnd(id, 14) - 0.5) + 0.3 * tilt).exp()))
+                    into.wide.push(0.0055 * (1.0 - 0.21 * edge - 0.19 * outer) * (1.0 - 0.5 * fringe) * (if stray { 0.64 } else { 1.0 }))
+                    made += 1
+                }
+            }
+        }
+    }
+    made
+}

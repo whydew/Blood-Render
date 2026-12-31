@@ -1,0 +1,335 @@
+namespace blood_render
+
+// Felix leaves the studio: walking and running for the eye, and as a rigged glTF on MetaHuman's own skeleton.
+
+/// One moment of a stride, `t` from 0 to 1: every joint's turn out of the pose the body rests in.
+pub fn felix_stride(rig: Rig, t: f32, run: bool) -> Vec<Bend> fails { Err } {
+    let across = v3(1.0, 0.0, 0.0)
+    let ahead = v3(0.0, 1.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let out: Vec<Bend> = []
+    let a0 = 6.2831853 * t
+    let big: f32 = if run { 1.0 } else { 0.0 }
+    out.push(Bend { bone: "pelvis", axis: up, deg: 5.0 * a0.cos() })
+    out.push(Bend { bone: "spine_03", axis: up, deg: -9.0 * a0.cos() })
+    out.push(Bend { bone: "spine_01", axis: across, deg: -(2.0 + 8.0 * big) })
+    out.push(Bend { bone: "neck_01", axis: up, deg: 4.0 * a0.cos() })
+    out.push(Bend { bone: "neck_01", axis: across, deg: 1.0 + 6.0 * big })
+    for side in [("_r", 1.0f32, 0.0f32), ("_l", -1.0, 3.1415927)] {
+        let a = a0 + side.2
+        // the leg strikes ahead at 0, leaves the ground behind at a half
+        let thigh = 4.0 + 6.0 * big + (22.0 + 14.0 * big) * a.cos()
+        let swing = std.f32.max(0.0, -(a + 0.25).sin())
+        let give = std.f32.max(0.0, (a * 1.0 + 0.2).sin()) * (10.0 + 18.0 * big)
+        let knee = -(5.0 + 8.0 * big + (52.0 + 42.0 * big) * swing * swing + give)
+        let off = sstep(-0.35, -0.95, a.cos()) * sstep(-0.6, 0.1, a.sin())
+        let foot = -(thigh + knee) * (1.0 - swing) + 4.0 * swing - 26.0 * off + 10.0 * sstep(0.85, 1.0, a.cos())
+        out.push(Bend { bone: "thigh${side.0}", axis: across, deg: thigh })
+        out.push(Bend { bone: "thigh${side.0}", axis: ahead, deg: 4.0 * side.1 })
+        out.push(Bend { bone: "calf${side.0}", axis: across, deg: knee })
+        out.push(Bend { bone: "foot${side.0}", axis: across, deg: foot })
+        out.push(Bend { bone: "ball${side.0}", axis: across, deg: 24.0 * off })
+        out.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 27.0 * side.1 })
+        out.push(Bend { bone: "upperarm${side.0}", axis: across, deg: -(18.0 + 16.0 * big) * a.cos() - 12.0 - 6.0 * big })
+        out.push(Bend { bone: "lowerarm${side.0}", axis: across, deg: 2.0 + 62.0 * big - 8.0 * a.cos() })
+    }
+    out
+}
+
+/// Lowest point of him, for his feet to stand on the ground.
+priv fn lowest(p: Sitter, d: Dressed, bends: [Bend]) -> f32 {
+    let f = stand(p.rig, bends)
+    let low: f32 = 1e9
+    for w in d.wears { if w.name == "soles" { for q in stood(f, w.held, w.part.pos) { low = std.f32.min(low, q.z) } } }
+    low
+}
+
+/// Frames of one stride from ahead and the side: `clip_1_walk_00.png` and so on.
+pub fn felix_clip(mut p: Sitter, model: FaceModel, work: str, outfit: u64, run: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = felix_dress(mut p, model, work, outfit)?
+    let s = felix_dressing_room(p, d, work)?
+    let n: u64 = if run { 18 } else { 26 }
+    let name = if run { "run" } else { "walk" }
+    std.sys.Fs.make_dir_all(std.path.join(work, "clip"))?
+    let shot = felix_shots()[0]
+    for i in 0..n {
+        let t = i.to_f32() / n.to_f32()
+        let bends = felix_stride(p.rig, t, run)?
+        // running, both feet are off the ground twice a stride
+        let air = if run { 7.0 * std.f32.max(0.0, -(12.566371 * t + 1.2).cos()) } else { 0.0 }
+        felix_enters(mut s, p, d, bends, -SOLE - lowest(p, d, bends) + air)?
+        if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
+        let img = make_image(1120, 700, 0, 0, 0)
+        for v in [(0u64, 32.0f32), (1, 90.0)] {
+            shoot(mut img, s, Shot { yaw: v.1, x0: 560.0 * v.0.to_f32(), x1: 560.0 * (v.0 + 1).to_f32(), at_x: 280.0 + 560.0 * v.0.to_f32(), at_y: 664.0, px_cm: 3.5, floor_y: 673.0, ..shot }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0), s.paths)
+        }
+        write_png(std.path.join(work, "clip/clip_${outfit}_${name}_${if i < 10 { "0" } else { "" }}$i.png"), img)?
+    }
+    "$n frames"
+}
+
+/// Poses that ask more of the joints than a stride does.
+priv fn felix_trials(rig: Rig) -> Vec<(str, Vec<Bend>)> fails { Err } {
+    let across = v3(1.0, 0.0, 0.0)
+    let ahead = v3(0.0, 1.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let out: Vec<(str, Vec<Bend>)> = []
+    for name in ["arms out", "arms up", "elbows bent, head turned", "squat", "sumo squat", "bend and twist"] {
+        let b: Vec<Bend> = []
+        for side in [("_r", 1.0f32), ("_l", -1.0)] {
+            if name == "arms out" { b.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: -42.0 * side.1 }) }
+            if name == "arms up" {
+                b.push(Bend { bone: "clavicle${side.0}", axis: ahead, deg: -28.0 * side.1 })
+                b.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: -88.0 * side.1 })
+            }
+            if name == "elbows bent, head turned" {
+                b.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 27.0 * side.1 })
+                b.push(Bend { bone: "lowerarm${side.0}", axis: across, deg: 105.0 })
+            }
+            if name == "squat" {
+                b.push(Bend { bone: "thigh${side.0}", axis: across, deg: 95.0 })
+                b.push(Bend { bone: "calf${side.0}", axis: across, deg: -115.0 })
+                b.push(Bend { bone: "foot${side.0}", axis: across, deg: 20.0 })
+                b.push(Bend { bone: "upperarm${side.0}", axis: across, deg: 60.0 })
+            }
+            if name == "sumo squat" {
+                // knees and toes turned out together, shins upright
+                b.push(Bend { bone: "thigh${side.0}", axis: across, deg: 78.0 })
+                b.push(Bend { bone: "thigh${side.0}", axis: up, deg: -48.0 * side.1 })
+                b.push(Bend { bone: "calf${side.0}", axis: across, deg: -84.0 })
+                b.push(Bend { bone: "foot${side.0}", axis: across, deg: 6.0 })
+                b.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 20.0 * side.1 })
+                b.push(Bend { bone: "upperarm${side.0}", axis: across, deg: 25.0 })
+                b.push(Bend { bone: "lowerarm${side.0}", axis: across, deg: 60.0 })
+            }
+            if name == "bend and twist" { b.push(Bend { bone: "upperarm${side.0}", axis: ahead, deg: 20.0 * side.1 }) }
+        }
+        if name == "elbows bent, head turned" {
+            b.push(Bend { bone: "neck_01", axis: up, deg: 20.0 })
+            b.push(Bend { bone: "head", axis: up, deg: 40.0 })
+        }
+        if name == "squat" { b.push(Bend { bone: "spine_01", axis: across, deg: -28.0 }) }
+        if name == "bend and twist" {
+            b.push(Bend { bone: "spine_01", axis: across, deg: -25.0 })
+            b.push(Bend { bone: "spine_03", axis: across, deg: -20.0 })
+            b.push(Bend { bone: "spine_03", axis: up, deg: 30.0 })
+        }
+        out.push((name.clone(), b))
+    }
+    out.push(("run", felix_stride(rig, 0.93, true)?))
+    out
+}
+
+/// The most any edge of a part grows, cm, and where that is on him at rest.
+priv fn most_grown(part: Part, pos: [Vec3]) -> (f32, Vec3) {
+    let most: f32 = 0.0
+    let at = v3(0.0, 0.0, 0.0)
+    for t in 0..part.slot.len() { for c in 0..3 {
+        let a = part.tri[t * 3 + c].to_u64()
+        let b = part.tri[t * 3 + (c + 1) % 3].to_u64()
+        let by = v_len(v_sub(pos[a], pos[b])) - v_len(v_sub(part.pos[a], part.pos[b]))
+        if by > most { most = by; at = part.pos[a] }
+    } }
+    (most, at)
+}
+
+/// Photograph the trial poses from ahead, then from the side, `poses_1.png`, and say what stretches most.
+pub fn felix_poses(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = felix_dress(mut p, model, work, outfit)?
+    let s = felix_dressing_room(p, d, work)?
+    let trials = felix_trials(p.rig)?
+    let img = make_image(1240 * trials.len(), 830, 0, 0, 0)
+    let shot = felix_shots()[0]
+    let says = ""
+    for i in 0..trials.len() {
+        let f = stand(p.rig, trials[i].1)
+        let g = most_grown(p.skin, stood(f, p.skin_held, p.skin.pos))
+        says = "$says${trials[i].0}: body ${g.0} cm at (${g.1.x}, ${g.1.y}, ${g.1.z})"
+        for w in d.wears { let c = most_grown(w.part, stood(f, w.held, w.part.pos)); if c.0 > 1.0 { says = "$says; ${w.name} ${c.0} cm at (${c.1.x}, ${c.1.y}, ${c.1.z})" } }
+        says = "$says\n"
+        felix_enters(mut s, p, d, trials[i].1, -SOLE - lowest(p, d, trials[i].1))?
+        if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }
+        for v in [(0u64, 25.0f32), (trials.len(), 90.0)] {
+            let x = 620.0 * (i + v.0).to_f32()
+            shoot(mut img, s, Shot { yaw: v.1, x0: x, x1: x + 620.0, at_x: x + 310.0, at_y: 790.0, px_cm: 3.35, floor_y: 799.0, ..shot }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0), s.paths)
+        }
+    }
+    write_png(std.path.join(work, "poses_$outfit.png"), img)?
+    says
+}
+
+// --- the game file ---
+
+const SLOT_WORN: u32 = 12       // the first piece he wears; the slots before it are those of `export.blood`
+
+/// Add a part's triangles of `slots` (none: all) to a mesh in metres, one point for every corner that differs.
+priv fn mesh_part(mut m: Mesh, mut held: Vec<Held>, p: Part, by: [Held], slots: [u32], mat: u32, off_u: f32) {
+    let got: Map<u64, u32> = Map.new<u64, u32>()
+    for t in 0..p.slot.len() {
+        if slots.len() > 0 && !one_of(slots, p.slot[t]) { continue }
+        let id: [u32; 3] = [0, 0, 0]
+        for c in 0..3 {
+            let i = p.tri[t * 3 + c]
+            let u = p.uv[t * 6 + c * 2] - off_u
+            let v = p.uv[t * 6 + c * 2 + 1]
+            let key = (i.to_u64() << 40) | (((u + 2.0) * 100000.0).to_u64() << 20) | ((v + 2.0) * 100000.0).to_u64()
+            let k = got.lookup(key) ?? m.pos.len().to_u32()
+            if k.to_u64() == m.pos.len() {
+                got.insert(key, k)
+                m.pos.push(v_scale(p.pos[i.to_u64()], 0.01))
+                m.nrm.push(p.nrm[i.to_u64()])
+                m.uv.push((u, 1.0 - v))
+                held.push(by[i.to_u64()])
+            }
+            id[c] = k
+        }
+        if id[0] != id[1] && id[1] != id[2] && id[2] != id[0] { m.tris.push(Tri { a: id[0], b: id[1], c: id[2], mat }) }
+    }
+}
+
+/// Fewer triangles and broader cards; the points of `m` keep their numbers.
+priv fn felix_lighter(m: Mesh, rig: Rig, d: Dressed, o: Vec3, head: u64, hairs: u64, rows: u64, broad: f32, share: f32, lashes: bool) -> (Mesh, Rig) {
+    let l = m.clone()
+    let keep: Vec<u32> = [SLOT_EYE_L, SLOT_EYE_R, SLOT_HAIR, SLOT_LASH]
+    let slots: Vec<u32> = []
+    for i in 0..(SLOT_WORN + d.wears.len().to_u32()) { if !one_of(keep, i) { slots.push(i) } }
+    let many: u64 = 0
+    for t in m.tris { if one_of(slots, t.mat) { many += 1 } }
+    l.tris = []
+    for t in thinned(m, slots, (many.to_f32() * share).to_u64()) { if t.mat != SLOT_HAIR && (lashes || t.mat != SLOT_LASH) { l.tris.push(t) } }
+    add_cards(mut l, d.hair, clumps(d.hair, hairs), o, rows, broad, 4, SLOT_HAIR)
+    let r = rig.clone()
+    while r.held.len() < l.pos.len() { r.held.push(held_by(head, 1.0, head, 0.0)) }
+    (l, r)
+}
+
+/// The most any edge of skin or cloth grows through a stride, metres, and how many grow by more than `tear`.
+priv fn felix_torn(m: Mesh, rig: Rig, tear: f32) -> (u64, f32, Vec3) fails { Err } {
+    let n: u64 = 0
+    let most: f32 = 0.0
+    let at = v3(0.0, 0.0, 0.0)
+    for i in 0..4 {
+        let pos = stood(stand(rig, felix_stride(rig, i.to_f32() * 0.25, false)?), rig.held, m.pos)
+        for t in m.tris { for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            let a = e.0.to_u64()
+            let b = e.1.to_u64()
+            let by = v_len(v_sub(pos[a], pos[b])) - v_len(v_sub(m.pos[a], m.pos[b]))
+            if !(by <= tear) { n += 1 }
+            if by > most { most = by; at = m.pos[a] }
+        } }
+    }
+    (n, most, at)
+}
+
+/// Write `felix_01.gltf` and so on with two lighter copies, pictures and the hair as a groom into `out`, read it
+/// back and check it. `faces` is a pack made by `pack-faces`, or "".
+pub fn felix_export(mut p: Sitter, model: FaceModel, work: str, outfit: u64, out: str, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = felix_dress(mut p, model, work, outfit)?
+    let s = felix_dressing_room(p, d, work)?
+    felix_enters(mut s, p, d, [], 0.0)?
+    let who = "felix_0$outfit"
+    let head = joint_of(p.rig, "head")?
+    let o = measure_head(p.face, []).o
+    let m = empty_mesh()
+    let rig = Rig { names: p.rig.names.clone(), bones: [], held: [] }
+    for b in p.rig.bones { rig.bones.push(Bone { parent: b.parent, rest: v_scale(b.rest, 0.01) }) }
+    for q in [(8u32, SLOT_FACE), (2, SLOT_EYE_L), (3, SLOT_EYE_R), (7, SLOT_RIM), (0, SLOT_MOUTH)] { mesh_part(mut m, mut rig.held, p.face, p.face_held, [q.0], q.1, 0.0) }
+    mesh_part(mut m, mut rig.held, p.skin, p.skin_held, [1], SLOT_BODY, 1.0)
+    let worn: Vec<u32> = []
+    for i in 0..d.wears.len() {
+        let w = d.wears[i]
+        let q = Part { pos: w.part.pos.clone(), nrm: [], tri: w.part.tri.clone(), uv: w.part.uv.clone(), slot: w.part.slot.clone() }
+        part_normals(mut q)
+        mesh_part(mut m, mut rig.held, q, w.held, [], SLOT_WORN + i.to_u32(), 0.0)
+        if w.kind == SURF_CLOTH { worn.push(SLOT_WORN + i.to_u32()) }
+    }
+    add_cards(mut m, d.hair, clumps(d.hair, 20), o, 12, 0.60, 4, SLOT_HAIR)
+    add_cards(mut m, d.lashes, clumps(d.lashes, 1), o, 5, 0.014, 4, SLOT_LASH)
+    while rig.held.len() < m.pos.len() { rig.held.push(held_by(head, 1.0, head, 0.0)) }
+
+    std.sys.Fs.make_dir_all(out)?
+    let mats: Vec<GltfMaterial> = [
+        slot("M_Skin", 1.0, 1.0, 1.0, 0.50, "${who}_face", true, false),
+        slot("M_Hair", 1.0, 1.0, 1.0, 0.45, "${who}_hair", true, false),
+        slot("M_Eye", 1.0, 1.0, 1.0, 0.08, "felix_eye_l", true, false),
+        slot("M_Unused3", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Unused4", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Unused5", 1.0, 1.0, 1.0, 0.8, "", false, false),
+        slot("M_Body", 1.0, 1.0, 1.0, 0.50, "felix_body", true, true),
+        slot("M_EyeR", 1.0, 1.0, 1.0, 0.08, "felix_eye_r", true, false),
+        slot("M_Mouth", 0.09, 0.018, 0.014, 0.50, "", false, false),
+        slot("M_EyeRim", 0.40, 0.15, 0.115, 0.28, "", false, false),
+        slot("M_Lash", 0.016, 0.010, 0.008, 0.60, "", false, false),
+        slot("M_Teeth", 0.62, 0.52, 0.40, 0.25, "", false, false),
+    ]
+    mats[1].cut = true
+    write_png(std.path.join(out, "${who}_face_c.png"), bake_color(s, 0, 4096))?
+    if outfit == 1 {
+        write_png(std.path.join(out, "felix_body_c.png"), bake_color(s, 1, 4096))?
+        write_png(std.path.join(out, "felix_body_n.png"), bake_normal(s.maps[1].normal, 4096))?
+        write_png(std.path.join(out, "felix_eye_l_c.png"), bake_eye(s, 0, 1024))?
+        write_png(std.path.join(out, "felix_eye_r_c.png"), bake_eye(s, 1, 1024))?
+    }
+    let card = paint_hair_card(v_scale(d.cut.base, 1.0), 1024, 1024)
+    // dark at the root, as he wears it
+    let lin = srgb_table()
+    for y in 0..1024 { for x in 0..1024 {
+        let i = (y * 1024 + x) * 4
+        let f = v_mix(d.cut.root, v3(1.0, 1.0, 1.0), sstep(0.05, 0.45, y.to_f32() / 1024.0))
+        card[i] = srgb_byte(lin[card[i].to_u64()] * f.x)
+        card[i + 1] = srgb_byte(lin[card[i + 1].to_u64()] * f.y)
+        card[i + 2] = srgb_byte(lin[card[i + 2].to_u64()] * f.z)
+    } }
+    write_png_rgba(std.path.join(out, "${who}_hair_c.png"), 1024, 1024, card)?
+    for i in 0..d.wears.len() {
+        let w = d.wears[i]
+        let stem = "${who}_${w.name.replace(" ", "_")}"
+        let rough: f32 = if w.kind == SURF_CLOTH { 0.85 } else if w.kind == SURF_METAL { 0.34 } else { 0.55 }
+        if w.maps.color.w < 64 {
+            let c = color_at(w.maps.color, lin, 0.5, 0.5)
+            mats.push(slot("M_${w.name.replace(" ", "_")}", c.x, c.y, c.z, rough, "", false, false))
+        } else {
+            write_png(std.path.join(out, "${stem}_c.png"), bake_color(s, i + 2, w.maps.color.w))?
+            write_png(std.path.join(out, "${stem}_n.png"), bake_normal(w.maps.normal, w.maps.color.w))?
+            mats.push(slot("M_${w.name.replace(" ", "_")}", 1.0, 1.0, 1.0, rough, stem, true, true))
+        }
+        mats[mats.len() - 1].metal = w.kind == SURF_METAL
+    }
+
+    let face: (Vec<Morph>, str) = if faces == "" { ([], "") } else { face_shapes(load_faces(faces)?, mut m) }
+    let path = std.path.join(out, "$who.gltf")
+    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, face.0, [])?
+    let near = felix_lighter(m, rig, d, o, head, 50, 8, 0.95, 0.40, true)
+    let far = felix_lighter(m, rig, d, o, head, 130, 5, 1.55, 0.12, false)
+    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, face.0, [])?
+    write_gltf_with(std.path.join(out, "${who}_lod2.gltf"), "${who}_lod2.bin", std.path.join(out, "${who}_lod2.bin"), who, mats, far.0, far.1, [], [])?
+    std.sys.Fs.write(std.path.join(out, "${who}_hair.abc"), groom_abc(d.hair, 24, root_uvs(d.hair, m, [SLOT_FACE])))?
+
+    let checks: Vec<MeasureResult> = []
+    let low: f32 = 9.0
+    let high: f32 = -9.0
+    for q in m.pos { low = std.f32.min(low, q.z); high = std.f32.max(high, q.z) }
+    checks.push(MeasureResult { what: "size", ok: high - low > 1.80 && high - low < 1.92, says: "${(high - low) * 100.0} cm from sole to crown, ${m.tris.len()} triangles, ${rig.bones.len()} bones" })
+    let loose: u64 = 0
+    for h in rig.held { let sum = h.w[0] + h.w[1] + h.w[2] + h.w[3]; if !((sum - 1.0).abs() < 0.01) || h.b[0].to_u64() >= rig.bones.len() { loose += 1 } }
+    checks.push(MeasureResult { what: "every point is held", ok: loose == 0, says: "$loose of ${rig.held.len()} points whose weights do not add up to 1" })
+    let torn = felix_torn(m, rig, 0.03)?
+    checks.push(MeasureResult { what: "walks without tearing", ok: torn.0 == 0, says: "${torn.0} edges grow by more than 3 cm, most ${torn.1 * 100.0} cm at (${torn.2.x}, ${torn.2.y}, ${torn.2.z})" })
+    let still = sunk_points(m, [SLOT_FACE, SLOT_BODY], worn, 0.003)
+    let most: u64 = 0
+    for i in 0..4 {
+        let q = m.clone()
+        q.pos = stood(stand(rig, felix_stride(rig, i.to_f32() * 0.25, false)?), rig.held, m.pos)
+        recompute_normals(mut q)
+        most = std.num.max(most, sunk_points(q, [SLOT_FACE, SLOT_BODY], worn, 0.003))
+    }
+    checks.push(MeasureResult { what: "clothes bend with the body", ok: most <= still + 60, says: "$most points of cloth sink over 3 mm into him while he walks, $still while he stands" })
+    if faces != "" { checks.push(face_check(m, face.0, face.1)) }
+    let torn1 = felix_torn(near.0, near.1, 0.06)?
+    let torn2 = felix_torn(far.0, far.1, 0.06)?
+    checks.push(MeasureResult { what: "lighter copies", ok: torn1.0 + torn2.0 == 0 && near.0.tris.len() * 2 < m.tris.len() && far.0.tris.len() * 6 < m.tris.len(), says: "${near.0.tris.len()} and ${far.0.tris.len()} of ${m.tris.len()} triangles; ${torn1.0} and ${torn2.0} edges grow by more than 6 cm in a walk" })
+    let back = load_gltf(path, 0)?
+    checks.push(MeasureResult { what: "reads back", ok: back.tris.len() == m.tris.len(), says: "${back.tris.len()} of ${m.tris.len()} triangles" })
+    std.sys.write_text(std.path.join(out, "${who}_measured.json"), measured_json(checks))?
+    checks
+}

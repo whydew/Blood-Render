@@ -1,0 +1,162 @@
+namespace blood_render
+
+// Light on one hair among many: the mirror on its scales, light through it, light back out of it, and light that
+// other hairs pass on.
+//
+// Ported from GroomLab, github.com/thekesslereffect/groomlab at 2a830cf, Apache-2.0 licence:
+// engine/gpu/shaders/hair_bsdf.glsl (Marschner's lobes in Karis' closed forms, dual scattering after Zinke, numbers
+// fitted to Arnold) and the two width fits of engine/core/src/hair_color.cpp. Left out: melanin, dye, wet and
+// iridescent hair, which nothing here uses.
+
+const FIBER_IOR: f32 = 1.55
+const FIBER_TILT: f32 = 0.05236      // of the scales, 3 degrees
+
+/// The hair itself, the same for every light.
+@derive(Copy)
+pub struct Fiber {
+    shine: f32          // strength of the white highlight, 1 for clean scales
+    along: f32          // width of the highlight along the hair
+    round: f32          // and round it
+    dark: Vec3          // light lost over one radius of the hair, as a power of e
+    on: Vec3            // light one hair passes on, as a power of e
+    back: Vec3          // colour of light sent back by the hairs behind
+}
+
+@inline
+priv fn v_exp(a: Vec3, k: f32) -> Vec3 { v3((a.x * k).exp(), (a.y * k).exp(), (a.z * k).exp()) }
+
+/// Hair that looks `color` (linear) when there is much of it.
+pub fn fiber(color: Vec3, rough: f32, rough_round: f32, shine: f32) -> Fiber {
+    let r = std.f32.max(0.02, std.f32.min(1.0, rough))
+    let b = std.f32.max(0.0, std.f32.min(1.0, rough_round))
+    let b2 = b * b
+    let div = 5.969 - 0.215 * b + 2.532 * b2 - 10.73 * b2 * b + 5.574 * b2 * b2 + 0.245 * b2 * b2 * b
+    let dark = v3(0.0, 0.0, 0.0)
+    let on = dark
+    let back = dark
+    let look: [f32; 3] = [color.x, color.y, color.z]
+    let d3: [f32; 3] = [0.0; 3]
+    let o3: [f32; 3] = [0.0; 3]
+    let b3: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        let l = std.f32.max(1e-8, std.f32.min(1.0, look[i])).ln() / div
+        d3[i] = std.f32.max(-9.2, -l * l)
+        let af = 0.04 + 0.86 * (d3[i] * 1.95).exp()
+        let ab = 0.02 + 0.34 * (d3[i] * 0.85).exp()
+        let af2 = std.f32.min(af * af, 0.95)
+        o3[i] = af.ln()
+        b3[i] = ab * af2 / (1.0 - af2)
+    }
+    dark = v3(d3[0], d3[1], d3[2])
+    on = v3(o3[0], o3[1], o3[2])
+    back = v3(b3[0], b3[1], b3[2])
+    Fiber {
+        shine,
+        along: std.f32.max(0.02, std.f32.min(1.5, 0.5 * (0.726 * r + 0.812 * r * r + 3.7 * std.f32.pow(r, 20.0)))),
+        round: (0.265 * b + 1.194 * b2 + 5.372 * std.f32.pow(b, 22.0)) * 1.24,
+        dark, on, back,
+    }
+}
+
+@inline
+priv fn lobe(b: f32, x: f32) -> f32 { (-0.5 * x * x / (b * b)).exp() / (2.50662827 * b) }
+
+@inline
+priv fn gloss(c: f32) -> f32 {
+    let f0: f32 = 0.0465205                 // ((ior - 1) / (ior + 1)) squared
+    let m = 1.0 - std.f32.max(0.0, std.f32.min(1.0, c))
+    let m2 = m * m
+    f0 + (1.0 - f0) * m2 * m2 * m
+}
+
+/// Hairs in the way as the shading counts them: light straight through is exp(-count).
+@inline
+pub fn hairs_between(g: f32) -> f32 { 1.21 * g + 0.33 * (1.0 - (-g / 0.18).exp()) }
+
+/// Share of a light from `l` that the hair sends to the eye at `v`, after `count` hairs in the way. `t` runs from
+/// root to tip.
+pub fn fiber_light(h: Fiber, t: Vec3, l: Vec3, v: Vec3, count: f32) -> Vec3 {
+    let pi: f32 = 3.14159265
+    let si = std.f32.max(-1.0, std.f32.min(1.0, v_dot(t, l)))
+    let so = std.f32.max(-1.0, std.f32.min(1.0, v_dot(t, v)))
+    let ci = std.f32.max(0.0, 1.0 - si * si).sqrt()
+    let co = std.f32.max(0.0, 1.0 - so * so).sqrt()
+    let vl = v_dot(v, l)
+    // half the angle between the two, along the hair and round it
+    let cd = std.f32.max(0.05, std.f32.max(0.0, 0.5 + 0.5 * (ci * co + si * so)).sqrt())
+    let cphi = std.f32.max(-1.0, std.f32.min(1.0, (vl - si * so) / std.f32.max(1e-4, ci * co)))
+    let chalf = (0.5 + 0.5 * cphi).sqrt()
+    let sh = 0.5 * (si + so)
+
+    // R: off the scales, white
+    let r = 0.25 * chalf * gloss(std.f32.max(0.0, 0.5 + 0.5 * vl).sqrt()) * 0.89 * h.shine
+    // TT: through the hair, bright against the light
+    let sd2 = std.f32.max(0.0, 1.0 - cd * cd)
+    let a = cd / std.f32.max(1.0, FIBER_IOR * FIBER_IOR - sd2).sqrt()
+    let q = chalf * (1.0 + a * (0.6 - 0.8 * cphi))
+    let f = gloss(cd * std.f32.max(0.0, 1.0 - q * q).sqrt())
+    let long_tt = 2.0 * std.f32.max(0.0, 1.0 - q * q * a * a).sqrt() / cd
+    let k_tt = 1.0 / (1.0 / 3.65 + h.round * h.round)
+    let tt = v_scale(v_exp(h.dark, long_tt), 0.945 * (k_tt / (2.0 * pi)).sqrt() * (k_tt * (-cphi - 1.0)).exp() * (1.0 - f) * (1.0 - f) * 0.52)
+    // TRT: off the back of the hair, coloured
+    let f2 = gloss(cd * 0.5)
+    let k_trt = 1.0 / (1.0 / 17.0 + h.round * h.round)
+    let trt = v_scale(v_exp(h.dark, 3.5 / cd), 0.758 * (k_trt / (2.0 * pi)).sqrt() * (k_trt * (cphi - 1.0)).exp() * f2 * (1.0 - f2) * (1.0 - f2) * 0.82)
+
+    let b2 = h.along * h.along
+    let g_r = sh - FIBER_TILT
+    let g_tt = sh + 0.5 * FIBER_TILT
+    let g_trt = sh + 1.5 * FIBER_TILT
+    let g_back = sh + 2.0 * FIBER_TILT
+    let back_wide = 1.5 * b2                        // squared: the mirror's width and twice that of light passed on
+    let back = 0.22 * 2.0 / pi
+
+    // straight through the hairs in the way
+    let straight = (-count).exp()
+    let w_r = straight * lobe(h.along, g_r) * r
+    let w_tt = straight * lobe(0.5 * h.along, g_tt)
+    let w_trt = straight * lobe(2.0 * h.along, g_trt)
+    let w_back = straight * 0.7 * lobe(back_wide.sqrt(), g_back) * back
+    let out = v_add(v_add(v3(w_r, w_r, w_r), v_scale(tt, w_tt)), v_add(v_scale(trt, w_trt), v_scale(h.back, w_back)))
+    // passed on by them, spread wider with every hair
+    if count > 0.05 {
+        let more = count * 0.25 * b2
+        let n_r = lobe((b2 + more).sqrt(), g_r) * r
+        let n_tt = lobe((0.25 * b2 + more).sqrt(), g_tt)
+        let n_trt = lobe((4.0 * b2 + more).sqrt(), g_trt)
+        let n_back = pi * 0.7 * lobe((back_wide + more).sqrt(), g_back) * back
+        let wide = v_add(v_add(v3(n_r, n_r, n_r), v_scale(tt, n_tt)), v_add(v_scale(trt, n_trt), v_scale(h.back, n_back)))
+        out = v_add(out, v_scale(v_mul(v_exp(h.on, count), wide), 0.053))
+    }
+    // scattered so often that it comes from everywhere
+    let faded = (1.0 - ci * co) * (1.0 - ci * co)
+    v_add(v_scale(out, ci), v_scale(v_mul(h.back, v_exp(h.on, 0.5 * count)), 0.17 * faded))
+}
+
+test "hair shines along its highlight, glows against the light and dims behind other hair" {
+    let brown = fiber(v3(0.06, 0.026, 0.015), 0.3, 0.2, 1.0)
+    let t = v3(0.0, 0.0, -1.0)
+    let v = v3(0.0, 1.0, 0.0)
+    let on = fiber_light(brown, t, v_norm(v3(0.0, 1.0, -0.1)), v, 0.0)
+    let off = fiber_light(brown, t, v_norm(v3(0.0, 1.0, 1.2)), v, 0.0)
+    assert on.x > 3.0 * off.x
+    let blond = fiber(v3(0.6, 0.42, 0.22), 0.3, 0.2, 1.0)
+    let against = fiber_light(blond, t, v3(0.0, -1.0, 0.0), v, 0.0)
+    assert against.x > fiber_light(brown, t, v3(0.0, -1.0, 0.0), v, 0.0).x && against.x > against.z
+    let last: f32 = 1e9
+    for n in 0..8 {
+        let c = fiber_light(blond, t, v, v, hairs_between(n.to_f32())).x
+        assert c > 0.0 && c < last
+        last = c
+    }
+}
+
+test "a hair is lit as in the original" {
+    // the same sums done with the formulas of hair_bsdf.glsl
+    let t = v_norm(v3(0.2, 0.1, -1.0))
+    let l = v_norm(v3(0.3, 0.8, 0.4))
+    let v = v_norm(v3(0.0, 1.0, 0.1))
+    for q in [(0.06f32, 0.0f32, 0.0589310f32), (0.3, 0.0, 0.2015498), (0.06, 1.5, 0.0161486), (0.3, 1.5, 0.0654006)] {
+        assert (fiber_light(fiber(v3(q.0, q.0, q.0), 0.3, 0.2, 1.0), t, l, v, q.1).x - q.2).abs() < 2e-5
+    }
+}

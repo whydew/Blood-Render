@@ -1,0 +1,231 @@
+namespace blood_render
+
+// Rigged people from elsewhere: a glTF with a skeleton of Unreal's, 3ds Max Biped's (Microsoft Rocketbox) or Mixamo's
+// bone names, sorted into the slots and the 17 bones that `wrap_human` works with.
+
+pub struct Rigged {
+    pub mesh: Mesh          // metres, z up, looking along y; `Tri.mat` counts into `mats`
+    pub rig: Rig
+    pub mats: Vec<str>
+}
+
+priv fn json_whole(v: std.json.Value, key: str, or: u64) -> u64 {
+    let x = v.get_view(key) ?? return or
+    (x.as_f64() ?? return or).to_i64().to_u64()
+}
+
+/// The numbers of an accessor, row after row.
+priv fn accessor_values(doc: std.json.Value, bin: [u8], at: u64) -> Vec<f32> fails { Err } {
+    let bad = "glTF accessor $at cannot be read"
+    let acc = (doc.get_view("accessors") ?? fail Err { msg: bad }).at_view(at) ?? fail Err { msg: bad }
+    let view = (doc.get_view("bufferViews") ?? fail Err { msg: bad }).at_view(json_whole(acc, "bufferView", 0)) ?? fail Err { msg: bad }
+    let kind = (acc.get_view("type") ?? fail Err { msg: bad }).as_str() ?? fail Err { msg: bad }
+    let wide: u64 = if kind == "SCALAR" { 1 } else if kind == "VEC2" { 2 } else if kind == "VEC3" { 3 } else if kind == "VEC4" { 4 } else if kind == "MAT4" { 16 } else { fail Err { msg: bad } }
+    let comp = json_whole(acc, "componentType", 0)
+    let each: u64 = if comp == 5121 { 1 } else if comp == 5123 { 2 } else if comp == 5125 || comp == 5126 { 4 } else { fail Err { msg: bad } }
+    let from = json_whole(view, "byteOffset", 0) + json_whole(acc, "byteOffset", 0)
+    let stride = json_whole(view, "byteStride", wide * each)
+    let n = json_whole(acc, "count", 0)
+    if n > 0 && from + (n - 1) * stride + wide * each > bin.len() { fail Err { msg: "glTF accessor $at runs past the end of its file" } }
+    let out: Vec<f32> = Vec.with_capacity(n * wide)
+    for i in 0..n { for k in 0..wide {
+        let o = from + i * stride + k * each
+        out.push(if comp == 5126 { read_f32_le(bin, o) } else if each == 1 { bin[o].to_f32() } else if each == 2 { read_u16_le(bin, o).to_f32() } else { read_u32_le(bin, o).to_f32() })
+    } }
+    out
+}
+
+/// Unreal's name for a bone.
+priv fn mannequin_bone(name: str) -> str {
+    let n = name.replace("mixamorig:", "").replace("mixamorig_", "").replace("_", " ").replace("Bip01 ", "").lower()
+    let side = if n.starts_with("l ") || n.starts_with("left") { "_l" } else if n.starts_with("r ") || n.starts_with("right") { "_r" } else { "" }
+    let bare = n.trim()
+    for w in ["left", "right", "l ", "r "] { if bare.starts_with(w) { bare = bare[(w.len())..bare.len()].clone(); break } }
+    for p in [
+        ("hips", "pelvis"), ("pelvis", "pelvis"), ("spine", "spine_01"), ("spine2", "spine_03"), ("neck", "neck_01"), ("head", "head"),
+        ("upperarm", "upperarm"), ("arm", "upperarm"), ("forearm", "lowerarm"), ("hand", "hand"),
+        ("thigh", "thigh"), ("upleg", "thigh"), ("calf", "calf"), ("leg", "calf"), ("foot", "foot"),
+    ] { if bare == p.0 { return "${p.1}$side" } }
+    name.clone()
+}
+
+/// Read a rigged glTF (`.gltf` with its `.bin`): all its meshes, in the pose they are bound in, turned to look along y.
+pub fn load_rigged(path: str) -> Rigged needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in glTF: $path" }
+    }
+    let doc = std.json.Value.parse(strip_bom(raw)) catch { _ => fail Err { msg: "invalid JSON in glTF: $path" } }
+    let bad = "the glTF has no skeleton with a skin: $path"
+    let uri = (((doc.get_view("buffers") ?? fail Err { msg: bad }).at_view(0) ?? fail Err { msg: bad }).get_view("uri") ?? fail Err { msg: "save the glTF with a separate .bin: $path" }).as_str() ?? fail Err { msg: bad }
+    let dir = std.path.parent_in(.Windows, path) catch { std.NotFound => "." }
+    let bin = std.sys.Fs.read(std.path.join(dir, uri))?
+    let skin = (doc.get_view("skins") ?? fail Err { msg: bad }).at_view(0) ?? fail Err { msg: bad }
+    let nodes = doc.get_view("nodes") ?? fail Err { msg: bad }
+    let joints = skin.get_view("joints") ?? fail Err { msg: bad }
+    let back = accessor_values(doc, bin, json_whole(skin, "inverseBindMatrices", 0))?
+    if back.len() != joints.len() * 16 { fail Err { msg: bad } }
+
+    let rig = Rig { names: [], bones: [], held: [] }
+    let node_of: Vec<u64> = []
+    for j in 0..joints.len() {
+        let at = ((joints.at_view(j) ?? fail Err { msg: bad }).as_f64() ?? fail Err { msg: bad }).to_i64().to_u64()
+        node_of.push(at)
+        let node = nodes.at_view(at) ?? fail Err { msg: bad }
+        rig.names.push(mannequin_bone(if node.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }))
+        // the bone sits where its matrix leads to nought
+        let m = back[(j * 16)..(j * 16 + 16)]
+        let x = v3(m[0], m[4], m[8])
+        let y = v3(m[1], m[5], m[9])
+        let z = v3(m[2], m[6], m[10])
+        let det = v_dot(x, v_cross(y, z))
+        if det.abs() < 1e-12 { fail Err { msg: "bone $j of $path has no size" } }
+        let p = v_scale(v_add(v_scale(v_cross(y, z), m[12]), v_add(v_scale(v_cross(z, x), m[13]), v_scale(v_cross(x, y), m[14]))), -1.0 / det)
+        rig.bones.push(Bone { parent: -1, rest: v3(p.x, -p.z, p.y) })
+    }
+    for j in 0..node_of.len() {
+        let kids = (nodes.at_view(node_of[j]) ?? continue).get_view("children") ?? continue
+        for k in 0..kids.len() {
+            let n = ((kids.at_view(k) ?? continue).as_f64() ?? continue).to_i64().to_u64()
+            for i in 0..node_of.len() { if node_of[i] == n { rig.bones[i].parent = j.to_i32() } }
+        }
+    }
+
+    let out = empty_mesh()
+    let meshes = doc.get_view("meshes") ?? fail Err { msg: bad }
+    for mi in 0..meshes.len() {
+        let prims = (meshes.at_view(mi) ?? continue).get_view("primitives") ?? continue
+        for pi in 0..prims.len() {
+            let prim = prims.at_view(pi) ?? continue
+            let has = prim.get_view("attributes") ?? continue
+            if has.get_view("JOINTS_0") is .None { continue }
+            let base = out.pos.len().to_u32()
+            let p = accessor_values(doc, bin, json_whole(has, "POSITION", 0))?
+            let b = accessor_values(doc, bin, json_whole(has, "JOINTS_0", 0))?
+            let w = accessor_values(doc, bin, json_whole(has, "WEIGHTS_0", 0))?
+            let n = p.len() / 3
+            if b.len() != n * 4 || w.len() != n * 4 { fail Err { msg: "points and weights of $path do not belong together" } }
+            for i in 0..n {
+                out.pos.push(v3(p[i * 3], -p[i * 3 + 2], p[i * 3 + 1]))
+                out.nrm.push(v3(0.0, 0.0, 1.0))
+                out.uv.push((0.5, 0.5))
+                let h = held_by(0, 0.0, 0, 0.0)
+                let sum = std.f32.max(1e-9, w[i * 4] + w[i * 4 + 1] + w[i * 4 + 2] + w[i * 4 + 3])
+                for k in 0..4 {
+                    h.b[k] = b[i * 4 + k].to_u32()
+                    h.w[k] = w[i * 4 + k] / sum
+                    if h.b[k].to_u64() >= rig.bones.len() { fail Err { msg: "a point of $path hangs on a bone that is not there" } }
+                }
+                rig.held.push(h)
+            }
+            let mat = json_whole(prim, "material", 0).to_u32()
+            let tri = accessor_values(doc, bin, json_whole(prim, "indices", 0))?
+            for t in 0..(tri.len() / 3) {
+                let c = [tri[t * 3].to_u32(), tri[t * 3 + 1].to_u32(), tri[t * 3 + 2].to_u32()]
+                for i in c { if i.to_u64() >= n { fail Err { msg: "triangle past the last point in $path" } } }
+                out.tris.push(Tri { a: base + c[0], b: base + c[1], c: base + c[2], mat })
+            }
+        }
+    }
+    if out.tris.len() == 0 { fail Err { msg: bad } }
+    let mats: Vec<str> = []
+    if doc.get_view("materials") is .Some(l) { for i in 0..l.len() {
+        mats.push(if l.at_view(i) is .Some(m) { if m.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" } } else { "" })
+    } }
+    // our left is at -x: whoever has it at +x looks the other way
+    for j in 0..rig.names.len() { if rig.names[j] == "upperarm_l" && rig.bones[j].rest.x > 0.0 {
+        for i in 0..out.pos.len() { out.pos[i] = v3(-out.pos[i].x, -out.pos[i].y, out.pos[i].z) }
+        for i in 0..rig.bones.len() { let r = rig.bones[i].rest; rig.bones[i].rest = v3(-r.x, -r.y, r.z) }
+        break
+    } }
+    recompute_normals(mut out)
+    Rigged { mesh: out, rig, mats }
+}
+
+/// The 17 bones out of any skeleton that has them; all others hand what they hold to the nearest one above them.
+pub fn seventeen(rig: Rig) -> Rig fails { Err } {
+    let to: Vec<u64> = Vec.filled(rig.bones.len(), NUM_BONES)
+    let out = Rig { names: [], bones: [], held: [] }
+    for k in 0..NUM_BONES {
+        let found = false
+        for j in 0..rig.names.len() { if !found && rig.names[j] == bone_name(k) { to[j] = k; found = true; out.bones.push(rig.bones[j]) } }
+        if !found { fail Err { msg: "the skeleton has no ${bone_name(k)}; it has ${rig.names}" } }
+        out.names.push(bone_name(k))
+    }
+    for k in 0..NUM_BONES {
+        for j in 0..to.len() { if to[j] == k {
+            let up = rig.bones[j].parent
+            while up >= 0 && to[up.to_u64()] == NUM_BONES { up = rig.bones[up.to_u64()].parent }
+            out.bones[k].parent = if up < 0 { -1 } else { to[up.to_u64()].to_i32() }
+        } }
+    }
+    for h in rig.held {
+        let w: [f32; 17] = [0.0; 17]
+        for k in 0..4 {
+            if h.w[k] <= 0.0 { continue }
+            let j = h.b[k].to_i32()
+            while j >= 0 && to[j.to_u64()] == NUM_BONES { j = rig.bones[j.to_u64()].parent }
+            w[if j < 0 { BONE_PELVIS } else { to[j.to_u64()] }] += h.w[k]
+        }
+        out.held.push(held_strongest(w))
+    }
+    out
+}
+
+/// Give every triangle its slot by the name of its material. Eyes that share the skin's material are found as balls of
+/// their own that hang on the bones of the eyes.
+pub fn sort_slots(r: Rigged) -> Mesh {
+    let m = r.mesh.clone()
+    let ids: Vec<u32> = []
+    for i in 0..m.pos.len() { ids.push(i.to_u32()) }
+    let same = one_place(m.pos, ids)
+    let up = same.clone()
+    for t in m.tris { for e in [(t.a, t.b), (t.b, t.c)] {
+        let a = same[e.0.to_u64()].to_u64()
+        let b = same[e.1.to_u64()].to_u64()
+        while up[a].to_u64() != a { a = up[a].to_u64() }
+        while up[b].to_u64() != b { b = up[b].to_u64() }
+        if a < b { up[b] = a.to_u32() } else { up[a] = b.to_u32() }
+    } }
+    let ball: Vec<bool> = Vec.filled(m.pos.len(), true)      // a piece held by nothing but bones of the eyes
+    let piece: Vec<u64> = []
+    for i in 0..m.pos.len() {
+        let a = same[i].to_u64()
+        while up[a].to_u64() != a { a = up[a].to_u64() }
+        piece.push(a)
+        for k in 0..4 { if r.rig.held[i].w[k] > 0.05 {
+            let n = r.rig.names[r.rig.held[i].b[k].to_u64()].lower()
+            if !(n.ends_with("eye") || n.starts_with("eye.") || n.starts_with("eye_")) { ball[a] = false }
+        } }
+    }
+    for t in 0..m.tris.len() {
+        let a = m.tris[t].a.to_u64()
+        let n = if m.tris[t].mat.to_u64() < r.mats.len() { r.mats[m.tris[t].mat.to_u64()].lower() } else { "" }
+        let eye = if m.pos[a].x < 0.0 { SLOT_EYE_L } else { SLOT_EYE_R }
+        m.tris[t].mat = if ball[piece[a]] || (n.contains("eye") && !n.contains("lash") && !n.contains("brow")) { eye }
+            else if n.contains("hair") || n.contains("lash") || n.contains("brow") || n.contains("opacity") { SLOT_HAIR }
+            else if n.contains("head") || n.contains("face") || n.contains("skin") { SLOT_FACE }
+            else if n.contains("teeth") || n.contains("mouth") || n.contains("tongue") { SLOT_MOUTH }
+            else { SLOT_TOP }
+    }
+    m
+}
+
+test "bones of other skeletons get Unreal's names, and extra ones hand on what they hold" {
+    assert mannequin_bone("Bip01 L UpperArm") == "upperarm_l" && mannequin_bone("mixamorig:RightUpLeg") == "thigh_r"
+    assert mannequin_bone("mixamorig:Hips") == "pelvis" && mannequin_bone("Bip01 R Calf") == "calf_r" && mannequin_bone("tail") == "tail"
+
+    // the 17 bones, with a twist bone between the left upper and lower arm
+    let rig = Rig { names: [], bones: [], held: [] }
+    let twist = BONE_LOWERARM_L
+    for k in 0..NUM_BONES {
+        if k == twist { rig.names.push("twist"); rig.bones.push(Bone { parent: BONE_UPPERARM_L.to_i32(), rest: v3(0.0, 0.0, 0.0) }) }
+        rig.names.push(bone_name(k))
+        rig.bones.push(Bone { parent: if k == twist { twist.to_i32() } else { k.to_i32() - 1 }, rest: v3(0.0, 0.0, 1.0) })
+    }
+    rig.held.push(held_by(twist, 0.75, twist + 1, 0.25))
+    let r = seventeen(rig)?
+    assert r.bones.len() == NUM_BONES && r.bones[twist].parent == BONE_UPPERARM_L.to_i32()
+    let h = r.held[0]
+    assert h.b[0].to_u64() == BONE_UPPERARM_L && (h.w[0] - 0.75).abs() < 1e-5 && h.b[1].to_u64() == twist
+}

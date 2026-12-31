@@ -1,0 +1,374 @@
+namespace blood_render
+
+// Export: a fitted character as one rigged glTF with its own pictures, hair as cards, joints inside her limbs.
+
+const SLOT_FACE: u32 = 0        // the first six are the project's fixed slots
+const SLOT_HAIR: u32 = 1
+const SLOT_EYE_L: u32 = 2
+const SLOT_TOP: u32 = 3
+const SLOT_LEGS: u32 = 4
+const SLOT_BODY: u32 = 6
+const SLOT_EYE_R: u32 = 7
+const SLOT_MOUTH: u32 = 8
+const SLOT_RIM: u32 = 9
+const SLOT_LASH: u32 = 10
+const SLOT_TEETH: u32 = 11
+
+priv fn slot_of(t: SurfTri) -> u32 {
+    if t.kind == SURF_SKIN { if t.tex == 0 { SLOT_FACE } else { SLOT_BODY } }
+    else if t.kind == SURF_EYE { if t.tex == 0 { SLOT_EYE_L } else { SLOT_EYE_R } }
+    else if t.kind == SURF_CLOTH { if t.tex == 2 { SLOT_TOP } else { SLOT_LEGS } }
+    else if t.kind == SURF_MOUTH { SLOT_MOUTH }
+    else { SLOT_RIM }
+}
+
+/// Everything in metres, one mesh.
+priv fn whole_mesh(s: Studio, o: Vec3) -> Mesh {
+    let m = empty_mesh()
+    for q in s.surf.verts {
+        m.pos.push(v_scale(q.p, 0.01))
+        m.nrm.push(q.n)
+        m.uv.push((q.u, 1.0 - q.v))
+    }
+    for t in s.surf.tris { m.tris.push(Tri { a: t.a, b: t.b, c: t.c, mat: slot_of(t) }) }
+    add_cards(mut m, s.hair, clumps(s.hair, 20), o, 12, 0.60, 4, SLOT_HAIR)
+    add_cards(mut m, s.lashes, clumps(s.lashes, 1), o, 5, 0.014, 4, SLOT_LASH)
+    m
+}
+
+/// The same character for further away: fewer and broader cards of hair, fewer triangles of all else. The points of
+/// `m` keep their numbers, so what is known about them still holds.
+priv fn lighter(m: Mesh, rig: Rig, s: Studio, o: Vec3, hairs: u64, rows: u64, broad: f32, share: f32, lashes: bool) -> (Mesh, Rig) {
+    let l = m.clone()
+    let slots: Vec<u32> = [SLOT_FACE, SLOT_TOP, SLOT_LEGS, SLOT_BODY, SLOT_MOUTH, SLOT_RIM, SLOT_TEETH]
+    let many: u64 = 0
+    for t in m.tris { if one_of(slots, t.mat) { many += 1 } }
+    l.tris = []
+    for t in thinned(m, slots, (many.to_f32() * share).to_u64()) { if t.mat != SLOT_HAIR && (lashes || t.mat != SLOT_LASH) { l.tris.push(t) } }
+    add_cards(mut l, s.hair, clumps(s.hair, hairs), o, rows, broad, 4, SLOT_HAIR)
+    let r = rig.clone()
+    while r.held.len() < l.pos.len() { r.held.push(held_by(BONE_HEAD, 1.0, BONE_HEAD, 0.0)) }
+    (l, r)
+}
+
+/// Points of the free arms: joined to the hands below the armpit, and by width above it.
+priv fn arm_points(s: Surf) -> Vec<bool> {
+    let nv = s.verts.len()
+    let weld: Map<u64, u32> = Map.new<u64, u32>()
+    let w: Vec<u32> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        let p = s.verts[i].p
+        let key = (((p.x + 200.0) * 2000.0 + 0.5).to_u64() << 42) | (((p.y + 200.0) * 2000.0 + 0.5).to_u64() << 21) | ((p.z + 200.0) * 2000.0 + 0.5).to_u64()
+        let hit = weld.lookup(key)
+        if hit is .Some(j) { w.push(j) } else { weld.insert(key, i.to_u32()); w.push(i.to_u32()) }
+    }
+    let arm: Vec<bool> = Vec.filled(nv, false)
+    for t in s.tris {
+        if slot_of(t) != SLOT_BODY { continue }
+        for i in [t.a, t.b, t.c] {
+            let p = s.verts[i.to_u64()].p
+            if p.x.abs() > 23.0 && p.z > 60.0 && p.z < 88.0 { arm[w[i.to_u64()].to_u64()] = true }
+        }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for t in s.tris {
+            if slot_of(t) != SLOT_BODY { continue }
+            let c = [w[t.a.to_u64()].to_u64(), w[t.b.to_u64()].to_u64(), w[t.c.to_u64()].to_u64()]
+            if !arm[c[0]] && !arm[c[1]] && !arm[c[2]] { continue }
+            for j in c { if !arm[j] && s.verts[j].p.z < 112.0 { arm[j] = true; grew = true } }
+        }
+    }
+    let out: Vec<bool> = Vec.with_capacity(nv)
+    for i in 0..nv { out.push(arm[w[i].to_u64()] || (s.verts[i].p.z >= 112.0 && s.verts[i].p.x.abs() > 14.5)) }
+    out
+}
+
+/// Middle of a limb where a level plane cuts it (metres), on her right side; `arm` picks which points count.
+priv fn cut_mid(m: Mesh, arm: [bool], of_arm: bool, z: f32, whole: bool) -> Vec3 {
+    let lo = v3(1e9, 1e9, 0.0)
+    let hi = v3(-1e9, -1e9, 0.0)
+    for i in 0..arm.len() {
+        let p = m.pos[i]
+        if arm[i] != of_arm || (p.z - z).abs() > 0.012 || (!whole && p.x < 0.002) { continue }
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), 0.0)
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), 0.0)
+    }
+    if lo.x > hi.x { return v3(0.0, 0.0, z) }
+    v3(if whole { 0.0 } else { (lo.x + hi.x) * 0.5 }, (lo.y + hi.y) * 0.5, z)
+}
+
+priv fn flip(p: Vec3) -> Vec3 { v3(-p.x, p.y, p.z) }
+priv fn behind(q: Vec3, back: f32) -> Vec3 { v3(0.0, q.y - back, q.z) }
+
+/// The project's skeleton with every joint in the middle of her own limbs, and weights that keep arms and hips apart.
+priv fn fitted_rig(m: Mesh, arm: [bool], tall: f32) -> Rig {
+    let s = tall / 1.76
+    // back bones run behind the middle of the trunk
+    let pelvis = behind(cut_mid(m, arm, false, 0.92 * s, true), 0.01)
+    let spine = behind(cut_mid(m, arm, false, 1.08 * s, true), 0.02)
+    let chest = behind(cut_mid(m, arm, false, 1.26 * s, true), 0.04)
+    let neck = v3(0.0, chest.y - 0.005, 1.44 * s)
+    let head = v3(0.0, chest.y + 0.015, 1.55 * s)
+    let ua = cut_mid(m, arm, true, 1.32 * s, false)
+    let el = cut_mid(m, arm, true, 1.12 * s, false)
+    let wr = cut_mid(m, arm, true, 0.87 * s, false)
+    let hand = cut_mid(m, arm, true, 0.79 * s, false)
+    let hip = cut_mid(m, arm, false, 0.80 * s, false)
+    let hip2 = v3(0.092, hip.y, 0.89 * s)
+    let knee = cut_mid(m, arm, false, 0.49 * s, false)
+    let foot = cut_mid(m, arm, false, 0.10 * s, false)
+    let ankle = v3(foot.x, foot.y, 0.055 * s)
+    let toe = v3(foot.x + 0.02, foot.y + 0.13, 0.02)
+    let bones: Vec<Bone> = [
+        Bone { parent: -1, rest: pelvis }, Bone { parent: 0, rest: spine }, Bone { parent: 1, rest: chest },
+        Bone { parent: 2, rest: neck }, Bone { parent: 3, rest: head },
+        Bone { parent: 2, rest: flip(ua) }, Bone { parent: 5, rest: flip(el) }, Bone { parent: 6, rest: flip(wr) },
+        Bone { parent: 2, rest: ua }, Bone { parent: 8, rest: el }, Bone { parent: 9, rest: wr },
+        Bone { parent: 0, rest: flip(hip2) }, Bone { parent: 11, rest: flip(knee) }, Bone { parent: 12, rest: flip(ankle) },
+        Bone { parent: 0, rest: hip2 }, Bone { parent: 14, rest: knee }, Bone { parent: 15, rest: ankle },
+    ]
+    let ends: Vec<Vec3> = [spine, chest, neck, head, v3(0.0, head.y, 1.72 * s), flip(el), flip(wr), flip(hand), el, wr, hand, flip(knee), flip(ankle), flip(toe), knee, ankle, toe]
+    let names: Vec<str> = []
+    for i in 0..NUM_BONES { names.push(bone_name(i)) }
+    let nv = m.pos.len()
+    let held: Vec<Held> = Vec.filled(nv, held_by(BONE_HEAD, 1.0, BONE_HEAD, 0.0))
+    for i in 0..arm.len() {          // hair and lashes come after the skin and stay with the head
+        let p = m.pos[i]
+        if p.z > neck.z + 0.09 { continue }
+        let best: (f32, u64) = (1e9, 0)
+        let next: (f32, u64) = (1e9, 0)
+        for b in 0..NUM_BONES {
+            let is_arm = b >= BONE_UPPERARM_L && b <= BONE_HAND_R
+            let is_leg = b >= BONE_THIGH_L
+            let x = bones[b].rest.x
+            if (is_arm || is_leg) && p.x * x < 0.0 { continue }
+            if arm[i] && !(is_arm || (b == BONE_CHEST && p.z > 1.14 * s)) { continue }
+            if !arm[i] && is_arm && !(b == BONE_UPPERARM_L || b == BONE_UPPERARM_R) { continue }
+            if !arm[i] && is_arm && (p.z < 1.14 * s || p.x.abs() < 0.10) { continue }
+            if is_leg && p.z > 0.93 * s { continue }
+            if b <= BONE_HEAD && b != BONE_PELVIS && p.z < 0.93 * s { continue }
+            if b == BONE_PELVIS && p.z < 0.80 * s { continue }
+            let d = seg_dist(p, bones[b].rest, ends[b])
+            // the arm's pull on the chest fades out instead of stopping
+            if !arm[i] && is_arm { d += 0.12 * (sstep(1.24 * s, 1.14 * s, p.z) + sstep(0.145, 0.10, p.x.abs())) }
+            if d < best.0 { next = best; best = (d, b) } else if d < next.0 { next = (d, b) }
+        }
+        let k = 0.01
+        let a = 1.0 / ((best.0 + k) * (best.0 + k) * (best.0 + k))
+        let c = if next.0 < 1.0 { 1.0 / ((next.0 + k) * (next.0 + k) * (next.0 + k)) } else { 0.0 }
+        held[i] = held_by(best.1, a / (a + c), next.1, c / (a + c))
+        // from hip to thigh by height, and where the two legs meet all stays with the pelvis
+        if !arm[i] && p.z > 0.62 && p.z < 0.93 {
+            let up = std.f32.max(sstep(0.70, 0.93, p.z), sstep(0.075, 0.005, p.x.abs()) * sstep(0.62, 0.70, p.z))
+            held[i] = held_by(if p.x < 0.0 { BONE_THIGH_L } else { BONE_THIGH_R }, 1.0 - up, BONE_PELVIS, up)
+        }
+    }
+    Rig { names, bones, held }
+}
+
+/// Picture of size `n` x `n` filled row by row from `f(u, v)`, linear light in.
+priv fn bake_color(s: Studio, tex: u64, n: u64) -> Image needs { std.tasks.Tasks } {
+    let data: Vec<u8> = Vec.filled(n * n * 3, 0)
+    std.tasks.par_for_chunks_mut(mut data, n * 3, { y, mut row =>
+        for x in 0..n {
+            let u = (x.to_f32() + 0.5) / n.to_f32()
+            let v = (y.to_f32() + 0.5) / n.to_f32()
+            let c = if tex < 2 { skin_color(s, tex.to_u32(), u, v) } else { v_mul(color_at(s.maps[tex].color, s.lin, u, v), s.maps[tex].gain) }
+            row[x * 3] = srgb_byte(c.x)
+            row[x * 3 + 1] = srgb_byte(c.y)
+            row[x * 3 + 2] = srgb_byte(c.z)
+        }
+    })
+    Image { w: n, h: n, data }
+}
+
+/// Normal picture; glTF wants green to point up the picture, ours points down.
+priv fn bake_normal(t: Image, n: u64) -> Image needs { std.tasks.Tasks } {
+    let data: Vec<u8> = Vec.filled(n * n * 3, 0)
+    std.tasks.par_for_chunks_mut(mut data, n * 3, { y, mut row =>
+        for x in 0..n {
+            let q = v_norm(normal_at(t, (x.to_f32() + 0.5) / n.to_f32(), (y.to_f32() + 0.5) / n.to_f32()))
+            row[x * 3] = (q.x * 127.5 + 128.0).to_u8()
+            row[x * 3 + 1] = (127.5 - q.y * 127.5).to_u8()
+            row[x * 3 + 2] = (q.z * 127.5 + 127.5).to_u8()
+        }
+    })
+    Image { w: n, h: n, data }
+}
+
+/// Paint an eye as the camera of the studio sees it from straight ahead, in the eyeball's own layout.
+priv fn bake_eye(s: Studio, which: u32, n: u64) -> Image {
+    let img = make_image(n, n, 200, 186, 176)
+    let fn_ = n.to_f32()
+    for t in s.surf.tris {
+        if t.kind != SURF_EYE || t.tex != which { continue }
+        let a = s.surf.verts[t.a.to_u64()]
+        let b = s.surf.verts[t.b.to_u64()]
+        let c = s.surf.verts[t.c.to_u64()]
+        let area = (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u)
+        if area.abs() < 1e-9 { continue }
+        let x0 = (unit01(std.f32.min(a.u, std.f32.min(b.u, c.u))) * fn_).to_u64()
+        let x1 = std.num.min((unit01(std.f32.max(a.u, std.f32.max(b.u, c.u))) * fn_).to_u64(), n - 1)
+        let y0 = (unit01(std.f32.min(a.v, std.f32.min(b.v, c.v))) * fn_).to_u64()
+        let y1 = std.num.min((unit01(std.f32.max(a.v, std.f32.max(b.v, c.v))) * fn_).to_u64(), n - 1)
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let u = (x.to_f32() + 0.5) / fn_
+                let v = (y.to_f32() + 0.5) / fn_
+                let w1 = ((u - a.u) * (c.v - a.v) - (v - a.v) * (c.u - a.u)) / area
+                let w2 = ((b.u - a.u) * (v - a.v) - (b.v - a.v) * (u - a.u)) / area
+                if w1 < -0.02 || w2 < -0.02 || w1 + w2 > 1.02 { continue }
+                let e = s.eyes[which.to_u64()]
+                let q = eye_color(s, which.to_u64(), bary(a.p, b.p, c.p, 1.0 - w1 - w2, w1, w2), e.gaze, u, v).0
+                let at = (y * n + x) * 3
+                img.data[at] = srgb_byte(q.x)
+                img.data[at + 1] = srgb_byte(q.y)
+                img.data[at + 2] = srgb_byte(q.z)
+            }
+        }
+    }
+    img
+}
+
+/// Four bundles of single hairs side by side, clear in between: colour and cover for the hair cards.
+priv fn paint_hair_card(base: Vec3, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    for y in 0..h { for x in 0..w {
+        let c = v_scale(base, 0.9)
+        let p = (y * w + x) * 4
+        out[p] = srgb_byte(c.x)
+        out[p + 1] = srgb_byte(c.y)
+        out[p + 2] = srgb_byte(c.z)
+    } }
+    let part = w / 4
+    for i in 0..(4 * 46) {
+        let id = i + 300000
+        let c = hair_tone(base, i % 9 + 40, i % 31 + 90, id)
+        c = v_scale(c, 1.15)
+        let x0 = ((i % 4) * part).to_f32() + part.to_f32() * (0.10 + 0.80 * rnd(id, 1))
+        let len = 0.62 + 0.38 * rnd(id, 2)
+        let thick = 1.0 + 1.6 * rnd(id, 3)
+        for y in 0..h {
+            let t = y.to_f32() / (h - 1).to_f32()
+            if t > len { continue }
+            let mid = ((i % 4) * part).to_f32() + part.to_f32() * 0.5
+            let x = x0 + (mid - x0) * 0.35 * t + wander(id, 4, t * 4.0) * part.to_f32() * 0.035
+            let r = thick * (1.0 - 0.6 * sstep(len - 0.3, len, t))
+            let lo = std.f32.max(0.0, x - r).to_u64()
+            let hi = std.num.min((x + r).to_u64(), w - 1)
+            for q in lo..=hi {
+                let p = (y * w + q) * 4
+                let a = (unit01(r + 0.5 - (q.to_f32() + 0.5 - x).abs()) * 255.0).to_u8()
+                if a < out[p + 3] { continue }
+                out[p] = srgb_byte(c.x)
+                out[p + 1] = srgb_byte(c.y)
+                out[p + 2] = srgb_byte(c.z)
+                out[p + 3] = a
+            }
+        }
+    }
+    out
+}
+
+priv fn slot(name: str, r: f32, g: f32, b: f32, rough: f32, stem: str, color: bool, normal: bool) -> GltfMaterial {
+    GltfMaterial { name: name.clone(), r, g, b, rough, color: if color { "${stem}_c.png" } else { "" }, normal: if normal { "${stem}_n.png" } else { "" }, metal: false, cut: false }
+}
+
+/// Write `<who>.gltf`, `.bin` and pictures into `out`, then read the file back and check it.
+/// `<who>_lod1` and `_lod2` are lighter copies for further away, with the same pictures and bones.
+/// `faces` is a pack made by `pack-faces`; "" leaves the face without expressions.
+pub fn export_character(dir: str, who: str, look: PersonLook, out: str, size: u64, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let got = load_studio(dir, who, look, true, true)?
+    let s = got.0
+    let m = whole_mesh(s, got.1.o)
+    let arm = arm_points(s.surf)
+    let tall: f32 = 0.0
+    for q in s.surf.verts { tall = std.f32.max(tall, q.p.z * 0.01) }
+    let rig = fitted_rig(m, arm, tall)
+    let worn = weights_from_body(m, rig.held, [SLOT_FACE, SLOT_BODY], [SLOT_TOP, SLOT_LEGS], 0.03)
+    rig.held = worn.0
+
+    let mats: Vec<GltfMaterial> = [
+        slot("M_Skin", 1.0, 1.0, 1.0, 0.50, "${who}_face", true, true),
+        slot("M_Hair", 1.0, 1.0, 1.0, 0.45, "${who}_hair", true, false),
+        slot("M_Eye", 1.0, 1.0, 1.0, 0.08, "${who}_eye_l", true, false),
+        slot("M_Shirt", 1.0, 1.0, 1.0, 0.82, "${who}_top", true, true),
+        slot("M_Trousers", 1.0, 1.0, 1.0, 0.82, "${who}_legs", true, true),
+        slot("M_Shoes", 0.1, 0.1, 0.1, 0.60, "", false, false),
+        slot("M_Body", 1.0, 1.0, 1.0, 0.50, "${who}_body", true, true),
+        slot("M_EyeR", 1.0, 1.0, 1.0, 0.08, "${who}_eye_r", true, false),
+        slot("M_Mouth", 0.09, 0.018, 0.014, 0.50, "", false, false),
+        slot("M_EyeRim", 0.40, 0.15, 0.115, 0.28, "", false, false),
+        slot("M_Lash", 0.010, 0.007, 0.006, 0.60, "", false, false),
+        slot("M_Teeth", 0.62, 0.52, 0.40, 0.25, "", false, false),
+    ]
+    mats[1].cut = true
+    std.sys.Fs.make_dir_all(out)?
+    let parts: Vec<str> = ["face", "body", "top", "legs"]
+    for i in 0..4 {
+        write_png(std.path.join(out, "${who}_${parts[i]}_c.png"), bake_color(s, i, size))?
+        write_png(std.path.join(out, "${who}_${parts[i]}_n.png"), bake_normal(s.maps[i].normal, size))?
+    }
+    write_png(std.path.join(out, "${who}_eye_l_c.png"), bake_eye(s, 0, 1024))?
+    write_png(std.path.join(out, "${who}_eye_r_c.png"), bake_eye(s, 1, 1024))?
+    write_png_rgba(std.path.join(out, "${who}_hair_c.png"), 1024, 1024, paint_hair_card(look.card, 1024, 1024))?
+
+    let face: (Vec<Morph>, str) = if faces == "" { ([], "") } else { face_shapes(load_faces(faces)?, mut m) }
+    let path = std.path.join(out, "$who.gltf")
+    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, face.0, [])?
+
+    let near = lighter(m, rig, s, got.1.o, 50, 8, 0.95, 0.40, true)
+    let far = lighter(m, rig, s, got.1.o, 130, 5, 1.55, 0.12, false)
+    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, face.0, [])?
+    write_gltf_with(std.path.join(out, "${who}_lod2.gltf"), "${who}_lod2.bin", std.path.join(out, "${who}_lod2.bin"), who, mats, far.0, far.1, [], [])?
+
+    let c = make_preset(who, who)
+    c.height_m = tall
+    let checks = measure_all(c, m, rig, 400000)
+    checks.push(walk_check(m, rig, 0.03))
+    checks.push(clothes_check(m, rig, "${worn.1} points of cloth hold on to the skin behind them, ${worn.2} filled in between; "))
+    if faces != "" { checks.push(face_check(m, face.0, face.1)) }
+    // larger triangles, longer edges: the same bend stretches each of them more
+    let torn = (walk_check(near.0, near.1, 0.06), walk_check(far.0, far.1, 0.06))
+    let shut = if faces == "" { true } else { face_check(near.0, face.0, "").ok }
+    checks.push(MeasureResult { what: "lighter copies", ok: torn.0.ok && torn.1.ok && shut && near.0.tris.len() * 2 < m.tris.len() && far.0.tris.len() * 6 < m.tris.len(), says: "${near.0.tris.len()} and ${far.0.tris.len()} of ${m.tris.len()} triangles; walking, ${torn.0.says}; ${torn.1.says}" })
+    let back = load_gltf(path, 0)?
+    let odd: u64 = 0
+    for p in back.pos { if !(p.x.abs() < 3.0 && p.y.abs() < 3.0 && p.z.abs() < 3.0) { odd += 1 } }
+    checks.push(MeasureResult { what: "reads back", ok: odd == 0 && back.tris.len() == m.tris.len(), says: "${back.tris.len()} of ${m.tris.len()} triangles, $odd points not finite" })
+    std.sys.Fs.write(std.path.join(out, "${who}_hair.abc"), groom_abc(s.hair, 24, root_uvs(s.hair, m, [SLOT_FACE])))?
+    std.sys.write_text(std.path.join(out, "measured.json"), measured_json(checks))?
+    checks
+}
+
+/// Bend her through a walk: no edge of skin or cloth may tear open, that is grow by more than `tear` metres.
+priv fn walk_check(m: Mesh, rig: Rig, tear: f32) -> MeasureResult {
+    let torn: u64 = 0
+    let bad: u64 = 0
+    let worst: f32 = 0.0
+    let at = v3(0.0, 0.0, 0.0)
+    let tears: Vec<u64> = Vec.filled(12, 0)
+    for f in 0..4 {
+        let p = apply_pose(m, rig, "walk", f.to_f32() * 0.25)
+        for q in p.pos { if !(q.x.abs() < 5.0 && q.y.abs() < 5.0 && q.z.abs() < 5.0) { bad += 1 } }
+        for t in m.tris {
+            for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                let was = v_len(v_sub(m.pos[e.0.to_u64()], m.pos[e.1.to_u64()]))
+                let now = v_len(v_sub(p.pos[e.0.to_u64()], p.pos[e.1.to_u64()]))
+                if now - was > worst { worst = now - was; at = m.pos[e.0.to_u64()] }
+                if now > was + tear { torn += 1; tears[t.mat.to_u64()] += 1 }
+            }
+        }
+    }
+    MeasureResult { what: "walks without tearing", ok: torn == 0 && bad == 0, says: "$torn edges grow by more than ${tear * 100.0} cm, worst ${worst * 100.0} cm at (${at.x}, ${at.y}, ${at.z}), by slot $tears, $bad points not finite" }
+}
+
+/// Walk once more: cloth that lay outside the body must stay there.
+priv fn clothes_check(m: Mesh, rig: Rig, how: str) -> MeasureResult needs { std.tasks.Tasks } {
+    let still = sunk_points(m, [SLOT_FACE, SLOT_BODY], [SLOT_TOP, SLOT_LEGS], 0.003)
+    let most: u64 = 0
+    for f in 0..4 { most = std.num.max(most, sunk_points(apply_pose(m, rig, "walk", f.to_f32() * 0.25), [SLOT_FACE, SLOT_BODY], [SLOT_TOP, SLOT_LEGS], 0.003)) }
+    MeasureResult { what: "clothes bend with the body", ok: most <= still + 40, says: "$how$most points of cloth sink over 3 mm into the skin on a walk, $still standing" }
+}

@@ -1,0 +1,169 @@
+namespace blood_render
+
+// Cloth that hangs from where it is held and lies on the skin under it.
+//
+// Ported from Open Cloth Sim at 129885e, Apache-2.0: core/ClothSolver.h (one small step at a time, pairs that keep
+// their distance, tethers, contact with the real skin that adds no speed). Changes: it works on the points of the garment itself instead of a net
+// of handles, takes the skin from nearest.blood, and the body stands still while it runs.
+
+const CLOTH_STEP: f32 = 1.0 / 240.0
+const CLOTH_STRETCH: f32 = 1e-6     // give along the cloth, 0 for none
+const CLOTH_BEND: f32 = 1.2e-4      // give when folded
+const CLOTH_BUCKLE: f32 = 0.8       // a pair may come this much nearer before it pushes back
+const CLOTH_FREE: f32 = 0.9         // of the way to the nearest held point: how far cloth may leave where it is carried
+const CLOTH_DRAG: f32 = 3.0
+const CLOTH_AIR: f32 = 0.15
+const CLOTH_GRIP: f32 = 0.6
+const CLOTH_CLEAR: f32 = 0.008      // metres off the skin
+const CLOTH_PUSH: f32 = 0.02        // metres a step may push cloth out
+
+@derive(Copy)
+priv struct Pair {
+    a: u64
+    b: u64
+    rest: f32
+}
+
+/// The points moved to at least `CLOTH_CLEAR` off the skin, at most `most` each; `true` where it did.
+priv fn off_skin(p: Vec3, skin: Nearby, most: f32) -> (Vec3, bool) {
+    if nearest_spot(skin, p, 0.06) is .Some(h) {
+        let a = skin.pos[h.tri.a.to_u64()]
+        let n = v_norm(v_cross(v_sub(skin.pos[h.tri.b.to_u64()], a), v_sub(skin.pos[h.tri.c.to_u64()], a)))
+        // at the open end of a sleeve a point beside it is not inside
+        let under = v_dot(v_sub(p, h.p), n) < -0.5 * h.far
+        let need = if under { CLOTH_CLEAR + h.far } else { CLOTH_CLEAR - h.far }
+        if need <= 0.0 { return (p, false) }
+        // straight away from the nearest place, or back to it and out
+        let way = if h.far < 1e-5 { n } else { v_scale(v_sub(p, h.p), (if under { -1.0 } else { 1.0 }) / h.far) }
+        return (v_add(p, v_scale(way, std.f32.min(need, most))), true)
+    }
+    (p, false)
+}
+
+/// Points of a garment laid clear of the skin, as it is cut to go round the body.
+pub fn fit_on(pos: [Vec3], skin: Nearby) -> Vec<Vec3> {
+    let out: Vec<Vec3> = Vec.with_capacity(pos.len())
+    for p in pos { out.push(off_skin(p, skin, 1.0).0) }
+    out
+}
+
+/// Not further than `reach` from `c`.
+@inline
+priv fn within(p: Vec3, c: Vec3, reach: f32) -> Vec3 {
+    let d = v_sub(p, c)
+    let l = v_len(d)
+    if l <= reach || l < 1e-9 { p } else { v_add(c, v_scale(d, reach / l)) }
+}
+
+/// Let cloth hang for `seconds` from where it is, `now`. `cut` is how it was made (gives the lengths), `carried` where
+/// the bones take it, `held` which points stay there, `edges` which points are joined.
+pub fn hang_cloth(now: [Vec3], cut: [Vec3], carried: [Vec3], held: [bool], edges: [(u32, u32)], skin: Nearby, seconds: f32) -> Vec<Vec3> {
+    let n = cut.len()
+    let near: Vec<Vec<u64>> = []
+    for _ in 0..n { near.push([]) }
+    let joined: Vec<Pair> = []
+    for e in edges {
+        let a = e.0.to_u64()
+        let b = e.1.to_u64()
+        near[a].push(b)
+        near[b].push(a)
+        joined.push(Pair { a, b, rest: v_len(v_sub(cut[a], cut[b])) })
+    }
+    // folding: points two apart
+    let folds: Vec<Pair> = []
+    for a in 0..n { for m in near[a] { for b in near[m] {
+        if b <= a || near[a].contains(b) { continue }
+        folds.push(Pair { a, b, rest: v_len(v_sub(cut[a], cut[b])) })
+    } } }
+    // how far along the cloth the nearest held point is, and which
+    let along: Vec<f32> = Vec.filled(n, 1e9)
+    let anchor: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { if held[i] { along[i] = 0.0; anchor[i] = i } }
+    let more = true
+    while more {
+        more = false
+        for q in joined { for w in [(q.a, q.b), (q.b, q.a)] {
+            if along[w.0] + q.rest < along[w.1] - 1e-6 { along[w.1] = along[w.0] + q.rest; anchor[w.1] = anchor[w.0]; more = true }
+        } }
+    }
+
+    let h = CLOTH_STEP
+    let at = now.to_vec()
+    for i in 0..n { if held[i] { at[i] = carried[i] } }
+    let was = at.clone()
+    let speed: Vec<Vec3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let touched: Vec<bool> = Vec.filled(n, false)
+    let keep = (-(CLOTH_DRAG + CLOTH_AIR) * h).exp()
+    for _ in 0..(seconds / h).to_u64() {
+        for i in 0..n {
+            was[i] = at[i]
+            if held[i] { continue }
+            let v = v_scale(speed[i], keep)
+            at[i] = v_add(at[i], v_scale(v3(v.x, v.y, v.z - 9.81 * h), h))
+        }
+        for i in 0..n { if !held[i] { touched[i] = press(mut at, mut was, i, skin) } }
+        for q in joined { keep_length(mut at, held, q, CLOTH_STRETCH / (h * h), true) }
+        for q in folds { keep_length(mut at, held, q, CLOTH_BEND / (h * h), false) }
+        for i in 0..n {
+            if held[i] || along[i] > 1e8 { continue }
+            at[i] = within(at[i], at[anchor[i]], along[i])
+            at[i] = within(at[i], carried[i], along[i] * CLOTH_FREE)
+        }
+        for i in 0..n {
+            if held[i] { continue }
+            touched[i] = press(mut at, mut was, i, skin)
+            speed[i] = v_scale(v_sub(at[i], was[i]), (if touched[i] { 1.0 - CLOTH_GRIP } else { 1.0 }) / h)
+        }
+    }
+    at
+}
+
+/// Push one point off the skin. Only what stops it on its way in counts as speed: lifting it out does not throw it.
+priv fn press(mut at: Vec<Vec3>, mut was: Vec<Vec3>, i: u64, skin: Nearby) -> bool {
+    let q = off_skin(at[i], skin, CLOTH_PUSH)
+    if !q.1 { return false }
+    let d = v_sub(q.0, at[i])
+    let push = v_len(d)
+    if push > 1e-9 {
+        let way = v_scale(d, 1.0 / push)
+        let into = std.f32.max(0.0, -v_dot(v_sub(at[i], was[i]), way))
+        was[i] = v_add(was[i], v_scale(way, push - std.f32.min(push, into)))
+    }
+    at[i] = q.0
+    true
+}
+
+priv fn keep_length(mut at: Vec<Vec3>, held: [bool], q: Pair, give: f32, buckles: bool) {
+    let wa: f32 = if held[q.a] { 0.0 } else { 1.0 }
+    let wb: f32 = if held[q.b] { 0.0 } else { 1.0 }
+    if wa + wb == 0.0 { return }
+    let d = v_sub(at[q.b], at[q.a])
+    let l = v_len(d)
+    if l < 1e-9 { return }
+    let c = l - q.rest
+    if buckles && c < 0.0 { c = std.f32.min(0.0, l - q.rest * CLOTH_BUCKLE) }
+    if c == 0.0 { return }
+    let k = c / (wa + wb + give) / l
+    at[q.a] = v_add(at[q.a], v_scale(d, k * wa))
+    at[q.b] = v_sub(at[q.b], v_scale(d, k * wb))
+}
+
+test "a sheet held at one edge hangs down its own length and lies on what is under it" {
+    // 7 x 7 points, 5 cm apart, held at x = 0, let go from level
+    let cut: Vec<Vec3> = []
+    let held: Vec<bool> = []
+    let edges: Vec<(u32, u32)> = []
+    for x in 0..7 { for y in 0..7 {
+        cut.push(v3(x.to_f32() * 0.05, y.to_f32() * 0.05, 1.0))
+        held.push(x == 0)
+        let i = (x * 7 + y).to_u32()
+        if x < 6 { edges.push((i, i + 7)) }
+        if y < 6 { edges.push((i, i + 1)) }
+    } }
+    let far: Vec<Vec3> = [v3(-9.0, -9.0, -9.0), v3(-8.0, -9.0, -9.0), v3(-9.0, -8.0, -9.0)]
+    let free = hang_cloth(cut, cut, cut, held, edges, nearby(far, [Tri { a: 0, b: 1, c: 2, mat: 0 }], 0.5), 3.0)
+    assert free[45].z < 0.78 && free[45].z > 0.69
+    let floor: Vec<Vec3> = [v3(-1.0, -1.0, 0.9), v3(2.0, -1.0, 0.9), v3(-1.0, 2.0, 0.9)]
+    let laid = hang_cloth(cut, cut, cut, held, edges, nearby(floor, [Tri { a: 0, b: 1, c: 2, mat: 0 }], 0.1), 3.0)
+    for p in laid { assert p.z > 0.9 + CLOTH_CLEAR - 0.001 && p.x.abs() < 0.32 }
+}

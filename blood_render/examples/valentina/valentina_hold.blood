@@ -1,0 +1,326 @@
+namespace blood_render
+
+// What moves her when she bends: eight bones for a point instead of four, evened out from point to point, and snug
+// clothes with the very hold of the skin under them, so that neither comes through the other.
+
+/// The bones that move a point; the shares add up to 1.
+@derive(Copy)
+pub struct Hold {
+    b: [u32; 8]
+    w: [f32; 8]
+}
+
+priv fn hold_of(h: Held) -> Hold {
+    let o = Hold { b: [0; 8], w: [0.0; 8] }
+    for k in 0..4 { o.b[k] = h.b[k]; o.w[k] = h.w[k] }
+    o
+}
+
+/// The mean of several holds with their shares; the eight strongest bones stay.
+priv fn hold_mean(of: [(Hold, f32)]) -> Hold {
+    let id: [u32; 40] = [0; 40]
+    let w: [f32; 40] = [0.0; 40]
+    let n: u64 = 0
+    for q in of { for k in 0..8 {
+        let v = q.0.w[k] * q.1
+        if v <= 0.0 { continue }
+        let at = n
+        for m in 0..n { if id[m] == q.0.b[k] { at = m; break } }
+        if at == n { if n == 40 { continue }; id[n] = q.0.b[k]; n += 1 }
+        w[at] += v
+    } }
+    let o = Hold { b: [0; 8], w: [0.0; 8] }
+    let sum: f32 = 0.0
+    for k in 0..std.num.min(n, 8u64) {
+        let best: u64 = 0
+        for m in 0..n { if w[m] > w[best] { best = m } }
+        o.b[k] = id[best]
+        o.w[k] = w[best]
+        sum += w[best]
+        w[best] = 0.0
+    }
+    for k in 0..8 { o.w[k] = o.w[k] / std.f32.max(1e-6, sum) }
+    o
+}
+
+priv fn moved_by(f: [Frame], h: Hold, p: Vec3) -> Vec3 {
+    let q = v3(0.0, 0.0, 0.0)
+    for k in 0..8 { if h.w[k] > 0.0 { q = v_add(q, v_scale(framed(f[h.b[k].to_u64()], p), h.w[k])) } }
+    q
+}
+
+pub fn stood_by(f: [Frame], held: [Hold], pos: [Vec3]) -> Vec<Vec3> {
+    let out: Vec<Vec3> = Vec.with_capacity(pos.len())
+    for i in 0..pos.len() { out.push(moved_by(f, held[i], pos[i])) }
+    out
+}
+
+/// Where points rest that stand at `pos`.
+priv fn unstood_by(f: [Frame], held: [Hold], pos: [Vec3]) -> Vec<Vec3> needs { std.tasks.Tasks } {
+    std.tasks.par_map([i for i in 0..pos.len()], { i =>
+        let q = pos[i]
+        for _ in 0..40 { let d = v_sub(pos[i], moved_by(f, held[i], q)); q = v_add(q, d); if v_dot(d, d) < 1e-8 { break } }
+        q
+    })
+}
+
+/// The first point at the same place as each: a mesh is doubled along the seams of its picture, and must not open there.
+priv fn same_place(pos: [Vec3]) -> Vec<u32> {
+    let one: Map<u64, u32> = Map.new<u64, u32>()
+    let out: Vec<u32> = []
+    for i in 0..pos.len() {
+        let q = pos[i]
+        let key = (((q.x + 200.0) * 500.0 + 0.5).to_u64() << 40) | (((q.y + 200.0) * 500.0 + 0.5).to_u64() << 20) | ((q.z + 200.0) * 500.0 + 0.5).to_u64()
+        let j = one.lookup(key) ?? i.to_u32()
+        if j == i.to_u32() { one.insert(key, j) }
+        out.push(j)
+    }
+    out
+}
+
+/// The neighbours of each first point (`one`) along the mesh.
+priv fn beside(one: [u32], tri: [u32]) -> Vec<Vec<u32>> {
+    let near: Vec<Vec<u32>> = Vec.filled(one.len(), [])
+    for t in 0..(tri.len() / 3) { for c in 0..3 {
+        let a = one[tri[t * 3 + c].to_u64()]
+        let b = one[tri[t * 3 + (c + 1) % 3].to_u64()]
+        if !near[a.to_u64()].contains(b) { near[a.to_u64()].push(b) }
+        if !near[b.to_u64()].contains(a) { near[b.to_u64()].push(a) }
+    } }
+    near
+}
+
+/// Even the holds out along a mesh, `much` of the way each time.
+priv fn even_out(held: [Hold], pos: [Vec3], tri: [u32], much: [f32], times: i32) -> Vec<Hold> needs { std.tasks.Tasks } {
+    let one = same_place(pos)
+    let near = beside(one, tri)
+    let out: Vec<Hold> = []
+    for h in held { out.push(h) }
+    for _ in 0..times {
+        let was = out.clone()
+        out = std.tasks.par_map([i for i in 0..was.len()], { i =>
+            if much[i] <= 0.0 || near[i].len() == 0 { was[i] } else {
+                let of: Vec<(Hold, f32)> = [(was[i], 1.0 - much[i])]
+                for j in near[i] { of.push((was[j.to_u64()], much[i] / near[i].len().to_f32())) }
+                hold_mean(of)
+            }
+        })
+    }
+    [out[j.to_u64()] for j in one]
+}
+
+/// Points without a hold of their own take it from their neighbours, ring by ring; a piece with none keeps `own`.
+priv fn fill_in(got: [Option<Hold>], own: [Hold], pos: [Vec3], tri: [u32]) -> Vec<Hold> {
+    let one = same_place(pos)
+    let near = beside(one, tri)
+    let out: Vec<Option<Hold>> = []
+    for h in got { out.push(h) }
+    for i in 0..got.len() { if out[one[i].to_u64()] is .None { out[one[i].to_u64()] = got[i] } }
+    for _ in 0..400 {
+        let new: Vec<(u64, Hold)> = []
+        for i in 0..out.len() {
+            if out[i] is .Some(_) { continue }
+            let of: Vec<(Hold, f32)> = []
+            for j in near[i] { if out[j.to_u64()] is .Some(h) { of.push((h, 1.0)) } }
+            if of.len() > 0 { new.push((i, hold_mean(of))) }
+        }
+        if new.len() == 0 { break }
+        for q in new { out[q.0] = .Some(q.1) }
+    }
+    [out[one[i].to_u64()] ?? own[i] for i in 0..out.len()]
+}
+
+/// Metal does not bend: every loose piece moves by the hold nearest its middle.
+priv fn as_pieces(held: [Hold], pos: [Vec3], tri: [u32]) -> Vec<Hold> {
+    let one = same_place(pos)
+    let near = beside(one, tri)
+    let out: Vec<Hold> = []
+    for h in held { out.push(h) }
+    let seen: Vec<bool> = Vec.filled(pos.len(), false)
+    for i in 0..pos.len() {
+        if one[i] != i.to_u32() || seen[i] { continue }
+        let all: Vec<u64> = [i]
+        seen[i] = true
+        let at: u64 = 0
+        let mid = v3(0.0, 0.0, 0.0)
+        while at < all.len() {
+            mid = v_add(mid, pos[all[at]])
+            for j in near[all[at]] { if !seen[j.to_u64()] { seen[j.to_u64()] = true; all.push(j.to_u64()) } }
+            at += 1
+        }
+        mid = v_scale(mid, 1.0 / all.len().to_f32())
+        let hit = i
+        for j in all { let d = v_sub(pos[j], mid); let e = v_sub(pos[hit], mid); if v_dot(d, d) < v_dot(e, e) { hit = j } }
+        for j in all { out[j] = held[hit] }
+    }
+    [out[j.to_u64()] for j in one]
+}
+
+/// The holds of her skin: evened out but for hands, feet and the neck, where the head's own begin. `now`: as she stands.
+priv fn skin_holds(p: Sitter, now: [Vec3], face: [Vec3]) -> Vec<Hold> needs { std.tasks.Tasks } {
+    let fine: Vec<bool> = []
+    for n in p.rig.names { fine.push(n.contains("hand") || n.contains("wrist") || n.contains("index") || n.contains("middle") || n.contains("ring") || n.contains("pinky") || n.contains("thumb") || n.contains("foot") || n.contains("ball") || n.contains("toe") || n.contains("ankle")) }
+    // the head's own skin goes down to the collarbones: beside it both must move alike
+    let rim: Vec<Vec3> = []
+    for q in face { if q.z < 140.0 { rim.push(q) } }
+    let off = std.tasks.par_map([q for q in now], { q =>
+        let best: f32 = 100.0
+        if q.z > 100.0 { for r in rim { let d = v_sub(r, q); best = std.f32.min(best, v_dot(d, d)) } }
+        std.f32.sqrt(best)
+    })
+    let held: Vec<Hold> = []
+    let much: Vec<f32> = []
+    for i in 0..now.len() {
+        held.push(hold_of(p.skin_held[i]))
+        let of: f32 = 0.0
+        for k in 0..4 { if fine[p.skin_held[i].b[k].to_u64()] { of += p.skin_held[i].w[k] } }
+        much.push(0.7 * sstep(0.10, 0.0, of) * sstep(0.5, 5.0, off[i]))
+    }
+    even_out(held, now, p.skin.tri, much, 14)
+}
+
+/// The holds of a garment. `snug` ones take those of the skin under them, facing the same way, or it could be the other leg.
+/// Where nothing faces it, the hold runs on from the cloth around.
+priv fn worn_holds(w: Wear, now: [Vec3], under: Nearby, skin: [Hold], snug: bool, times: i32) -> Vec<Hold> needs { std.tasks.Tasks } {
+    let own: Vec<Hold> = []
+    for h in w.held { own.push(hold_of(h)) }
+    let half: Vec<f32> = Vec.filled(now.len(), 0.5)
+    if !snug { return if times > 3 { even_out(own, now, w.part.tri, half, times) } else { own } }
+    let way = normals_of(now, w.part.tri)
+    let got = std.tasks.par_map([i for i in 0..now.len()], { i =>
+        let hit = nearest_facing(under, now[i], 5.0, way[i], 0.0)
+        if hit is .Some(q) { Option.Some(hold_mean([(skin[q.tri.a.to_u64()], q.w.x), (skin[q.tri.b.to_u64()], q.w.y), (skin[q.tri.c.to_u64()], q.w.z)])) } else { Option.None }
+    })
+    let all = fill_in(got, own, now, w.part.tri)
+    if w.kind == SURF_METAL { as_pieces(all, now, w.part.tri) } else { even_out(all, now, w.part.tri, half, times) }
+}
+
+/// Where trouser legs touch they are not one: below the crotch cloth follows only the leg it was cut from.
+priv fn legs_apart(w: Wear, rig: Rig, held: [Hold], at: [Vec3]) -> Vec<Hold> {
+    let out: Vec<Hold> = []
+    for i in 0..at.len() {
+        let own = hold_of(w.held[i])
+        let left: f32 = 0.0
+        for k in 0..4 { let n = rig.names[own.b[k].to_u64()]; if n.ends_with("_l") { left += own.w[k] } else if n.ends_with("_r") { left -= own.w[k] } }
+        let h = held[i]
+        let sum: f32 = 0.0
+        for k in 0..8 { if h.w[k] > 0.0 && rig.names[h.b[k].to_u64()].ends_with(if left > 0.0 { "_r" } else { "_l" }) { h.w[k] = h.w[k] * sstep(70.0, 75.0, at[i].z) }; sum += h.w[k] }
+        if sum < 0.3 { out.push(own); continue }
+        for k in 0..8 { h.w[k] = h.w[k] / sum }
+        out.push(h)
+    }
+    out
+}
+
+priv fn arm_in_hold(rig: Rig, h: Hold) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..8 { if h.w[k] > 0.0 && rig.names[h.b[k].to_u64()].contains("arm") { sum += h.w[k] } }
+    sum
+}
+
+/// Cloth about the ribs that lay against the arm goes with the cloth beside it, not with the arm.
+priv fn off_the_arm(rig: Rig, held: [Hold], at: [Vec3]) -> Vec<Hold> needs { std.tasks.Tasks } {
+    let good: Vec<u64> = []
+    let bad: Vec<bool> = []
+    for i in 0..at.len() { let b = at[i].z < 103.0 && arm_in_hold(rig, held[i]) > 0.01 + 0.25 * sstep(97.5, 103.0, at[i].z); bad.push(b); if !b && at[i].z < 105.0 { good.push(i) } }
+    std.tasks.par_map([i for i in 0..at.len()], { i =>
+        let hit = i
+        let best: f32 = 1e9
+        if bad[i] { for j in good { let d = v_sub(at[j], at[i]); let e = v_dot(d, d); if e < best { best = e; hit = j } } }
+        held[hit]
+    })
+}
+
+/// Armholes are cut where the arm hides them in a fold. Under the arm, where nobody sees it as she stands, draw their edge even as it lies with the arm up (`up`).
+priv fn round_armholes(mut w: Wear, rig: Rig, held: [Hold], up: [Frame], standing: bool) needs { std.tasks.Tasks } {
+    let at = stood_by(up, held, w.part.pos)
+    let one = same_place(w.part.pos)
+    let times: Map<u64, u32> = Map.new<u64, u32>()
+    let nt = w.part.tri.len() / 3
+    let tri = [one[j.to_u64()] for j in w.part.tri]
+    for t in 0..nt { for q in 0..3 { let e = (tri[t * 3 + q], tri[t * 3 + (q + 1) % 3]); let k = edge_key(e.0, e.1); times.insert(k, (times.lookup(k) ?? 0u32) + 1) } }
+    let rim: Vec<(u64, u64)> = []
+    let on: Vec<f32> = Vec.filled(at.len(), 0.0)
+    for t in 0..nt { for q in 0..3 {
+        let e = (tri[t * 3 + q], tri[t * 3 + (q + 1) % 3])
+        if (times.lookup(edge_key(e.0, e.1)) ?? 0u32) == 1 { rim.push((e.0.to_u64(), e.1.to_u64())); on[e.0.to_u64()] += 1.0; on[e.1.to_u64()] += 1.0 }
+    } }
+    let now = at.clone()
+    let much: Vec<f32> = []
+    for i in 0..at.len() { much.push(if standing { 0.46 * sstep(105.0, 109.0, at[i].z) } else { 0.5 * sstep(0.04, 0.15, arm_in_hold(rig, held[i])) * sstep(118.5, 115.5, w.part.pos[i].z) }) }
+    for _ in 0..(if standing { 110u64 } else { 500 }) {
+        let sum: Vec<Vec3> = Vec.filled(now.len(), v3(0.0, 0.0, 0.0))
+        for e in rim { sum[e.0] = v_add(sum[e.0], now[e.1]); sum[e.1] = v_add(sum[e.1], now[e.0]) }
+        for i in 0..now.len() { if on[i] >= 2.0 { now[i] = v_mix(now[i], v_scale(sum[i], 1.0 / on[i]), much[i]) } }
+    }
+    // the cloth beside the edge goes with it
+    let near = beside(one, w.part.tri)
+    let far: Vec<Vec3> = []
+    for i in 0..now.len() { far.push(v_sub(now[i], at[i])) }
+    for _ in 0..14 {
+        let was = far.clone()
+        for i in 0..far.len() { if on[i] == 0.0 && near[i].len() > 0 {
+            let sum = v3(0.0, 0.0, 0.0)
+            for j in near[i] { sum = v_add(sum, was[j.to_u64()]) }
+            far[i] = v_scale(sum, 0.96 / near[i].len().to_f32())
+        } }
+    }
+    let to: Vec<Vec3> = []
+    for i in 0..at.len() { to.push(v_add(at[i], far[one[i].to_u64()])) }
+    let new = unstood_by(up, held, to)
+    for i in 0..at.len() { let d = far[one[i].to_u64()]; if v_dot(d, d) > 1e-6 { w.part.pos[i] = new[i] } }
+}
+
+priv fn arm_part(rig: Rig, h: Held) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..4 { if rig.names[h.b[k].to_u64()].contains("upperarm") { sum += h.w[k] } }
+    sum
+}
+
+/// Her skin and clothes get their final holds; as she stands on the sheets (`f`, then `g` with the small bones) nothing moves.
+priv fn hold_her(mut p: Sitter, mut wears: Vec<Wear>, f: [Frame], g: [Frame], up: [Frame], loose: bool) -> (Vec<Hold>, Vec<Vec<Hold>>) needs { std.tasks.Tasks } {
+    let now = stood(f, p.skin_held, p.skin.pos)
+    let face = stood(f, p.face_held, p.face.pos)
+    let skin = skin_holds(p, now, face)
+    let hand: Vec<bool> = []
+    for n in p.rig.names { hand.push(n.contains("lowerarm") || n.contains("hand") || n.contains("wrist") || n.contains("index") || n.contains("middle") || n.contains("ring") || n.contains("pinky") || n.contains("thumb")) }
+    let tris: Vec<Tri> = []
+    // nor does cloth follow an arm that only lies against it
+    for t in 0..(p.skin.tri.len() / 3) { let a = p.skin.tri[t * 3]; if !hand[p.skin_held[a.to_u64()].b[0].to_u64()] && arm_part(p.rig, p.skin_held[a.to_u64()]) < (if now[a.to_u64()].z < 110.0 { 0.3 } else { 0.85 }) { tris.push(Tri { a, b: p.skin.tri[t * 3 + 1], c: p.skin.tri[t * 3 + 2], mat: 0 }) } }
+    // straps and collars lie on the skin that comes with the head
+    let first = now.len().to_u32()
+    let floor = now.clone()
+    let flesh = skin.clone()
+    for i in 0..face.len() { floor.push(face[i]); flesh.push(hold_of(p.face_held[i])) }
+    for t in 0..p.face.slot.len() { let a = p.face.tri[t * 3]; if p.face.slot[t] == 8 && face[a.to_u64()].z < 136.0 { tris.push(Tri { a: a + first, b: p.face.tri[t * 3 + 1] + first, c: p.face.tri[t * 3 + 2] + first, mat: 0 }) } }
+    let under = nearby(floor, tris, 1.5)
+    let all: Vec<Vec<Hold>> = []
+    for k in 0..wears.len() {
+        let name = wears[k].name.clone()
+        let at = stood(f, wears[k].held, wears[k].part.pos)
+        let snug = name == "bottoms" || name == "sports shorts" || name == "belt" || name == "buckle and studs" || name == "stockings" || name == "suspenders" || name == "sports bra" || name == "corset buckle" || name == "straps" || name == "lace ends" || name == "top" && !loose
+        let held = worn_holds(wears[k], at, under, flesh, snug, if name == "top" || name == "sports bra" { 8 } else if name == "sports shorts" || name == "bottoms" && snug { 6 } else { 3 })
+        if name == "bottoms" || name == "stockings" { held = legs_apart(wears[k], p.rig, held, at) }
+        if name == "sports bra" || name == "top" && !loose { held = off_the_arm(p.rig, held, at)
+            let half: Vec<f32> = Vec.filled(at.len(), 0.5)
+            held = even_out(held, at, wears[k].part.tri, half, 6)
+        }
+        // loose threads hang on the hem
+        if name == "threads" { for q in 0..k { if wears[q].name == "bottoms" {
+            let to = stood_by(g, all[q], wears[q].part.pos)
+            let from = all[q].clone()
+            held = std.tasks.par_map(at.clone(), { p =>
+                let best: f32 = 1e9
+                let hit: u64 = 0
+                for i in 0..to.len() { let d = v_sub(to[i], p); let e = v_dot(d, d); if e < best { best = e; hit = i } }
+                from[hit]
+            })
+        } } }
+        wears[k].part.pos = unstood_by(g, held, at)
+        if name == "sports bra" || name == "top" && !loose { round_armholes(mut wears[k], p.rig, held, up, false) }
+        if name == "sports bra" { round_armholes(mut wears[k], p.rig, held, g, true) }
+        all.push(held)
+    }
+    p.skin.pos = unstood_by(g, skin, now)
+    (skin, all)
+}

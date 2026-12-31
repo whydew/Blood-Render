@@ -1,0 +1,161 @@
+namespace blood_render
+
+// Eyelids: where the eye stands open as seen from in front, lids rolled round the ball until they open as drawn, and
+// lashes along their edges.
+
+/// The open part of an eye from `s`: for every column its top and bottom row; `open` is false past the corners.
+pub struct Opening { pub x: Vec<f32>, pub up: Vec<f32>, pub low: Vec<f32>, pub over: Vec<Vec3>, pub under: Vec<Vec3> }
+
+const LID_ZOOM: f32 = 8.0
+
+/// `tri` holds the skin alone.
+pub fn opening_of(pos: [Vec3], tri: [u32], ball: Eyeball, s: Sight) -> Opening {
+    let near: Vec<u32> = []
+    for t in 0..(tri.len() / 3) { if v_len(v_sub(pos[tri[t * 3].to_u64()], ball.c)) < ball.r + 1.0 { for c in 0..3 { near.push(tri[t * 3 + c]) } } }
+    let half = ball.r * 1.15 * s.k
+    let mid = seen_at(s, ball.c)
+    let n = (half * 2.0 * LID_ZOOM).to_u64()
+    let z = Sight { yaw: s.yaw, pitch: s.pitch, k: s.k * LID_ZOOM, x: (s.x - mid.0 + half) * LID_ZOOM, y: (s.y - mid.1 + half) * LID_ZOOM }
+    let skin = depths(pos, near, z, n, n)
+    let e = sight_axes(s)
+    let deep = v_dot(ball.c, e.2)
+    let out = Opening { x: [], up: [], low: [], over: [], under: [] }
+    for x in 0..n {
+        let from: u64 = 0
+        let best: (u64, u64) = (0, 0)
+        for y in 0..n {
+            let dx = (x.to_f32() + 0.5) / z.k - ball.r * 1.15
+            let dz = (y.to_f32() + 0.5) / z.k - ball.r * 1.15
+            let in_ball = ball.r * ball.r - dx * dx - dz * dz
+            let open = in_ball > 0.0 && skin.d[y * n + x] < deep + in_ball.sqrt()
+            if !open { from = y + 1 } else if y + 1 - from > best.1 - best.0 { best = (from, y + 1) }
+        }
+        if best.1 - best.0 < 4 || best.0 < 2 || best.1 + 2 >= n { continue }
+        out.x.push((x.to_f32() + 0.5) / LID_ZOOM + mid.0 - half)
+        out.up.push(best.0.to_f32() / LID_ZOOM + mid.1 - half)
+        out.low.push(best.1.to_f32() / LID_ZOOM + mid.1 - half)
+        out.over.push(rim_point(ball, e, z.k, x, best.0 - 2, skin.d[(best.0 - 2) * n + x] - deep))
+        out.under.push(rim_point(ball, e, z.k, x, best.1 + 1, skin.d[(best.1 + 1) * n + x] - deep))
+    }
+    out
+}
+
+priv fn rim_point(ball: Eyeball, e: (Vec3, Vec3, Vec3), k: f32, x: u64, y: u64, ahead: f32) -> Vec3 {
+    let right = (x.to_f32() + 0.5) / k - ball.r * 1.15
+    let up = ball.r * 1.15 - (y.to_f32() + 0.5) / k
+    v_add(ball.c, v_add(v_add(v_scale(e.0, right), v_scale(e.1, up)), v_scale(e.2, ahead)))
+}
+
+/// Rows of the edge of an eye in a drawing, column by column.
+pub struct DrawnEye { pub up: Vec<(f32, f32)>, pub low: Vec<(f32, f32)> }
+
+pub fn DrawnEye.clone_eye(e: DrawnEye) -> DrawnEye { DrawnEye { up: e.up.clone(), low: e.low.clone() } }
+
+pub fn DrawnEye.holds(e: DrawnEye, q: (f32, f32), more: f32) -> bool {
+    q.0 > e.up[0].0 && q.0 < e.up[e.up.len() - 1].0 && q.1 > table_at(e.up, q.0) - more && q.1 < table_at(e.low, q.0) + more
+}
+
+/// Roll the lids round the ball until the eye opens as it is drawn.
+pub fn fit_lids(mut pos: [Vec3], tri: [u32], ball: Eyeball, s: Sight, want: DrawnEye) { roll_lids(mut pos, tri, ball, s, want, 3, false) }
+
+/// `shut` also closes what is open past the drawn corners.
+pub fn roll_lids(mut pos: [Vec3], tri: [u32], ball: Eyeball, s: Sight, want: DrawnEye, times: u64, shut: bool) {
+    let e = sight_axes(s)
+    for _ in 0..times {
+        let o = opening_of(pos, tri, ball, s)
+        if o.x.len() < 40 { return }
+        let first = std.f32.max(o.x[0], want.up[0].0)
+        let last = std.f32.min(o.x[o.x.len() - 1], want.up[want.up.len() - 1].0)
+        let up: Vec<(f32, f32)> = []
+        let low: Vec<(f32, f32)> = []
+        // means of seven columns, for a mesh has corners
+        for i in 28..(o.x.len() - 28) { if i % 8 == 0 && (shut || (o.x[i] > first && o.x[i] < last)) {
+            let u: f32 = 0.0
+            let l: f32 = 0.0
+            for j in 0..7 { u += o.up[i - 24 + j * 8] / 7.0; l += o.low[i - 24 + j * 8] / 7.0 }
+            up.push((o.x[i], u))
+            low.push((o.x[i], l))
+        } }
+        if up.len() < 5 { return }
+        for i in 0..pos.len() {
+            let d = v_sub(pos[i], ball.c)
+            let far = v_len(d)
+            if far > ball.r + 1.3 || v_dot(d, e.2) < 0.0 { continue }
+            let q = seen_at(s, pos[i])
+            let x = std.f32.max(up[0].0, std.f32.min(up[up.len() - 1].0, q.0))
+            let a = table_at(up, x)
+            let b = table_at(low, x)
+            let da = table_at(want.up, x) - a
+            let db = table_at(want.low, x) - b
+            let ends = sstep(12.0, 2.0, (q.0 - x).abs())
+            let t = unit01((q.1 - a) / std.f32.max(1.0, b - a))
+            let by = (da * sstep(26.0, 6.0, a - q.1) * (1.0 - t) + db * sstep(26.0, 6.0, q.1 - b) * t) * ends
+            let to = v_add(d, v_scale(e.1, -by / s.k))
+            // on the ball a lid slides, farther out it is only pushed
+            let round = v_scale(v_norm(to), far)
+            pos[i] = v_add(ball.c, v_mix(to, round, sstep(ball.r + 0.9, ball.r + 0.3, far)))
+        }
+    }
+}
+
+/// Iron the fold over the lid flat: the drawing brings its own crease, and a second one beside it would show.
+pub fn iron_fold(mut pos: [Vec3], near: [Vec<u32>], ball: Eyeball, s: Sight, want: DrawnEye) {
+    let how: Vec<f32> = []
+    for p in pos {
+        let q = seen_at(s, p)
+        let far = v_len(v_sub(p, ball.c))
+        let above = table_at(want.up, q.0) - q.1
+        how.push(if far > ball.r + 1.6 || p.y < ball.c.y { 0.0 } else { sstep(4.0, 12.0, above) * sstep(44.0, 32.0, above) * sstep(18.0, 4.0, std.f32.max(want.up[0].0 - q.0, q.0 - want.up[want.up.len() - 1].0)) })
+    }
+    for _ in 0..40 {
+        let was = pos.to_vec()
+        for i in 0..pos.len() {
+            if how[i] <= 0.0 || near[i].len() == 0 { continue }
+            let m = v3(0.0, 0.0, 0.0)
+            for j in near[i] { m = v_add(m, v_scale(was[j.to_u64()], 1.0 / near[i].len().to_f32())) }
+            pos[i] = v_mix(was[i], m, how[i] * 0.6)
+        }
+    }
+    // the lid stays in front of the ball
+    for i in 0..pos.len() {
+        if how[i] <= 0.0 { continue }
+        let d = v_sub(pos[i], ball.c)
+        if v_len(d) < ball.r + 0.08 { pos[i] = v_add(ball.c, v_scale(v_norm(d), ball.r + 0.08)) }
+    }
+}
+
+/// Lashes from the edges of both lids: out from the ball, fanned to the sides, upper ones curling up.
+pub fn lid_lashes(face: Part, balls: [Eyeball], tone: Vec3) -> Strands {
+    let k: u64 = 12
+    let out = Strands { k, pts: [], tone: [], wide: [], taper: 1.0, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+    let tri: Vec<u32> = []
+    for t in 0..face.slot.len() { if face.slot[t] == 8 { for c in 0..3 { tri.push(face.tri[t * 3 + c]) } } }
+    for w in 0..balls.len() {
+        let ball = balls[w]
+        let o = opening_of(face.pos, tri, ball, Sight { yaw: 0.0, pitch: 0.0, k: 40.0, x: 0.0, y: 0.0 })
+        if o.x.len() < 40 { continue }
+        for q in [(true, 46u64)] {
+            for i in 0..q.1 {
+                let id = w * 1000 + i + (if q.0 { 0 } else { 500 })
+                let t = (i.to_f32() + 0.5 + 0.6 * rnd_n(id, 91)) / q.1.to_f32()
+                // none in the inner corner
+                let inner = if ball.c.x > 0.0 { t } else { 1.0 - t }
+                if inner < 0.16 || t <= 0.02 || t >= 0.98 { continue }
+                let j = std.num.min(o.x.len() - 1, (t * o.x.len().to_f32()).to_u64())
+                let a = if q.0 { o.over[j] } else { o.under[j] }
+                let d = v_sub(a, ball.c)
+                let fan = (d.x / ball.r) * 0.55 + 0.10 * rnd_n(id, 92)
+                let long = (if q.0 { 0.50 } else { 0.30 }) * (0.65 + 0.5 * rnd(id, 93)) * sstep(0.10, 0.45, inner) * (if q.0 { 1.0 } else { 0.9 })
+                let way = v_norm(v3(fan, 1.0, if q.0 { -0.12 + 0.22 * rnd_n(id, 94) } else { -0.55 }))
+                for m in 0..k {
+                    let u = m.to_f32() / (k - 1).to_f32()
+                    let p = v_add(a, v_scale(way, long * u * (1.0 - 0.18 * u)))
+                    out.pts.push(v3(p.x + fan * 0.12 * u * u, p.y, p.z + (if q.0 { 0.52 * long } else { 0.10 * long }) * u * u))
+                }
+                out.tone.push(tone)
+                out.wide.push(if q.0 { 0.0095 } else { 0.005 })
+            }
+        }
+    }
+    out
+}

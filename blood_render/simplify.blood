@@ -1,0 +1,343 @@
+namespace blood_render
+
+// Lighter copies of a mesh: edges are folded up one after the other where that shows least.
+//
+// Ported from meshoptimizer, github.com/zeux/meshoptimizer at f2b5da2 (src/simplifier.cpp), MIT licence, by
+// Arseny Kapoulkine: kinds of points, plane and attribute errors, passes. Left out: fringes and complex points (locked
+// here), pruning, solving for new places. Points never move and are never made, so uvs, weights and face shapes stay valid.
+
+const NOWHERE: u32 = 0xffffffff
+const FREE: u8 = 0          // skin all round
+const BORDER: u8 = 1        // on one open edge
+const SEAM: u8 = 2          // two points in one place, one for each side of a seam in the picture
+const FIXED: u8 = 3
+const TRAITS: u64 = 5       // normal and uv
+
+/// Sum of squared distances to planes, and what is needed for traits that change evenly over a triangle.
+@derive(Copy)
+priv struct Quadric { a00: f32, a11: f32, a22: f32, a10: f32, a20: f32, a21: f32, b0: f32, b1: f32, b2: f32, c: f32, w: f32 }
+
+@derive(Copy)
+priv struct Slope { x: f32, y: f32, z: f32, w: f32 }
+
+priv fn no_quadric() -> Quadric { Quadric { a00: 0.0, a11: 0.0, a22: 0.0, a10: 0.0, a20: 0.0, a21: 0.0, b0: 0.0, b1: 0.0, b2: 0.0, c: 0.0, w: 0.0 } }
+
+priv fn q_add(a: Quadric, b: Quadric) -> Quadric {
+    Quadric { a00: a.a00 + b.a00, a11: a.a11 + b.a11, a22: a.a22 + b.a22, a10: a.a10 + b.a10, a20: a.a20 + b.a20, a21: a.a21 + b.a21, b0: a.b0 + b.b0, b1: a.b1 + b.b1, b2: a.b2 + b.b2, c: a.c + b.c, w: a.w + b.w }
+}
+
+priv fn q_plane(n: Vec3, d: f32, w: f32) -> Quadric {
+    Quadric { a00: n.x * n.x * w, a11: n.y * n.y * w, a22: n.z * n.z * w, a10: n.x * n.y * w, a20: n.x * n.z * w, a21: n.y * n.z * w, b0: n.x * d * w, b1: n.y * d * w, b2: n.z * d * w, c: d * d * w, w }
+}
+
+priv fn q_at(q: Quadric, v: Vec3) -> f32 {
+    q.c + ((q.b0 + q.a10 * v.y) * 2.0 + q.a00 * v.x) * v.x + ((q.b1 + q.a21 * v.z) * 2.0 + q.a11 * v.y) * v.y + ((q.b2 + q.a20 * v.x) * 2.0 + q.a22 * v.z) * v.z
+}
+
+priv fn q_error(q: Quadric, v: Vec3) -> f32 { if q.w == 0.0 { 0.0 } else { q_at(q, v).abs() / q.w } }
+
+priv fn q_triangle(a: Vec3, b: Vec3, c: Vec3, w: f32) -> Quadric {
+    let n = v_cross(v_sub(b, a), v_sub(c, a))
+    let area = v_len(n)
+    if area > 0.0 { n = v_scale(n, 1.0 / area) }
+    q_plane(n, -v_dot(n, a), area.sqrt() * w)
+}
+
+/// A plane upright on the triangle along its edge a-b: keeps open edges where they are.
+priv fn q_edge(a: Vec3, b: Vec3, c: Vec3, w: f32) -> Quadric {
+    let e = v_sub(b, a)
+    let l = v_len(e)
+    if l == 0.0 { return no_quadric() }
+    let u = v_scale(e, 1.0 / l)
+    let d = v_sub(c, a)
+    let up = v_sub(d, v_scale(u, v_dot(d, u)))
+    let h = v_len(up)
+    if h > 0.0 { up = v_scale(up, 1.0 / h) }
+    let flat = q_triangle(a, b, c, w)
+    flat.w = 0.0
+    q_add(q_plane(up, -v_dot(up, a), l * w), flat)
+}
+
+/// Triangles round every point: where they start, then the next and the one before in each.
+priv struct Round { first: Vec<u32>, by: Vec<(u32, u32)> }
+
+priv fn round_points(t: [(u32, u32, u32)], n: u64, place: [u32]) -> Round {
+    let first: Vec<u32> = Vec.filled(n + 1, 0)
+    for f in t { for i in [f.0, f.1, f.2] { first[place[i.to_u64()].to_u64() + 1] += 1 } }
+    for i in 1..=n { first[i] += first[i - 1] }
+    let at = first.clone()
+    let by: Vec<(u32, u32)> = Vec.filled(t.len() * 3, (0, 0))
+    for f in t {
+        let c = [place[f.0.to_u64()], place[f.1.to_u64()], place[f.2.to_u64()]]
+        for k in 0..3 {
+            let i = c[k].to_u64()
+            by[at[i].to_u64()] = (c[(k + 1) % 3], c[(k + 2) % 3])
+            at[i] += 1
+        }
+    }
+    Round { first, by }
+}
+
+priv fn has_edge(r: Round, a: u32, b: u32) -> bool {
+    for q in r.first[a.to_u64()]..r.first[a.to_u64() + 1] { if r.by[q.to_u64()].0 == b { return true } }
+    false
+}
+
+/// Would folding `from` onto `to` turn a triangle over (by more than about 75 degrees)?
+priv fn turns_over(r: Round, p: [Vec3], goes: [u32], place: [u32], from: u32, to: u32) -> bool {
+    for q in r.first[from.to_u64()]..r.first[from.to_u64() + 1] {
+        let a = goes[r.by[q.to_u64()].0.to_u64()]
+        let b = goes[r.by[q.to_u64()].1.to_u64()]
+        if place[a.to_u64()] == to || place[b.to_u64()] == to || place[a.to_u64()] == place[b.to_u64()] { continue }
+        let e = v_sub(p[b.to_u64()], p[a.to_u64()])
+        let n0 = v_cross(e, v_sub(p[from.to_u64()], p[a.to_u64()]))
+        let n1 = v_cross(e, v_sub(p[to.to_u64()], p[a.to_u64()]))
+        if v_dot(n0, n1) <= 0.25 * (v_dot(n0, n0) * v_dot(n1, n1)).sqrt() { return true }
+    }
+    false
+}
+
+/// What folding a point with these traits' sums onto `to` costs.
+priv fn trait_error(q: [Quadric], g: [Slope], traits: [f32], p: [Vec3], from: u32, to: u32) -> f32 {
+    let v = p[to.to_u64()]
+    let o = q[from.to_u64()]
+    let r = q_at(o, v)
+    for k in 0..TRAITS {
+        let a = traits[to.to_u64() * TRAITS + k]
+        let s = g[from.to_u64() * TRAITS + k]
+        r += a * (a * o.w - 2.0 * (v.x * s.x + v.y * s.y + v.z * s.z + s.w))
+    }
+    r.abs()
+}
+
+/// The triangles of `m` with those whose slot is in `slots` thinned out to about `goal`; all others stay as they are.
+/// They use the points of `m`; many of those are then without a triangle.
+pub fn thinned(m: Mesh, slots: [u32], goal: u64) -> Vec<Tri> {
+    let n = m.pos.len()
+    let out: Vec<Tri> = []
+    let t: Vec<(u32, u32, u32)> = []
+    let mats: Vec<u32> = []
+    // points used by two materials at once stay
+    let of: Vec<u32> = Vec.filled(n, NOWHERE)
+    let torn: Vec<bool> = Vec.filled(n, false)
+    for f in m.tris {
+        if !one_of(slots, f.mat) { out.push(f); continue }
+        t.push((f.a, f.b, f.c))
+        mats.push(f.mat)
+        for i in [f.a, f.b, f.c] {
+            let k = i.to_u64()
+            if of[k] != NOWHERE && of[k] != f.mat { torn[k] = true }
+            of[k] = f.mat
+        }
+    }
+    if t.len() == 0 { return out }
+
+    // everything about one unit large
+    let lo = m.pos[t[0].0.to_u64()]
+    let hi = lo
+    for f in t { for i in [f.0, f.1, f.2] {
+        let p = m.pos[i.to_u64()]
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    } }
+    let size = std.f32.max(1e-6, std.f32.max(hi.x - lo.x, std.f32.max(hi.y - lo.y, hi.z - lo.z)))
+    let p: Vec<Vec3> = Vec.with_capacity(n)
+    let traits: Vec<f32> = Vec.with_capacity(n * TRAITS)
+    for i in 0..n {
+        p.push(v_scale(v_sub(m.pos[i], lo), 1.0 / size))
+        for x in [m.nrm[i].x, m.nrm[i].y, m.nrm[i].z, m.uv[i].0, m.uv[i].1] { traits.push(x * 0.5) }
+    }
+
+    // points in one place: the first of them, and a ring through all
+    let place: Vec<u32> = []
+    let ring: Vec<u32> = []
+    let same: Vec<u32> = []
+    for i in 0..n { place.push(i.to_u32()); ring.push(i.to_u32()); same.push(i.to_u32()) }
+    let seen: Map<(u32, u32, u32), u32> = Map.new<(u32, u32, u32), u32>()
+    for i in 0..n {
+        if of[i] == NOWHERE { continue }
+        let key = ((m.pos[i].x + 0.0).to_bits(), (m.pos[i].y + 0.0).to_bits(), (m.pos[i].z + 0.0).to_bits())
+        let hit = seen.lookup(key)
+        if hit is .Some(j) { place[i] = j; ring[i] = ring[j.to_u64()]; ring[j.to_u64()] = i.to_u32() } else { seen.insert(key, i.to_u32()) }
+    }
+
+    // the open edge out of every point and into it; itself when there are several
+    let ahead: Vec<u32> = Vec.filled(n, NOWHERE)
+    let back: Vec<u32> = Vec.filled(n, NOWHERE)
+    let raw = round_points(t, n, same)
+    for i in 0..n { for q in raw.first[i]..raw.first[i + 1] {
+        let to = raw.by[q.to_u64()].0
+        if has_edge(raw, to, i.to_u32()) { continue }
+        ahead[i] = if ahead[i] == NOWHERE { to } else { i.to_u32() }
+        back[to.to_u64()] = if back[to.to_u64()] == NOWHERE { i.to_u32() } else { to }
+    } }
+    let kind: Vec<u8> = Vec.filled(n, FIXED)
+    let one: fn(u32, u64) -> bool = { x, i => x != NOWHERE && x != i.to_u32() }
+    for i in 0..n {
+        if of[i] == NOWHERE || place[i] != i.to_u32() || torn[i] { continue }
+        let w = ring[i].to_u64()
+        if w == i {
+            if ahead[i] == NOWHERE && back[i] == NOWHERE { kind[i] = FREE } else if one(ahead[i], i) && one(back[i], i) { kind[i] = BORDER }
+        } else if ring[w] == i.to_u32() && !torn[w] && one(ahead[i], i) && one(back[i], i) && one(ahead[w], w) && one(back[w], w) {
+            let a0 = place[ahead[i].to_u64()]
+            let b0 = place[back[i].to_u64()]
+            if b0 == place[ahead[w].to_u64()] && a0 == place[back[w].to_u64()] && a0 != b0 { kind[i] = SEAM; kind[w] = SEAM }
+        }
+    }
+
+    // errors
+    let qs: Vec<Quadric> = Vec.filled(n, no_quadric())
+    let qt: Vec<Quadric> = Vec.filled(n, no_quadric())
+    let gs: Vec<Slope> = Vec.filled(n * TRAITS, Slope { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
+    for f in t {
+        let c = [f.0.to_u64(), f.1.to_u64(), f.2.to_u64()]
+        let whole = q_triangle(p[c[0]], p[c[1]], p[c[2]], 1.0)
+        for i in c { let r = place[i].to_u64(); qs[r] = q_add(qs[r], whole) }
+        for k in 0..3 {
+            let a = c[k]
+            let b = c[(k + 1) % 3]
+            if kind[a] == FREE || kind[b] == FREE || (kind[a] == FIXED && kind[b] == FIXED) { continue }
+            if kind[a] != FIXED && ahead[a] != b.to_u32() { continue }
+            if kind[b] != FIXED && back[b] != a.to_u32() { continue }
+            let e = q_edge(p[a], p[b], p[c[(k + 2) % 3]], if kind[a] == SEAM || kind[b] == SEAM { 0.5 } else { 10.0 })
+            for i in [a, b] { let r = place[i].to_u64(); qs[r] = q_add(qs[r], e) }
+        }
+        // slopes of the traits over the triangle
+        let u = v_sub(p[c[1]], p[c[0]])
+        let v = v_sub(p[c[2]], p[c[0]])
+        let w = v_len(v_cross(u, v)) * 0.5
+        let uu = v_dot(u, u)
+        let uv = v_dot(u, v)
+        let vv = v_dot(v, v)
+        let det = uu * vv - uv * uv
+        let inv = if det == 0.0 { 0.0 } else { 1.0 / det }
+        let g1 = v_scale(v_sub(v_scale(u, vv), v_scale(v, uv)), inv)
+        let g2 = v_scale(v_sub(v_scale(v, uu), v_scale(u, uv)), inv)
+        let sum = no_quadric()
+        for k in 0..TRAITS {
+            let a0 = traits[c[0] * TRAITS + k]
+            let g = v_add(v_scale(g1, traits[c[1] * TRAITS + k] - a0), v_scale(g2, traits[c[2] * TRAITS + k] - a0))
+            let d = a0 - v_dot(p[c[0]], g)
+            sum = q_add(sum, q_plane(g, d, w))
+            for i in c { let s = gs[i * TRAITS + k]; gs[i * TRAITS + k] = Slope { x: s.x + g.x * w, y: s.y + g.y * w, z: s.z + g.z * w, w: s.w + d * w } }
+        }
+        sum.w = w
+        for i in c { qt[i] = q_add(qt[i], sum) }
+    }
+
+    // passes: rank all folds, do the cheapest that do not touch each other
+    let may: fn(u8, u8) -> bool = { a, b => a == FREE || (a != FIXED && (b == a || b == FIXED)) }
+    while t.len() > goal {
+        let near = round_points(t, n, place)
+        let folds: Vec<(f32, u32, u32)> = []
+        for f in t { for e in [(f.0, f.1), (f.1, f.2), (f.2, f.0)] {
+            let a = e.0.to_u64()
+            let b = e.1.to_u64()
+            let ka = kind[place[a].to_u64()]
+            let kb = kind[place[b].to_u64()]
+            if place[a] == place[b] || (!may(ka, kb) && !may(kb, ka)) { continue }
+            // most edges come twice, once from each side
+            if (ka == FREE || kb == FREE || (ka == SEAM && kb != BORDER) || (kb == SEAM && ka != BORDER)) && place[b] > place[a] && has_edge(near, place[b], place[a]) { continue }
+            if (ka == BORDER || ka == SEAM) && kb != FREE && ahead[a] != e.1 { continue }
+            if (kb == BORDER || kb == SEAM) && ka != FREE && back[b] != e.0 { continue }
+            let best: (f32, u32, u32) = (1e30, e.0, e.1)
+            for way in [(e.0, e.1, ka, kb), (e.1, e.0, kb, ka)] {
+                if !may(way.2, way.3) { continue }
+                let cost = q_error(qs[place[way.0.to_u64()].to_u64()], p[way.1.to_u64()]) + trait_error(qt, gs, traits, p, way.0, way.1)
+                if way.2 == SEAM {
+                    let s = other_side(ring, ahead, back, way.0, way.1)
+                    if s.1 == NOWHERE { continue }
+                    cost += trait_error(qt, gs, traits, p, s.0, s.1)
+                }
+                if cost < best.0 { best = (cost, way.0, way.1) }
+            }
+            if best.0 < 1e30 { folds.push(best) }
+        } }
+        if folds.len() == 0 { break }
+        folds.sort_by_key({ f => f.0.to_bits() })
+
+        let want = (t.len() - goal) / 3 + 1
+        let mark = want / 2
+        let goes = same.clone()
+        let held: Vec<bool> = Vec.filled(n, false)
+        let gone: u64 = 0
+        for f in folds {
+            if gone >= want { break }
+            if mark < folds.len() && f.0 > 1.5 * folds[mark].0 && gone > want / 6 { break }
+            let a = place[f.1.to_u64()]
+            let b = place[f.2.to_u64()]
+            if held[a.to_u64()] || held[b.to_u64()] { continue }
+            if turns_over(near, p, goes, place, a, b) { mark += 1; continue }
+            let k = kind[a.to_u64()]
+            if k == SEAM {
+                let s = other_side(ring, ahead, back, f.1, f.2)
+                if s.1 == NOWHERE { continue }
+                goes[s.0.to_u64()] = s.1
+            }
+            goes[f.1.to_u64()] = f.2
+            held[a.to_u64()] = true
+            held[b.to_u64()] = true
+            gone += if k == BORDER { 1 } else { 2 }
+        }
+        if gone == 0 { break }
+
+        for i in 0..n {
+            let to = goes[i].to_u64()
+            if to == i { continue }
+            if place[i] == i.to_u32() { let r = place[to].to_u64(); qs[r] = q_add(qs[r], qs[i]) }
+            qt[to] = q_add(qt[to], qt[i])
+            for k in 0..TRAITS { let s = gs[to * TRAITS + k]; let d = gs[i * TRAITS + k]; gs[to * TRAITS + k] = Slope { x: s.x + d.x, y: s.y + d.y, z: s.z + d.z, w: s.w + d.w } }
+        }
+        follow_folds(mut ahead, goes)
+        follow_folds(mut back, goes)
+        let left: Vec<(u32, u32, u32)> = []
+        let left_mats: Vec<u32> = []
+        for i in 0..t.len() {
+            let a = goes[t[i].0.to_u64()]
+            let b = goes[t[i].1.to_u64()]
+            let c = goes[t[i].2.to_u64()]
+            if place[a.to_u64()] == place[b.to_u64()] || place[b.to_u64()] == place[c.to_u64()] || place[c.to_u64()] == place[a.to_u64()] { continue }
+            left.push((a, b, c))
+            left_mats.push(mats[i])
+        }
+        t = left
+        mats = left_mats
+    }
+    for i in 0..t.len() { out.push(Tri { a: t[i].0, b: t[i].1, c: t[i].2, mat: mats[i] }) }
+    out
+}
+
+/// The same fold on the other side of a seam.
+priv fn other_side(ring: [u32], ahead: [u32], back: [u32], from: u32, to: u32) -> (u32, u32) {
+    let s = ring[from.to_u64()]
+    (s, if ahead[from.to_u64()] == to { back[s.to_u64()] } else { ahead[s.to_u64()] })
+}
+
+priv fn follow_folds(mut next: Vec<u32>, goes: [u32]) {
+    // in order and in place, as in the original
+    for i in 0..next.len() {
+        let l = next[i]
+        if l == NOWHERE { continue }
+        let r = goes[l.to_u64()]
+        next[i] = if r != i.to_u32() { r } else if next[l.to_u64()] != NOWHERE { goes[next[l.to_u64()].to_u64()] } else { NOWHERE }
+    }
+}
+
+test "a flat sheet folds up and keeps its outline" {
+    let m = empty_mesh()
+    for y in 0..21 { for x in 0..21 {
+        m.pos.push(v3(x.to_f32() * 0.05, y.to_f32() * 0.05, 0.0))
+        m.nrm.push(v3(0.0, 0.0, 1.0))
+        m.uv.push((x.to_f32() * 0.05, y.to_f32() * 0.05))
+    } }
+    for y in 0..20u32 { for x in 0..20u32 {
+        let a = y * 21 + x
+        m.tris.push(Tri { a, b: a + 1, c: a + 22, mat: 0 })
+        m.tris.push(Tri { a, b: a + 22, c: a + 21, mat: 0 })
+    } }
+    let t = thinned(m, [0], 60)
+    assert t.len() <= 70 && t.len() >= 2
+    let area: f32 = 0.0
+    for f in t { area += v_cross(v_sub(m.pos[f.b.to_u64()], m.pos[f.a.to_u64()]), v_sub(m.pos[f.c.to_u64()], m.pos[f.a.to_u64()])).z * 0.5 }
+    assert (area - 1.0).abs() < 0.01
+}

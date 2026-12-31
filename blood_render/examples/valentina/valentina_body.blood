@@ -1,0 +1,295 @@
+namespace blood_render
+
+// Valentina's body: its skin with her tattoos, and the grey sportswear it is judged in.
+
+/// Paint `skin_body.png`: the detail of the skin picture drawn for this mesh in the tone of her neck, her nails, the
+/// spider on her left hip and the scrolls on her left forearm.
+/// Her body's tone against that of her face, as the sheets draw it.
+const VALE_TAN: Vec3 = v3(1.03, 1.05, 1.00)
+
+priv fn vale_paint_body(mut p: Sitter, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let lin = srgb_table()
+    let tb = read_floats(std.path.join(work, "tone.bin"))?
+    let tone = v_mul(v3(tb[0], tb[1], tb[2]), VALE_TAN)
+    vale_shape(mut p, work)?
+    let _ = vale_join(mut p, model, work)
+    let seam_off = by_seam(p.skin, 0)
+    let rest = texels(p.skin, 0, 1.0, SKIN_N, p.skin.pos, p.skin.nrm)
+    let nails = nails_of(p.skin, p.skin_held, p.rig)?
+    for i in 0..nails.len() { nails[i].side *= 1.25; nails[i].back *= 1.20 }
+    let toes = toe_nails(p.skin, p.skin_held, p.rig)?
+    let arm = arm_of(p.rig)?
+    let f = stand(p.rig, vale_pose(p.rig)?)
+    let elbow = stood(f, hung(1, joint_of(p.rig, "lowerarm_l")?), [p.rig.bones[joint_of(p.rig, "lowerarm_l")?].rest])[0]
+    let wrist = stood(f, hung(1, joint_of(p.rig, "hand_l")?), [p.rig.bones[joint_of(p.rig, "hand_l")?].rest])[0]
+    vale_stands(mut p)?
+    let ts = texels(p.skin, 0, 1.0, SKIN_N, p.skin.pos, p.skin.nrm)
+    let own = read_png(std.path.join(work, "in/body-skin.png"))?
+    let nm = read_png(std.path.join(work, "in/body-normal.png"))?
+    let ink = read_png(std.path.join(work, "in/ink.png"))?
+    let scrolls = read_png(std.path.join(work, "in/ink-arm.png"))?
+    // what the sheet shades: knees, collar bones, spine, navel, feet
+    let sheet = vale_sheet(work, 0)?
+    for e in sheet.eyes { sheet.deep.push(depths(p.skin.pos, p.skin.tri, e, 1774, 887)) }
+    let detail = detail_of(read_png(std.path.join(work, "in/portrait-bald-front.png"))?, lin)
+    let table = ratio_table()
+    let mean = v3(0.0, 0.0, 0.0)
+    let n: f32 = 0.0
+    for i in 0..(ts.len() / 101) { if ts[i * 101].on {
+        let q = i * 303
+        let c = v3(lin[own.data[q].to_u64()], lin[own.data[q + 1].to_u64()], lin[own.data[q + 2].to_u64()])
+        if !is_grey(c) { mean = v_add(mean, c); n += 1.0 }
+    } }
+    mean = v_scale(mean, 1.0 / std.f32.max(1.0, n))
+    let out = make_image(SKIN_N, SKIN_N, 0, 0, 0)
+    // the sheet's shades, soft at the edges of what it shows
+    let shade: Vec<(f32, f32)> = Vec.filled(SKIN_N * SKIN_N, (0.0, 0.0))
+    std.tasks.par_for_chunks_mut(mut shade, SKIN_N, { y, mut row => for x in 0..SKIN_N { let t = ts[y * SKIN_N + x]; if t.on { let g = skin_shade(sheet, lin, t.p, t.n); row[x] = (g.0 * g.1, g.1) } } })
+    let shade_a: Vec<f32> = Vec.with_capacity(shade.len())
+    let shade_b: Vec<f32> = Vec.with_capacity(shade.len())
+    for q in shade { shade_a.push(q.0); shade_b.push(q.1) }
+    box_mean(mut shade_a, SKIN_N, SKIN_N, 14, 3)
+    box_mean(mut shade_b, SKIN_N, SKIN_N, 14, 3)
+    // creases between toes and fingers lie in shadow
+    let folds = texels(p.skin, 0, 1.0, SKIN_N, creases(p.skin), seam_off)
+    let on: Vec<bool> = []
+    // the picture's outermost points are mixed with its ground: those beside them go over them
+    for i in 0..ts.len() {
+        let x = i % SKIN_N
+        on.push(ts[i].on && x > 2 && x + 3 < SKIN_N && i > 3 * SKIN_N && i + 3 * SKIN_N < ts.len() && ts[i - 2].on && ts[i + 2].on && ts[i - 2 * SKIN_N].on && ts[i + 2 * SKIN_N].on)
+    }
+    let along = v_norm(v_sub(wrist, elbow))
+    let long = v_len(v_sub(wrist, elbow))
+    let fore = v_norm(v_sub(v3(0.0, 1.0, 0.0), v_scale(along, along.y)))
+    let outer = v_cross(fore, along)
+    if outer.x > 0.0 { outer = v_scale(outer, -1.0) }
+    std.tasks.par_for_chunks_mut(mut out.data, SKIN_N * 3, { y, mut row =>
+        for x in 0..SKIN_N {
+            let j = y * SKIN_N + x
+            let t = ts[j]
+            if !t.on { continue }
+            let r = rest[j].p
+            let c = v3(lin[own.data[j * 3].to_u64()], lin[own.data[j * 3 + 1].to_u64()], lin[own.data[j * 3 + 2].to_u64()])
+            let smooth = sstep(116.0, 122.0, r.z) * sstep(20.0, 15.0, r.x.abs())
+            // the picture's own navel sits lower than the drawn one
+            let navel = if t.p.y > 3.0 { sstep(3.4, 1.5, (t.p.x * t.p.x + 0.36 * (t.p.z - 90.6) * (t.p.z - 90.6)).sqrt()) } else { 0.0 }
+            // nor its fold under the seat
+            if t.p.y < 0.0 { smooth = std.f32.max(smooth, sstep(60.0, 63.0, t.p.z) * sstep(75.0, 72.0, t.p.z)) }
+            if navel > 0.0 { smooth = std.f32.max(smooth, navel) }
+            let mix = if is_grey(c) { tone } else { v_mix(v3(c.x / mean.x * tone.x, c.y / mean.y * tone.y, c.z / mean.z * tone.z), tone, std.f32.lerp(std.f32.lerp(0.80, 0.30, std.f32.max(sstep(24.0, 27.0, r.x.abs()), sstep(12.0, 8.0, r.z))), 1.0, smooth)) }
+            let drawn = if shade_b[j] > 0.02 { (if shade[j].1 > 0.5 { shade[j].0 / shade[j].1 } else { shade_a[j] / shade_b[j] }, std.f32.min(1.0, shade_b[j]) * sstep(0.25, 0.95, shade_b[j])) } else { (1.0f32, 0.0f32) }
+            mix = v_scale(mix, std.f32.lerp(1.0, drawn.0, (if t.p.z < 52.0 { 0.95 } else { 1.20 }) * drawn.1 * (1.0 - navel) * (1.0 - sstep(0.0, -4.0, t.p.y) * sstep(58.0, 64.0, t.p.z) * sstep(76.0, 71.0, t.p.z))))
+            let fold = sstep(if r.x.abs() > 23.0 { 0.03 } else { 0.05 }, if r.x.abs() > 23.0 { 0.28 } else { 0.45 }, folds[j].p.x) * std.f32.max(sstep(9.0, 6.0, t.p.z), sstep(23.0, 25.0, r.x.abs()))
+            mix = v_mix(mix, v_mul(mix, v3(0.50, 0.33, 0.28)), 0.85 * fold)
+            mix = v_mul(skin_life(mix, t.p), v_mix(v3(1.0, 1.0, 1.0), grown_skin(detail, table, r, rest[j].n, 15.0), 0.75))
+            // the fold under her seat: a dark line, softer below it
+            let seat = seat_fold(t.p)
+            if seat.1 > 0.0 && t.p.z > 60.0 && t.p.z < 76.0 {
+                let d = seat.0
+                // faint at its outer end, darker, broader and in deeper shade towards the middle
+                let in = sstep(11.5, 2.0, t.p.x.abs())
+                let line = std.f32.exp(-d * d / (if d > 0.0 { 0.018 + 0.025 * in } else { 0.015 + 0.012 * in }))
+                let soft = std.f32.exp(-d * d / (if d > 0.0 { 1.0 + 1.0 * in } else { 0.10 + 0.50 * in }))
+                mix = v_mix(mix, v_mul(mix, v_mix(v3(0.42, 0.32, 0.28), v3(0.34, 0.25, 0.22), in)), seat.1 * std.f32.min(0.95, (0.24 + 0.70 * in) * line + (0.035 + 0.15 * in * in) * soft))
+            }
+            // Match the neck chart across the seam at the top of the chest.
+            let unslim = v3(r.x / vale_neck(r.z), r.y, r.z)
+            mix = collar_bones(v_mix(mix, seam_skin(tone, detail, table, unslim, rest[j].n), near_seam(folds[j], 9.0)), t.p)
+            let cx = t.p.x.abs()
+            // the crease behind the knee
+            let kx = (cx - 8.4) / 3.6
+            let bent_at = t.p.z - 42.9 + 0.75 * kx * kx
+            if t.p.y < 0.0 && t.n.y < -0.2 { mix = v_mix(mix, v_mul(mix, v3(0.66, 0.50, 0.44)), sstep(1.15, 0.6, kx.abs()) * (0.30 * std.f32.exp(-bent_at * bent_at / 0.022) + 0.16 * std.f32.exp(-bent_at * bent_at / 0.5))) }
+            // the navel
+            let nx = t.p.x - 0.0
+            let nz = (t.p.z - 92.2) / 1.5
+            if t.p.y > 3.0 { mix = v_mix(mix, v_mul(mix, v3(0.42, 0.26, 0.22)), 0.95 * std.f32.exp(-(nx * nx + nz * nz * 0.8) / 0.15)) }
+            // redder where bone lies near: elbows, knuckles, heels and toes
+            let bony = std.f32.max(sstep(5.5, 2.0, t.p.z), 0.32 * std.f32.exp(-v_dot(v_sub(v3(t.p.x.abs(), t.p.y, t.p.z), v3(elbow.x.abs(), elbow.y - 2.5, elbow.z)), v_sub(v3(t.p.x.abs(), t.p.y, t.p.z), v3(elbow.x.abs(), elbow.y - 2.5, elbow.z))) / 7.0))
+            mix = v_mix(mix, v_mul(mix, v3(0.98, 0.77, 0.72)), 0.45 * bony)
+            // her legs are drawn a little less orange than her arms
+            let pale = sstep(98.0, 78.0, t.p.z) * sstep(23.0, 20.0, r.x.abs())
+            mix = v_mul(mix, v3(1.0, 1.0 + 0.03 * pale, 1.0 + 0.04 * pale))
+            // a blush over knees and elbows, a few freckles
+            let knee = line_at(r.z - 38.0, 4.0) * sstep(2.0, 4.0, t.p.y) * sstep(20.0, 16.0, r.x.abs())
+            mix = v_mix(mix, v_mul(mix, v3(1.0, 0.86, 0.82)), 0.6 * knee)
+            if r.x.abs() > 24.0 && v_dot(v_sub(v3(r.x.abs(), r.y, r.z), arm.wrist), arm.way) > 0.0 { let k = v_mix(v3(1.0, 1.0, 1.0), hand_tint(arm, r, rest[j].n), std.f32.lerp(0.55, 1.15, sstep(0.85, 1.05, v_dot(v_sub(v3(r.x.abs(), r.y, r.z), arm.wrist), arm.way) / arm.long))); mix = v3(mix.x * k.x, mix.y * k.y, mix.z * k.z) }
+            // the spider lies on her as it is seen from the front, the scrolls go round the arm:
+            // the sheets show them up to its outer edge, past that they are their own mirror
+            let q: (f32, f32) = (-1.0, -1.0)
+            if t.p.z > 78.0 && t.p.z < 97.0 && t.p.x < -1.0 && t.p.x > -14.0 && t.n.y > 0.10 { q = (505.0 - t.p.x * 9.35, 40.0 + (152.3 - t.p.z) * 9.35) }
+            else if r.x < -24.0 && v_dot(t.n, outer) > -0.2 {
+                let s = 0.346 + (v_dot(v_sub(t.p, elbow), along) / long - 0.11) * 0.793
+                let round = std.f32.atan2(v_dot(t.n, outer), v_dot(t.n, fore)) / 1.5707963
+                if round > 1.0 { round = 2.0 - round }
+                if s > 0.02 && s < 0.98 && round > 0.0 { mix = v_mix(v3(0.042, 0.050, 0.061), mix, std.f32.lerp(0.12, 1.0, color_at(scrolls, lin, round, s).x)) }
+            }
+            if q.0 > 1.0 && q.0 < 1022.0 && q.1 > 1.0 && q.1 < 1534.0 { mix = v_mix(v3(0.040, 0.047, 0.057), mix, std.f32.lerp(0.06, 1.0, color_at(ink, lin, q.0 / 1024.0, q.1 / 1536.0).x)) }
+            row[x * 3] = srgb_byte(mix.x)
+            row[x * 3 + 1] = srgb_byte(mix.y)
+            row[x * 3 + 2] = srgb_byte(mix.z)
+        }
+    })
+    let plain_skin = out.data.clone()
+    paint_nails(mut out, nails, 1.0)
+    paint_nails(mut out, toes, 1.0)
+    for i in 0..out.data.len() { if out.data[i] != plain_skin[i] { out.data[i] = std.f32.lerp(plain_skin[i].to_f32(), out.data[i].to_f32(), 0.75).to_u8() } }
+    bleed(mut out, on, 8)
+    let normal = nm.clone()
+    for i in 0..(SKIN_N * SKIN_N) {
+        let c = v3(lin[own.data[i * 3].to_u64()], lin[own.data[i * 3 + 1].to_u64()], lin[own.data[i * 3 + 2].to_u64()])
+        if is_grey(c) || ts[i].on && (ts[i].p.z > 114.0 && ts[i].p.x.abs() < 14.0 || near_seam(folds[i], 9.0) > 0.1) { normal.data[i * 3] = 128; normal.data[i * 3 + 1] = 128; normal.data[i * 3 + 2] = 255 }
+        else if ts[i].on && ts[i].p.y > 3.0 && ts[i].p.x.abs() < 2.5 && ts[i].p.z > 87.0 && ts[i].p.z < 94.0 { normal.data[i * 3] = 128; normal.data[i * 3 + 1] = 128 }
+        // two charts meet round the top of the thigh
+        else if ts[i].on && ts[i].p.y < 4.0 && ts[i].p.z > 60.0 && ts[i].p.z < 80.0 && ts[i].p.x.abs() < 21.0 { normal.data[i * 3] = 128; normal.data[i * 3 + 1] = 128; normal.data[i * 3 + 2] = 255 }
+        // the sinews of the hand are too hard
+        else if rest[i].on && rest[i].p.x.abs() > 23.0 { for c in 0..2 { normal.data[i * 3 + c] = std.f32.lerp(128.0, normal.data[i * 3 + c].to_f32(), 0.18).to_u8() } }
+    }
+    // relief does not run on over the edge of a chart: there it would show as a line
+    for i in 0..on.len() { if !on[i] { normal.data[i * 3] = 128; normal.data[i * 3 + 1] = 128; normal.data[i * 3 + 2] = 255 } }
+    write_png(std.path.join(work, "skin_body.png"), out)?
+    write_png(std.path.join(work, "skin_body_n.png"), normal)?
+    "forearm $long cm from ${elbow.x} ${elbow.z} to ${wrist.x} ${wrist.z}"
+}
+
+/// Where the nails of her toes lie.
+priv fn toe_nails(p: Part, held: [Held], rig: Rig) -> Vec<NailCorner> fails { Err } {
+    let tips: Vec<Tip> = []
+    for q in [("bigtoe", 1.36f32, 1.20f32), ("indextoe", 0.85, 0.80), ("middletoe", 0.80, 0.75), ("ringtoe", 0.72, 0.68), ("littletoe", 0.62, 0.55)] {
+        let end = joint_of(rig, "${q.0}_02_r")?
+        let c = rig.bones[end].rest
+        let from = rig.bones[joint_of(rig, "${q.0}_01_r")?].rest
+        let way = v_norm(v3(c.x - from.x, c.y - from.y, 0.0))
+        let far: f32 = 0.0
+        let at = c
+        for i in 0..p.pos.len() { if held[i].b[0].to_u64() == end { let d = v_dot(v_sub(p.pos[i], c), way); if d > far { far = d; at = p.pos[i] } } }
+        // the tip lies aside of the middle: the nail does not
+        let across = v3(-way.y, way.x, 0.0)
+        let ends = (1e9f32, -1e9f32)
+        for i in 0..p.pos.len() { if held[i].b[0].to_u64() == end { let d = v_sub(p.pos[i], c); if v_dot(d, way) > 0.35 * far { let s = v_dot(d, across); ends = (std.f32.min(ends.0, s), std.f32.max(ends.1, s)) } } }
+        at = v_add(at, v_scale(across, 0.5 * (ends.0 + ends.1) - v_dot(v_sub(at, c), across)))
+        if q.0 == "bigtoe" { at = v_sub(at, v_scale(way, 0.105)) }
+        tips.push(Tip { at, way, up: v3(0.0, 0.0, 1.0), side: if q.0 == "bigtoe" { -0.13 } else { 0.0 }, wide: q.1, long: q.2 })
+    }
+    let result = nail_spots(p, tips)
+    // Round the free edge with the same arc as the cuticle.
+    for i in 0..result.len() { result[i].back = 0.45 + (result[i].back - 0.48).abs() }
+    result
+}
+
+/// Her collar bones, a hollow under each and a little light on top.
+priv fn collar_bones(c: Vec3, p: Vec3) -> Vec3 {
+    let x = p.x.abs()
+    let d = p.z - table_at([(1.0, 121.7), (2.0, 122.4), (4.5, 123.0), (8.0, 123.3), (13.0, 124.0)], x)
+    let on = sstep(0.9, 2.2, x) * sstep(13.0, 8.0, x) * sstep(-3.0, -1.5, p.y)
+    // the two sinews of the neck end in the notch between them
+    let s = x - table_at([(119.0, 0.4), (122.0, 1.0), (126.0, 2.3), (131.0, 4.3)], p.z)
+    let cord = sstep(120.8, 122.0, p.z) * sstep(131.0, 127.0, p.z) * sstep(-1.0, 1.0, p.y)
+    let shade = 0.55 * on * std.f32.exp(-(d + 0.45) * (d + 0.45) / 0.22) + 0.15 * cord * std.f32.exp(-(s + 0.45) * (s + 0.45) / 0.16)
+    v_scale(v_mix(c, v_mul(c, v3(0.76, 0.64, 0.58)), std.f32.min(1.0, shade)), 1.0 + 0.07 * on * std.f32.exp(-(d - 0.35) * (d - 0.35) / 0.25) + 0.02 * cord * std.f32.exp(-(s - 0.2) * (s - 0.2) / 0.12))
+}
+
+/// Blood under the skin, what sun left on it, and the shade between the breasts.
+priv fn skin_life(c: Vec3, p: Vec3) -> Vec3 {
+    let at = v3(p.x + 40.0, p.y + 40.0, p.z)
+    let warm = 0.6 * noise3(v_scale(at, 0.30), 561) + 0.5 * noise3(v_scale(at, 0.95), 562)
+    let grain = 0.5 * noise3(v_scale(at, 2.6), 563) + 0.7 * noise3(v_scale(at, 6.5), 564)
+    let mix = v3(c.x * (1.0 + 0.045 * grain), 1.005 * c.y * (1.0 - 0.04 * warm + 0.07 * grain), 0.96 * c.z * (1.0 - 0.06 * warm + 0.085 * grain))
+    let sun = sstep(98.0, 112.0, p.z) * std.f32.max(sstep(8.0, 13.0, p.x.abs()), sstep(110.0, 115.0, p.z)) + 0.35 * sstep(45.0, 55.0, p.z)
+    let fleck = sstep(0.50, 0.70, noise3(v_scale(at, 5.5), 565)) * sstep(-0.1, 0.4, noise3(v_scale(at, 0.8), 566))
+    mix = v_mix(mix, v_mul(mix, v3(0.80, 0.58, 0.46)), 0.55 * std.f32.min(1.0, sun) * fleck)
+    if p.y > 2.0 && p.z > 104.0 && p.z < 124.0 {
+        // darkest in the cleft; above it the shade opens like a V
+        let high = sstep(104.0, 108.0, p.z) * sstep(122.0, 114.5, p.z)
+        let x = p.x.abs() - 0.59 * std.f32.max(0.0, p.z - 113.8)
+        let line = 0.62 * std.f32.exp(-(p.x * p.x) / 0.07) * sstep(118.0, 112.5, p.z) + 0.10 * std.f32.exp(-(x * x) / 1.6)
+        mix = v_mix(mix, v_mul(mix, v3(0.56, 0.38, 0.32)), std.f32.min(0.9, line) * high)
+        // light on the upper round of each
+        let r = v3((p.x.abs() - 3.9) / 2.2, 0.0, (p.z - 114.5) / 2.6)
+        mix = v_scale(mix, 1.0 + 0.12 * std.f32.exp(-(r.x * r.x + r.z * r.z)))
+        // collar bones
+        let bar = p.z - (119.6 + 0.16 * p.x.abs())
+        let bone = sstep(1.8, 3.0, p.x.abs()) * sstep(13.5, 10.0, p.x.abs())
+        mix = v_scale(mix, 1.0 + bone * (0.06 * std.f32.exp(-bar * bar / 0.4) - 0.13 * std.f32.exp(-(bar + 1.1) * (bar + 1.1) / 0.5)))
+    }
+    mix
+}
+
+/// Each point's way to the seam between head and body, as a direction `near_seam` reads.
+priv fn by_seam(p: Part, slot: u32) -> Vec<Vec3> {
+    let tris: Vec<(u32, u32, u32)> = []
+    // the mesh is doubled along the seams of its picture: those are no edges
+    let one = same_place(p.pos)
+    for t in 0..p.slot.len() { if p.slot[t] == slot || slot == 0 { tris.push((one[p.tri[t * 3].to_u64()], one[p.tri[t * 3 + 1].to_u64()], one[p.tri[t * 3 + 2].to_u64()])) } }
+    let out: Vec<Vec3> = []
+    for d in from_edge(tris, p.pos) { out.push(v3(d, 5.0, 0.0)) }
+    out
+}
+
+/// 1 on the seam, 0 from about `wide` centimetres off it, along an uneven line.
+priv fn near_seam(t: Texel, wide: f32) -> f32 {
+    if !t.on { return 0.0 }
+    sstep(134.0, 126.0, t.p.z) * sstep(wide, 1.0, 5.0 * t.n.x / std.f32.max(0.01, t.n.y))
+}
+
+/// The skin both sides of that seam share.
+priv fn seam_skin(tone: Vec3, detail: Image, table: [f32], p: Vec3, n: Vec3) -> Vec3 {
+    v_mul(skin_life(tone, p), v_mix(v3(1.0, 1.0, 1.0), grown_skin(detail, table, p, n, 15.0), 0.75))
+}
+
+/// How deep in a fold each point lies: 0 on what is flat or round.
+priv fn creases(p: Part) -> Vec<Vec3> {
+    let sum: Vec<f32> = Vec.filled(p.pos.len(), 0.0)
+    let n: Vec<f32> = Vec.filled(p.pos.len(), 0.0)
+    for t in 0..(p.tri.len() / 3) { for c in 0..3 {
+        let i = p.tri[t * 3 + c].to_u64()
+        for d in 1..3 {
+            let v = v_sub(p.pos[p.tri[t * 3 + (c + d) % 3].to_u64()], p.pos[i])
+            sum[i] += v_dot(v, p.nrm[i]) / std.f32.max(0.01, v_len(v))
+            n[i] += 1.0
+        }
+    } }
+    let out: Vec<Vec3> = []
+    for i in 0..sum.len() { out.push(v3(if n[i] > 0.0 { std.f32.max(0.0, sum[i] / n[i]) } else { 0.0 }, 0.0, 0.0)) }
+    out
+}
+
+/// How much darker or lighter than her skin about it the sheet draws a place, and how surely.
+priv fn skin_shade(s: ValeSheet, lin: [f32], p: Vec3, n: Vec3) -> (f32, f32) {
+    let sum: f32 = 0.0
+    let all: f32 = 0.0
+    for k in 0..5 {
+        let i = if k < 4 { k } else { 2 }
+        let m: f32 = if k < 4 { 1.0 } else { -1.0 }
+        if k == 1 { continue }
+        let way = sight_axes(s.eyes[i]).2
+        let q = v3(p.x * m, p.y, p.z)
+        let c = v_dot(v3(n.x * m, n.y, n.z), way)
+        if c < 0.55 { continue }
+        let o = seen_at(s.eyes[i], q)
+        if o.0 < 16.0 || o.1 < 16.0 || o.0 > 1757.0 || o.1 > 870.0 { continue }
+        if s.deep[i].d[o.1.to_u64() * s.deep[i].w + o.0.to_u64()] > v_dot(q, way) + 0.6 { continue }
+        // her hand is drawn before her thigh, and her tattoos are laid on apart
+        if i == 2 && p.z > 60.0 && p.z < 118.0 { continue }
+        // of the arms, nothing
+        let trunk = std.f32.lerp(std.f32.lerp(if p.z < 58.0 { 19.0 } else { 14.0 }, 14.0, sstep(82.0, 92.0, p.z)), 12.5, sstep(94.0, 102.0, p.z))
+        let part = if p.z < 50.0 { 1.0 } else { sstep(trunk, trunk - 2.5, p.x.abs()) }
+        if i == 2 && p.z < 82.0 && p.z > 52.0 && p.x.abs() < 20.0 && p.y > -3.0 && p.y < 9.0 { continue }
+        if i != 3 && o.1 > 330.0 && o.1 < 418.0 && p.x < -3.0 && p.x > -24.0 { continue }
+        let near = lum(color_at(s.img, lin, o.0 / 1774.0, o.1 / 887.0))
+        // about it, on skin alone
+        let far: f32 = 0.0
+        let many: f32 = 0.0
+        let clean = true
+        for a in 0..12 { for r in [4.0f32, 11.0, 24.0, 40.0] {
+            let t = a.to_f32() * 0.5235988
+            let g = color_at(s.img, lin, (o.0 + r * t.cos()) / 1774.0, (o.1 + r * t.sin()) / 887.0)
+            if g.x > 0.17 && g.x > g.z * 1.9 && lum(g) < 0.74 { far += lum(g); many += 1.0 } else if r < 5.0 { clean = false }
+        } }
+        if !clean || many < 18.0 { continue }
+        let w = part * sstep(0.55, 0.85, c)
+        sum += w * std.num.clamp(near / (far / many), 0.55, 1.25)
+        all += w
+    }
+    if all <= 0.0 { (1.0, 0.0) } else { (sum / all, std.f32.min(1.0, all)) }
+}

@@ -1,0 +1,165 @@
+namespace blood_render
+
+// The folds of Felix's clothes as his sheets draw them: how much darker or lighter the cloth is than the cloth about it,
+// carried onto the cloth's own picture from the views that see it squarely.
+
+/// Where a posed place lies on the sheet, and how far off it is; smaller is nearer.
+priv fn on_sheet(c: Shot, p: Vec3) -> Vec3 {
+    let a = c.yaw / 57.29578
+    v3(c.at_x + (p.y * a.sin() - p.x * a.cos()) * c.px_cm, c.at_y - p.z * c.px_cm, -(p.x * a.sin() + p.y * a.cos()))
+}
+
+/// The nearest thing at every point of the sheet.
+priv fn sheet_depth(shots: [Shot], parts: [Part], w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(w * h, 1e9)
+    for c in shots { for p in parts {
+        let q: Vec<Vec3> = []
+        for x in p.pos { q.push(on_sheet(c, x)) }
+        for t in 0..(p.tri.len() / 3) {
+            if t < p.slot.len() && p.slot[t] == 9 { continue }
+            let a = q[p.tri[t * 3].to_u64()]
+            let b = q[p.tri[t * 3 + 1].to_u64()]
+            let e = q[p.tri[t * 3 + 2].to_u64()]
+            let area = (b.x - a.x) * (e.y - a.y) - (e.x - a.x) * (b.y - a.y)
+            if area.abs() < 1e-6 { continue }
+            let x0 = std.f32.max(c.x0, std.f32.min(a.x, std.f32.min(b.x, e.x))).to_u64()
+            let x1 = std.f32.min(c.x1 - 1.0, std.f32.max(a.x, std.f32.max(b.x, e.x)) + 1.0)
+            let y0 = std.f32.max(0.0, std.f32.min(a.y, std.f32.min(b.y, e.y))).to_u64()
+            let y1 = std.f32.min(h.to_f32() - 1.0, std.f32.max(a.y, std.f32.max(b.y, e.y)) + 1.0)
+            if x1 < x0.to_f32() || y1 < y0.to_f32() { continue }
+            for y in y0..=y1.to_u64() { for x in x0..=std.num.min(x1.to_u64(), w - 1) {
+                let px = x.to_f32() + 0.5
+                let py = y.to_f32() + 0.5
+                let u = ((px - a.x) * (e.y - a.y) - (e.x - a.x) * (py - a.y)) / area
+                let v = ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) / area
+                if u < -0.05 || v < -0.05 || u + v > 1.05 { continue }
+                let z = a.z + (b.z - a.z) * u + (e.z - a.z) * v
+                if z < out[y * w + x] { out[y * w + x] = z }
+            } }
+        }
+    } }
+    out
+}
+
+/// How far the drawn figure of every view stands from ours, in points of the sheet.
+priv fn sheet_shift(shots: [Shot], ours: [f32], drawn: [bool], w: u64, h: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for c in shots {
+        let best: i64 = -1
+        let at: (i64, i64) = (0, 0)
+        for dy in -5i64..=5 { for dx in -20i64..=20 {
+            let same: i64 = 0
+            let y: u64 = 200
+            while y < h - 20 {
+                let x = c.x0.to_u64() + 24
+                while x + 24 < std.num.min(c.x1.to_u64(), w) {
+                    if (ours[y * w + x] < 1e8) == drawn[(y.to_i64() + dy * 2).to_u64() * w + (x.to_i64() + dx).to_u64()] { same += 1 }
+                    x += 3
+                }
+                y += 5
+            }
+            if same > best { best = same; at = (dx, dy * 2) }
+        } }
+        out.push(at)
+    }
+    out
+}
+
+/// The drawn folds of the cloth whose colour is `tone` (0 to 255), as ln of its light, and how surely it is that cloth.
+priv fn cloth_folds(sheet: Image, tone: Vec3) -> (Vec<f32>, Vec<f32>) {
+    let n = sheet.w * sheet.h
+    let fine: Vec<f32> = Vec.filled(n, 0.0)
+    let on: Vec<f32> = Vec.filled(n, 0.0)
+    let mean = (tone.x + tone.y + tone.z) / 3.0
+    for i in 0..n {
+        let c = v3(sheet.data[i * 3].to_f32(), sheet.data[i * 3 + 1].to_f32(), sheet.data[i * 3 + 2].to_f32())
+        let l = (c.x + c.y + c.z) / 3.0
+        let hue = v_sub(v_sub(c, tone), v3(l - mean, l - mean, l - mean))
+        if (l - mean).abs() < 0.50 * mean + 10.0 && v_len(hue) < 26.0 {
+            on[i] = 1.0
+            fine[i] = (l + 6.0).ln()
+        }
+    }
+    let wide = fine.clone()
+    let far = on.clone()
+    box_mean(mut fine, sheet.w, sheet.h, 1, 2)
+    box_mean(mut on, sheet.w, sheet.h, 1, 2)
+    box_mean(mut wide, sheet.w, sheet.h, 13, 2)
+    box_mean(mut far, sheet.w, sheet.h, 13, 2)
+    for i in 0..n { fine[i] = if on[i] > 0.5 && far[i] > 0.05 { fine[i] / on[i] - wide[i] / far[i] } else { 0.0 } }
+    box_mean(mut on, sheet.w, sheet.h, 2, 1)
+    (fine, on)
+}
+
+/// Shade the cloth of tee, track top and joggers with the folds drawn on `sheet`. `posed` are the parts of `wears` in the
+/// sheet's pose, `skin` the body in it.
+pub fn draw_folds(mut wears: Vec<Wear>, posed: [Part], skin: [Part], sheet: Image, much: f32) needs { std.tasks.Tasks } {
+    let shots = felix_shots()
+    let w = sheet.w
+    let h = sheet.h
+    let all: Vec<Part> = []
+    for l in [posed, skin] { for p in l { all.push(Part { pos: p.pos.clone(), nrm: [], tri: p.tri.clone(), uv: [], slot: p.slot.clone() }) } }
+    let depth = sheet_depth(shots, all, w, h)
+    let drawn: Vec<bool> = []
+    let back = v3(sheet.data[(w * 8 + 8) * 3].to_f32(), sheet.data[(w * 8 + 8) * 3 + 1].to_f32(), sheet.data[(w * 8 + 8) * 3 + 2].to_f32())
+    for i in 0..(w * h) { drawn.push(v_len(v_sub(v3(sheet.data[i * 3].to_f32(), sheet.data[i * 3 + 1].to_f32(), sheet.data[i * 3 + 2].to_f32()), back)) > 60.0) }
+    let shift = sheet_shift(shots, depth, drawn, w, h)
+    let lin = srgb_table()
+    for k in 0..wears.len() {
+        let name = wears[k].name.clone()
+        if name != "joggers" && name != "tee" && name != "track top" && name != "track collar" { continue }
+        let n = wears[k].maps.color.w
+        let ts = texels(posed[k], 0, 0.0, n, posed[k].pos, posed[k].nrm)
+        // the cloth's colour on the sheet: the middle one of what the front view shows of it
+        let seen: [Vec<f32>; 3] = [[], [], []]
+        let i: u64 = 0
+        while i < ts.len() {
+            if ts[i].on && ts[i].n.y > 0.7 {
+                let f = on_sheet(shots[0], ts[i].p)
+                let at = ((f.y.to_i64() + shift[0].1).to_u64() * w + (f.x.to_i64() + shift[0].0).to_u64()) * 3
+                for c in 0..3 { seen[c].push(sheet.data[at + c].to_f32()) }
+            }
+            i += 97
+        }
+        if seen[0].len() < 50 { continue }
+        for c in 0..3 { seen[c].sort_by { a, b => by_f32(a, b) } }
+        let mid = seen[0].len() / 2
+        let folds = cloth_folds(sheet, v3(seen[0][mid], seen[1][mid], seen[2][mid]))
+        std.tasks.par_for_chunks_mut(mut wears[k].maps.color.data, n * 3, { y, mut row => for x in 0..n {
+            let t = ts[y * n + x]
+            if !t.on { continue }
+            let c = v3(lin[row[x * 3].to_u64()], lin[row[x * 3 + 1].to_u64()], lin[row[x * 3 + 2].to_u64()])
+            // white stripes keep clean
+            let white = sstep(0.45, 0.7, c.y)
+            let sum: f32 = 0.0
+            let all: f32 = 0.0
+            for v in 0..4 {
+                // the side view shows the right side; the left one is taken for its mirror
+                let turn: f32 = if v == 2 && t.p.x < 0.0 { -1.0 } else { 1.0 }
+                let p = v3(t.p.x * turn, t.p.y, t.p.z)
+                let a = shots[v].yaw / 57.29578
+                let face = t.n.x * turn * a.sin() + t.n.y * a.cos()
+                if face < 0.25 { continue }
+                let f = on_sheet(shots[v], p)
+                let ox = f.x.to_u64()
+                let oy = f.y.to_u64()
+                if ox < 2 || ox + 2 >= w || oy < 2 || oy + 2 >= h || depth[oy * w + ox] < f.z - 1.2 { continue }
+                let sx = f.x + shift[v].0.to_f32() - 0.5
+                let sy = f.y + shift[v].1.to_f32() - 0.5
+                if sx < 1.0 || sy < 1.0 || sx > w.to_f32() - 3.0 || sy > h.to_f32() - 3.0 { continue }
+                let at = sy.to_u64() * w + sx.to_u64()
+                let fx = sx - sx.floor()
+                let fy = sy - sy.floor()
+                let sure = std.f32.pow(face, 4.0) * sstep(0.75, 0.98, folds.1[at])
+                let d = (folds.0[at] * (1.0 - fx) + folds.0[at + 1] * fx) * (1.0 - fy) + (folds.0[at + w] * (1.0 - fx) + folds.0[at + w + 1] * fx) * fy
+                sum += d * sure
+                all += sure
+            }
+            let d = std.num.clamp(sum / std.f32.max(all, 0.20), -0.55, 0.45) * much * (1.0 - white)
+            let q = v_scale(c, d.exp())
+            row[x * 3] = srgb_byte(q.x)
+            row[x * 3 + 1] = srgb_byte(q.y)
+            row[x * 3 + 2] = srgb_byte(q.z)
+        } })
+    }
+}
