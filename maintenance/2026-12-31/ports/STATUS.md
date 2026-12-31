@@ -1,5 +1,7 @@
 # Blood ports and shared scenes
 
+Follow-up research in blood_render/PORTS.md records eight additional sources and traces a textured-metal export mismatch to Place file.blood. No runtime changes or benchmarks in this pass.
+
 Split renderer, animals, modelling, solids and verification work by file. Integration owns camera solve, shared scenes, CLI, docs and combined checks.
 
 Blood 0.0.28 on Windows, uncached native suites passed 66/66 for blood_render and 38/38 for Place. Both CLI builds passed and schema parsed as JSON.
