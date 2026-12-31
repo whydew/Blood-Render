@@ -298,7 +298,7 @@ priv fn vale_lashes(face: Part) -> Strands {
         let way_out: f32 = if ball.c.x > 0.0 { 1.0 } else { -1.0 }
         let c = if way_out > 0.0 { o.over[0] } else { o.over[o.over.len() - 1] }
         for upper in [true, false] {
-            let tufts: u64 = if upper { 58 } else { 46 }
+            let tufts: u64 = if upper { 42 } else { 34 }
             for i in 0..tufts {
                 let id = w * 1000 + i + (if upper { 0 } else { 500 })
                 // 0 at the inner corner, 1 at the outer one; further out they stand on the wing of the liner
@@ -313,13 +313,13 @@ priv fn vale_lashes(face: Part) -> Strands {
                 let a = if upper { o.over[col] } else { o.under[col] }
                 if t > 1.0 { a = on_skin(face, tri, v3(c.x + way_out * 3.1 * (t - 1.0), c.y, c.z + 0.7 * (t - 1.0))) }
                 // each is a spike: hairs which meet at its tip
-                let hairs: u64 = if upper { 6 } else { 4 }
+                let hairs: u64 = if upper { 5 } else { 3 }
                 // three and three lean together at their tips
                 let lean = -0.095 * ((i % 3).to_f32() - 1.0) * way_out
                 for h in 0..hairs {
                     let s = (h.to_f32() + 0.5) / hairs.to_f32() - 0.5
                     let l = long * (1.0 - 0.10 * s.abs() * rnd(id * 16 + h, 94))
-                    let broad = if upper { 0.110 + 0.06 * sstep(0.6, 0.9, t) } else { 0.050 }
+                    let broad = if upper { 0.066 + 0.050 * sstep(0.55, 0.9, t) } else { 0.034 }
                     for m in 0..k {
                         let u = m.to_f32() / (k - 1).to_f32()
                         // out along the lid first, then turning up, as a curl does
@@ -329,7 +329,7 @@ priv fn vale_lashes(face: Part) -> Strands {
                         out.pts.push(v3(a.x + off.x * l + s * broad * (1.0 - u) + lean * u * u, a.y + off.y * l, a.z + off.z * l))
                     }
                     out.tone.push(if upper { v3(0.050, 0.040, 0.040) } else { v3(0.120, 0.084, 0.074) })
-                    out.wide.push(if upper { 0.021 + 0.007 * sstep(0.6, 0.9, t) } else { 0.016 })
+                    out.wide.push(if upper { 0.018 + 0.006 * sstep(0.6, 0.9, t) } else { 0.013 })
                 }
             }
         }
@@ -413,7 +413,7 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
 /// Her ear in the profile: where the fit has a place of it and where the drawing does, in pixels.
 const VALE_EAR: [(f32, f32, f32, f32); 39] = [
     // the outer edge down to the lobe and up its front
-    (590.0, 445.0, 585.0, 447.0), (555.0, 437.0, 550.0, 435.0), (520.0, 455.0, 514.0, 455.0), (511.0, 480.0, 503.0, 490.0), (520.0, 515.0, 508.0, 520.0), (545.0, 545.0, 520.0, 550.0),
+    (590.0, 445.0, 585.0, 447.0), (555.0, 437.0, 550.0, 435.0), (520.0, 455.0, 514.0, 455.0), (511.0, 480.0, 503.0, 490.0), (520.0, 515.0, 510.5, 520.0), (545.0, 545.0, 517.0, 550.0),
     (570.0, 575.0, 540.0, 580.0), (595.0, 610.0, 575.0, 610.0), (622.0, 636.0, 600.0, 633.0), (645.0, 642.0, 623.0, 637.0), (664.0, 625.0, 636.0, 624.0), (664.0, 600.0, 637.0, 600.0),
     // the inner edge of the rim, the fork, the bowl, the notch and the tragus
     (523.0, 480.0, 520.0, 485.0), (530.0, 462.0, 525.0, 466.0), (558.0, 454.0, 552.0, 454.0), (590.0, 467.0, 578.0, 465.0), (611.0, 490.0, 588.0, 492.0), (614.0, 502.0, 590.0, 506.0),
@@ -442,7 +442,7 @@ priv fn vale_studio(p: Sitter, work: str) -> Studio needs { std.sys.Fs, std.task
     let surf = Surf { verts: [], tris: [] }
     add_face(mut surf, p)
     let eyes: Vec<Eyeball> = [vale_eye(p.face, 2), vale_eye(p.face, 3)]
-    Studio { rim: 0.42, surf, maps, iris: paint_iris(v3(72.0, 74.0, 76.0), 7), sclera: make_image(8, 8, 172, 144, 141), eyes, hair: no_hair(), lashes: vale_lashes(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    Studio { rim: 0.42, surf, maps, iris: paint_iris(v3(72.0, 74.0, 76.0), 7), sclera: make_image(8, 8, 160, 134, 130), eyes, hair: no_hair(), lashes: vale_lashes(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
 }
 
 /// Photograph the bald head from the portraits' cameras: `seen_front.png` and so on.

@@ -236,6 +236,11 @@ priv fn vale_paint(mut p: Sitter, model: FaceModel, work: str, again: bool) -> s
             // the edge of the lower lid is dull rose, not orange
             let under_eye = look.1 - table_at(lid.low, look.0)
             mix = v_mix(mix, v_mul(tone, v3(0.80, 0.77, 0.84)), 0.75 * eye * sstep(-2.0, -0.5, under_eye) * sstep(6.0, 3.0, under_eye) * sstep(56.0, 70.0, (look.0 - 643.0).abs()) * sstep(150.0, 140.0, (look.0 - 643.0).abs()) * (1.0 - 0.6 * rim))
+            // the groove inside the rim of her ear, softer than the edge itself
+            if ear > 0.2 && t.n.x.abs() > 0.2 {
+                let off = line_off([(526.0, 472.0), (520.0, 489.0), (524.0, 517.0), (535.0, 544.0), (552.0, 566.0), (574.0, 580.0)], beside)
+                mix = v_mix(mix, v_mul(mix, v3(0.62, 0.44, 0.40)), 0.75 * sstep(5.0, 0.5, off))
+            }
             // the pencil line about each wing of the nose
             if t.p.y > 5.0 && look.1 > 555.0 && look.1 < 625.0 {
                 let far_off = std.f32.min(line_off(VALE_WINGS[0], look), line_off(VALE_WINGS[1], look))
