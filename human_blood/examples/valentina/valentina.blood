@@ -281,11 +281,12 @@ pub fn vale_run(mut p: Sitter, model: FaceModel, work: str, cmd: str, more: [str
     else if cmd == "film" {
         let n: Vec<f32> = []
         for q in more { n.push(parse_f32_or(q, 0.0)) }
-        if n.len() < 5 { fail Err { msg: "valentina film <work> <face-model-dir> <outfit> <act 0 squat, 1 run, 2 dance> <from> <to> <skip> [height]" } }
-        vale_film(mut p, model, work, n[0].to_u64(), n[1].to_u64(), n[2].to_u64(), n[3].to_u64(), std.f32.max(1.0, n[4]).to_u64(), if n.len() > 5 { n[5] } else { 720.0 })?
+        if n.len() < 5 { fail Err { msg: "valentina film <work> <face-model-dir> <outfit> <act 0 squat, 1 run, 2 dance> <from> <to> <skip> [height [camera degrees from the front]]" } }
+        vale_film(mut p, model, work, n[0].to_u64(), n[1].to_u64(), n[2].to_u64(), n[3].to_u64(), std.f32.max(1.0, n[4]).to_u64(), if n.len() > 5 { n[5] } else { 720.0 }, if n.len() > 6 { .Some(n[6]) } else { .None })?
     }
+    else if cmd == "sway" { vale_sway(mut p, model, work)? }
     else if cmd == "hair" { vale_hair_look(mut p, model, work)? }
-    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]|trials [outfit [pose 0-7]]|film outfit act from to skip [height]" } }
+    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]|trials [outfit [pose 0-7]]|sway|film outfit act from to skip [height [camera degrees]]" } }
 }
 
 /// The bald portraits: the first guess of each camera and the last row above the choker.

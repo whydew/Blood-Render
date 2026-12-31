@@ -165,8 +165,41 @@ priv fn mark_ground(mut img: Image, back: Vec3, sh: Shot, low: f32, by: Vec3) {
     } }
 }
 
+/// Her bends at a moment of an act, `t` in seconds.
+priv fn film_moment(rig: Rig, act: u64, t: f32) -> Moment fails { Err } {
+    if act == 0 {
+        // three of them, once the camera is back
+        let r = std.f32.max(0.0, std.f32.min(2.9999, (t - 5.4) / 3.1))
+        let c = r - r.floor()
+        squat(rig, ease(0.02, 0.44, c) - ease(0.54, 0.96, c), 7.0 * (1.0 - ease(0.4, 2.6, t)))?
+    } else if act == 1 { running(rig, t / 0.75)? } else { side_step(rig, t / FILM_BEAT, ease(0.0, 0.5, t) * (1.0 - 0.8 * ease(4.6, 6.0, t)))? }
+}
+
+/// How high she leaps at a moment of the run.
+priv fn run_leap(t: f32) -> f32 { 6.0 * std.f32.max(0.0, -(12.566371 * t / 0.75 + 1.2).cos()) }
+
+/// How far the run lifts her for her feet to stand on the ground, over one stride.
+priv fn run_lifts(p: Sitter, d: ValeDressed) -> Vec<f32> needs { std.tasks.Tasks } fails { Err } {
+    let poses: Vec<Vec<Bend>> = [vale_pose(p.rig)?]
+    for i in 0..48u64 { let m = running(p.rig, i.to_f32() / 48.0)?; poses.push(m.bends.clone()) }
+    let low = std.tasks.par_map(poses, { b =>
+        let f = stand_soft(p.rig, d.soft, b)
+        let best: f32 = 1e9
+        for i in 0..p.skin.pos.len() { if p.skin.pos[i].z < 25.0 { best = std.f32.min(best, moved_by(f, d.skin[i], p.skin.pos[i]).z) } }
+        best
+    })
+    [low[0] - low[i + 1] for i in 0..48]
+}
+
+priv fn run_lift(lifts: [f32], t: f32) -> f32 {
+    let u = t / 0.75 - (t / 0.75).floor()
+    let i = (u * 48.0).to_u64() % 48
+    std.f32.lerp(lifts[i], lifts[(i + 1) % 48], u * 48.0 - (u * 48.0).floor()) + run_leap(t)
+}
+
+/// `from_side`: the camera stays there, so many degrees round from the front, and shows her from the hips up.
 /// Pictures `from` to `to` of an act (0 squat, 360 long; 1 run, 180; 2 dance, 180), every `skip`th: `film/act_NNN.png`.
-pub fn vale_film(mut p: Sitter, model: FaceModel, work: str, outfit: u64, act: u64, from: u64, to: u64, skip: u64, high: f32) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn vale_film(mut p: Sitter, model: FaceModel, work: str, outfit: u64, act: u64, from: u64, to: u64, skip: u64, high: f32, from_side: Option<f32>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = vale_dress(mut p, model, work, outfit)?
     let s = vale_studio(p, work)?
     s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
@@ -180,42 +213,47 @@ pub fn vale_film(mut p: Sitter, model: FaceModel, work: str, outfit: u64, act: u
     let held: Vec<Held> = []
     for q in d.hair.pts { let k = 0.9 * sstep(nape.z + 4.0, nape.z - 16.0, q.z); held.push(held_by(head, 1.0 - k, back, k)) }
     let floor: f32 = 1e9
-    let f0 = stand_soft(p.rig, d.soft, vale_pose(p.rig)?)
+    let f0 = vale_frames(p.rig, d, vale_pose(p.rig)?, .None)?
     for k in 0..d.wears.len() { for q in stood_by(f0, d.worn[k], d.wears[k].part.pos) { floor = std.f32.min(floor, q.z) } }
+    if outfit == 0 { for q in stood_by(f0, d.skin, p.skin.pos) { floor = std.f32.min(floor, q.z) } }
     let wide = high * 0.8
+    // two seconds ahead of the first picture her bust has found its swing
+    let start = if act == 1 { from.to_f32() / FILM_FPS - 2.0 } else { std.f32.max(0.0, from.to_f32() / FILM_FPS - 2.0) }
+    let lift: Vec<f32> = if act == 1 { run_lifts(p, d)? } else { Vec.new() }
+    let path = bust_path(p.rig, d, act, start, to.to_f32() / FILM_FPS, lift)?
+    let sways = [swings(d.spring, path[0], SWAY_HZ), swings(d.spring, path[1], SWAY_HZ)]
     let i = from
     while i < to {
         let t = i.to_f32() / FILM_FPS
-        let m = if act == 0 {
-            // three of them, once the camera is back
-            let r = std.f32.max(0.0, std.f32.min(2.9999, (t - 5.4) / 3.1))
-            let c = r - r.floor()
-            squat(p.rig, ease(0.02, 0.44, c) - ease(0.54, 0.96, c), 7.0 * (1.0 - ease(0.4, 2.6, t)))?
-        } else if act == 1 { running(p.rig, t / 0.75)? } else { side_step(p.rig, t / FILM_BEAT, ease(0.0, 0.5, t) * (1.0 - 0.8 * ease(4.6, 6.0, t)))? }
-        let f = stand_soft(p.rig, d.soft, m.bends)
+        let m = film_moment(p.rig, act, t)?
+        let k = ((t - start) * SWAY_HZ).round().to_u64()
+        let sway: [Vec3; 2] = [sways[0][k], sways[1][k]]
+        let f = vale_frames(p.rig, d, m.bends, .Some(sway))?
         let gone = m.gone
         if act == 1 {
             let low: f32 = 1e9
             for k in 0..d.wears.len() { for q in stood_by(f, d.worn[k], d.wears[k].part.pos) { low = std.f32.min(low, q.z) } }
-            gone = v3(0.0, 0.0, floor - low + 6.0 * std.f32.max(0.0, -(12.566371 * t / 0.75 + 1.2).cos()))
+            if outfit == 0 { for q in stood_by(f, d.skin, p.skin.pos) { low = std.f32.min(low, q.z) } }
+            gone = v3(0.0, 0.0, floor - low + run_leap(t))
         }
-        vale_enters(mut s, p, d, m.bends)?
+        vale_enters(mut s, p, d, m.bends, .Some(sway))?
         s.hair.pts = stood(f, held, d.hair.pts)
         for k in 0..s.hair.pts.len() {
             let u = std.f32.max(0.0, nape.z + 2.0 - d.hair.pts[k].z) / 45.0
             s.hair.pts[k] = v_add(s.hair.pts[k], v_scale(m.hair, u * u.sqrt()))
         }
         // near her face at the start of the squat and at the end of the dance
-        let near = if act == 0 { 1.0 - ease(2.6, 5.2, t) } else if act == 1 { 0.0 } else { ease(4.6, 6.7, t) }
+        let near = if from_side is .Some(_) { 0.0 } else if act == 0 { 1.0 - ease(2.6, 5.2, t) } else if act == 1 { 0.0 } else { ease(4.6, 6.7, t) }
         let face = v_add(framed(f[head], v_add(p.rig.bones[head].rest, v3(0.0, 7.0, if outfit == 11 { 7.0 } else { 6.0 }))), gone)
-        let tall: f32 = if outfit == 11 { 184.0 } else { 172.0 }
-        let whole = v3(if act == 2 { 0.35 * gone.x } else { 0.0 }, 0.0, floor + tall * 0.5)
+        let hat: f32 = if outfit == 11 { 12.0 } else { 0.0 }
+        let tall = if from_side is .Some(_) { 88.0 + hat } else { 172.0 + hat }
+        let whole = v3(if act == 2 { 0.35 * gone.x } else { 0.0 }, 0.0, floor + (if from_side is .Some(_) { 72.0 } else { 0.0 }) + tall * 0.5)
         let at = v_mix(whole, face, near)
         let far_px = high * 0.86 / tall
         let near_px = high * (if act == 0 { 0.0335 + 0.0015 * t } else { 0.0330 })
         let px = far_px * std.f32.exp(near * (near_px / far_px).ln())
-        let yaw = if act == 0 { 24.0 - 24.0 * ease(0.0, 5.2, t) + 360.0 * ease(5.0, 14.9, t) } else if act == 1 { 28.0 + 112.0 * ease(0.3, 7.2, t) } else { 22.0 * (1.0 - ease(3.6, 6.7, t)) - 22.0 * ease(0.0, 4.4, t) * (1.0 - ease(4.4, 6.7, t)) }
-        let pitch = 7.0 * (1.0 - near)
+        let yaw = if from_side is .Some(q) { q } else if act == 0 { 24.0 - 24.0 * ease(0.0, 5.2, t) + 360.0 * ease(5.0, 14.9, t) } else if act == 1 { 28.0 + 112.0 * ease(0.3, 7.2, t) } else { 22.0 * (1.0 - ease(3.6, 6.7, t)) - 22.0 * ease(0.0, 4.4, t) * (1.0 - ease(4.4, 6.7, t)) }
+        let pitch = if from_side is .Some(_) { 0.0 } else { 7.0 * (1.0 - near) }
         let img = make_image(wide.to_u64(), high.to_u64(), 0, 0, 0)
         let sh = Shot { yaw, pitch, x0: 0.0, x1: wide, at_x: wide * 0.5, at_y: high * 0.5, focus: at, px_cm: px, floor_y: 0.0, ..vale_shots()[0] }
         // the same view, told from the spot she stands on, where her shadow lies

@@ -186,7 +186,7 @@ pub fn vale_hair_look(mut p: Sitter, model: FaceModel, work: str) -> str needs {
     s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
     under_hair(mut s.maps[0].color, p.face, d.h)
     for w in d.wears { s.maps.push(Maps { gain: w.maps.gain, color: w.maps.color.clone(), normal: w.maps.normal.clone() }) }
-    vale_enters(mut s, p, d, vale_pose(p.rig)?)?
+    vale_enters(mut s, p, d, vale_pose(p.rig)?, .None)?
     let img = make_image(5016, 1254, 0, 0, 0)
     let near = make_image(1254, 1254, 0, 0, 0)
     let c = vale_sights(work)
