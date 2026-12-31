@@ -4,6 +4,36 @@ Checked on GitHub on 2026-12-30: licence files, activity and source layout. Size
 
 ## Port next
 
+### Props, buildings and animals, 2026-12-31
+
+**Start with two small builds.** Make a windowed wall and a cabinet door from the same profile operation in [Place](../skills/place/SKILL.md). Separately, pass a walking fox through the rig pipeline before building an animal generator. These are proposed checks, still to run.
+
+#### Props and buildings
+
+[fill_outline](../skills/place/engine/shape.blood#L364) takes one outline without holes. [Place scenes](../skills/place/engine/scene.blood) already position repeated pieces and [Unreal export](../skills/place/engine/unreal.blood) records their transforms. Keep windows, trim and hardware reusable.
+
+| Order | Source | Smallest useful addition and check |
+|---|---|---|
+| 1 | [Clipper2](https://github.com/AngusJohnson/Clipper2) (Boost 1.0) | Port 2D difference and offset for wall openings, panel borders and trim. Test a window entirely inside a wall and a door touching the floor. The door must become a notch, with no strip across the threshold. |
+| 2 | [earcut.hpp](https://github.com/mapbox/earcut.hpp) (ISC) | Triangulate clean profiles with inner rings if Clipper2's own triangulation fails the fixtures. Extrude both faces and connect every ring. A 4 × 3 m wall with a 1 × 2 m opening must have 10 m² on each broad face, outward normals and no open edges. |
+| 3 | [py_straight_skeleton](https://github.com/iconbuild/py_straight_skeleton) (BSD-3-Clause) | Use skeleton faces and event times for equal-pitch hip roofs. Raise each vertex by its inward travel times the slope. Check ridge height on a rectangle, then valleys on an L-shaped plan and drainage around a courtyard. |
+| 4 | [CoACD](https://github.com/SarahWeiii/CoACD) (MIT) | Try the standalone convex decomposition tool on concave props for Unreal collision. Check that a probe passes between chair legs and hits the seat. Prefer simple boxes for walls and stairs. |
+| 5 | [Manifold](https://github.com/elalish/manifold) (Apache-2.0) | Use as a reference for solid booleans when a flat profile cannot describe the cut. Try an angled through-hole in a bracket. Check volume and closed edges against a known solid before attempting a large port. |
+
+**Camera matching can start independently.** [fSpy](https://github.com/perarnia/fSpy) (GPL-3.0) solves a camera from perspective lines. Use the app externally and map its camera into a Place view. Set scale from a known span, then measure pixel error on corners withheld from calibration. This addresses the manual first step in Place.
+
+#### Animals
+
+| Order | Source | Smallest useful addition and check |
+|---|---|---|
+| 1 | [Khronos Fox](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Fox) | Compare Survey, Walk and Run separately with a reference viewer. Check bind pose, paws, spine and tail at matching times after import and export. Preserve arbitrary joint names and parentage. Model by PixelMannen (CC0), rig and animation by tomkranis and conversion by AsoboStudio and scurest (CC BY 4.0). |
+| 2 | Infinigen [carnivores](https://github.com/princeton-vl/infinigen/blob/main/src/infinigen/assets/objects/creatures/carnivore.py), [herbivores](https://github.com/princeton-vl/infinigen/blob/main/src/infinigen/assets/objects/creatures/herbivore.py) and [birds](https://github.com/princeton-vl/infinigen/blob/main/src/infinigen/assets/objects/creatures/bird.py) (BSD-3-Clause) | Study the part layouts. Build one Blood quadruped with adjustable spine, muzzle, limb lengths and tail. Check shoulder and hip placement in side and front views. Give birds their own wing and leg layout. |
+| 3 | [ozz-animation foot IK](https://github.com/guillaumeblanc/ozz-animation/tree/master/samples/foot_ik) (MIT) | Adapt the two-bone solve to one limb segment pair at a time. Supply separate paw contact intervals and hock controls. Measure stance drift and ground penetration on a ramp. The sample alone does not lock paws. |
+
+**Reuse Blood for coats.** Start with [strand clumping and cards](strand.blood). Attach roots by triangle and barycentric coordinates, paint growth direction, density and length, then vary undercoat and guard hairs separately. Test a bending shoulder, bare nose and ear edges in motion. Compare the strand silhouette with the distant card version.
+
+**Shared scene check.** Place a posed fox beside the cabinet under the window. Verify scale against the opening, paw contact with the floor and consistent shadows. Use one explicit conversion between [Studio centimetres](studio.blood#L7) and Place metres. Keep the rigged original for Unreal even if the Place preview uses a static pose.
+
 ### Renderer shortlist, 2026-12-31
 
 Start with a normal-mapped export and the Khronos checks below. These are proposals. No visual defect or speedup has been measured yet.

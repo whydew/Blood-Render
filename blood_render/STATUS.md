@@ -2,6 +2,8 @@
 
 ## 2026-12-31: renderer research
 
+Expanded [PORTS.md](PORTS.md#props-buildings-and-animals-2026-12-31) with eight more repos and the Khronos Fox fixture. Verified 11 upstream links and local references. Window, cabinet and animal checks remain proposals.
+
 Added five candidates and acceptance checks to [PORTS.md](PORTS.md#renderer-shortlist-2026-12-31). Verified ten upstream links and checked Studio, glTF export and tracing code. No renders or benchmarks run.
 
 ## 2026-12-30: evolved-bra integrated in Blood
