@@ -2,6 +2,25 @@
 
 The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports.
 
+## PBR material libraries
+
+**Ready for Place.** The [Poly Haven wood mirror](https://github.com/zuujis-cc0/polyhaven-textures-wood) hosts individual [CC0 textures](https://polyhaven.com/license). For the [American Walnut Veneer](https://polyhaven.com/a/american_walnut_veneer) test, use the [pinned 1K folder](https://github.com/zuujis-cc0/polyhaven-textures-wood/tree/f05c7edfe1f7c7a88ede052ad82093f87498b760/american_walnut_veneer/1k). Download just the three JPEGs below into the generator's working directory. Keep them there when rendering or exporting the piece.
+
+```blood
+let p = place.cabinet(0.84, 0.42, 0.84)
+p.stuffs[0] = place.Stuff {
+    name: "walnut", color: place.v3(1.0, 1.0, 1.0), rough: 1.0,
+    picture: "american_walnut_veneer_diff_1k.jpg",
+    bump: "american_walnut_veneer_nor_gl_1k.jpg",
+    rough_picture: "american_walnut_veneer_rough_1k.jpg",
+    tile: place.v2(1.0, 1.0)
+}
+```
+
+[Cabinet comparison](../assets/pr/t3/find-renderer-repos-additions/walnut.jpg) shows the original tinted, coated finish on the left and the mapped finish on the right. This replaces the whole wood material while keeping the brass. Use the OpenGL normal and separate roughness image. The packed ARM image puts occlusion in red, which [Place](../skills/place/engine/shape.blood) reads as roughness.
+
+**Character and prop presets.** [Matter Library](https://github.com/Imrsv-tools/Matter-Library) publishes CC0 materials and textures with Apache-2.0 tooling. The [humanoid folder](https://github.com/Imrsv-tools/Matter-Library/tree/d17bc3d0259dfe444f66b2188ec2d262e12766ac/MatterLibrary/materials/character/humanoid) includes eye and skin definitions. These are MaterialX/OpenPBR graphs. Blood would need a converter or baked maps to use them.
+
 ## Animation shortlist after the organic fox
 
 **First fix the last frame.** [GLTF export](gltf.blood#L245) writes sample zero again at the end of every clip, including root translation. That works for the [in-place Walk](fauna.blood#L394). A travelling clip would return to its start in the last interval. Preserve the final sample for one-shot actions and the accumulated displacement for moving loops. Test an in-place loop, a one-metre stride and a sit that stays seated. Sample immediately before and at the end with [motion](fox_motion.blood#L14).

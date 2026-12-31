@@ -15,3 +15,5 @@ OpenEXR on t3os-old-pc read the 2 by 2 float fixture exactly, including -0.5 and
 Rendered both garden views and the Walk comparison. Validated the 48-cell fox after a CLI correction round trip. Synthetic weights recovered held-out frame 12 using frames 0 and 8. No production corrections or external pose dataset used.
 
 Retained ignored generated examples in skills/place/example/out for local inspection including garden.exr, the daylight scene export, hulls and smooth fox. Removed isolated builds and temporary fixtures. Unreal editor import remains unverified.
+
+Verified Poly Haven walnut on the Place cabinet at a one-metre repeat. The local skills/place/example/out/walnut.glb embeds three images and the PR includes the comparison. Removed scratch build and source maps.
