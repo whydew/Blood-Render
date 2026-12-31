@@ -1036,7 +1036,11 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
     // the stored white is painted dim for another shader; keep its veins, set its level
     white = v3(0.56 * (0.8 + 0.2 * white.x / lum) * unit01(lum * 5.0), 0.48 * (0.75 + 0.25 * white.y / lum) * unit01(lum * 5.0), 0.425 * (0.75 + 0.25 * white.z / lum) * unit01(lum * 5.0))
     // drawn whites are dim, in the lashes' shade
-    if s.rim > 0.0 { white = v3(white.x * 0.68, white.y * 0.65, white.z * 0.66) }
+    if s.rim > 0.0 {
+        // darker towards both corners and under the upper lid
+        let dim = std.f32.lerp(0.66, 1.0, sstep(0.45, 0.88, v_dot(n, e.gaze))) * std.f32.lerp(1.0, 0.72, sstep(0.05, 0.42, n.z))
+        white = v3(white.x * 0.70 * dim, white.y * 0.65 * dim, white.z * 0.655 * dim)
+    }
     let alb = white
     if front && rho < 1.12 {
         let up = v_norm(v_sub(v3(0.0, 0.0, 1.0), v_scale(e.gaze, e.gaze.z)))
@@ -1049,7 +1053,7 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
         let c = iris_at(s.iris, (if which == 0 { x } else { -x }) * small, y * small)
         // light gathers opposite the lamp
         let glow = 1.0 + (if s.rim > 0.0 { 0.55 } else { 0.9 }) * unit01(-y * 0.8 - x * 0.2) * sstep(0.95, 0.5, rho)
-        if s.rim > 0.0 { c = v_mix(c, v3(0.080, 0.102, 0.122), 0.50 * sstep(0.36, 0.52, rho)) }
+        if s.rim > 0.0 { c = v_mix(c, v3(0.090, 0.103, 0.113), 0.50 * sstep(0.36, 0.52, rho)) }
         c = v_scale(c, glow)
         alb = v_mix(c, white, sstep(0.92, 1.08, rho))
     }

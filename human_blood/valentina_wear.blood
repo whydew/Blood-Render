@@ -58,7 +58,7 @@ priv fn vale_sheet(work: str, outfit: u64) -> ValeSheet needs { std.sys.Fs, std.
     let aside: [f32; 4] = if outfit == 11 { [-25.0, -6.0, -0.8, 0.0] } else { [0.0, 0.0, 0.0, 0.0] }
     let eyes = sheet_sights()
     for i in 0..4 { eyes[i].x += aside[i] }
-    ValeSheet { img: crisp(read_png(std.path.join(work, name))?), edge: read_png(std.path.join(work, "in/cut-${two(outfit)}.png"))?, eyes, deep: [], aside, bare: outfit == 7 || outfit == 11, straight: outfit == 7 || outfit == 0, sleeves: outfit == 2 || outfit == 3 || outfit == 5 || outfit == 8, vest: outfit == 10 || outfit == 11, print: outfit == 2 || outfit == 5 || outfit == 8 || outfit == 13, blue: outfit == 4 || outfit == 5 || outfit == 8, long: outfit == 6 || outfit == 7 || outfit == 11, hang: if outfit == 2 || outfit == 5 || outfit == 8 { 0.10 } else if outfit == 3 { 0.32 } else if outfit == 0 { 1.5 } else { 0.60 }, wrap: if outfit == 5 { 1.0 } else if outfit == 2 { -1.0 } else { 0.0 } }
+    ValeSheet { img: crisp(read_png(std.path.join(work, name))?), edge: read_png(std.path.join(work, "in/cut-${two(outfit)}.png"))?, eyes, deep: [], aside, bare: outfit == 7 || outfit == 11, straight: outfit == 7 || outfit == 0, sleeves: outfit == 2 || outfit == 3 || outfit == 5 || outfit == 8, vest: outfit == 10 || outfit == 11, print: outfit == 2 || outfit == 5 || outfit == 8 || outfit == 13, blue: outfit == 4 || outfit == 5 || outfit == 8, long: outfit == 6 || outfit == 7 || outfit == 11, hang: if outfit == 2 || outfit == 5 || outfit == 8 { 0.10 } else if outfit == 3 { 0.32 } else if outfit == 0 { 4.0 } else { 0.60 }, wrap: if outfit == 5 { 1.0 } else if outfit == 2 { -1.0 } else { 0.0 } }
 }
 
 /// Points of the sheet to the nearest edge of a layer (0 bottoms, 1 top, 2 shoes), inside positive.
@@ -270,7 +270,7 @@ priv fn drawn_cloth(body: Shell, f: [Frame], s: ValeSheet, layer: u64, keep: (Ve
     }
     let arm = calmed(c, c.arm, 160)
     let far: Vec<f32> = []
-    for i in 0..up.len() { far.push(std.f32.min(in_cloth(s, up[i], way[i], layer), if layer == 1 && !sleeves { 5.0 * (0.60 - arm[i]) } else { 9.0 })) }
+    for i in 0..up.len() { far.push(std.f32.min(in_cloth(s, up[i], way[i], layer), if layer == 1 && !sleeves { 5.0 * (0.46 - arm[i]) } else { 9.0 })) }
     far = calmed(c, far, if s.vest && layer == 1 { 20 } else if layer == 0 { 26 } else { 6 })
     // the hem is where the cloth hangs, not the skin under it
     let at = if layer == 1 && !sleeves { stood(f, c.held, c.pos) } else { up.clone() }
@@ -626,8 +626,18 @@ priv fn drawn_wear(name: str, c: Shell, f: [Frame], s: ValeSheet, layer: u64, we
 priv fn sportswear(body: Shell, f: [Frame], s: ValeSheet) -> Vec<Wear> needs { std.tasks.Tasks } {
     let grey = v3(0.16, 0.16, 0.165)
     let bra = drawn_cloth(body, f, s, 1, { p, arm, down => arm < 0.98 && p.z > 92.0 && p.z < 134.0 }, { p, n, arm, down => 0.24 }, 24, false, { p, d => if p.z < 105.0 { p.z - 101.0 } else { d } })
+    // its band is tight about the ribs
+    for i in 0..bra.pos.len() {
+        let d = v_sub(bra.pos[i], bra.under[i])
+        let far = v_len(d)
+        let q = v_mix(bra.pos[i], v_add(bra.under[i], v_scale(d, 0.3 / std.f32.max(0.3, far))), sstep(107.5, 103.5, bra.pos[i].z))
+        bra.pos[i] = v3(q.x, q.y, bra.pos[i].z)
+    }
     even_hem(mut bra, 0.16)
-    let shorts = drawn_cloth(body, f, s, 0, { p, arm, down => arm < 0.05 && p.z > 58.0 && p.z < 98.0 }, { p, n, arm, down => 0.12 }, 12, false, { p, d => if p.z > 78.0 { d } else { crotch_shut(p, p.z - short_hem(p)) } })
+    let shorts = drawn_cloth(body, f, s, 0, { p, arm, down => arm < 0.05 && p.z > 58.0 && p.z < 98.0 }, { p, n, arm, down => 0.12 }, 12, false, { p, d =>
+        // the waistband runs in one line, low in front
+        let waist = std.f32.lerp(88.2, table_at([(0.0, 83.4), (3.5, 83.7), (7.0, 84.5), (10.0, 85.8), (12.6, 87.2), (16.0, 88.0)], p.x.abs()), sstep(-5.0, 5.0, p.y))
+        if p.z > 78.0 { waist - p.z } else if p.x.abs() < 0.7 && p.z > 73.0 && p.z < 76.0 { std.f32.max(0.4, p.z - short_hem(p)) } else { p.z - short_hem(p) } })
     turn_edges(mut shorts, 0.14)
     flat_front(mut shorts)
     let low = drawn_wear("sports shorts", shorts, f, s, 0, .Jersey, grey, 1.22, false, 0.0, SURF_CLOTH)
@@ -658,6 +668,11 @@ priv fn flat_front(mut p: Shell) {
         let y = std.f32.lerp(sum[k] / std.f32.max(1.0, got[k]), sum[k + 1] / std.f32.max(1.0, got[k + 1]), q.x + 8.0 - k.to_f32()) - 0.022 * (79.0 - q.z) * (79.0 - q.z)
         p.pos[i].y = std.f32.lerp(q.y, std.f32.max(y, q.y), sstep(7.4, 4.0, q.x.abs()) * sstep(-1.0, 2.0, q.y) * sstep(79.0, 77.0, q.z))
     }
+    // the seat has no ripples
+    let y: Vec<f32> = []
+    for q in p.pos { y.push(q.y) }
+    y = calmed(p, y, 40)
+    for i in 0..p.pos.len() { let q = p.pos[i]; p.pos[i].y = std.f32.lerp(q.y, std.f32.min(q.y, y[i]), sstep(-3.0, -5.0, q.y) * sstep(68.5, 71.0, q.z) * sstep(88.0, 84.0, q.z)) }
 }
 
 /// Between her legs the drawing says nothing of the plain shorts: cloth like that above, sewn down the middle.
@@ -740,8 +755,13 @@ priv fn tie_anew(mut wears: Vec<Wear>, f: [Frame], rig: Rig) needs { std.tasks.T
             held[i] = held_mix(legs, held_by(hip.to_u64(), 1.0, 0, 0.0), rest)
         }
         let near: Vec<Vec<u32>> = Vec.filled(held.len(), [])
-        for i in 0..(wears[k].part.tri.len() / 3) { for c in 0..3 { near[wears[k].part.tri[i * 3 + c].to_u64()].push(wears[k].part.tri[i * 3 + (c + 1) % 3]); near[wears[k].part.tri[i * 3 + (c + 1) % 3].to_u64()].push(wears[k].part.tri[i * 3 + c]) } }
-        let passes = if name == "top" || name == "sports bra" { 120i32 } else { 40i32 }
+        for i in 0..(wears[k].part.tri.len() / 3) { for c in 0..3 {
+            let a = wears[k].part.tri[i * 3 + c]
+            let b = wears[k].part.tri[i * 3 + (c + 1) % 3]
+            near[a.to_u64()].push(b)
+            near[b.to_u64()].push(a)
+        } }
+        let passes = if name == "top" || name == "sports bra" { 60i32 } else { 40i32 }
         for _ in 0..passes {
             let was = held.clone()
             held = std.tasks.par_map([i for i in 0..was.len()], { i =>
@@ -1071,8 +1091,9 @@ pub fn vale_dressed(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> 
     "outfit $outfit: ${s.surf.tris.len()} triangles"
 }
 
-/// Photograph her in poses that ask much of joints and cloth, from ahead and the side: `trial_NN.png`.
-pub fn vale_trials(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+/// Photograph her in poses that ask much of joints and cloth, from ahead and the side: `trial_NN.png`; with a pose
+/// given, only that one from near, also from above: `trial_NN_P.png`.
+pub fn vale_trials(mut p: Sitter, model: FaceModel, work: str, outfit: u64, only: i32) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let d = vale_dress(mut p, model, work, outfit)?
     let s = vale_studio(p, work)?
     s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
@@ -1080,6 +1101,20 @@ pub fn vale_trials(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> s
     for w in d.wears { s.maps.push(Maps { gain: w.maps.gain, color: w.maps.color.clone(), normal: w.maps.normal.clone() }) }
     let poses = felix_trials(p.rig)?
     poses.push(("walk", felix_stride(p.rig, 0.10, false)?))
+    if only >= 0i32 && only.to_u64() < poses.len() {
+        let bends = poses[only.to_u64()].1.clone()
+        let f = stand(p.rig, bends)
+        let at = joint_of(p.rig, if only < 3i32 { "spine_04" } else { "pelvis" })?
+        let hip = framed(f[at], p.rig.bones[at].rest)
+        vale_enters(mut s, p, d, bends)?
+        let img = make_image(2700, 900, 0, 0, 0)
+        for v in [(0u64, 25.0f32, 0.0f32), (1, 90.0, 0.0), (2, 35.0, 40.0)] {
+            let x = 900.0 * v.0.to_f32()
+            shoot(mut img, s, Shot { yaw: v.1, pitch: v.2, x0: x, x1: x + 900.0, at_x: x + 450.0, at_y: 450.0, focus: hip, px_cm: 12.0, floor_y: 0.0, ..vale_shots()[0] }, 1.0, 2, 24, 100.0, hip, s.paths)
+        }
+        write_png(std.path.join(work, "trial_${two(outfit)}_$only.png"), img)?
+        return poses[only.to_u64()].0.clone()
+    }
     let img = make_image(poses.len() * 800, 800, 0, 0, 0)
     let says = "".clone()
     for i in 0..poses.len() {
@@ -1112,7 +1147,7 @@ priv fn leg_hole(p: Vec3, d: f32, short: bool) -> f32 {
 /// The hem of the sports shorts at a place.
 priv fn short_hem(p: Vec3) -> f32 {
     let x = p.x.abs()
-    std.f32.lerp(table_at([(0.0, 68.3), (2.0, 67.6), (5.0, 67.0), (8.0, 67.2), (12.0, 68.2), (17.0, 69.6)], x), table_at([(0.0, 69.3), (2.0, 68.9), (6.0, 69.6), (12.0, 71.0), (17.0, 71.7)], x), sstep(-5.0, 4.0, p.y))
+    std.f32.lerp(table_at([(0.0, 70.5), (0.7, 69.8), (1.5, 68.2), (2.6, 67.4), (5.0, 67.0), (8.0, 67.2), (12.0, 68.2), (17.0, 69.6)], x), table_at([(0.0, 70.5), (0.7, 70.1), (1.5, 69.2), (2.6, 68.8), (6.0, 69.6), (12.0, 71.0), (17.0, 71.7)], x), sstep(-5.0, 4.0, p.y))
 }
 
 /// Between her legs no view shows the cloth: there it is whole.
