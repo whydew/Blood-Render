@@ -8,6 +8,8 @@ pub fn schema_json() -> str {
     sb.push("  \"project_schema\": \"human_blood.project/v1\",\n")
     sb.push("  \"manifest_schema\": \"human_blood.manifest/v1\",\n")
     sb.push("  \"presets\": [\"default\", \"walter\", \"nora\", \"omar\"],\n")
+    sb.push("  \"bra_presets\": [\"sports_standard\", \"sports_evolved\", \"regular_standard\", \"regular_evolved\"],\n")
+    sb.push("  \"bra_commands\": [\"bra list\", \"bra info <preset> [--json]\", \"bra score --cut X --body B --side S --strap T --hard H\", \"bra render <preset> [--out bra.png] [--size 512]\"],\n")
     sb.push("  \"views\": [\"turnaround\", \"head\", \"front\", \"side\", \"back\", \"3q\"],\n")
     sb.push("  \"animations\": [\"idle\", \"tpose\", \"walk\", \"run\", \"turntable\"],\n")
     sb.push("  \"exports\": [\"obj\", \"gltf\", \"manifest_json\", \"turnaround_png\", \"walk_strip_png\"],\n")

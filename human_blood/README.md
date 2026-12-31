@@ -353,6 +353,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `wrap.blood`, `rigged.blood` | `metahuman`: Epic's meshes laid onto a person; rigged glTFs from elsewhere |
 | `anny.blood` | `person`: age, sex, weight, muscle and build from MakeHuman's shapes |
 | `sewing.blood` | Clothes sewn from GarmentCode's pattern files |
+| `bra.blood` | `bra`: parametric sports/regular bra patterns (`evolved-bra`), measured fabric/tissue constants, tightness scoring, Pareto + GP surrogate, Q1/P0 Mooney-Rivlin + ligament FEM and 2-stage membrane kernels |
 | `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
 | `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
 | `ue_bridge/import_human.py` | Brings a person into Unreal: rigged mesh, materials, hair, MetaHuman |
