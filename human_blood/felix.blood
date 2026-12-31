@@ -56,7 +56,7 @@ priv fn bald_studio(p: Sitter, work: str) -> Studio needs { std.sys.Fs, std.task
     let surf = Surf { verts: [], tris: [] }
     add_face(mut surf, p)
     let eyes: Vec<Eyeball> = [felix_eye(p.face, 2), felix_eye(p.face, 3)]
-    Studio { surf, maps, iris: paint_iris(v3(54.0, 36.0, 26.0), 1), sclera: make_image(8, 8, 148, 104, 98), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    Studio { rim: 0.0, surf, maps, iris: paint_iris(v3(54.0, 36.0, 26.0), 1), sclera: make_image(8, 8, 148, 104, 98), eyes, hair: no_hair(), lashes: face_hairs(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
 }
 
 priv fn felix_eye(face: Part, slot: u32) -> Eyeball { let e = eyeball(face, slot); e.iris = 0.63; e }
@@ -120,21 +120,32 @@ pub fn felix_look(mut p: Sitter, model: FaceModel, work: str) -> str needs { std
 
 /// One round: the head moves towards the three bald portraits. Needs `seen_*.lm` beside `seen_*.png`.
 pub fn felix_mould(mut p: Sitter, model: FaceModel, work: str, near: f32, calm: f32) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    mould_round(mut p, model, work, felix_views(), [(33u64, 852.0f32, 432.0f32), (61, 902.0, 685.0), (64, 921.0, 575.0)], [(500.0, 414.0), (436.0, 500.0), (560.0, 641.0)], near, calm)?
+}
+
+/// The portrait with its jewellery taken out, where there is one.
+pub fn clean_or_bald(work: str, view: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = std.path.join(work, "in/clean-$view.png")
+    if std.sys.Fs.exists(clean)? { clean } else { std.path.join(work, "in/portrait-bald-$view.png") }
+}
+
+/// The same for anybody: `side` are landmarks and `ear` the ear's top, back and lobe read off the side portrait.
+pub fn mould_round(mut p: Sitter, model: FaceModel, work: str, views: [(str, Sight, u64)], side: [(u64, f32, f32)], ear: [(f32, f32); 3], near: f32, calm: f32) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let x = read_floats(std.path.join(work, "face.bin")) catch { _ => Vec.filled(model.n, 0.0) }
+    while x.len() < model.n { x.push(0.0) }
     let old = read_floats(std.path.join(work, "sights.bin")) catch { _ => [] }
     let now = head_of(model, x)
     p.set_head(now)
     let nrm: Vec<Vec3> = Vec.filled(HEAD_SPOTS, v3(0.0, 0.0, 1.0))
     for i in 0..p.face_spot.len() { nrm[p.face_spot[i].to_u64()] = p.face.nrm[i] }
     let tris = head_tris(p)
-    let views = felix_views()
     let marks: Vec<Vec<Pin>> = []
     let rims: Vec<Vec<Rim>> = []
     let sights: Vec<Sight> = []
     let front: Vec<u32> = []
     for i in 0..3 {
         let c = if old.len() == 15 { Sight { yaw: old[i * 5], pitch: old[i * 5 + 1], k: old[i * 5 + 2], x: old[i * 5 + 3], y: old[i * 5 + 4] } } else { views[i].1 }
-        rims.push(drawn_rim(read_png(std.path.join(work, "in/portrait-bald-${views[i].0}.png"))?, views[i].2))
+        rims.push(drawn_rim(read_png(clean_or_bald(work, views[i].0)?)?, views[i].2))
         let l: Vec<Pin> = []
         if i < 2 {
             let mine = read_marks(std.path.join(work, "seen_${views[i].0}.lm"))?
@@ -150,8 +161,8 @@ pub fn felix_mould(mut p: Sitter, model: FaceModel, work: str, near: f32, calm: 
             }
         } else {
             // read off the drawing: corners of eye and mouth, wing of the nose, the ear
-            for q in [(33u64, 852.0f32, 432.0f32), (61, 902.0, 685.0), (64, 921.0, 575.0)] { if front[q.0] != NONE { for e in pin_at(front[q.0], q.1, q.2, 3.0) { l.push(e) } } }
-            for q in ear_points(model.base) { for e in pin_at(q.0, q.1, q.2, 5.0) { l.push(e) } }
+            for q in side { if front[q.0] != NONE { for e in pin_at(front[q.0], q.1, q.2, 3.0) { l.push(e) } } }
+            for q in ear_points(model.base, ear) { for e in pin_at(q.0, q.1, q.2, 5.0) { l.push(e) } }
         }
         marks.push(l)
         sights.push(c)
@@ -183,7 +194,7 @@ pub fn felix_mould(mut p: Sitter, model: FaceModel, work: str, near: f32, calm: 
 }
 
 /// The right ear's top, back and lobe on Creator's default head, and where the side portrait has them.
-priv fn ear_points(base: [Vec3]) -> Vec<(u32, f32, f32)> {
+priv fn ear_points(base: [Vec3], drawn: [(f32, f32); 3]) -> Vec<(u32, f32, f32)> {
     let best: [u32; 3] = [NONE, NONE, NONE]
     let far: [f32; 3] = [-1e9, -1e9, -1e9]
     for i in 0..base.len() {
@@ -191,7 +202,7 @@ priv fn ear_points(base: [Vec3]) -> Vec<(u32, f32, f32)> {
         if p.x < 7.4 || p.y > 3.0 || p.y < -5.0 || p.z < 148.0 || p.z > 162.0 { continue }
         for q in [(0u64, p.z), (1, -p.y), (2, -p.z)] { if q.1 > far[q.0] { far[q.0] = q.1; best[q.0] = i.to_u32() } }
     }
-    [(best[0], 500.0, 414.0), (best[1], 436.0, 500.0), (best[2], 560.0, 641.0)]
+    [(best[0], drawn[0].0, drawn[0].1), (best[1], drawn[1].0, drawn[1].1), (best[2], drawn[2].0, drawn[2].1)]
 }
 
 // --- the whole body ---

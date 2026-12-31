@@ -166,7 +166,7 @@ pub fn load_studio(dir: str, who: str, look: PersonLook, body: bool, with_hair: 
     let style = look.hair.clone()
     if !with_hair { style.strands = 1 }
     let hair = grow_half_up(face, head, style)
-    (Studio { surf, maps, iris: paint_iris(look.iris, 1), sclera, eyes, hair, lashes, lin: srgb_table(), paper: v3(0.973, 0.853, 0.691), paths: 0, finished: false, paint: HeadPaint { cap: look.cap, lid: look.lid, band: look.band } }, head)
+    (Studio { rim: 0.0, surf, maps, iris: paint_iris(look.iris, 1), sclera, eyes, hair, lashes, lin: srgb_table(), paper: v3(0.973, 0.853, 0.691), paths: 0, finished: false, paint: HeadPaint { cap: look.cap, lid: look.lid, band: look.band } }, head)
 }
 
 /// The three heads of the portrait sheet, 1774 x 887.

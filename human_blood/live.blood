@@ -201,7 +201,7 @@ test "a live model says what it holds" {
     let blank = make_image(2, 2, 128, 128, 128)
     let surf = Surf { verts: [flat_corner(0.0, 0.0), flat_corner(1.0, 0.0), flat_corner(0.0, 1.0)], tris: [SurfTri { a: 0, b: 1, c: 2, kind: SURF_CLOTH, tex: 0 }] }
     let hair = Strands { k: 2, pts: [v3(0.0, 5.0, 0.0), v3(0.0, 5.0, 1.0)], tone: [v3(1.0, 0.0, 0.0)], wide: [0.01], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
-    let s = Studio { surf, maps: [Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(2, 2, 128, 128, 128), normal: blank }], iris: [], sclera: make_image(2, 2, 0, 0, 0), eyes: [], hair: no_hair(), lashes: no_hair(), lin: srgb_table(), paper: v3(1.0, 1.0, 1.0), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    let s = Studio { rim: 0.0, surf, maps: [Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(2, 2, 128, 128, 128), normal: blank }], iris: [], sclera: make_image(2, 2, 0, 0, 0), eyes: [], hair: no_hair(), lashes: no_hair(), lin: srgb_table(), paper: v3(1.0, 1.0, 1.0), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
     let out = provide { std.tasks.PoolTasks } { live_model(s, hair, no_hair(), Framed { focus: v3(0.0, 0.0, 0.0), tall: 10.0, fill: 0.5, paper: v3(1.0, 1.0, 1.0) }) }
     let head: u64 = 0
     let b = out.view_of()

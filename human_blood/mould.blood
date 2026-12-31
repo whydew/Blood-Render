@@ -75,6 +75,33 @@ pub fn load_face_model(dir: str) -> FaceModel needs { std.sys.Fs } fails { std.s
     FaceModel { base, n, raw, usual }
 }
 
+/// The same model with small moves of its own beside Creator's shapes: round `count` places spread over the front and
+/// the ears, each a soft bump `wide` centimetres across that goes any way. They reach what no face of Creator's has.
+pub fn with_bumps(move m: FaceModel, count: u64, wide: f32, much: f32) -> FaceModel {
+    let at: Vec<Vec3> = []
+    let far: Vec<f32> = []
+    for p in m.base { far.push(if p.z < 139.0 || p.z > 163.0 || (p.y < 2.0 && p.x.abs() < 5.5) || p.y < -6.0 { -1.0 } else { 1e6 }) }
+    for _ in 0..count {
+        let best: u64 = 0
+        for i in 0..far.len() { if far[i] > far[best] { best = i } }
+        let c = m.base[best]
+        at.push(c)
+        for i in 0..far.len() { if far[i] >= 0.0 { let d = v_sub(m.base[i], c); far[i] = std.f32.min(far[i], v_dot(d, d)) } }
+    }
+    for c in at { for way in 0..3 {
+        for p in m.base {
+            let d = v_sub(p, c)
+            let k = 2.0 * (-v_dot(d, d) / (wide * wide)).exp()
+            let q = v3(p.x + (if way == 0 { k } else { 0.0 }), p.y + (if way == 1 { k } else { 0.0 }), p.z + (if way == 2 { k } else { 0.0 }))
+            // as Creator's files have it: x the other way
+            for v in [-q.x, q.y, q.z] { let b = v.to_bits(); for s in 0..4 { m.raw.push(((b >> (s * 8).to_u32()) & 255u32).to_u8()) } }
+        }
+        m.usual.push(much)
+        m.n += 1
+    } }
+    m
+}
+
 /// Every number in a JSON text that stands outside quotes.
 priv fn numbers_in(b: [u8]) -> Vec<f32> {
     let out: Vec<f32> = []
