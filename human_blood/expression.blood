@@ -161,7 +161,7 @@ priv fn ball_of(pos: [Vec3], tris: [Tri], slot: u32) -> Option<Eyeball> {
     } } }
     if lo.x > hi.x { return .None }
     let r = (hi.x - lo.x + hi.z - lo.z) * 0.25
-    .Some(Eyeball { c: v3((lo.x + hi.x) * 0.5, hi.y - r, (lo.z + hi.z) * 0.5), gaze: v3(0.0, 1.0, 0.0), r, iris: 0.72 })
+    .Some(Eyeball { c: v3((lo.x + hi.x) * 0.5, hi.y - r, (lo.z + hi.z) * 0.5), gaze: v3(0.0, 1.0, 0.0), r, iris: 0.72, portrait: false })
 }
 
 const MARK_CM: f32 = 0.04

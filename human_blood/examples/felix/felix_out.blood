@@ -121,8 +121,7 @@ priv fn felix_trials(rig: Rig) -> Vec<(str, Vec<Bend>)> fails { Err } {
 }
 
 /// The most any edge of a part grows, cm, and where that is on him at rest.
-priv fn most_grown(part: Part, held: [Held], f: [Frame]) -> (f32, Vec3) {
-    let pos = stood(f, held, part.pos)
+priv fn most_grown(part: Part, pos: [Vec3]) -> (f32, Vec3) {
     let most: f32 = 0.0
     let at = v3(0.0, 0.0, 0.0)
     for t in 0..part.slot.len() { for c in 0..3 {
@@ -144,9 +143,9 @@ pub fn felix_poses(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> s
     let says = ""
     for i in 0..trials.len() {
         let f = stand(p.rig, trials[i].1)
-        let g = most_grown(p.skin, p.skin_held, f)
+        let g = most_grown(p.skin, stood(f, p.skin_held, p.skin.pos))
         says = "$says${trials[i].0}: body ${g.0} cm at (${g.1.x}, ${g.1.y}, ${g.1.z})"
-        for w in d.wears { let c = most_grown(w.part, w.held, f); if c.0 > 1.0 { says = "$says; ${w.name} ${c.0} cm at (${c.1.x}, ${c.1.y}, ${c.1.z})" } }
+        for w in d.wears { let c = most_grown(w.part, stood(f, w.held, w.part.pos)); if c.0 > 1.0 { says = "$says; ${w.name} ${c.0} cm at (${c.1.x}, ${c.1.y}, ${c.1.z})" } }
         says = "$says\n"
         felix_enters(mut s, p, d, trials[i].1, -SOLE - lowest(p, d, trials[i].1))?
         if outfit == 2 { s.paper = v3(0.542, 0.766, 0.973) }

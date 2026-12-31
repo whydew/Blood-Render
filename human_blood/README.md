@@ -372,12 +372,15 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `person.blood` | MetaHuman head and body loaded from Unreal 5.9 DNA files |
 | `skinpaint.blood` | Carries drawing shading/colour back onto a surface's texture map |
 | `tailor.blood` | Clothes cut from a body's own surface with ease, folds and copied weights |
-| `felix.blood`, `felix_skin.blood`, `felix_wear.blood`, `felix_folds.blood`, `felix_grid.blood`, `felix_out.blood`, `felix_view.blood` | Felix character build: MetaHuman shaping, painted skin, four outfits, folds, grid, stride/glTF export and Blood Review view |
+| `examples/felix/felix.blood`, `examples/felix/felix_skin.blood`, `examples/felix/felix_wear.blood`, `examples/felix/felix_folds.blood`, `examples/felix/felix_grid.blood`, `examples/felix/felix_out.blood`, `examples/felix/felix_view.blood` | Felix character build: MetaHuman shaping, painted skin, four outfits, folds, grid, stride/glTF export and Blood Review view |
+| `outline_fit.blood` | Gives a standing body the outline of a drawn turnaround |
+| `examples/valentina/valentina.blood`, `examples/valentina/valentina_body.blood`, `examples/valentina/valentina_skin.blood`, `examples/valentina/valentina_detail.blood`, `examples/valentina/valentina_hair.blood`, `examples/valentina/valentina_wear.blood`, `examples/valentina/valentina_hold.blood` (what moves skin and clothes in a pose), `examples/valentina/valentina_sway.blood` (soft bones on springs), `examples/valentina/valentina_things.blood`, `examples/valentina/valentina_shoes.blood`, `examples/valentina/valentina_film.blood` | `valentina`: Valentina from her approved sheets: moulded head and fitted body, painted skin, hair, 13 outfits, hardware and footwear; `valentina trials` photographs her in eight poses that test joints and cloth; `valentina sway` lists how far soft flesh moves in each outfit; `valentina film` writes the frames of a squat, a run or a dance under a moving camera, or from one side |
 | `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
 | `transfer.blood` | Clothes take their weights from the skin under them |
 | `expression.blood` | Face shapes carried over from another face |
 | `simplify.blood` | Fewer triangles for lighter copies |
 | `export.blood` | `carry`: fitted parts and hair cards on the rig, maps, lighter copies, checks |
+| `sway.blood` | Soft flesh on damped springs, stiffer under support, for soft bones on any rig |
 | `dna_pose.blood` | Bends a MetaHuman body with its small helper bones |
 | `wrap.blood`, `rigged.blood` | `metahuman`: Epic's meshes laid onto a person; rigged glTFs from elsewhere |
 | `anny.blood` | `person`: age, sex, weight, muscle and build from MakeHuman's shapes |

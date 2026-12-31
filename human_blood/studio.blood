@@ -18,6 +18,7 @@ pub struct Maps {
 }
 
 pub struct Studio {
+    rim: f32             // how much darker skin is where it turns away, as in a drawing
     pub surf: Surf
     pub maps: Vec<Maps>
     pub iris: Vec<Vec3>      // from paint_iris
@@ -54,6 +55,7 @@ pub struct Eyeball {
     pub gaze: Vec3
     pub r: f32
     pub iris: f32       // its radius, centimetres
+    pub portrait: bool  // fitted tear ducts and gaze-relative catchlights
 }
 
 /// One figure of a sheet: from where it is seen and where it stands on the paper (all in sheet pixels).
@@ -468,7 +470,7 @@ priv fn surface_look(s: Studio, t: SurfTri, hb: f32, hc: f32, v: Vec3) -> Shown 
     if t.kind == SURF_CARUNCLE {
         // wet pink rim; under the upper lashes it is dark
         let top = sstep(0.10, 0.30, p.z - s.eyes[0].c.z)
-        alb = v_mix(v3(0.46, 0.17, 0.13), v3(0.045, 0.022, 0.018), top)
+        alb = v_mix(if s.eyes[0].portrait { v3(0.32, 0.135, 0.11) } else { v3(0.46, 0.17, 0.13) }, v3(0.045, 0.022, 0.018), top)
         rough = 0.28
     } else if t.kind == SURF_METAL || t.kind == SURF_RUBBER {
         alb = color_at(s.maps[t.tex.to_u64()].color, s.lin, 0.5, 0.5)
@@ -481,7 +483,7 @@ priv fn surface_look(s: Studio, t: SurfTri, hb: f32, hc: f32, v: Vec3) -> Shown 
             alb = v_scale(alb, 0.16)
         }
         f0 = if t.kind == SURF_METAL { 0.62 } else { 0.045 }
-    } else if t.kind == SURF_SKIN || t.kind == SURF_CLOTH {
+    } else if t.kind == SURF_SKIN || t.kind == SURF_CLOTH || t.kind == SURF_LEATHER {
         let m = s.maps[t.tex.to_u64()]
         alb = if t.kind == SURF_SKIN { skin_color(s, t.tex, u, w) } else { v_mul(color_at(m.color, s.lin, u, w), m.gain) }
         let q = normal_at(m.normal, u, w)
@@ -494,6 +496,9 @@ priv fn surface_look(s: Studio, t: SurfTri, hb: f32, hc: f32, v: Vec3) -> Shown 
             let lip = sstep(0.36, 0.24, red) * sstep(0.10, 0.2, alb.x)
             rough = 0.50 - 0.16 * lip
             wrap = v3(0.12, 0.06, 0.04)
+        } else if t.kind == SURF_LEATHER {
+            rough = 0.46
+            f0 = 0.045
         } else {
             rough = 0.82
             fuzz = 0.35
@@ -516,6 +521,7 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
     let fuzz = look.fuzz
     let shine = look.shine
     let ndv = std.f32.max(0.05, v_dot(n, v))
+    if s.rim > 0.0 && t.kind == SURF_SKIN { let e = s.rim * std.f32.pow(1.0 - ndv, 2.2); alb = v3(alb.x * (1.0 - e), alb.y * (1.0 - 1.25 * e), alb.z * (1.0 - 1.4 * e)) }
     let irr = v3(0.0, 0.0, 0.0)
     let spec = v3(0.0, 0.0, 0.0)
     let o = v_add(p, v_scale(ng, 0.10))
@@ -1030,6 +1036,13 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
     let lum = (white.x + white.y + white.z) * 0.3333
     // the stored white is painted dim for another shader; keep its veins, set its level
     white = v3(0.56 * (0.8 + 0.2 * white.x / lum) * unit01(lum * 5.0), 0.48 * (0.75 + 0.25 * white.y / lum) * unit01(lum * 5.0), 0.425 * (0.75 + 0.25 * white.z / lum) * unit01(lum * 5.0))
+    // drawn whites are dim, in the lashes' shade
+    if s.rim > 0.0 {
+        // darker towards the outer corner and under the upper lid
+        let inner = sstep(0.1, 0.4, if e.c.x > 0.0 { -n.x } else { n.x })
+        let dim = std.f32.lerp(std.f32.lerp(0.66, 1.0, inner), 1.0, sstep(0.45, 0.88, v_dot(n, e.gaze))) * std.f32.lerp(1.0, 0.72, sstep(0.05, 0.42, n.z))
+        white = if e.portrait { v3(white.x * 0.84 * dim, white.y * 0.78 * dim, white.z * 0.78 * dim) } else { v3(white.x * 0.70 * dim, white.y * 0.65 * dim, white.z * 0.655 * dim) }
+    }
     let alb = white
     if front && rho < 1.12 {
         let up = v_norm(v_sub(v3(0.0, 0.0, 1.0), v_scale(e.gaze, e.gaze.z)))
@@ -1037,9 +1050,12 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
         let x = v_dot(off, rt) / ri
         let y = v_dot(off, up) / ri
         // the two eyes are not twins
-        let c = iris_at(s.iris, if which == 0 { x } else { -x }, y)
+        // her pupils are drawn small
+        let small = if s.rim > 0.0 { std.f32.lerp(1.15, 1.0, sstep(0.36, 0.95, rho)) } else { 1.0 }
+        let c = iris_at(s.iris, (if which == 0 { x } else { -x }) * small, y * small)
         // light gathers opposite the lamp
-        let glow = 1.0 + 0.9 * unit01(-y * 0.8 - x * 0.2) * sstep(0.95, 0.5, rho)
+        let glow = 1.0 + (if s.rim > 0.0 { 0.55 } else { 0.9 }) * unit01(-y * 0.8 - x * 0.2) * sstep(0.95, 0.5, rho)
+        if s.rim > 0.0 { c = v_mix(c, v3(0.090, 0.103, 0.113), 0.50 * sstep(0.36, 0.52, rho)) }
         c = v_scale(c, glow)
         alb = v_mix(c, white, sstep(0.92, 1.08, rho))
     }
@@ -1054,6 +1070,17 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64) -> L
     let alb = look.alb
     // the upper lid and its lashes keep light off the top of the eye
     alb = v_scale(alb, 1.0 - 0.45 * sstep(0.05, 0.42, n.z - e.gaze.z))
+    if s.rim > 0.0 {
+        // a drawn eye is a ball between lids: shaded far down from the upper one and into both corners, pink in the inner
+        let inward = if e.c.x > 0.0 { -n.x } else { n.x }
+        alb = v_scale(alb, (1.0 - 0.42 * sstep(-0.05, 0.34, n.z - e.gaze.z)) * (1.0 - (if inward > 0.0 { 0.10 } else { 0.38 }) * sstep(0.62, 0.95, inward.abs())))
+        if e.portrait {
+            // The tear duct narrows the exposed white at the inner corner.
+            let duct = sstep(0.25, 0.54, inward + 0.48 * (n.z - e.gaze.z + 0.10).abs())
+            alb = v_mix(alb, v3(0.32, 0.135, 0.105), duct)
+            alb = v_scale(alb, 1.0 - 0.25 * sstep(0.65, 0.91, -inward))
+        } else { alb = v_mix(alb, v_mul(alb, v3(1.10, 0.72, 0.66)), sstep(0.50, 0.80, inward)) }
+    }
     let irr = v3(0.0, 0.0, 0.0)
     let o = v_add(p, v_scale(n, 0.05))
     for i in 0..st.lamps.lights.len() {
@@ -1063,13 +1090,15 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64) -> L
         // several looks at the shadow: on the plain white of an eye a single one shows as grain
         let vis: f32 = 0.0
         for q in 0..6 { vis += lit(l, st, i, o, rnd(seed * 8 + q, i.to_u32() * 2 + 300) * 3.0 - 1.5, rnd(seed * 8 + q, i.to_u32() * 2 + 301) * 3.0 - 1.5, 0.12, 2.6) / 6.0 }
+        // where the drawn lids lie closer than hers the ball's edge would stand out as a grey line
+        if s.rim > 0.0 { vis = std.f32.lerp(vis, 1.0, 0.55) }
         irr = v_add(irr, v_scale(l.rad, vis * ndl))
     }
-    Lit { irr, alb, spec: eye_glint(e, st.v, n, look.fuzz) }
+    Lit { irr, alb, spec: eye_glint(e, st.v, n, look.fuzz, s.rim > 0.0) }
 }
 
 /// The lamps mirrored in an eye at `n`; `rho` is how far out of the iris that is.
-priv fn eye_glint(e: Eyeball, view: View, n: Vec3, rho: f32) -> Vec3 {
+priv fn eye_glint(e: Eyeball, view: View, n: Vec3, rho: f32, round: bool) -> Vec3 {
     let v = view.d
     let flat = v_sub(n, v_scale(e.gaze, v_dot(n, e.gaze)))
     let shine: f32 = if rho < 1.12 { 1.0 } else { 0.6 }
@@ -1082,10 +1111,10 @@ priv fn eye_glint(e: Eyeball, view: View, n: Vec3, rho: f32) -> Vec3 {
     let rz = v_dot(r, view.d)
     let spec: f32 = 0.0
     if rz > 0.0 {
-        let a = (rx + 0.30).abs()
-        let b = (ry - 0.46).abs()
-        spec = 0.95 * sstep(0.14, 0.09, a) * sstep(0.17, 0.11, b)
-        spec = spec + 0.10 * sstep(0.22, 0.12, (rx - 0.5).abs()) * sstep(0.3, 0.2, (ry - 0.15).abs())
+        let a = (rx + (if round && e.portrait { 0.24 - 1.7 * v_dot(e.gaze, view.r) } else if round { 0.02 } else { 0.30 })).abs()
+        let b = (ry - (if round && e.portrait { 0.29 + 1.35 * e.gaze.z } else if round { 0.20 } else { 0.46 })).abs()
+        spec = if round && e.portrait { 0.46 * sstep(0.165, 0.04, (a * a + 0.7 * b * b).sqrt()) } else if round { 0.50 * sstep(0.150, 0.05, (a * a + 0.7 * b * b).sqrt()) } else { 0.95 * sstep(0.14, 0.09, a) * sstep(0.17, 0.11, b) }
+        if !round { spec += 0.10 * sstep(0.22, 0.12, (rx - 0.5).abs()) * sstep(0.3, 0.2, (ry - 0.15).abs()) }
     }
     let sky = 0.018 * unit01(ry + 0.4)
     let k = (spec + sky) * shine
@@ -1204,7 +1233,7 @@ priv fn draw_surface(mut band: [Hit], w: u64, y0: u64, s: Surf, film: [Vec3], sh
                     if sy > sh.cut_y - 120.0 && std.f32.max(sh.hair_l - sx, sx - sh.hair_r) - in > 4.0 + fine { z = z + 30.0 }
                 }
                 // cloth lies on the skin even where the fit has let it sink in a little
-                if t.kind == SURF_CLOTH { z = z - sunk }
+                if t.kind == SURF_CLOTH || t.kind == SURF_LEATHER { z = z - sunk }
                 if z >= band[at].z { continue }
                 if sh.cut_y > 0.0 && cut_off(sh, sh.x0 + x.to_f32() / kk, y.to_f32() / kk, rnd(y * 65536 + x, 88)) { continue }
                 band[at] = Hit { z, id: ti.to_u32(), b: w1, c: w2 }
@@ -1291,6 +1320,7 @@ pub fn shoot_under(mut img: Image, s: Studio, mut lamps: Lamps, sh: Shot, k: f32
     }
     let hl = light_strands(s.hair, st, 1.55, hair_seen)
     let ll = light_strands(s.lashes, st, 1.55, lash_seen)
+    if s.rim > 0.0 { for i in 0..ll.len() { ll[i] = v_scale(ll[i], 0.4) } }
     st.hair_lit = hl
     st.lash_lit = ll
     std.tasks.par_for_chunks_mut(mut acc, w * rows, { ci, mut out =>

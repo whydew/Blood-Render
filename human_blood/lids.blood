@@ -56,9 +56,12 @@ pub fn DrawnEye.holds(e: DrawnEye, q: (f32, f32), more: f32) -> bool {
 }
 
 /// Roll the lids round the ball until the eye opens as it is drawn.
-pub fn fit_lids(mut pos: [Vec3], tri: [u32], ball: Eyeball, s: Sight, want: DrawnEye) {
+pub fn fit_lids(mut pos: [Vec3], tri: [u32], ball: Eyeball, s: Sight, want: DrawnEye) { roll_lids(mut pos, tri, ball, s, want, 3, false) }
+
+/// `shut` also closes what is open past the drawn corners.
+pub fn roll_lids(mut pos: [Vec3], tri: [u32], ball: Eyeball, s: Sight, want: DrawnEye, times: u64, shut: bool) {
     let e = sight_axes(s)
-    for _ in 0..3 {
+    for _ in 0..times {
         let o = opening_of(pos, tri, ball, s)
         if o.x.len() < 40 { return }
         let first = std.f32.max(o.x[0], want.up[0].0)
@@ -66,7 +69,7 @@ pub fn fit_lids(mut pos: [Vec3], tri: [u32], ball: Eyeball, s: Sight, want: Draw
         let up: Vec<(f32, f32)> = []
         let low: Vec<(f32, f32)> = []
         // means of seven columns, for a mesh has corners
-        for i in 28..(o.x.len() - 28) { if i % 8 == 0 && o.x[i] > first && o.x[i] < last {
+        for i in 28..(o.x.len() - 28) { if i % 8 == 0 && (shut || (o.x[i] > first && o.x[i] < last)) {
             let u: f32 = 0.0
             let l: f32 = 0.0
             for j in 0..7 { u += o.up[i - 24 + j * 8] / 7.0; l += o.low[i - 24 + j * 8] / 7.0 }

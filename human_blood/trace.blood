@@ -301,7 +301,7 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
             let ng = l.ng
             if v_dot(n, eye) < 0.02 { n = v_norm(v_add(n, v_scale(eye, 0.05 - v_dot(n, eye)))) }
             let ndv = std.f32.max(0.02, v_dot(n, eye))
-            if tri.kind == SURF_EYE && step == 0 { got = v_add(got, eye_glint(s.eyes[tri.tex.to_u64()], v, l.n, l.fuzz)) }
+            if tri.kind == SURF_EYE && step == 0 { got = v_add(got, eye_glint(s.eyes[tri.tex.to_u64()], v, l.n, l.fuzz, s.rim > 0.0)) }
             let m = std.f32.max(0.0, 1.0 - ndv)
             // a dull surface never turns into a mirror at its edge
             let f = l.f0 + (std.f32.max(1.0 - l.rough, l.f0) - l.f0) * m * m * m * m * m

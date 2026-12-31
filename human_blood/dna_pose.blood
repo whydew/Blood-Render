@@ -366,6 +366,77 @@ pub fn bend_dna(d: Dna, m: DnaMoves, bends: [(str, Vec3)], small: bool) -> Mesh 
     out
 }
 
+/// A MetaHuman body whose small bones another rig with the same bones may use.
+pub struct SoftRig { d: Dna, m: DnaMoves }
+
+pub fn soft_rig(body: str) -> SoftRig needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read(body)?
+    SoftRig { d: read_dna(raw)?, m: read_dna_moves(raw)? }
+}
+
+/// `stand`, with the small bones following as they do in Unreal: hips, knees and shoulders stay full. `rig` is in
+/// centimetres and may have other proportions than the file.
+pub fn stand_soft(rig: Rig, s: SoftRig, bends: [Bend]) -> Vec<Frame> {
+    let nb = rig.bones.len()
+    let axes = s.d.axes
+    let c = 100.0 * s.d.unit
+    // the file may count its axes the other way round
+    let hand: f32 = if v_dot(v_cross(axes[0], axes[1]), axes[2]) > 0.0 { 1.0 } else { -1.0 }
+    let from: Vec<u64> = []
+    for n in rig.names { from.push(s.d.names.index_of(n) ?? NONE.to_u64()) }
+    let rest: Vec<Quat> = []
+    let own: Vec<Quat> = []
+    let turns: Vec<Quat> = Vec.filled(s.d.names.len(), q_none())
+    for j in 0..nb {
+        let spun = if from[j] == NONE.to_u64() { q_none() } else { s.d.spun[from[j]] }
+        let up = rig.bones[j].parent
+        let q = if up < 0 { spun } else { q_mul(rest[up.to_u64()], spun) }
+        rest.push(q)
+        let r = q_none()
+        for b in bends { if b.bone == rig.names[j] {
+            let a = v_norm(dna_filed(b.axis, axes))
+            let half = hand * b.deg / 57.29578 * 0.5
+            r = q_mul(Quat { x: a.x * half.sin(), y: a.y * half.sin(), z: a.z * half.sin(), w: half.cos() }, r)
+        } }
+        let t = q_unit(q_mul(q_back(q), q_mul(r, q)))
+        own.push(t)
+        if from[j] != NONE.to_u64() { turns[from[j]] = t }
+    }
+    let fix = dna_fixes(s.m, s.d.names, turns)
+    let none = DnaFix { at: v3(0.0, 0.0, 0.0), turn: q_none(), size: v3(1.0, 1.0, 1.0) }
+    let turn: Vec<Quat> = []
+    let place: Vec<Vec3> = []
+    let size: Vec<Vec3> = []
+    let out: Vec<Frame> = []
+    for j in 0..nb {
+        let e = if from[j] == NONE.to_u64() { none } else { fix[from[j]] }
+        let here = v_scale(dna_filed(rig.bones[j].rest, axes), 1.0 / c)
+        let up = rig.bones[j].parent
+        let mine = q_mul(own[j], e.turn)
+        if up < 0 {
+            turn.push(q_mul(rest[j], mine))
+            place.push(v_add(here, e.at))
+            size.push(e.size)
+        } else {
+            let p = up.to_u64()
+            let k = size[p]
+            let by = v_add(q_turned(q_back(rest[p]), v_sub(here, v_scale(dna_filed(rig.bones[p].rest, axes), 1.0 / c))), e.at)
+            turn.push(q_mul(turn[p], q_mul(q_mul(q_back(rest[p]), rest[j]), mine)))
+            place.push(v_add(place[p], q_turned(turn[p], v3(by.x * k.x, by.y * k.y, by.z * k.z))))
+            size.push(v3(k.x * e.size.x, k.y * e.size.y, k.z * e.size.z))
+        }
+        let goes: Vec<Vec3> = []
+        for v in [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)] {
+            let l = q_turned(q_back(rest[j]), dna_filed(v, axes))
+            goes.push(dna_turned(q_turned(turn[j], v3(l.x * size[j].x, l.y * size[j].y, l.z * size[j].z)), axes, 1.0))
+        }
+        let f = Frame { x: goes[0], y: goes[1], z: goes[2], at: v3(0.0, 0.0, 0.0) }
+        f.at = v_sub(dna_turned(place[j], axes, c), framed(f, rig.bones[j].rest))
+        out.push(f)
+    }
+    out
+}
+
 /// A direction here in the axes of the file.
 priv fn dna_filed(v: Vec3, axes: [Vec3; 3]) -> Vec3 { v3(v_dot(v, axes[0]), v_dot(v, axes[1]), v_dot(v, axes[2])) }
 
