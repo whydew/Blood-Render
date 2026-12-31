@@ -653,17 +653,21 @@ pub fn main() -> u8 {
             }
 
             if cmd == "dna" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--plain] [--out new.dna|model.gltf|model.obj]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 …'] [--face 'jawOpen=0.5 eyeBlinkL=1 …'] [--plain] [--controls] [--out new.dna|model.gltf|model.obj]" } }
                 let out_path = ""
                 let shape = ""
                 let bend = ""
+                let face = ""
+                let list = false
                 let small = true
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--plain" { small = false }
+                    if args[i] == "--controls" { list = true }
                     if i + 1 == args.len() { break }
                     if args[i] == "--out" { out_path = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--bend" { bend = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--face" { face = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--shape" { shape = args[i + 1].clone(); i += 2; continue }
                     i += 1
                 }
@@ -671,6 +675,19 @@ pub fn main() -> u8 {
                 let d = blood_render.read_dna(raw)?
                 for p in d.parts { if p.fine { std.sys.Stdio.write_out("  ${p.name}: ${p.mesh.pos.len()} vertices, ${p.mesh.tris.len()} triangles, ${p.morphs.len()} blend shapes\n")? } }
                 std.sys.Stdio.write_out("${args[1]}: ${d.names.len()} bones\n")?
+                if list || face.len() > 0 {
+                    let m = blood_render.read_dna_moves(raw)?
+                    if list {
+                        for c in m.controls { std.sys.Stdio.write_out("control $c\n")? }
+                        for c in m.face.sliders { std.sys.Stdio.write_out("slider $c\n")? }
+                    }
+                    if m.face.nets > 0 { std.sys.Stdio.write_out("${m.face.nets} controls are set by neural networks, which are not run\n")? }
+                    if face.len() > 0 {
+                        let set = blood_render.parse_face(m.face, m.controls, face)?
+                        let w = blood_render.wrinkle_weights(m.face, blood_render.dna_controls(m, d.names, blood_render.dna_turns(d, blood_render.parse_bends(bend)?)?, set))
+                        for k in 0..w.len() { if w[k] > 0.0 { std.sys.Stdio.write_out("wrinkle map ${m.face.maps[k]}: ${w[k]}\n")? } }
+                    }
+                }
                 if shape.len() > 0 {
                     if !out_path.ends_with(".dna") { fail blood_render.Err { msg: "--shape writes a DNA file: give --out new.dna" } }
                     let pos = if shape.ends_with(".obj") { blood_render.load_obj(shape, 0)?.pos } else {
@@ -679,9 +696,12 @@ pub fn main() -> u8 {
                     let n = blood_render.reshape_dna(mut raw, d, pos)?
                     std.sys.Fs.write(out_path, raw)?
                     std.sys.Stdio.write_out("moved $n points -> $out_path\n")?
-                } else if bend.len() > 0 && !out_path.ends_with(".obj") { fail blood_render.Err { msg: "--bend writes a bent shape: give --out model.obj" }
+                } else if (bend.len() > 0 && !out_path.ends_with(".obj")) || (face.len() > 0 && out_path.len() > 0 && !out_path.ends_with(".obj")) { fail blood_render.Err { msg: "--bend and --face write a moved shape: give --out model.obj" }
                 } else if out_path.ends_with(".obj") {
-                    blood_render.write_obj(out_path, if bend.len() == 0 { blood_render.dna_mesh(d, false) } else { blood_render.bend_dna(d, blood_render.read_dna_moves(raw)?, blood_render.parse_bends(bend)?, small)? })?
+                    blood_render.write_obj(out_path, if bend.len() + face.len() == 0 { blood_render.dna_mesh(d, false) } else {
+                        let m = blood_render.read_dna_moves(raw)?
+                        blood_render.bend_dna(d, m, blood_render.parse_bends(bend)?, blood_render.parse_face(m.face, m.controls, face)?, small)?
+                    })?
                 } else if out_path.ends_with(".gltf") {
                     let stem = blood_render.path_stem(out_path)
                     let bin_path = "${out_path[..(out_path.len() - 5)]}.bin"

@@ -220,6 +220,17 @@ Bend a body as Unreal does, with the small bones that keep knees, elbows and sho
 .\blood_render.exe dna SKM_Body.dna --bend 'calf_l=0,0,-90 lowerarm_r=0,0,60' --out bent.obj    # --plain leaves the small bones out
 ```
 
+Move a face with its own rig: bones, corrections where controls meet, and wrinkle maps:
+
+```powershell
+.\blood_render.exe dna SKM_Face.dna --controls                           # the names this file knows
+.\blood_render.exe dna SKM_Face.dna --face 'jawOpen=0.4 eyeBlinkL=1 CTRL_L_brow_raiseIn.ty=0.8' --bend 'head=0,0,20' --out face.obj
+```
+
+- `--face` takes face controls (`jawOpen`, 0 to 1) and the sliders of the animator's board (`CTRL_C_jaw.ty`, -1 to 1). It prints how strongly each wrinkle map shows, also without `--out`.
+- Controls set by neural networks are not run; the command says so when a file has them.
+- The DNA files are Epic's and under Epic's terms: keep them, and shapes made from them, out of this repository.
+
 - `--shape` takes an `.obj` that `dna` wrote and you edited, with its points in the same order, or a project whose `base_mesh` is that `.dna`, with landmarks to sculpt it.
 - Only the finest level of detail is read and changed. Files of version 2.2 and later work; older ones are refused.
 - In Unreal, attach the new file with `unreal.DNAImporterLibrary.import_and_attach_dna(file, skeletal_mesh, True)`. The engine's own files are in `Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA`.
@@ -381,6 +392,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `simplify.blood` | Fewer triangles for lighter copies |
 | `export.blood` | `carry`: fitted parts and hair cards on the rig, maps, lighter copies, checks |
 | `sway.blood` | Soft flesh on damped springs, stiffer under support, for soft bones on any rig |
+| `dna_face.blood` | Moves a MetaHuman face from its controls or sliders, with its wrinkle maps |
 | `dna_pose.blood` | Bends a MetaHuman body with its small helper bones |
 | `wrap.blood`, `rigged.blood` | `metahuman`: Epic's meshes laid onto a person; rigged glTFs from elsewhere |
 | `anny.blood` | `person`: age, sex, weight, muscle and build from MakeHuman's shapes |

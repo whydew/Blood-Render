@@ -29,7 +29,7 @@ pub fn schema_json() -> str {
     sb.push("    \"compare\": \"compare <a.json> <b.json> --out cmp.png [--size PX]\",\n")
     sb.push("    \"crop-compare\": \"crop-compare <drawing> <render> <x> <y> <w> <h> [--out crop_compare.png] [--gap 8] [--px-cm PX_PER_CM]\",\n")
     sb.push("    \"metahuman\": \"metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]\",\n")
-    sb.push("    \"dna\": \"dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 ...'] [--out new.dna|model.gltf|model.obj]\",\n")
+    sb.push("    \"dna\": \"dna <file.dna> [--shape edited.obj|character.json] [--bend 'calf_l=0,0,-90 ...'] [--face 'jawOpen=0.4 eyeBlinkL=1 ...'] [--controls] [--out new.dna|model.gltf|model.obj]\",\n")
     sb.push("    \"pose\": \"pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\",\n")
     sb.push("    \"trials\": \"trials <who|file|rigged.gltf> [--pose NAME] [--out trials.png] [--size PX]\",\n")
     sb.push("    \"frames\": \"frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\",\n")
