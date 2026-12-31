@@ -3,10 +3,12 @@ namespace place.tool
 const HELP: str = """
     place info <piece.pm>
     place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q]     one piece in studio light, no scene
-    place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1]
+    place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1] [film=<out.film>]
           part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
           lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
           grid: colours in numbers, of 6 x 6 fields and of each thing, worst first. Whole pictures are kept in .scores beside the scene: WORSE names what an earlier draft of the same width had better
+          film: also keep the light itself, before exposure and tone, for mix
+    place mix <scene.txt> <view> <out.png> <a.film>=r,g,b <b.film>=r,g,b ... [pair=1] [grid=1]     lamps tried without tracing: one film for each lamp, shot with the other lamps and the sky off, each times a colour factor. Tone comes from the scene. A stuff that glows is in every film: `gain all <stuff>!=0,0,0` in all scenes but one
     place metres <scene.txt> <view> <px,py> ... [x=|y=|z=<metres>] [own=<piece>]     pixels of the photograph to metres, and how far apart they are
           with a plane, x=, y= or z=: where they meet it, no model needed. Without: where they meet our model. own: in that piece's own axes, chair#2 is the second chair
     place pixels <scene.txt> <view> <x,y,z> ... [own=<piece>]     metres to pixels of the photograph
