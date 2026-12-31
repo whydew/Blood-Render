@@ -1,6 +1,11 @@
 namespace place.tool
 
 const HELP: str = """
+    place kit panel|facade|roof|elbow|courtyard|stairs|cabinet|bench out.pm width,depth,height [x,z,width,height ... | wing]    panel openings or roof wing, metres
+    place boolean difference|union|intersection a.pm b.pm out.pm    closed convex inputs
+    place collision in.pm folder [tolerance]    axis-aligned mesh to numbered convex GLBs
+    place solve width,height x1 x2 y1 y2 reference metres    segments are x,y,x,y toward +X or +Y, reference from origin toward +X
+    place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
     place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q]     one piece in studio light, no scene
     place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1]
@@ -42,6 +47,45 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
     if a.len() < 2 { say(HELP)?; return }
     let t0 = std.perf.now_ns()
     match a[0] {
+        "kit" => {
+            if a.len() < 4 || !a[2].ends_with(".pm") { fail place.Err { msg: "kit kind out.pm width,depth,height [x,z,width,height ...]" } }
+            let p = place.kit_piece(a[1], a[3], a[4..])?
+            if p.solid.tri.len() == 0 { fail place.Err { msg: "kit produced no faces" } }
+            p.name = place.stem_of(a[2])
+            place.save_piece(a[2], p)?
+        }
+        "boolean" => {
+            if a.len() != 5 || !a[4].ends_with(".pm") { fail place.Err { msg: "boolean operation a.pm b.pm out.pm" } }
+            let p = place.load_piece(a[2])?
+            let b = place.load_piece(a[3])?
+            place.boolean_piece(mut p, mut b, a[1])?
+            p.name = place.stem_of(a[4])
+            place.save_piece(a[4], p)?
+        }
+        "collision" => {
+            if a.len() < 3 || a.len() > 4 { fail place.Err { msg: "collision in.pm folder [tolerance]" } }
+            let p = place.load_piece(a[1])?
+            let tol = if a.len() == 4 { number(a[3])? } else { 0.0 }
+            let .Some(parts) = place.collision_boxes(p.solid, tol) else { fail place.Err { msg: "expected closed axis-aligned geometry with at most 4096 grid cells" } }
+            std.sys.Fs.make_dir_all(a[2])?
+            for i in 0..parts.len() {
+                let h = place.new_piece("UCX_${place.stem_of(a[1])}_$i")
+                let _ = h.stuff(place.Stuff { name: "collision" })
+                h.solid = parts[i].clone()
+                place.save_glb("${a[2]}/${h.name}.glb", h)?
+            }
+            say("${parts.len()} hulls")?
+        }
+        "solve" => { say(place.solve_view(a)?)?; return }
+        "stage" => {
+            if a.len() < 5 || !a[1].ends_with(".obj") || !a[2].ends_with(".pm") || (a[4] != "ground" && a[4] != "keep") {
+                fail place.Err { msg: "stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]" }
+            }
+            let p = place.load_piece(a[1])?
+            p.name = place.stem_of(a[2])
+            place.stage_asset(mut p, a[3], a[4] == "ground", a[5..])?
+            place.save_piece(a[2], p)?
+        }
         "info" => {
             let p = place.load_piece(a[1])?
             say(place.describe(p))?

@@ -36,7 +36,9 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]\n")?
     std.sys.Stdio.write_out("  bra list | info <preset> [--json] | score --cut X --body B --side S --strap T --hard H | render <preset> [--out bra.png] [--size 512]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
-    std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
+    std.sys.Stdio.write_out("  validate <file.json> [--json] | validate file.gltf | validate --samples Models\n")?
+    std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
+    std.sys.Stdio.write_out("  motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\n  flip reference.png test.png heatmap.png\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
     std.sys.Stdio.write_out("  edit <file.json>   (interactive REPL session)\n")?
 }
@@ -300,6 +302,13 @@ pub fn main() -> u8 {
                 return 2
             }
             let cmd = args[0]
+            if cmd == "fauna" { blood_render.fauna_cli(args.view_of())?; return 0 }
+            if cmd == "motion" { blood_render.motion_cli(args.view_of())?; return 0 }
+            if cmd == "flip" { blood_render.flip_cli(args.view_of())?; return 0 }
+            if cmd == "validate" && args.len() >= 2 && (args[1].ends_with(".gltf") || args[1] == "--samples") {
+                blood_render.validate_cli(args.view_of())?
+                return 0
+            }
 
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
                 print_usage()?

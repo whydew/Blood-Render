@@ -8,6 +8,7 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 
 | What you see | Cause | Fix | Where |
 |---|---|---|---|
+| Dark gaps where an animal tail bends | The tube has open ends and adjacent sections turn independently | Cap each end and cover the pivot with a rounded joint | `fauna.blood` |
 | Hips fold in and thighs come through shorts in a deep squat; lumps on the thighs in a run | Skin bent by the main bones alone loses about 11 cm of the front of the hip into a crease | Bend with MetaHuman's corrective joints. Better cloth weights or cloth simulation do not cure it | `stand_soft` in `dna_pose.blood` |
 | Skin pokes through tight clothes | Cloth and skin follow slightly different bones | Give tight cloth the exact weights of the nearest skin **that faces the same way**, eight bones a point | `valentina_hold.blood` |
 | Trouser and stocking legs shoot out as strings in a wide squat | The nearest skin inside the thigh can be the other leg | Keep each leg tied to the leg it was cut from. Left or right of the middle is no test, loose legs cross it | `valentina_hold.blood` |

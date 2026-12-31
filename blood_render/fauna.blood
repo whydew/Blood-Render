@@ -11,6 +11,7 @@ priv struct AnimalSize {
     muzzle: f32
     tail: f32
     coat: u64
+    cards: bool = false
 }
 
 priv struct Animal {
@@ -34,7 +35,21 @@ priv fn oval(mut a: Animal, j: u64, p: Vec3, x: f32, y: f32, z: f32, mat: u32) {
 }
 
 priv fn limb(mut a: Animal, j: u64, p: Vec3, q: Vec3, r: f32, s: f32, mat: u32) {
+    let first = a.mesh.pos.len().to_u32()
     add_tube(mut a.mesh, p, q, r, r, s, s, 3, 12, mat)
+    // Ends can become visible when adjacent bones rotate apart.
+    for end in 0..2 {
+        let base = if end == 0 { first } else { first + 36 }
+        let pivot = a.mesh.pos.len().to_u32()
+        a.mesh.pos.push(if end == 0 { p } else { q })
+        a.mesh.nrm.push(v3(0.0, 0.0, 1.0))
+        a.mesh.uv.push((0.5, 0.5))
+        for k in 0..12 {
+            let u = base + k.to_u32()
+            let v = base + ((k + 1) % 12).to_u32()
+            a.mesh.tris.push(if end == 0 { Tri { a: pivot, b: v, c: u, mat } } else { Tri { a: pivot, b: u, c: v, mat } })
+        }
+    }
     animal_bind(mut a, j)
 }
 
@@ -56,8 +71,9 @@ pub fn fauna_ik(start: Vec3, target: Vec3, pole: Vec3, upper: f32, lower: f32) -
 
 // Sample by triangle area, then uniform barycentrics. The entire torso is bound
 // to one joint, so the root and both layers of its coat share that transform.
-priv fn animal_coat(mut a: Animal, n: u64, mask: Image) {
+priv fn animal_coat(mut a: Animal, n: u64, mask: Image, cards: bool) {
     if n == 0 { return }
+    let strands = Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     let areas: Vec<f32> = []
     let total: f32 = 0.0
     for t in a.mesh.tris {
@@ -101,7 +117,19 @@ priv fn animal_coat(mut a: Animal, n: u64, mask: Image) {
         let comb = v_add(v_scale(tangent, angle.cos()), v_scale(v_cross(normal, tangent), angle.sin()))
         let dir = v_norm(v_add(normal, v_scale(comb, if guard { 1.7 } else { 0.8 })))
         let tip = v_add(root, v_scale(dir, (if guard { 0.045 } else { 0.022 }) * (0.8 + 0.4 * u) * length))
+        if cards {
+            // GroomLab's card builder takes centimetres and emits metres.
+            strands.pts.push(v_scale(root, 100.0))
+            strands.pts.push(v_scale(tip, 100.0))
+            strands.tone.push(strands.root)
+            strands.wide.push(0.32)
+            continue
+        }
         add_tube(mut a.mesh, root, tip, 0.0016, 0.0016, 0.00015, 0.00015, 1, 3, if guard { 1 } else { 0 })
+    }
+    if cards && strands.tone.len() > 0 {
+        let groups = clumps(strands, 4)
+        add_cards(mut a.mesh, strands, groups, v_scale(a.rig.bones[0].rest, 100.0), 2, 0.48, 1, 0)
     }
     animal_bind(mut a, 0)
 }
@@ -143,7 +171,7 @@ priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
     let center = v3(0.0, 0.0, h)
     let root = animal_joint(mut a, "spine", -1, center)
     oval(mut a, root, center, x, if fish { 0.085 } else { 0.13 }, if low || bug { 0.088 } else { 0.145 }, 0)
-    animal_coat(mut a, size.coat, mask)
+    animal_coat(mut a, size.coat, mask, size.cards)
     let n = v3(x * 0.68, 0.0, h + 0.025)
     let head = v3(x + (if mammal || bird { 0.06 } else { 0.0 }), 0.0, h + (if deer { 0.35 } else if bird || mammal { 0.19 } else { 0.0 }))
     let neck = animal_joint(mut a, "neck", 0, n)
@@ -180,6 +208,7 @@ priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
         let tail = animal_joint(mut a, "tail", 0, p)
         let end = animal_joint(mut a, "tail_tip", tail.to_i32(), q)
         limb(mut a, tail, p, q, 0.07, 0.05, 0)
+        oval(mut a, tail, q, 0.051, 0.051, 0.051, 0)
         limb(mut a, end, q, tip, 0.05, 0.005, 3)
         if fish { oval(mut a, end, tip, 0.059, 0.013, 0.125, 1) }
     }
@@ -243,7 +272,7 @@ priv fn animal_size(n: u64) -> AnimalSize {
 }
 
 pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
-    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--scale N] [--coat N] [--coat-map RGB.png] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
+    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
     let kind = args[1]
     if kind != "fox" && kind != "deer" && kind != "bird" && kind != "fish" && kind != "lizard" && kind != "beetle" { fail Err { msg: "unknown animal $kind" } }
     let size = animal_size(if kind == "fox" || kind == "deer" { 1200 } else { 0 })
@@ -254,6 +283,11 @@ pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         let value = args[i + 1]
         i += 2
         if key == "--coat-map" { mask = read_png(value)?; continue }
+        if key == "--coat-style" {
+            if value != "cards" && value != "strands" { fail Err { msg: "expected cards or strands" } }
+            size.cards = value == "cards"
+            continue
+        }
         if key == "--coat" {
             size.coat = parse_u64_or(value, 20001)
             if size.coat > 20000 { fail Err { msg: "--coat needs 0..20000 hairs" } }
@@ -304,6 +338,11 @@ test "fauna layouts keep skin weights and grounded feet" {
     let furry = animal_build("fox", animal_size(50), mask)
     assert furry.mesh.tris.len() == fox.mesh.tris.len() + 300
     assert furry.mesh.pos.len() == furry.rig.held.len()
+    let lod = animal_size(50)
+    lod.cards = true
+    let cards = animal_build("fox", lod, mask)
+    assert cards.mesh.tris.len() > fox.mesh.tris.len() && cards.mesh.tris.len() < furry.mesh.tris.len()
+    assert cards.mesh.pos.len() == cards.rig.held.len()
     let bare = animal_build("fox", animal_size(50), make_image(1, 1, 0, 128, 128))
     assert bare.mesh.tris.len() == fox.mesh.tris.len()
 }

@@ -25,7 +25,7 @@ mkdir -p example/out && bash build.sh example/corner.blood example/out   # the e
 
 ## Steps
 
-1. **Camera.** The `view` line needs the lens: position, `right`, `up`, `ahead`, and `f` in pixels of the photograph. This tool does not solve it. Get it from known lines and sizes with any solver, and check `pixels` of a few known points against the photograph before you model.
+1. **Camera.** Use `solve` with two line pairs and a known span for a centred two-point perspective view. Check `pixels` of withheld corners before modelling. The [shared scene guide](../../blood_render/SCENES.md) also covers `kit`, `boolean`, `collision` and staging posed animals and people with `stage`.
 2. **Scene.** One `piece` line for each piece, also those not made yet: missing ones are named and left out. Lamps and `tone` go in a file of their own, joined with `use light.txt`. All words: top of [engine/scene.blood](engine/scene.blood).
 3. **Measure, don't guess.** `metres scene.txt <view> 232,403 312,352 z=0.02 own=<piece>` turns pixels of the photograph into metres in that piece's own axes, on a plane you know. Without a plane it says what of the model stands there.
 4. **Shapes.** Start from [engine/demo.blood](engine/demo.blood) or the example. The first line is `namespace place.<file name>`, and kit names want `place.` in front. Read the `pub fn` lines of `shape.blood`, `relief.blood` and `vec.blood`. Build and run: `bash build.sh my_piece.blood <its arguments>`. See one piece alone: `look my.pm out.png`.

@@ -1,5 +1,9 @@
 # Status
 
+## 2026-12-31 shared scenes
+
+Implemented the focused ports and [shared scene workflow](SCENES.md). Blood Render passed 66 tests and Place passed 38. The [verification log](../maintenance/2026-12-31/ports/STATUS.md) records the remaining checks.
+
 ## 2026-12-31: renderer research
 
 Expanded [PORTS.md](PORTS.md#props-buildings-and-animals-2026-12-31) with eight more repos and the Khronos Fox fixture. Verified 11 upstream links and local references. Window, cabinet and animal checks remain proposals.
