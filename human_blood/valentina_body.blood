@@ -4,10 +4,13 @@ namespace human_blood
 
 /// Paint `skin_body.png`: the detail of the skin picture drawn for this mesh in the tone of her neck, her nails, the
 /// spider on her left hip and the scrolls on her left forearm.
+/// Her body's tone against that of her face, as the sheets draw it.
+const VALE_TAN: Vec3 = v3(1.03, 1.05, 1.00)
+
 priv fn vale_paint_body(mut p: Sitter, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let lin = srgb_table()
     let tb = read_floats(std.path.join(work, "tone.bin"))?
-    let tone = v3(tb[0] * 0.93, tb[1] * 0.93, tb[2] * 0.87)
+    let tone = v_mul(v3(tb[0], tb[1], tb[2]), VALE_TAN)
     vale_shape(mut p, work)?
     let _ = vale_join(mut p, model, work)
     let rest = texels(p.skin, 0, 1.0, SKIN_N, p.skin.pos, p.skin.nrm)
@@ -73,9 +76,9 @@ priv fn vale_paint_body(mut p: Sitter, model: FaceModel, work: str) -> str needs
             if navel > 0.0 { smooth = std.f32.max(smooth, navel) }
             let mix = if is_grey(c) { tone } else { v_mix(v3(c.x / mean.x * tone.x, c.y / mean.y * tone.y, c.z / mean.z * tone.z), tone, std.f32.lerp(std.f32.lerp(0.80, 0.30, std.f32.max(sstep(24.0, 27.0, r.x.abs()), sstep(12.0, 8.0, r.z))), 1.0, smooth)) }
             let drawn = if shade_b[j] > 0.02 { (if shade[j].1 > 0.5 { shade[j].0 / shade[j].1 } else { shade_a[j] / shade_b[j] }, std.f32.min(1.0, shade_b[j]) * sstep(0.25, 0.95, shade_b[j])) } else { (1.0f32, 0.0f32) }
-            mix = v_scale(mix, std.f32.lerp(1.0, drawn.0, 0.85 * drawn.1 * (1.0 - navel)))
+            mix = v_scale(mix, std.f32.lerp(1.0, drawn.0, 1.20 * drawn.1 * (1.0 - navel)))
             let fold = sstep(0.05, 0.45, folds[j].p.x) * std.f32.max(sstep(9.0, 6.0, t.p.z), sstep(23.0, 25.0, r.x.abs()))
-            mix = v_mix(mix, v_mul(mix, v3(0.50, 0.33, 0.28)), 0.55 * fold)
+            mix = v_mix(mix, v_mul(mix, v3(0.50, 0.33, 0.28)), 0.85 * fold)
             mix = v_mul(skin_life(mix, t.p), v_mix(v3(1.0, 1.0, 1.0), grown_skin(detail, table, r, rest[j].n, 15.0), 0.75))
             // the fold under her seat: a dark line, softer below it
             let seat = seat_fold(t.p)
@@ -101,14 +104,14 @@ priv fn vale_paint_body(mut p: Sitter, model: FaceModel, work: str) -> str needs
             if t.p.y > 3.0 { mix = v_mix(mix, v_mul(mix, v3(0.42, 0.26, 0.22)), 0.85 * std.f32.exp(-(nx * nx + nz * nz * 0.8) / 0.09)) }
             // redder where bone lies near: elbows, knuckles, heels and toes
             let bony = std.f32.max(sstep(5.5, 2.0, t.p.z), 0.32 * std.f32.exp(-v_dot(v_sub(v3(t.p.x.abs(), t.p.y, t.p.z), v3(elbow.x.abs(), elbow.y - 2.5, elbow.z)), v_sub(v3(t.p.x.abs(), t.p.y, t.p.z), v3(elbow.x.abs(), elbow.y - 2.5, elbow.z))) / 7.0))
-            mix = v_mix(mix, v_mul(mix, v3(0.98, 0.77, 0.72)), 0.85 * bony)
+            mix = v_mix(mix, v_mul(mix, v3(0.98, 0.77, 0.72)), 0.45 * bony)
             // her legs are drawn a little less orange than her arms
             let pale = sstep(98.0, 78.0, t.p.z) * sstep(23.0, 20.0, r.x.abs())
-            mix = v_mul(mix, v3(1.0, 1.0 + 0.06 * pale, 1.0 + 0.15 * pale))
+            mix = v_mul(mix, v3(1.0, 1.0 + 0.03 * pale, 1.0 + 0.04 * pale))
             // a blush over knees and elbows, a few freckles
             let knee = line_at(r.z - 38.0, 4.0) * sstep(2.0, 4.0, t.p.y) * sstep(20.0, 16.0, r.x.abs())
             mix = v_mix(mix, v_mul(mix, v3(1.0, 0.86, 0.82)), 0.6 * knee)
-            if r.x.abs() > 24.0 && v_dot(v_sub(v3(r.x.abs(), r.y, r.z), arm.wrist), arm.way) > 0.0 { let k = v_mix(v3(1.0, 1.0, 1.0), hand_tint(arm, r, rest[j].n), 0.45); mix = v3(mix.x * k.x, mix.y * k.y, mix.z * k.z) }
+            if r.x.abs() > 24.0 && v_dot(v_sub(v3(r.x.abs(), r.y, r.z), arm.wrist), arm.way) > 0.0 { let k = v_mix(v3(1.0, 1.0, 1.0), hand_tint(arm, r, rest[j].n), 0.60); mix = v3(mix.x * k.x, mix.y * k.y, mix.z * k.z) }
             // the spider lies on her as it is seen from the front, the scrolls go round the arm:
             // the sheets show them up to its outer edge, past that they are their own mirror
             let q: (f32, f32) = (-1.0, -1.0)
@@ -128,7 +131,7 @@ priv fn vale_paint_body(mut p: Sitter, model: FaceModel, work: str) -> str needs
     let plain_skin = out.data.clone()
     paint_nails(mut out, nails, 1.0)
     paint_nails(mut out, toes, 1.0)
-    for i in 0..out.data.len() { if out.data[i] != plain_skin[i] { out.data[i] = std.f32.lerp(plain_skin[i].to_f32(), out.data[i].to_f32(), 0.42).to_u8() } }
+    for i in 0..out.data.len() { if out.data[i] != plain_skin[i] { out.data[i] = std.f32.lerp(plain_skin[i].to_f32(), out.data[i].to_f32(), 0.75).to_u8() } }
     bleed(mut out, on, 8)
     let normal = nm.clone()
     for i in 0..(SKIN_N * SKIN_N) {
@@ -180,7 +183,7 @@ priv fn skin_life(c: Vec3, p: Vec3) -> Vec3 {
     let at = v3(p.x + 40.0, p.y + 40.0, p.z)
     let warm = 0.6 * noise3(v_scale(at, 0.30), 561) + 0.5 * noise3(v_scale(at, 0.95), 562)
     let grain = 0.5 * noise3(v_scale(at, 2.6), 563) + 0.7 * noise3(v_scale(at, 6.5), 564)
-    let mix = v3(c.x * (1.0 + 0.050 * grain), 1.005 * c.y * (1.0 - 0.13 * warm + 0.10 * grain), 0.96 * c.z * (1.0 - 0.18 * warm + 0.12 * grain))
+    let mix = v3(c.x * (1.0 + 0.045 * grain), 1.005 * c.y * (1.0 - 0.07 * warm + 0.07 * grain), 0.96 * c.z * (1.0 - 0.10 * warm + 0.085 * grain))
     let sun = sstep(98.0, 112.0, p.z) * std.f32.max(sstep(8.0, 13.0, p.x.abs()), sstep(110.0, 115.0, p.z)) + 0.35 * sstep(45.0, 55.0, p.z)
     let fleck = sstep(0.50, 0.70, noise3(v_scale(at, 5.5), 565)) * sstep(-0.1, 0.4, noise3(v_scale(at, 0.8), 566))
     mix = v_mix(mix, v_mul(mix, v3(0.80, 0.58, 0.46)), 0.55 * std.f32.min(1.0, sun) * fleck)

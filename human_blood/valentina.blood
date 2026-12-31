@@ -231,8 +231,9 @@ pub fn vale_run(mut p: Sitter, model: FaceModel, work: str, cmd: str, more: [str
     else if cmd == "match" { vale_paint(mut p, model, work, true)? }
     else if cmd == "wear" { vale_dressed(mut p, model, work, if more.len() > 0 { parse_f32_or(more[0], 0.0).to_u64() } else { 0 })? }
     else if cmd == "paintbody" { vale_paint_body(mut p, model, work)? }
+    else if cmd == "trials" { vale_trials(mut p, model, work, if more.len() > 0 { parse_f32_or(more[0], 0.0).to_u64() } else { 0 })? }
     else if cmd == "hair" { vale_hair_look(mut p, model, work)? }
-    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]" } }
+    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]|trials [outfit]" } }
 }
 
 /// The bald portraits: the first guess of each camera and the last row above the choker.
@@ -260,12 +261,15 @@ priv fn vale_sights(work: str) -> Vec<Sight> needs { std.sys.Fs } {
 
 priv fn vale_eye(face: Part, slot: u32) -> Eyeball {
     let e = eyeball(face, slot)
-    e.iris = 0.645
+    e.iris = 0.620
     // she looks at whoever draws her: the irises stand where the front portrait has them,
     // half a millimetre further out: quite there she squints
     e.gaze = v_norm(v3(if e.c.x > 0.0 { VALE_LOOK[0] } else { VALE_LOOK[1] }, 1.0, VALE_LOOK[2]))
     e
 }
+
+/// How far the outer ends of eyes and brows are set back, in centimetres.
+const VALE_ORBIT: f32 = 0.50
 
 const VALE_LOOK: [f32; 3] = [-0.020, -0.014, -0.068]
 
@@ -294,16 +298,16 @@ priv fn vale_lashes(face: Part) -> Strands {
         let way_out: f32 = if ball.c.x > 0.0 { 1.0 } else { -1.0 }
         let c = if way_out > 0.0 { o.over[0] } else { o.over[o.over.len() - 1] }
         for upper in [true, false] {
-            let tufts: u64 = if upper { 36 } else { 32 }
+            let tufts: u64 = if upper { 58 } else { 46 }
             for i in 0..tufts {
                 let id = w * 1000 + i + (if upper { 0 } else { 500 })
                 // 0 at the inner corner, 1 at the outer one; further out they stand on the wing of the liner
                 let t = (i.to_f32() + 0.5 + 0.34 * rnd_n(id, 91)) / tufts.to_f32() * (if upper { 1.17 } else { 1.12 })
-                if t < (if upper { 0.09 } else { 0.32 }) { continue }
+                if t < (if upper { 0.08 } else { 0.14 }) { continue }
                 // every third is long, the others fill in between
-                let long = if upper { table_at([(0.10, 0.42), (0.30, 0.74), (0.60, 1.05), (0.90, 1.28), (1.17, 1.10)], t) * (if i % 2 == 0 { 1.0 } else { 0.40 + 0.45 * rnd(id, 95) }) } else { table_at([(0.18, 0.24), (0.5, 0.46), (0.85, 0.56), (1.0, 0.50)], t) * (0.6 + 0.5 * rnd(id, 95)) }
+                let long = if upper { table_at([(0.10, 0.42), (0.30, 0.74), (0.60, 1.00), (0.90, 1.16), (1.17, 1.00)], t) * (if i % 2 == 0 { 1.0 } else { 0.40 + 0.45 * rnd(id, 95) }) } else { table_at([(0.14, 0.16), (0.32, 0.28), (0.5, 0.42), (0.85, 0.54), (1.0, 0.48)], t) * (0.6 + 0.5 * rnd(id, 95)) }
                 long = long * (0.80 + 0.20 * rnd(id, 93))
-                let fan = way_out * (if upper { table_at([(0.0, -0.45), (0.25, -0.30), (0.42, -0.05), (0.60, 0.34), (0.80, 0.66), (1.0, 0.88), (1.17, 0.95)], t) } else { table_at([(0.0, -0.45), (0.35, -0.10), (0.6, 0.45), (1.0, 0.95)], t) }) + 0.17 * rnd_n(id, 92)
+                let fan = way_out * (if upper { table_at([(0.0, -0.45), (0.25, -0.30), (0.42, -0.06), (0.60, 0.18), (0.80, 0.38), (1.0, 0.50), (1.17, 0.55)], t) } else { table_at([(0.0, -0.45), (0.35, -0.10), (0.6, 0.45), (1.0, 0.95)], t) }) + 0.17 * rnd_n(id, 92)
                 let ahead = table_at([(0.0, 0.70), (0.25, 1.20), (0.45, 1.40), (0.80, 0.80), (1.17, 0.22)], t)
                 let col = std.num.min(o.x.len() - 1, ((if way_out > 0.0 { 1.0 - unit01(t) } else { unit01(t) }) * o.x.len().to_f32()).to_u64())
                 let a = if upper { o.over[col] } else { o.under[col] }
@@ -315,7 +319,7 @@ priv fn vale_lashes(face: Part) -> Strands {
                 for h in 0..hairs {
                     let s = (h.to_f32() + 0.5) / hairs.to_f32() - 0.5
                     let l = long * (1.0 - 0.10 * s.abs() * rnd(id * 16 + h, 94))
-                    let broad = if upper { 0.085 } else { 0.060 }
+                    let broad = if upper { 0.110 + 0.06 * sstep(0.6, 0.9, t) } else { 0.050 }
                     for m in 0..k {
                         let u = m.to_f32() / (k - 1).to_f32()
                         // out along the lid first, then turning up, as a curl does
@@ -324,8 +328,8 @@ priv fn vale_lashes(face: Part) -> Strands {
                         let off = if upper { v3(fan * 1.12 * along, ahead * first, 0.16 * u + 0.74 * u * u) } else { v3(fan * first * 0.75, 0.42 * first, -0.18 * u - 0.62 * u * u) }
                         out.pts.push(v3(a.x + off.x * l + s * broad * (1.0 - u) + lean * u * u, a.y + off.y * l, a.z + off.z * l))
                     }
-                    out.tone.push(if upper { v3(0.050, 0.040, 0.040) } else { v3(0.090, 0.060, 0.054) })
-                    out.wide.push(if upper { 0.026 } else { 0.022 })
+                    out.tone.push(if upper { v3(0.050, 0.040, 0.040) } else { v3(0.120, 0.084, 0.074) })
+                    out.wide.push(if upper { 0.021 + 0.007 * sstep(0.6, 0.9, t) } else { 0.016 })
                 }
             }
         }
@@ -344,6 +348,22 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
     let old = p.head_points()
     let want = vale_eyes()
     let near = neighbours(head_tris(p), out.len())
+    // beside the eyes her face turns back sooner than the fit has it: seen from the side, eye and brow reach further
+    let balls: [Eyeball; 2] = [moved_eye(p, old, out, 2), moved_eye(p, old, out, 3)]
+    let level = balls[0].c.z
+    for i in 0..out.len() {
+        let q = out[i]
+        if q.y < 0.0 { continue }
+        let up = q.z - level
+        let y = q.y - VALE_ORBIT * sstep(3.7, 5.3, q.x.abs()) * sstep(-2.2, -0.3, up) * sstep(5.5, 3.0, up) * sstep(0.0, 3.0, q.y)
+        // the lids stay before the eyeball
+        for e in balls {
+            let d = (q.x - e.c.x) * (q.x - e.c.x) + (q.z - e.c.z) * (q.z - e.c.z)
+            let far = (e.r + 0.22) * (e.r + 0.22) - d
+            if far > 0.0 { y = std.f32.max(y, std.f32.min(q.y, e.c.y + far.sqrt())) }
+        }
+        out[i].y = y
+    }
     for slot in [2u32, 3] {
         let e = moved_eye(p, old, out, slot)
         let w: u64 = if e.c.x > 0.0 { 0 } else { 1 }
@@ -422,7 +442,7 @@ priv fn vale_studio(p: Sitter, work: str) -> Studio needs { std.sys.Fs, std.task
     let surf = Surf { verts: [], tris: [] }
     add_face(mut surf, p)
     let eyes: Vec<Eyeball> = [vale_eye(p.face, 2), vale_eye(p.face, 3)]
-    Studio { rim: 0.42, surf, maps, iris: paint_iris(v3(68.0, 73.0, 78.0), 7), sclera: make_image(8, 8, 172, 144, 141), eyes, hair: no_hair(), lashes: vale_lashes(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    Studio { rim: 0.42, surf, maps, iris: paint_iris(v3(72.0, 74.0, 76.0), 7), sclera: make_image(8, 8, 172, 144, 141), eyes, hair: no_hair(), lashes: vale_lashes(p.face), lin: srgb_table(), paper: v3(0.985, 0.94, 0.87), paths: felix_paths(work), finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
 }
 
 /// Photograph the bald head from the portraits' cameras: `seen_front.png` and so on.

@@ -630,13 +630,24 @@ priv fn sportswear(body: Shell, f: [Frame], s: ValeSheet) -> Vec<Wear> needs { s
     let shorts = drawn_cloth(body, f, s, 0, { p, arm, down => arm < 0.05 && p.z > 58.0 && p.z < 98.0 }, { p, n, arm, down => 0.12 }, 12, false, { p, d => if p.z > 78.0 { d } else { crotch_shut(p, p.z - short_hem(p)) } })
     turn_edges(mut shorts, 0.14)
     flat_front(mut shorts)
-    let low = drawn_wear("sports shorts", shorts, f, s, 0, .Jersey, grey, 1.0, false, 0.0, SURF_CLOTH)
+    let low = drawn_wear("sports shorts", shorts, f, s, 0, .Jersey, grey, 1.22, false, 0.0, SURF_CLOTH)
     gusset(mut low, f)
-    [drawn_wear("sports bra", bra, f, s, 1, .Jersey, grey, 1.0, false, 0.0, SURF_CLOTH), low]
+    [drawn_wear("sports bra", bra, f, s, 1, .Jersey, grey, 1.22, false, 0.0, SURF_CLOTH), low]
 }
 
-/// Cloth hangs straight before the fork of her legs, it does not follow her under it.
+/// Cloth hangs straight before the fork of her legs, it does not follow her under it, nor into the cleft of her seat.
 priv fn flat_front(mut p: Shell) {
+    let far: Vec<f32> = Vec.filled(32, 0.0)
+    let many: Vec<f32> = Vec.filled(32, 0.0)
+    for q in p.pos { if q.y < 0.0 && q.x.abs() > 3.2 && q.x.abs() < 4.8 && q.z > 64.0 && q.z < 95.0 { let k = (q.z - 64.0).to_u64(); far[k] += q.y; many[k] += 1.0 } }
+    for i in 0..p.pos.len() {
+        let q = p.pos[i]
+        if q.y > 0.0 || q.x.abs() > 4.6 || q.z < 71.0 || q.z > 93.0 { continue }
+        let k = (q.z - 64.5).to_u64()
+        let y = std.f32.lerp(far[k] / std.f32.max(1.0, many[k]), far[k + 1] / std.f32.max(1.0, many[k + 1]), q.z - 64.5 - k.to_f32())
+        // the seam draws it in a little all the same
+        p.pos[i].y = std.f32.lerp(q.y, std.f32.min(q.y, y + 0.55 * sstep(3.0, 0.0, q.x.abs())), sstep(4.6, 3.4, q.x.abs()) * sstep(71.0, 74.0, q.z) * sstep(93.0, 89.0, q.z))
+    }
     let sum: Vec<f32> = Vec.filled(18, 0.0)
     let got: Vec<f32> = Vec.filled(18, 0.0)
     for q in p.pos { if q.y > 0.0 && (q.z - 79.0).abs() < 0.5 && q.x.abs() < 8.4 { let k = (q.x + 8.5).to_u64(); sum[k] += q.y; got[k] += 1.0 } }
@@ -658,7 +669,7 @@ priv fn gusset(mut w: Wear, f: [Frame]) needs { std.tasks.Tasks } {
     for i in 0..ts.len() { if ts[i].on && ts[i].p.y > 0.0 && ts[i].p.x.abs() < 9.0 && ts[i].p.z > 78.0 && ts[i].p.z < 82.0 { for c in 0..3 { sum[c] += lin[w.maps.color.data[i * 3 + c].to_u64()] }; sum[3] += 1.0 } }
     for i in 0..ts.len() { if ts[i].on {
         let q = ts[i].p
-        let k = sstep(9.0, 6.0, q.x.abs()) * sstep(79.5, 77.0, q.z) * sstep(69.6, 70.6, q.z)
+        let k = sstep(9.0, 6.0, q.x.abs()) * sstep(79.5, 77.0, q.z) * (if q.y > 0.0 { sstep(0.55, 0.25, ts[i].n.y) } else { 1.0 })
         let seam = if q.y > -2.0 { sstep(86.0, 84.5, q.z) * (0.24 * sstep(0.12, 0.03, q.x.abs()) - 0.10 * sstep(0.10, 0.02, (q.x.abs() - 0.30).abs())) } else { 0.0 }
         for c in 0..3 {
             let own = lin[w.maps.color.data[i * 3 + c].to_u64()]
@@ -683,22 +694,83 @@ pub fn vale_dress(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> Va
     let up = stood(f, body.held, body.pos)
     for e in s.eyes { s.deep.push(depths(up, body.tri, e, 1774, 887)) }
     let wears = vale_wears(p, body, f, s, h, outfit)?
+    tie_anew(mut wears, f, p.rig)?
     let hair = if outfit == 0 { no_hair() } else { vale_hair(p.face, h, size, 90000) }
     if outfit == 11 {
         under_hat(mut hair, h)
         for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 && on_ear(p.face.uv[t * 6], p.face.uv[t * 6 + 1]) > 0.2 && p.face.pos[p.face.tri[t * 3].to_u64()].z > 137.0 { p.face.slot[t] = 9 }; if p.face.slot[t] == 8 && p.face.pos[p.face.tri[t * 3].to_u64()].z > 146.0 { p.face.slot[t] = 9 } }
     }
     // skin well under cloth is left out, or it would come through
-    if outfit != 0 {
+    {
         let sleeves = outfit == 2 || outfit == 3 || outfit == 5 || outfit == 8
-        let shoe = shoe_top(s)
+        let shoe: f32 = if outfit == 0 { -9.0 } else { shoe_top(s) }
         hide_under(mut p.skin, stood(f, p.skin_held, p.skin.pos), p.skin_held, p.rig, s, sleeves, shoe, 1)
         hide_under(mut p.face, stood(f, p.face_held, p.face.pos), p.face_held, p.rig, s, sleeves, shoe, 8)
+        for w in wears { if w.name == "sports bra" || w.name == "top" && !sleeves || w.name == "bottoms" || w.name == "sports shorts" { hide_in(mut p.skin, stood(f, p.skin_held, p.skin.pos), stood(f, w.held, w.part.pos), w.part.tri) } }
     }
     // as far off as on a sheet single lashes would break up into dots
     let lashes = vale_lashes(p.face)
     for i in 0..lashes.wide.len() { lashes.wide[i] *= 1.4 }
     ValeDressed { size, hair, lashes, wears, h, seam }
+}
+
+priv fn tie_cube(p: Vec3) -> u64 {
+    let c: fn(f32, f32) -> u64 = { q, low => std.f32.clamp((q - low) / 2.5, 0.0, 39.0).to_u64() }
+    (c(p.x, -50.0) * 40 + c(p.y, -50.0)) * 40 + c(p.z, 40.0)
+}
+
+/// Cloth was moved about after it took its hold on the bones from the skin, so in a bent pose it tore. The hold is evened
+/// out along the cloth; as she stands on the sheets nothing moves. Belts and waistbands let go of the thighs, and what
+/// sits on a garment goes with it.
+priv fn tie_anew(mut wears: Vec<Wear>, f: [Frame], rig: Rig) needs { std.tasks.Tasks } fails { Err } {
+    let is_leg: Vec<bool> = []
+    for n in rig.names { is_leg.push(n.contains("thigh") || n.contains("calf")) }
+    let hip = joint_of(rig, "pelvis")?.to_u32()
+    for k in 0..wears.len() {
+        let name = wears[k].name.clone()
+        if name != "top" && name != "sports bra" && name != "belt" && name != "bottoms" && name != "sports shorts" { continue }
+        let now = stood(f, wears[k].held, wears[k].part.pos)
+        let held = wears[k].held.clone()
+        for i in 0..held.len() {
+            let most: f32 = if name == "belt" { 0.0 } else if name == "bottoms" || name == "sports shorts" { sstep(90.0, 82.0, now[i].z) } else { 1.0 }
+            if most >= 1.0 { continue }
+            let legs = held[i]
+            let rest: f32 = 0.0
+            for e in 0..4 { if is_leg[legs.b[e].to_u64()] { rest += legs.w[e] * (1.0 - most); legs.w[e] *= most } }
+            held[i] = held_mix(legs, held_by(hip.to_u64(), 1.0, 0, 0.0), rest)
+        }
+        let near: Vec<Vec<u32>> = Vec.filled(held.len(), [])
+        for i in 0..(wears[k].part.tri.len() / 3) { for c in 0..3 { near[wears[k].part.tri[i * 3 + c].to_u64()].push(wears[k].part.tri[i * 3 + (c + 1) % 3]); near[wears[k].part.tri[i * 3 + (c + 1) % 3].to_u64()].push(wears[k].part.tri[i * 3 + c]) } }
+        let passes = if name == "top" || name == "sports bra" { 120i32 } else { 40i32 }
+        for _ in 0..passes {
+            let was = held.clone()
+            held = std.tasks.par_map([i for i in 0..was.len()], { i =>
+                let h = was[i]
+                let n: f32 = 1.0
+                for j in near[i] { n += 1.0; h = held_mix(h, was[j.to_u64()], 1.0 / n) }
+                h
+            })
+        }
+        wears[k].part.pos = unstood(f, held, now)
+        wears[k].held = held
+    }
+    for k in 0..wears.len() {
+        let on = if wears[k].name == "threads" { "bottoms" } else if wears[k].name == "buckle and studs" { "belt" } else if wears[k].name == "corset buckle" { "top" } else { "" }
+        if on == "" { continue }
+        for q in 0..wears.len() { if wears[q].name == on {
+            let now = stood(f, wears[k].held, wears[k].part.pos)
+            let to = stood(f, wears[q].held, wears[q].part.pos)
+            let from = wears[q].held.clone()
+            let held = std.tasks.par_map(now.clone(), { p =>
+                let best: f32 = 1e9
+                let hit: u64 = 0
+                for i in 0..to.len() { let d = v_sub(to[i], p); let e = v_dot(d, d); if e < best { best = e; hit = i } }
+                from[hit]
+            })
+            wears[k].part.pos = unstood(f, held, now)
+            wears[k].held = held
+        } }
+    }
 }
 
 priv fn vale_wears(p: Sitter, body: Shell, f: [Frame], s: ValeSheet, h: Head, outfit: u64) -> Vec<Wear> needs { std.tasks.Tasks } fails { Err } {
@@ -999,6 +1071,35 @@ pub fn vale_dressed(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> 
     "outfit $outfit: ${s.surf.tris.len()} triangles"
 }
 
+/// Photograph her in poses that ask much of joints and cloth, from ahead and the side: `trial_NN.png`.
+pub fn vale_trials(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = vale_dress(mut p, model, work, outfit)?
+    let s = vale_studio(p, work)?
+    s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
+    if outfit != 0 { under_hair(mut s.maps[0].color, p.face, d.h) }
+    for w in d.wears { s.maps.push(Maps { gain: w.maps.gain, color: w.maps.color.clone(), normal: w.maps.normal.clone() }) }
+    let poses = felix_trials(p.rig)?
+    poses.push(("walk", felix_stride(p.rig, 0.10, false)?))
+    let img = make_image(poses.len() * 800, 800, 0, 0, 0)
+    let says = "".clone()
+    for i in 0..poses.len() {
+        let f = stand(p.rig, poses[i].1)
+        let low: f32 = 1e9
+        for q in stood(f, p.skin_held, p.skin.pos) { low = std.f32.min(low, q.z) }
+        for w in d.wears { for q in stood(f, w.held, w.part.pos) { low = std.f32.min(low, q.z) } }
+        vale_enters(mut s, p, d, poses[i].1)?
+        for v in [(0u64, 25.0f32), (1, 90.0)] {
+            let x = 800.0 * i.to_f32() + 400.0 * v.0.to_f32()
+            shoot(mut img, s, Shot { yaw: v.1, x0: x, x1: x + 400.0, at_x: x + 200.0, at_y: 760.0 + 3.8 * low, px_cm: 3.8, floor_y: 760.0, ..vale_shots()[0] }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0), s.paths)
+        }
+        says.push("${poses[i].0}:")
+        for w in d.wears { let g = most_grown(w.part, w.held, f); if g.0 > 3.0 { says.push(" ${w.name} ${g.0} cm;") } }
+        says.push("\n")
+    }
+    write_png(std.path.join(work, "trial_${two(outfit)}.png"), img)?
+    says
+}
+
 /// The openings of the shorts beside the seam between her legs, where hers begins lower than the drawn one.
 priv fn leg_hole(p: Vec3, d: f32, short: bool) -> f32 {
     if p.z > 78.0 { return d }
@@ -1011,7 +1112,7 @@ priv fn leg_hole(p: Vec3, d: f32, short: bool) -> f32 {
 /// The hem of the sports shorts at a place.
 priv fn short_hem(p: Vec3) -> f32 {
     let x = p.x.abs()
-    std.f32.lerp(table_at([(0.0, 68.3), (2.0, 67.6), (5.0, 67.0), (8.0, 67.2), (12.0, 68.2), (17.0, 69.6)], x), table_at([(0.0, 70.0), (2.0, 70.3), (6.0, 70.9), (12.0, 71.4), (17.0, 71.3)], x), sstep(-5.0, 4.0, p.y))
+    std.f32.lerp(table_at([(0.0, 68.3), (2.0, 67.6), (5.0, 67.0), (8.0, 67.2), (12.0, 68.2), (17.0, 69.6)], x), table_at([(0.0, 69.3), (2.0, 68.9), (6.0, 69.6), (12.0, 71.0), (17.0, 71.7)], x), sstep(-5.0, 4.0, p.y))
 }
 
 /// Between her legs no view shows the cloth: there it is whole.
@@ -1074,6 +1175,39 @@ priv fn unstood(f: [Frame], held: [Held], pos: [Vec3]) -> Vec<Vec3> {
 priv fn shoe_top(s: ValeSheet) -> f32 {
     for y in 560..860 { if row_of(s, y.to_f32(), 120, 303) is .Some(_) { return sheet_z(y.to_f32()) } }
     0.0
+}
+
+/// Skin that has cloth close over it all round is left out, as under the arms, where no sheet sees the cloth.
+priv fn hide_in(mut p: Part, up: [Vec3], cloth: [Vec3], tri: [u32]) {
+    let way = normals_of(up, p.tri)
+    let out = normals_of(cloth, tri)
+    let cubes: fn([Vec3]) -> (Vec<u32>, Vec<u32>) = { at =>
+        let first: Vec<u32> = Vec.filled(40 * 40 * 40, NONE)
+        let next: Vec<u32> = Vec.filled(at.len(), NONE)
+        for i in 0..at.len() { let key = tie_cube(at[i]); next[i] = first[key]; first[key] = i.to_u32() }
+        (first, next)
+    }
+    let c = cubes(cloth)
+    let s = cubes(up)
+    let bare: Vec<bool> = []
+    for i in 0..up.len() {
+        let is_bare = true
+        if up[i].z > 66.0 && up[i].z < 125.0 { for q in 0..27u64 {
+            let j = c.0[tie_cube(v3(up[i].x + 2.5 * ((q % 3).to_f32() - 1.0), up[i].y + 2.5 * ((q / 3 % 3).to_f32() - 1.0), up[i].z + 2.5 * ((q / 9).to_f32() - 1.0)))]
+            while j != NONE && is_bare { let d = v_sub(cloth[j.to_u64()], up[i]); if v_dot(d, d) < 1.0 && v_dot(out[j.to_u64()], way[i]) > 0.4 { is_bare = false }; j = c.1[j.to_u64()] }
+        } }
+        bare.push(is_bare)
+    }
+    let gone: Vec<bool> = []
+    for i in 0..up.len() {
+        let deep = !bare[i]
+        if deep { for q in 0..27u64 {
+            let j = s.0[tie_cube(v3(up[i].x + 2.5 * ((q % 3).to_f32() - 1.0), up[i].y + 2.5 * ((q / 3 % 3).to_f32() - 1.0), up[i].z + 2.5 * ((q / 9).to_f32() - 1.0)))]
+            while j != NONE && deep { let d = v_sub(up[j.to_u64()], up[i]); if bare[j.to_u64()] && v_dot(d, d) < 6.2 && v_dot(way[j.to_u64()], way[i]) > 0.0 { deep = false }; j = s.1[j.to_u64()] }
+        } }
+        gone.push(deep)
+    }
+    for t in 0..p.slot.len() { if p.slot[t] == 1 && gone[p.tri[t * 3].to_u64()] && gone[p.tri[t * 3 + 1].to_u64()] && gone[p.tri[t * 3 + 2].to_u64()] { p.slot[t] = 9 } }
 }
 
 priv fn hide_under(mut p: Part, up: Vec<Vec3>, held: [Held], rig: Rig, s: ValeSheet, sleeves: bool, shoe: f32, slot: u32) {

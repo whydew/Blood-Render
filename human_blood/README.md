@@ -360,7 +360,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `tailor.blood` | Clothes cut from a body's own surface with ease, folds and copied weights |
 | `felix.blood`, `felix_skin.blood`, `felix_wear.blood`, `felix_folds.blood`, `felix_grid.blood`, `felix_out.blood`, `felix_view.blood` | Felix character build: MetaHuman shaping, painted skin, four outfits, folds, grid, stride/glTF export and Blood Review view |
 | `outline_fit.blood` | Gives a standing body the outline of a drawn turnaround |
-| `valentina.blood`, `valentina_body.blood`, `valentina_skin.blood`, `valentina_detail.blood`, `valentina_hair.blood`, `valentina_wear.blood`, `valentina_things.blood`, `valentina_shoes.blood` | `valentina`: Valentina from her approved sheets: moulded head and fitted body, painted skin, hair, 13 outfits, hardware and footwear |
+| `valentina.blood`, `valentina_body.blood`, `valentina_skin.blood`, `valentina_detail.blood`, `valentina_hair.blood`, `valentina_wear.blood`, `valentina_things.blood`, `valentina_shoes.blood` | `valentina`: Valentina from her approved sheets: moulded head and fitted body, painted skin, hair, 13 outfits, hardware and footwear; `valentina trials` photographs her in eight poses that test joints and cloth |
 | `hand.blood`, `iris.blood`, `brow.blood` | Creases, knuckles and veins of the hands; painted irises; eyebrow hairs |
 | `transfer.blood` | Clothes take their weights from the skin under them |
 | `expression.blood` | Face shapes carried over from another face |
