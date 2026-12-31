@@ -33,6 +33,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]\n")?
     std.sys.Stdio.write_out("  pack-faces <FaceXModel-dir> <faces.bin>\n")?
     std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]\n")?
+    std.sys.Stdio.write_out("  bra list | info <preset> [--json] | score --cut X --body B --side S --strap T --hard H | render <preset> [--out bra.png] [--size 512]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
@@ -1120,6 +1121,91 @@ pub fn main() -> u8 {
                 let says = provide { std.tasks.PoolTasks } { human_blood.wrap_person(args[1], who, look, face, body, out)? }
                 std.sys.Stdio.write_out("$says\nwrote ${who}_face.dna and ${who}_body.dna -> $out\n")?
                 return 0
+            }
+
+            if cmd == "bra" {
+                let sub = if args.len() >= 2 { args[1].clone() } else { "list".clone() }
+                if sub == "list" {
+                    std.sys.Stdio.write_out("name              kind     id   sway%   root%   tight   strap_kPa  hard   score\n")?
+                    for name in human_blood.bra_preset_names() {
+                        let p = human_blood.bra_preset(name)?
+                        let m = p.log_metrics
+                        let t = human_blood.bra_tight(m)
+                        let s = human_blood.bra_score_default(m)
+                        std.sys.Stdio.write_out("$name\t${p.kind}\t#${p.id}\t-${m.sway}\t-${m.root}\t$t\t${m.strap}\t${m.hard}\t$s\n")?
+                    }
+                    return 0
+                }
+                if sub == "info" {
+                    if args.len() < 3 { fail human_blood.Err { msg: "usage: bra info <preset> [--json]" } }
+                    let p = human_blood.bra_preset(args[2])?
+                    let as_json = args.len() >= 4 && args[3] == "--json"
+                    let m = p.log_metrics
+                    let t = human_blood.bra_tight(m)
+                    let s = human_blood.bra_score_default(m)
+                    if as_json {
+                        std.sys.Stdio.write_out("{\"name\":${std.json.encode(p.name)},\"kind\":${std.json.encode(p.kind)},\"id\":${p.id},\"params\":${p.g.len()},\"sway\":${m.sway},\"root\":${m.root},\"cut\":${m.cut},\"body_kpa\":${m.body},\"side_kpa\":${m.side},\"strap_kpa\":${m.strap},\"hard\":${m.hard},\"tight\":$t,\"score\":$s,\"six_move\":{\"sway\":${p.six_move_sway},\"root\":${p.six_move_root},\"strap_kpa\":${p.six_move_strap_kpa},\"tight\":${p.six_move_tight},\"hard\":${p.six_move_hard}}}\n")?
+                    } else {
+                        std.sys.Stdio.write_out("preset: ${p.name} (${p.kind}, #${p.id}, ${p.g.len()} params)\n")?
+                        std.sys.Stdio.write_out("log metrics: sway -${m.sway}%, root -${m.root}%, cut ${m.cut}, body ${m.body} kPa, side ${m.side} kPa, strap ${m.strap} kPa, hard ${m.hard}\n")?
+                        std.sys.Stdio.write_out("tightness: $t, score: $s\n")?
+                        std.sys.Stdio.write_out("six-move avg: sway -${p.six_move_sway}%, root -${p.six_move_root}%, strap ${p.six_move_strap_kpa} kPa, tight ${p.six_move_tight}, hard ${p.six_move_hard}\n")?
+                        if p.kind == "sports" {
+                            let d = human_blood.decode_sports_bra(p.g)?
+                            std.sys.Stdio.write_out("sports: ease_cup=${d.ease_cup} ease_band=${d.ease_band} strap_w=${d.strap_w * 1000.0}mm strap_pos=${d.strap_pos * 1000.0}mm strap_p=${d.strap_p}Pa neck=${d.neck * 1000.0}mm fabrics=(strap=${d.strap_fabric},band=${d.band_fabric},back=${d.back_fabric}) back_h=${d.back_h} back_x=${d.back_x * 1000.0}mm\n")?
+                        } else {
+                            let d = human_blood.decode_regular_bra(p.g)?
+                            std.sys.Stdio.write_out("regular: cup_top=${d.cup_top} cup_slope=${d.cup_slope} cup_fit=${d.cup_fit} ease_band=${d.ease_band} band_top=${d.band_top * 1000.0}mm band_E=${d.band_e_mpa}MPa strap_w=${d.strap_w * 1000.0}mm strap_pos=${d.strap_pos} strap_p=${d.strap_p}Pa strap_E=${d.strap_e_mpa}MPa wire=${human_blood.bra_wire_name(d.wire)} wing_E=${d.wing_e_mpa}MPa back_h=${d.back_h} back_x=${d.back_x * 1000.0}mm\n")?
+                        }
+                    }
+                    return 0
+                }
+                if sub == "score" {
+                    let cut: f32 = 0.0
+                    let body: f32 = 0.0
+                    let side: f32 = 0.0
+                    let strap: f32 = 0.0
+                    let hard: f32 = 0.0
+                    let wt = human_blood.BRA_WEIGHT_TIGHT
+                    let wh = human_blood.BRA_WEIGHT_HARD
+                    let i: u64 = 2
+                    while i + 1 < args.len() {
+                        let k = args[i]
+                        let v = human_blood.parse_f32_or(args[i + 1], 0.0)
+                        if k == "--cut" { cut = v }
+                        else if k == "--body" { body = v }
+                        else if k == "--side" { side = v }
+                        else if k == "--strap" { strap = v }
+                        else if k == "--hard" { hard = v }
+                        else if k == "--w-tight" { wt = v }
+                        else if k == "--w-hard" { wh = v }
+                        else { fail human_blood.Err { msg: "bra score: unknown option $k" } }
+                        i += 2
+                    }
+                    let m = human_blood.BraMetrics { sway: cut, root: cut, cut, body, side, strap, hard }
+                    let t = human_blood.bra_tight(m)
+                    let s = human_blood.bra_score(m, wt, wh)
+                    std.sys.Stdio.write_out("tight=$t score=$s\n")?
+                    return 0
+                }
+                if sub == "render" {
+                    if args.len() < 3 { fail human_blood.Err { msg: "usage: bra render <preset> [--out bra.png] [--size 512]" } }
+                    let p = human_blood.bra_preset(args[2])?
+                    let out_path = "${args[2]}.png"
+                    let size: u64 = 512
+                    let i: u64 = 3
+                    while i + 1 < args.len() {
+                        if args[i] == "--out" { out_path = args[i + 1].clone() }
+                        else if args[i] == "--size" { size = human_blood.parse_u64_or(args[i + 1], 512) }
+                        else { fail human_blood.Err { msg: "bra render: unknown option ${args[i]}" } }
+                        i += 2
+                    }
+                    let img = human_blood.render_bra_map(p, size)?
+                    human_blood.write_png(out_path, img)?
+                    std.sys.Stdio.write_out("wrote $out_path (${img.w}x${img.h})\n")?
+                    return 0
+                }
+                fail human_blood.Err { msg: "usage: bra list | info <preset> [--json] | score ... | render <preset> [--out bra.png] [--size 512]" }
             }
 
             if cmd == "edit" {
