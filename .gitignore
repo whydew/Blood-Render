@@ -14,3 +14,9 @@ blood_render/review/live/
 **/.review/
 *.refs/
 __pycache__/
+
+# Place skill: built pieces, sorted trees and draft scores
+skills/place/example/out/
+**/.build/
+**/.trees/
+**/.scores/

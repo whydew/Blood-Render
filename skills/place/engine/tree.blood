@@ -1,0 +1,758 @@
+namespace place
+
+// Fast scene loading: parallel .pm unpack and picture decode, per-piece BVH cache in .trees/, and a two-level BVH.
+
+const TREE_MAGIC_0: u8 = 'B'
+const TREE_MAGIC_1: u8 = 'V'
+const TREE_MAGIC_2: u8 = 'H'
+const TREE_MAGIC_3: u8 = '2'
+const TREE_HEAD_LEN: u64 = 52
+
+/// Default cache folder for a scene file: `.trees` beside the scene file.
+fn cache_dir_for(scene_path: str) -> str {
+    let b = scene_path.len()
+    let found = false
+    let last: u64 = 0
+    for i in 0..b {
+        let c = scene_path.byte(i)
+        if c == '/' || c == '\\' { found = true; last = i }
+    }
+    if !found { return ".trees" }
+    if last == 0 { return "/.trees" }
+    "${scene_path[0..last]}/.trees"
+}
+
+priv fn ensure_cache_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir == "" { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn hex16(x: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    let digits = "0123456789abcdef"
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        let nib = (x >> shift) & 15
+        b.push_byte(digits.byte(nib))
+    }
+    b.to_str() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+priv fn stem_clean(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { start = i + 1 }
+    }
+    let end = n
+    if end >= start + 3 && path.ends_with(".pm") { end -= 3 }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        let c = path.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        out.push_byte(if ok { c } else { '_' })
+    }
+    if out.len() == 0 { return "piece" }
+    out.to_str() catch { std.Malformed { .. } => "piece" }
+}
+
+priv fn put_hash_of(put: Put) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(36)
+    b.push_u32_le(put.at.x.to_bits())
+    b.push_u32_le(put.at.y.to_bits())
+    b.push_u32_le(put.at.z.to_bits())
+    b.push_u32_le(put.turn.x.to_bits())
+    b.push_u32_le(put.turn.y.to_bits())
+    b.push_u32_le(put.turn.z.to_bits())
+    b.push_u32_le(put.size.x.to_bits())
+    b.push_u32_le(put.size.y.to_bits())
+    b.push_u32_le(put.size.z.to_bits())
+    std.hash.wyhash(b.view_of(), 0x50555431)
+}
+
+priv fn slot_name_of(file: str, put_hash: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(file.len() + 8)
+    b.push_str(file)
+    b.push_u64_le(put_hash)
+    let h = std.hash.wyhash(b.view_of(), 0x534c4f54)
+    "${stem_clean(file)}_${hex16(h)}"
+}
+
+@derive(Copy)
+priv struct CacheKey {
+    raw_len: u64
+    mtime_u64: u64
+    content_h1: u64
+    put_hash: u64
+    tri_count: u64
+}
+
+priv fn load_bvh_cache(path: str, key: CacheKey) -> Option<Bvh> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let d = raw.view_of()
+    if d.len() < TREE_HEAD_LEN { return .None }
+    if d[0] != TREE_MAGIC_0 || d[1] != TREE_MAGIC_1 || d[2] != TREE_MAGIC_2 || d[3] != TREE_MAGIC_3 { return .None }
+    if std.bytes.load_u64_le(d, 4) != key.raw_len { return .None }
+    if std.bytes.load_u64_le(d, 12) != key.mtime_u64 { return .None }
+    if std.bytes.load_u64_le(d, 20) != key.content_h1 { return .None }
+    if std.bytes.load_u64_le(d, 28) != key.put_hash { return .None }
+    let tri_count = std.bytes.load_u64_le(d, 36)
+    let node_count = std.bytes.load_u64_le(d, 44)
+    if tri_count != key.tri_count || node_count == 0 { return .None }
+    if d.len() != TREE_HEAD_LEN + node_count * 32 + tri_count * 4 { return .None }
+
+    let nodes: Vec<BvhNode> = Vec.with_capacity(node_count)
+    let at = TREE_HEAD_LEN
+    for _ in 0..node_count {
+        let lx = std.f32.from_bits(std.bytes.load_u32_le(d, at))
+        let ly = std.f32.from_bits(std.bytes.load_u32_le(d, at + 4))
+        let lz = std.f32.from_bits(std.bytes.load_u32_le(d, at + 8))
+        let first = std.bytes.load_u32_le(d, at + 12)
+        let hx = std.f32.from_bits(std.bytes.load_u32_le(d, at + 16))
+        let hy = std.f32.from_bits(std.bytes.load_u32_le(d, at + 20))
+        let hz = std.f32.from_bits(std.bytes.load_u32_le(d, at + 24))
+        let count = std.bytes.load_u32_le(d, at + 28)
+        if count == 0 {
+            if first.to_u64() + 1 >= node_count { return .None }
+        } else {
+            if first.to_u64() + count.to_u64() > tri_count { return .None }
+        }
+        nodes.push(BvhNode { lo: v3(lx, ly, lz), first, hi: v3(hx, hy, hz), count })
+        at += 32
+    }
+    let order: Vec<u32> = Vec.with_capacity(tri_count)
+    for _ in 0..tri_count {
+        let q = std.bytes.load_u32_le(d, at)
+        if q.to_u64() >= tri_count { return .None }
+        order.push(q)
+        at += 4
+    }
+    .Some(Bvh { nodes, order })
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn save_bvh_cache(dir: str, slot: str, idx: u64, key: CacheKey, nodes: [BvhNode], order: [u32]) needs { std.sys.Fs } {
+    let total = TREE_HEAD_LEN + nodes.len() * 32 + order.len() * 4
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_byte(TREE_MAGIC_0)
+    b.push_byte(TREE_MAGIC_1)
+    b.push_byte(TREE_MAGIC_2)
+    b.push_byte(TREE_MAGIC_3)
+    b.push_u64_le(key.raw_len)
+    b.push_u64_le(key.mtime_u64)
+    b.push_u64_le(key.content_h1)
+    b.push_u64_le(key.put_hash)
+    b.push_u64_le(order.len())
+    b.push_u64_le(nodes.len())
+    for n in nodes {
+        b.push_u32_le(n.lo.x.to_bits())
+        b.push_u32_le(n.lo.y.to_bits())
+        b.push_u32_le(n.lo.z.to_bits())
+        b.push_u32_le(n.first)
+        b.push_u32_le(n.hi.x.to_bits())
+        b.push_u32_le(n.hi.y.to_bits())
+        b.push_u32_le(n.hi.z.to_bits())
+        b.push_u32_le(n.count)
+    }
+    for q in order { b.push_u32_le(q) }
+
+    let pid = std.os.current_pid()
+    let tmp = "${dir}/.${slot}.tmp.${pid}.${idx}"
+    let dst = "${dir}/${slot}.bvh"
+    let data = b.view_of()
+    let ok = try {
+        let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
+        let wrote = try {
+            std.sys.Fs.write_all(fd, data)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if !wrote {
+            let _ = remove_quiet(tmp)
+            false
+        } else {
+            std.sys.Fs.rename(tmp, dst)?
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = remove_quiet(tmp)
+            false
+        }
+    }
+    let _ = ok
+}
+
+priv fn transform_solid_in_place(mut s: Solid, put: Put) {
+    let inv = v3(1.0 / put.size.x, 1.0 / put.size.y, 1.0 / put.size.z)
+    let no_turn = put.turn.x == 0.0 && put.turn.y == 0.0 && put.turn.z == 0.0
+    let unit_size = put.size.x == 1.0 && put.size.y == 1.0 && put.size.z == 1.0
+    if no_turn {
+        if unit_size {
+            if put.at.x != 0.0 || put.at.y != 0.0 || put.at.z != 0.0 {
+                for i in 0..s.pos.len() { s.pos[i] = add(s.pos[i], put.at) }
+            }
+            for i in 0..s.nrm.len() { s.nrm[i] = norm(s.nrm[i]) }
+        } else {
+            for i in 0..s.pos.len() { s.pos[i] = add(times(s.pos[i], put.size), put.at) }
+            for i in 0..s.nrm.len() { s.nrm[i] = norm(times(s.nrm[i], inv)) }
+        }
+        return
+    }
+    let a = deg(put.turn.x)
+    let b = deg(put.turn.y)
+    let c = deg(put.turn.z)
+    let ca = a.cos()
+    let sa = a.sin()
+    let cb = b.cos()
+    let sb = b.sin()
+    let cc = c.cos()
+    let sc = c.sin()
+    for i in 0..s.pos.len() {
+        let p = times(s.pos[i], put.size)
+        let q1 = v3(p.x, p.y * ca - p.z * sa, p.y * sa + p.z * ca)
+        let q2 = v3(q1.x * cb + q1.z * sb, q1.y, q1.z * cb - q1.x * sb)
+        let q3 = v3(q2.x * cc - q2.y * sc, q2.x * sc + q2.y * cc, q2.z)
+        s.pos[i] = add(q3, put.at)
+    }
+    for i in 0..s.nrm.len() {
+        let p = times(s.nrm[i], inv)
+        let q1 = v3(p.x, p.y * ca - p.z * sa, p.y * sa + p.z * ca)
+        let q2 = v3(q1.x * cb + q1.z * sb, q1.y, q1.z * cb - q1.x * sb)
+        let q3 = v3(q2.x * cc - q2.y * sc, q2.x * sc + q2.y * cc, q2.z)
+        s.nrm[i] = norm(q3)
+    }
+}
+
+priv fn tri_boxes(pos: [Vec3], tri: [[u32; 3]]) -> (Vec<Vec3>, Vec<Vec3>) {
+    let lo: Vec<Vec3> = Vec.with_capacity(tri.len())
+    let hi: Vec<Vec3> = Vec.with_capacity(tri.len())
+    for t in tri {
+        let p0 = pos[t[0].to_u64()]
+        let p1 = pos[t[1].to_u64()]
+        let p2 = pos[t[2].to_u64()]
+        lo.push(v_least(p0, v_least(p1, p2)))
+        hi.push(v_most(p0, v_most(p1, p2)))
+    }
+    (lo, hi)
+}
+
+priv fn extract_subroots(nodes: [BvhNode], max_roots: u64) -> Vec<u32> {
+    if nodes.len() == 0 { return [] }
+    let roots: Vec<u32> = [0]
+    while roots.len() < max_roots {
+        let best_i: u64 = 0
+        let best_area: f32 = -1.0
+        for i in 0..roots.len() {
+            let n = nodes[roots[i].to_u64()]
+            if n.count == 0 {
+                let area = half_area(n.lo, n.hi)
+                if area > best_area { best_area = area; best_i = i }
+            }
+        }
+        if best_area < 0.0 { break }
+        let n = nodes[roots[best_i].to_u64()]
+        roots[best_i] = n.first
+        roots.push(n.first + 1)
+    }
+    roots
+}
+
+/// Graft per-piece cached BVHs under a top tree into one flat `Walls` for zero-overhead ray traversal.
+/// Uses `w_pos` and `w_tri` (already assembled in `World`) so `pieces` can be freed first.
+priv fn build_grafted_walls(w_pos: [Vec3], w_tri: [[u32; 3]], move bvhs: Vec<Option<Bvh>>, tri_bases: [u32], total_tri: u64) -> Walls needs { std.tasks.Tasks } {
+    let n = bvhs.len()
+    let non_empty: Vec<u64> = []
+    for i in 0..n {
+        if bvhs[i] is .Some(b) {
+            if b.nodes.len() > 0 && b.order.len() > 0 { non_empty.push(i) }
+        }
+    }
+    if non_empty.len() == 0 { return empty_walls() }
+
+    // Single non-empty piece: graft nothing, just pack SoA arrays directly
+    if non_empty.len() == 1 {
+        let i = non_empty[0]
+        if bvhs[i] is .Some(b) {
+            let tb = tri_bases[i]
+            let a: Vec<Vec3> = Vec.with_capacity(b.order.len())
+            let ab: Vec<Vec3> = Vec.with_capacity(b.order.len())
+            let ac: Vec<Vec3> = Vec.with_capacity(b.order.len())
+            let ord: Vec<u32> = Vec.with_capacity(b.order.len())
+            for q in b.order {
+                let g = q + tb
+                let t = w_tri[g.to_u64()]
+                let p0 = w_pos[t[0].to_u64()]
+                a.push(p0)
+                ab.push(sub(w_pos[t[1].to_u64()], p0))
+                ac.push(sub(w_pos[t[2].to_u64()], p0))
+                ord.push(g)
+            }
+            return Walls { tree: Bvh { nodes: b.nodes.clone(), order: ord }, a, ab, ac }
+        }
+    }
+
+    // Extract tight subtrees from each piece's BLAS (up to 512 for large pieces like shell.pm)
+    let subroots: Vec<(u64, u32)> = []
+    let top_lo: Vec<Vec3> = []
+    let top_hi: Vec<Vec3> = []
+    let top_wt: Vec<f32> = []
+    for i in non_empty {
+        if bvhs[i] is .Some(b) {
+            let want = std.num.clamp(b.order.len() / 4000, 1, 1024)
+            let roots = extract_subroots(b.nodes.view_of(), want)
+            let avg_wt = (b.order.len().to_f32()) / (roots.len().to_f32())
+            for r in roots {
+                let nd = b.nodes[r.to_u64()]
+                subroots.push((i, r))
+                top_lo.push(nd.lo)
+                top_hi.push(nd.hi)
+                top_wt.push(if nd.count > 0 { nd.count.to_f32() } else { avg_wt })
+            }
+        }
+    }
+
+    // Build top tree where every leaf has count == 1, then replace each leaf directly with its grafted subroot
+    let top = build_bvh_unit(top_lo.view_of(), top_hi.view_of(), top_wt.view_of())
+    let node_bases: Vec<u32> = Vec.filled(n, 0)
+    let total_nodes = top.nodes.len()
+    for i in non_empty {
+        if bvhs[i] is .Some(b) {
+            node_bases[i] = total_nodes.to_u32()
+            total_nodes += b.nodes.len()
+        }
+    }
+    for k in 0..top.nodes.len() {
+        let tn = top.nodes[k]
+        if tn.count > 0 {
+            let sub = subroots[top.order[tn.first.to_u64()].to_u64()]
+            let p_idx = sub.0
+            let r_idx = sub.1.to_u64()
+            if bvhs[p_idx] is .Some(b) {
+                let rn = b.nodes[r_idx]
+                let nb = node_bases[p_idx]
+                let tb = tri_bases[p_idx]
+                top.nodes[k] = BvhNode {
+                    lo: rn.lo,
+                    first: if rn.count == 0 { rn.first + nb } else { rn.first + tb },
+                    hi: rn.hi,
+                    count: rn.count,
+                }
+            }
+        }
+    }
+
+    // Shift piece nodes and pack SoA triangle arrays (with global tri id) in parallel across pieces
+    let piece_packed = std.tasks.par_map_dynamic(non_empty, 1, { i =>
+        let nb = node_bases[i]
+        let tb = tri_bases[i]
+        let out_nodes: Vec<BvhNode> = []
+        let out_order: Vec<u32> = []
+        let out_a: Vec<Vec3> = []
+        let out_ab: Vec<Vec3> = []
+        let out_ac: Vec<Vec3> = []
+        if bvhs[i] is .Some(b) {
+            out_nodes = Vec.with_capacity(b.nodes.len())
+            for nd in b.nodes {
+                out_nodes.push(BvhNode {
+                    lo: nd.lo,
+                    first: if nd.count == 0 { nd.first + nb } else { nd.first + tb },
+                    hi: nd.hi,
+                    count: nd.count,
+                })
+            }
+            let m = b.order.len()
+            out_order = Vec.with_capacity(m)
+            out_a = Vec.with_capacity(m)
+            out_ab = Vec.with_capacity(m)
+            out_ac = Vec.with_capacity(m)
+            for q in b.order {
+                let g = q + tb
+                let t = w_tri[g.to_u64()]
+                let p0 = w_pos[t[0].to_u64()]
+                out_order.push(g)
+                out_a.push(p0)
+                out_ab.push(sub(w_pos[t[1].to_u64()], p0))
+                out_ac.push(sub(w_pos[t[2].to_u64()], p0))
+            }
+        }
+        (out_nodes, out_order, out_a, out_ab, out_ac)
+    })
+    bvhs.clear()
+
+    let all_nodes: Vec<BvhNode> = Vec.with_capacity(total_nodes)
+    all_nodes.append_copy(top.nodes)
+    let all_order: Vec<u32> = Vec.with_capacity(total_tri)
+    let all_a: Vec<Vec3> = Vec.with_capacity(total_tri)
+    let all_ab: Vec<Vec3> = Vec.with_capacity(total_tri)
+    let all_ac: Vec<Vec3> = Vec.with_capacity(total_tri)
+    for pack in move piece_packed {
+        all_nodes.append_copy(pack.0)
+        all_order.append_copy(pack.1)
+        all_a.append_copy(pack.2)
+        all_ab.append_copy(pack.3)
+        all_ac.append_copy(pack.4)
+    }
+    Walls { tree: Bvh { nodes: all_nodes, order: all_order }, a: all_a, ab: all_ab, ac: all_ac }
+}
+
+priv struct LoadedPiece {
+    idx: u64
+    piece: Piece
+    bvh: Option<Bvh>
+    key: CacheKey
+    slot: str
+}
+
+priv struct LoadJob {
+    idx: u64
+    file: str
+    put: Put
+    file_len: u64
+    mtime_u64: u64
+}
+
+priv fn sort_desc_by_len(mut order: Vec<u64>, lens: [u64]) {
+    // Insertion sort on small arrays (<= few hundred items)
+    for i in 1..order.len() {
+        let cur = order[i]
+        let cur_len = lens[cur]
+        let j = i
+        while j > 0 && lens[order[j - 1]] < cur_len {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = cur
+    }
+}
+
+fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let w = new_world()
+    let gain: Map<str, Vec3> = Map.new()
+    for g in sc.gains { if g.view == "all" || g.view == v.name { gain.insert(g.stuff.clone(), g.by) } }
+
+    let jobs: Vec<LoadJob> = []
+    let job_lens: Vec<u64> = []
+    let work_order: Vec<u64> = []
+    let who: Vec<str> = []
+    let kinds: Map<str, u64> = Map.new()
+    for item in sc.items {
+        let kind = stem_of(item.file)
+        let nth = (kinds.lookup(kind) ?? 0) + 1
+        kinds.insert(kind.clone(), nth)
+        if in_view(item.views, v.name) && wanted(item.file, only) {
+            let file = here(item.file)?
+            if file == "" { continue }
+            let idx = jobs.len()
+            let st_res: (u64, u64) = try {
+                let st = std.sys.Fs.stat(file)?
+                (st.len, st.modified.ns.to_u64())
+            } catch {
+                std.sys.IoError { .. } => (0, 0)
+            }
+            who.push(if nth > 1 { "$kind#$nth" } else { kind })
+            jobs.push(LoadJob { idx, file, put: item.put, file_len: st_res.0, mtime_u64: st_res.1 })
+            job_lens.push(st_res.0)
+            work_order.push(idx)
+        }
+    }
+    for l in sc.lamps { if l.view == "all" || l.view == v.name { w.lamps.push(l.lamp) } }
+    w.sky = v.sky
+    w.back = v.back
+    if jobs.len() == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }
+
+    let cache_dir = sc.cache_dir.clone()
+    let use_cache = ensure_cache_dir(cache_dir)
+
+    // Phase 1: parallel .pm read + unpack + transform + cached BLAS load
+    sort_desc_by_len(mut work_order, job_lens.view_of())
+    let loaded_res = std.tasks.par_map_dynamic(work_order, 1, { idx =>
+        let job = jobs[idx]
+        let r: Result<LoadedPiece, (bool, str)> = try {
+            let raw = std.sys.Fs.read(job.file)?
+            let content_h1 = std.hash.wyhash(raw.view_of(), 0)
+            let piece = unpack_piece(raw.view_of(), job.file)?
+            transform_solid_in_place(mut piece.solid, job.put)
+            let ph = put_hash_of(job.put)
+            let slot = slot_name_of(job.file, ph)
+            let key = CacheKey { raw_len: raw.len(), mtime_u64: job.mtime_u64, content_h1, put_hash: ph, tri_count: piece.solid.tri.len() }
+            let bvh: Option<Bvh> = if use_cache && piece.solid.tri.len() > 0 {
+                load_bvh_cache("${cache_dir}/${slot}.bvh", key)
+            } else { .None }
+            .Ok(LoadedPiece { idx, piece, bvh, key, slot })
+        } catch {
+            Err { msg } => .Err((false, msg))
+            std.sys.IoError { path, .. } => .Err((true, path))
+        }
+        r
+    })
+
+    let n = jobs.len()
+    let ordered: Vec<Option<LoadedPiece>> = Vec.with_capacity(n)
+    for _ in 0..n { ordered.push(.None) }
+    for r in move loaded_res {
+        match move r {
+            .Ok(lp) => {
+                let idx = lp.idx
+                ordered[idx] = .Some(move lp)
+            }
+            .Err(e) => {
+                if e.0 { fail std.sys.io_of(std.os.ENOENT, e.1) }
+                fail Err { msg: e.1 }
+            }
+        }
+    }
+
+    let pieces: Vec<Piece> = Vec.with_capacity(n)
+    let bvhs: Vec<Option<Bvh>> = Vec.with_capacity(n)
+    let keys: Vec<CacheKey> = Vec.with_capacity(n)
+    let slots: Vec<str> = Vec.with_capacity(n)
+    for item in move ordered {
+        if move item is .Some(lp) {
+            pieces.push(move lp.piece)
+            bvhs.push(move lp.bvh)
+            keys.push(lp.key)
+            slots.push(move lp.slot)
+        }
+    }
+
+    // Phase 2a: build any cache-missed BLASes (big pieces with all threads; small pieces in parallel)
+    let big_miss: Vec<u64> = []
+    let small_miss: Vec<u64> = []
+    for i in 0..n {
+        if bvhs[i].is_none() && pieces[i].solid.tri.len() > 0 {
+            if pieces[i].solid.tri.len() >= 100000 { big_miss.push(i) } else { small_miss.push(i) }
+        }
+    }
+    for i in big_miss {
+        let boxes = tri_boxes(pieces[i].solid.pos.view_of(), pieces[i].solid.tri.view_of())
+        let bvh = build_bvh(boxes.0, boxes.1)
+        if use_cache { save_bvh_cache(cache_dir, slots[i], i, keys[i], bvh.nodes.view_of(), bvh.order.view_of()) }
+        bvhs[i] = .Some(move bvh)
+    }
+    if small_miss.len() > 0 {
+        let built = std.tasks.par_map_dynamic(small_miss, 1, { i =>
+            let boxes = tri_boxes(pieces[i].solid.pos.view_of(), pieces[i].solid.tri.view_of())
+            let bvh = build_bvh_serial(boxes.0.view_of(), boxes.1.view_of())
+            if use_cache { save_bvh_cache(cache_dir, slots[i], i, keys[i], bvh.nodes.view_of(), bvh.order.view_of()) }
+            (i, move bvh)
+        })
+        for pair in move built { bvhs[pair.0] = .Some(move pair.1) }
+    }
+
+    // Phase 2b: collect unique pictures in exact World.place order, decode + mipmap in parallel (largest first)
+    let known: Map<str, u32> = Map.new()
+    let pic_paths: Vec<str> = []
+    for p in pieces {
+        for s in p.stuffs {
+            if s.picture != "" && !known.contains(s.picture) { let k = pic_paths.len().to_u32(); known.insert(s.picture.clone(), k); pic_paths.push(s.picture.clone()) }
+            if s.bump != "" && !known.contains(s.bump) { let k = pic_paths.len().to_u32(); known.insert(s.bump.clone(), k); pic_paths.push(s.bump.clone()) }
+            if s.rough_picture != "" && !known.contains(s.rough_picture) { let k = pic_paths.len().to_u32(); known.insert(s.rough_picture.clone(), k); pic_paths.push(s.rough_picture.clone()) }
+        }
+    }
+    if pic_paths.len() > 0 {
+        let pic_lens: Vec<u64> = Vec.with_capacity(pic_paths.len())
+        let pic_order: Vec<u64> = Vec.with_capacity(pic_paths.len())
+        for i in 0..pic_paths.len() {
+            let sz: u64 = try { std.sys.Fs.stat(pic_paths[i])?.len } catch { std.sys.IoError { .. } => 0 }
+            pic_lens.push(sz)
+            pic_order.push(i)
+        }
+        sort_desc_by_len(mut pic_order, pic_lens.view_of())
+        let pic_res = std.tasks.par_map_dynamic(pic_order, 1, { i =>
+            let r: Result<(u64, Pic), (bool, str)> = try {
+                .Ok((i, make_pic(read_picture(pic_paths[i])?)))
+            } catch {
+                Err { msg } => .Err((false, msg))
+                std.sys.IoError { path, .. } => .Err((true, path))
+            }
+            r
+        })
+        let pic_slots: Vec<Option<Pic>> = Vec.with_capacity(pic_paths.len())
+        for _ in 0..pic_paths.len() { pic_slots.push(.None) }
+        for r in move pic_res {
+            match move r {
+                .Ok(pair) => { pic_slots[pair.0] = .Some(move pair.1) }
+                .Err(e) => {
+                    if e.0 { fail std.sys.io_of(std.os.ENOENT, e.1) }
+                    fail Err { msg: e.1 }
+                }
+            }
+        }
+        w.pics = Vec.with_capacity(pic_paths.len())
+        for slot in move pic_slots { if move slot is .Some(pic) { w.pics.push(move pic) } }
+    }
+
+    // Phase 3: assemble World arrays (pre-allocated) and two-level Walls
+    let total_pos: u64 = 0
+    let total_tri: u64 = 0
+    let total_surf: u64 = 0
+    for p in pieces { total_pos += p.solid.pos.len(); total_tri += p.solid.tri.len(); total_surf += p.stuffs.len() }
+    if total_tri == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }
+
+    w.pos = Vec.with_capacity(total_pos)
+    w.nrm = Vec.with_capacity(total_pos)
+    w.uv = Vec.with_capacity(total_pos)
+    w.tint = Vec.with_capacity(total_pos)
+    w.tri = Vec.with_capacity(total_tri)
+    w.mat = Vec.with_capacity(total_tri)
+    w.surf = Vec.with_capacity(total_surf)
+
+    let tri_bases: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = pieces[i]
+        let from = w.surf.len().to_u32()
+        for s in p.stuffs {
+            let g = v3(1.0, 1.0, 1.0)
+            if gain.get_view(s.name) is .Some(x) { g = v3(x.x, x.y, x.z) }
+            let e = g
+            if gain.get_view("${s.name}!") is .Some(x) { e = times(e, v3(x.x, x.y, x.z)) }
+            let pic = if s.picture == "" { NO } else { known.lookup(s.picture) ?? NO }
+            let bump = if s.bump == "" { NO } else { known.lookup(s.bump) ?? NO }
+            let rpic = if s.rough_picture == "" { NO } else { known.lookup(s.rough_picture) ?? NO }
+            w.names.push("${who[i]}/${s.name}")
+            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic })
+        }
+        let pos_base = w.pos.len().to_u32()
+        let tri_base = w.tri.len().to_u32()
+        tri_bases.push(tri_base)
+        w.pos.append_copy(p.solid.pos)
+        w.nrm.append_copy(p.solid.nrm)
+        w.uv.append_copy(p.solid.uv)
+        w.tint.append_copy(p.solid.tint)
+        if pos_base == 0 {
+            w.tri.append_copy(p.solid.tri)
+        } else {
+            for t in p.solid.tri { w.tri.push([t[0] + pos_base, t[1] + pos_base, t[2] + pos_base]) }
+        }
+        if from == 0 {
+            w.mat.append_copy(p.solid.mat)
+        } else {
+            for m in p.solid.mat { w.mat.push(m + from) }
+        }
+    }
+    pieces.clear()
+    w.walls = build_grafted_walls(w.pos.view_of(), w.tri.view_of(), move bvhs, tri_bases.view_of(), total_tri)
+    w
+}
+
+test "a changed piece never uses an old cached tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("place-tree-cache-")?
+        defer { let _ = try { td.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let dir = td.path()
+        let pm_path = "${dir}/box.pm"
+        let scene_path = "${dir}/scene.txt"
+
+        // Save initial box centered at x = 0..1
+        let p1 = new_piece("box")
+        let m1 = p1.stuff(Stuff { name: "a" })
+        p1.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, m1), Put {})
+        save_piece(pm_path, p1)?
+
+        let sc_text = "view v w=10 pw=10 ph=10 f=10 at=0.5,-5,0.5 right=1,0,0 up=0,0,1 ahead=0,1,0\npiece ${pm_path} at=0,0,0\n"
+        std.sys.write_text(scene_path, sc_text)?
+
+        // First load populates .trees cache
+        let sc = read_scene(scene_path)?
+        let w1 = build_view(sc, sc.views[0], "")?
+        let h1 = hit_wall(w1.walls, v3(0.5, -5.0, 0.5), v3(0.0, 1.0, 0.0), BVH_FAR, NO)
+        assert h1.far < 6.0
+        let h1_miss = hit_wall(w1.walls, v3(5.5, -5.0, 0.5), v3(0.0, 1.0, 0.0), BVH_FAR, NO)
+        assert h1_miss.far >= BVH_FAR
+        // Verify a cache file was written in .trees/ and NOT beside box.pm
+        let cache_entries = std.sys.Fs.list("${dir}/.trees")?
+        assert cache_entries.len() == 1
+        assert cache_entries[0].name.ends_with(".bvh")
+
+        // Replace box.pm IN PLACE with a SAME-SIZE mesh shifted to x = 5..6 (even if mtime were identical, content hash differs!)
+        let p2 = new_piece("box")
+        let m2 = p2.stuff(Stuff { name: "a" })
+        p2.solid.join(block(v3(5.0, 0.0, 0.0), v3(6.0, 1.0, 1.0), 0.0, 0, m2), Put {})
+        save_piece(pm_path, p2)?
+
+        // Second load must NOT use the old tree at x=0..1; it must hit x=5..6 and miss x=0..1!
+        let w2 = build_view(sc, sc.views[0], "")?
+        let h2_old = hit_wall(w2.walls, v3(0.5, -5.0, 0.5), v3(0.0, 1.0, 0.0), BVH_FAR, NO)
+        assert h2_old.far >= BVH_FAR
+        let h2_new = hit_wall(w2.walls, v3(5.5, -5.0, 0.5), v3(0.0, 1.0, 0.0), BVH_FAR, NO)
+        assert h2_new.far < 6.0
+    }
+}
+
+test "corrupt cache and unwritable cache dir fall back cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("place-tree-fallback-")?
+        defer { let _ = try { td.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let dir = td.path()
+        let pm_path = "${dir}/b.pm"
+        let scene_path = "${dir}/scene.txt"
+
+        let p = new_piece("b")
+        let m = p.stuff(Stuff { name: "a" })
+        p.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, m), Put {})
+        save_piece(pm_path, p)?
+        std.sys.write_text(scene_path, "view v w=10 pw=10 ph=10 f=10 at=0.5,-5,0.5 right=1,0,0 up=0,0,1 ahead=0,1,0\npiece ${pm_path} at=0,0,0\n")?
+
+        let sc = read_scene(scene_path)?
+        let _ = build_view(sc, sc.views[0], "")?
+        let entries = std.sys.Fs.list("${dir}/.trees")?
+        assert entries.len() == 1
+        // Corrupt the cache file with truncated/invalid bytes
+        let bad: Vec<u8> = [0x42, 0x56, 0x48, 0x32, 0x00, 0x01]
+        std.sys.Fs.write("${dir}/.trees/${entries[0].name}", bad)?
+        let w_rebuilt = build_view(sc, sc.views[0], "")?
+        assert hit_wall(w_rebuilt.walls, v3(0.5, -5.0, 0.5), v3(0.0, 1.0, 0.0), BVH_FAR, NO).far < 6.0
+
+        // Unwritable cache dir (a regular file stands in the way of make_dir_all)
+        let blocker = "${dir}/not_a_dir"
+        std.sys.write_text(blocker, "x")?
+        let sc_ro = Scene { views: sc.views.clone(), items: sc.items.clone(), lamps: sc.lamps.clone(), gains: sc.gains.clone(), cache_dir: "${blocker}/trees" }
+        let w_nocache = build_view(sc_ro, sc_ro.views[0], "")?
+        assert hit_wall(w_nocache.walls, v3(0.5, -5.0, 0.5), v3(0.0, 1.0, 0.0), BVH_FAR, NO).far < 6.0
+    }
+}
+
+test "two-level walls match flat build_walls on multi-piece rotated scene" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("place-tree-multi-")?
+        defer { let _ = try { td.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let dir = td.path()
+        let pm_a = "${dir}/a.pm"
+        let pm_b = "${dir}/b.pm"
+        let p = new_piece("a")
+        let m = p.stuff(Stuff { name: "a" })
+        p.solid.join(block(v3(-0.5, -0.5, 0.0), v3(0.5, 0.5, 1.0), 0.0, 0, m), Put {})
+        save_piece(pm_a, p)?
+        save_piece(pm_b, p)?
+
+        let scene_path = "${dir}/scene.txt"
+        std.sys.write_text(scene_path, "view v w=10 pw=10 ph=10 f=10 at=0,-5,0.5 right=1,0,0 up=0,0,1 ahead=0,1,0\npiece ${pm_a} at=-1.5,0,0 turn=0,0,30\npiece ${pm_b} at=1.5,0.5,0 turn=0,0,-45\n")?
+        let sc = read_scene(scene_path)?
+        let w = build_view(sc, sc.views[0], "")?
+        let tris: Vec<[Vec3; 3]> = Vec.with_capacity(w.tri.len())
+        for t in w.tri { tris.push([w.pos[t[0].to_u64()], w.pos[t[1].to_u64()], w.pos[t[2].to_u64()]]) }
+        let flat = build_walls(tris)
+
+        for xi in 0..7 {
+            let x = -2.0 + xi.to_f32() * 0.65
+            let o = v3(x, -5.0, 0.5)
+            let d = v3(0.0, 1.0, 0.0)
+            let h1 = hit_wall(w.walls, o, d, BVH_FAR, NO)
+            let h2 = hit_wall(flat, o, d, BVH_FAR, NO)
+            assert h1.id == h2.id
+            assert (h1.far - h2.far).abs() < 1e-6
+        }
+    }
+}

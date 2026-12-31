@@ -1,0 +1,51 @@
+namespace place
+
+test "a block is closed, faces out and is true to size" {
+    let s = block(v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0), 0.05, 2, 0)
+    let vol: f32 = 0.0
+    for t in s.tri { vol += dot(s.pos[t[0].to_u64()], cross(s.pos[t[1].to_u64()], s.pos[t[2].to_u64()])) / 6.0 }
+    assert vol > 5.9 && vol < 6.0
+}
+test "lathe, rod, ball and carving face out" {
+    let cup = lathe([v2(0.001, 0.0), v2(1.0, 0.0), v2(1.0, 1.0), v2(0.001, 1.0)], 64, 0)
+    let stick = rod([v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 2.0)], 32, true, 0, { _ => 0.5 })
+    let egg = ball(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 64, 0)
+    let board = carve(-1.2, 1.2, -1.2, 1.2, 0.02, 0.1, 0, { x, z => 1.0 - (x * x + z * z).sqrt() }, { _, _ => 0.1 })
+    let want: [f32; 4] = [3.14, 1.57, 4.18, 0.628]
+    let got: [f32; 4] = [volume(cup), volume(stick), volume(egg), volume(board)]
+    for i in 0..4 { assert (got[i] - want[i]).abs() < want[i] * 0.03 }
+}
+priv fn volume(s: Solid) -> f32 {
+    let vol: f32 = 0.0
+    for t in s.tri { vol += dot(s.pos[t[0].to_u64()], cross(s.pos[t[1].to_u64()], s.pos[t[2].to_u64()])) / 6.0 }
+    vol
+}
+test "a white room gives back all light: a grey ball in even sky is as bright as its colour" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let s = Surface { color: v3(0.5, 0.5, 0.5), emit: v3(0.0, 0.0, 0.0), rough: 0.6, metal: 0.0, spec: 0.0, coat: 0.0, coat_rough: 0.1, sheen: 0.0, through: 0.0, glass: 0.0, bump_much: 0.0, tu: 1.0, tv: 1.0, pic: NO, bump: NO, rpic: NO }
+        w.surf.push(s)
+        let b = ball(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 64, 0)
+        for i in 0..b.pos.len() { w.pos.push(b.pos[i]); w.nrm.push(b.nrm[i]); w.uv.push(b.uv[i]); w.tint.push(b.tint[i]) }
+        for t in b.tri { w.tri.push(t); w.mat.push(0) }
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.ready()
+        let c = Lens { at: v3(0.0, -10.0, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 100.0, cx: 5.0, cy: 5.0, w: 10.0, h: 10.0, open: 0.0, focus: 1.0 }
+        let f = shoot(w, c, 10, [0.0, 0.0, 1.0, 1.0], 400, 4, 100.0, 0.0)
+        let m = f.light[55].x
+        assert m > 0.47 && m < 0.52
+        // the same light from a lamp all round and from the sky must agree: a lamp of power 1 filling the upper half
+        w.sky = v3(0.0, 0.0, 0.0)
+        w.lamps.push(Lamp { at: v3(0.0, -20.0, 0.0), u: v3(0.0, 0.0, 900.0), v: v3(900.0, 0.0, 0.0), power: v3(1.0, 1.0, 1.0), seen: false, shine: true })
+        let g = shoot(w, c, 10, [0.0, 0.0, 1.0, 1.0], 3000, 4, 100.0, 0.0)
+        assert g.light[55].x > 0.45 && g.light[55].x < 0.53
+    }
+}
+
+test "a glb tint never passes 1, and its factor is kept" {
+    let p = new_piece("t")
+    let m = p.stuff(Stuff { name: "t_a" })
+    p.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, m), Put {})
+    p.solid.paint({ q, _ => scale(v3(1.0, 1.0, 1.0), 0.5 + 2.0 * q.x) })
+    assert (tint_peaks(p)[0] - 2.5).abs() < 1e-5
+}

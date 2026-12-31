@@ -1,0 +1,253 @@
+namespace place
+
+// A piece as a file (.pm): text of its stuffs, then the numbers of its mesh. And as .glb, for Unreal or anything else.
+
+priv fn put_f32(mut b: std.bytes.Bytes, x: f32) { b.push_u32_le(x.to_bits()) }
+priv fn put_v3(mut b: std.bytes.Bytes, v: Vec3) { put_f32(mut b, v.x); put_f32(mut b, v.y); put_f32(mut b, v.z) }
+@inline
+priv fn get_u32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+@inline
+priv fn get_f32(d: [u8], at: u64) -> f32 { std.f32.from_bits(get_u32(d, at)) }
+@inline
+priv fn get_v3(d: [u8], at: u64) -> Vec3 { v3(get_f32(d, at), get_f32(d, at + 4), get_f32(d, at + 8)) }
+
+fn show3(v: Vec3) -> str { "${v.x},${v.y},${v.z}" }
+
+/// One line a stuff: name|color|rough|metal|spec|coat|coat_rough|sheen|through|glass|emit|bump_much|tile|picture|bump|rough_picture
+priv fn stuff_line(s: Stuff) -> str {
+    "${s.name}|${show3(s.color)}|${s.rough}|${s.metal}|${s.spec}|${s.coat}|${s.coat_rough}|${s.sheen}|${s.through}|${s.glass}|${show3(s.emit)}|${s.bump_much}|${s.tile.x},${s.tile.y}|${s.picture}|${s.bump}|${s.rough_picture}"
+}
+pub fn f_of(s: str) -> f32 { (std.num.parse_f64(s.trim()) ?? 0.0).to_f32() }
+pub fn v3_of(s: str) -> Vec3 {
+    let p = s.split(",")
+    if p.len() < 3 { let a = f_of(s); return v3(a, a, a) }
+    v3(f_of(p[0]), f_of(p[1]), f_of(p[2]))
+}
+
+pub fn save_piece(path: str, p: Piece) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = p.solid
+    let head = p.name.clone()
+    for q in p.stuffs { head.push("\n"); head.push(stuff_line(q)) }
+    let b = std.bytes.Bytes.with_capacity(64 + head.len() + s.pos.len() * 44 + s.tri.len() * 16)
+    b.push_str("PM01")
+    b.push_u32_le(head.len().to_u32())
+    b.push_u32_le(s.pos.len().to_u32())
+    b.push_u32_le(s.tri.len().to_u32())
+    b.push_str(head)
+    for v in s.pos { put_v3(mut b, v) }
+    for v in s.nrm { put_v3(mut b, v) }
+    for v in s.uv { put_f32(mut b, v.x); put_f32(mut b, v.y) }
+    for v in s.tint { put_v3(mut b, v) }
+    for t in s.tri { b.push_u32_le(t[0]); b.push_u32_le(t[1]); b.push_u32_le(t[2]) }
+    for m in s.mat { b.push_u32_le(m) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+/// The name in a path: no folder, no .pm or .obj.
+pub fn stem_of(path: str) -> str {
+    let p = path.replace("\\", "/").split("/")
+    p[p.len() - 1].replace(".pm", "").replace(".obj", "")
+}
+/// The file, or its _coarse one while it is not handed in yet, or "".
+pub fn here(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(file)? { return file.clone() }
+    let end = if file.ends_with(".obj") { ".obj" } else { ".pm" }
+    let rough = file.replace(end, "_coarse$end")
+    if std.sys.Fs.exists(rough)? { rough } else { "" }
+}
+pub fn load_piece(path: str) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read(path)?
+    unpack_piece(raw.view_of(), path)?
+}
+
+fn unpack_piece(d: [u8], path: str) -> Piece fails { Err } {
+    if path.ends_with(".obj") { return piece_of_obj(d, stem_of(path))? }
+    if d.len() < 16 || d[0] != 'P' || d[1] != 'M' { fail Err { msg: "not a piece: $path" } }
+    let h = get_u32(d, 4).to_u64()
+    let n = get_u32(d, 8).to_u64()
+    let m = get_u32(d, 12).to_u64()
+    if d.len() != 16 + h + n * 44 + m * 16 { fail Err { msg: "piece cut short: $path" } }
+    let head = std.text.from_utf8_slice(d[16..(16 + h)]) catch { std.Malformed { .. } => fail Err { msg: "bad piece text: $path" } }
+    let lines = head.split("\n")
+    let p = Piece {
+        name: lines[0].clone(),
+        stuffs: Vec.with_capacity(if lines.len() > 0 { lines.len() - 1 } else { 0 }),
+        solid: Solid {
+            pos: Vec.with_capacity(n),
+            nrm: Vec.with_capacity(n),
+            uv: Vec.with_capacity(n),
+            tint: Vec.with_capacity(n),
+            tri: Vec.with_capacity(m),
+            mat: Vec.with_capacity(m),
+        },
+    }
+    for i in 1..lines.len() {
+        let q = lines[i].split("|")
+        if q.len() < 16 { fail Err { msg: "bad stuff line in $path" } }
+        let t = q[12].split(",")
+        p.stuffs.push(Stuff { name: q[0].clone(), color: v3_of(q[1]), rough: f_of(q[2]), metal: f_of(q[3]), spec: f_of(q[4]), coat: f_of(q[5]), coat_rough: f_of(q[6]), sheen: f_of(q[7]), through: f_of(q[8]), glass: f_of(q[9]), emit: v3_of(q[10]), bump_much: f_of(q[11]), tile: v2(f_of(t[0]), f_of(t[1])), picture: q[13].clone(), bump: q[14].clone(), rough_picture: q[15].clone() })
+    }
+    let at = 16 + h
+    for i in 0..n { p.solid.pos.push(get_v3(d, at + i * 12)) }
+    at += n * 12
+    for i in 0..n { p.solid.nrm.push(get_v3(d, at + i * 12)) }
+    at += n * 12
+    for i in 0..n { p.solid.uv.push(v2(get_f32(d, at + i * 8), get_f32(d, at + i * 8 + 4))) }
+    at += n * 8
+    for i in 0..n { p.solid.tint.push(get_v3(d, at + i * 12)) }
+    at += n * 12
+    for i in 0..m {
+        let t: [u32; 3] = [get_u32(d, at + i * 12), get_u32(d, at + i * 12 + 4), get_u32(d, at + i * 12 + 8)]
+        if t[0].to_u64() >= n || t[1].to_u64() >= n || t[2].to_u64() >= n { fail Err { msg: "piece names a point it does not have: $path" } }
+        p.solid.tri.push(t)
+    }
+    at += m * 12
+    for i in 0..m {
+        let k = get_u32(d, at + i * 4)
+        if k.to_u64() >= p.stuffs.len() { fail Err { msg: "piece names a stuff it does not have: $path" } }
+        p.solid.mat.push(k)
+    }
+    p
+}
+
+/// What a file of finished pieces should show at once: size, counts, holes, bad numbers.
+pub fn describe(p: Piece) -> str {
+    let s = p.solid
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    let bad: u64 = 0
+    for q in s.pos {
+        lo = v3(least(lo.x, q.x), least(lo.y, q.y), least(lo.z, q.z))
+        hi = v3(most(hi.x, q.x), most(hi.y, q.y), most(hi.z, q.z))
+        if !(q.x.abs() < 1e6 && q.y.abs() < 1e6 && q.z.abs() < 1e6) { bad += 1 }
+    }
+    for q in s.nrm { if !(dot(q, q) > 0.5 && dot(q, q) < 1.5) { bad += 1 } }
+    let e = sub(hi, lo)
+    "${p.name}: ${s.tri.len()} faces, ${s.pos.len()} points, ${p.stuffs.len()} stuffs, size ${e.x} x ${e.y} x ${e.z} m, from ${show3(lo)}, bad numbers $bad"
+}
+
+priv fn glb_view(mut views: str, mut count: u64, from: u64, n: u64, target: u64) -> u64 {
+    if count > 0 { views.push(",") }
+    views.push("{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":$n")
+    if target > 0 { views.push(",\"target\":$target") }
+    views.push("}")
+    count += 1
+    count - 1
+}
+priv fn glb_pad(mut b: std.bytes.Bytes) { while b.len() % 4 != 0 { b.push_byte(0) } }
+priv fn glb_picture(path: str, mut b: std.bytes.Bytes, mut views: str, mut nv: u64, mut pics: str, mut seen: Map<str, u64>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if seen.get_view(path) is .Some(k) { return k }
+    let raw = std.sys.Fs.read(path)?
+    glb_pad(mut b)
+    let from = b.len()
+    b.push_bytes(raw.view_of())
+    let v = glb_view(mut views, mut nv, from, raw.len(), 0)
+    let k = seen.len()
+    if k > 0 { pics.push(",") }
+    let kind = if raw.len() > 2 && raw[0] == 0xff { "image/jpeg" } else { "image/png" }
+    pics.push("{\"bufferView\":$v,\"mimeType\":\"$kind\"}")
+    seen.insert(path.clone(), k)
+    k
+}
+
+/// The largest tint of each stuff, at least 1. A glb's COLOR_0 holds tint / this (glTF wants 0..1); the factor goes to the material.
+pub fn tint_peaks(p: Piece) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(p.stuffs.len(), 1.0)
+    for i in 0..p.solid.tri.len() { for c in 0..3 {
+        let a = p.solid.tint[p.solid.tri[i][c].to_u64()]
+        let k = p.solid.mat[i].to_u64()
+        out[k] = most(out[k], most(a.x, most(a.y, a.z)))
+    } }
+    out
+}
+
+/// glTF 2: y up, metres, pictures inside the file, one primitive a stuff. uv is divided by `tile`; tint goes as COLOR_0.
+/// The rough picture is grey, so it serves as metallicRoughness too, with metal as the factor (only right for metal 0 or an all-white blue channel).
+pub fn save_glb(path: str, p: Piece) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = p.solid
+    let b = std.bytes.Bytes.with_capacity(s.pos.len() * 48 + s.tri.len() * 12 + 1024)
+    let views = ""
+    let nv: u64 = 0
+    let acc = ""
+    let na: u64 = 0
+    let prims = ""
+    let mats = ""
+    let pics = ""
+    let seen: Map<str, u64> = Map.new()
+    let first = true
+    let peaks = tint_peaks(p)
+    for k in 0..p.stuffs.len() {
+        let q = p.stuffs[k]
+        let peak = peaks[k]
+        // this stuff's own points
+        let to: Vec<u32> = Vec.filled(s.pos.len(), 0xFFFFFFFF)
+        let ids: Vec<u32> = []
+        let tri: Vec<u32> = []
+        for i in 0..s.tri.len() { if s.mat[i] == k.to_u32() { for c in 0..3 {
+            let v = s.tri[i][c]
+            if to[v.to_u64()] == 0xFFFFFFFF { to[v.to_u64()] = ids.len().to_u32(); ids.push(v) }
+            tri.push(to[v.to_u64()])
+        } } }
+        // materials keep their numbers, used or not
+        let more = ""
+        if q.picture != "" { let i = glb_picture(q.picture, mut b, mut views, mut nv, mut pics, mut seen)?; more.push(",\"baseColorTexture\":{\"index\":$i}") }
+        if q.rough_picture != "" { let i = glb_picture(q.rough_picture, mut b, mut views, mut nv, mut pics, mut seen)?; more.push(",\"metallicRoughnessTexture\":{\"index\":$i}") }
+        let extra = ""
+        if q.bump != "" { let i = glb_picture(q.bump, mut b, mut views, mut nv, mut pics, mut seen)?; extra.push(",\"normalTexture\":{\"index\":$i,\"scale\":${q.bump_much}}") }
+        if q.emit.x + q.emit.y + q.emit.z > 0.0 { extra.push(",\"emissiveFactor\":[${sat(q.emit.x)},${sat(q.emit.y)},${sat(q.emit.z)}]") }
+        if q.through > 0.0 || q.glass > 0.0 { extra.push(",\"doubleSided\":true") }
+        if q.glass > 0.0 { extra.push(",\"alphaMode\":\"BLEND\"") }
+        if k > 0 { mats.push(",") }
+        let alpha: f32 = if q.glass > 0.0 { 0.15 } else { 1.0 }
+        mats.push("{\"name\":\"${q.name}\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[${sat(q.color.x * peak)},${sat(q.color.y * peak)},${sat(q.color.z * peak)},$alpha],\"metallicFactor\":${q.metal},\"roughnessFactor\":${sat(q.rough)}$more}$extra}")
+        if ids.len() == 0 { continue }
+        let n = ids.len()
+        let lo = v3(1e9, 1e9, 1e9)
+        let hi = v3(-1e9, -1e9, -1e9)
+        glb_pad(mut b)
+        let from = b.len()
+        for v in ids {
+            let a = s.pos[v.to_u64()]
+            let g = v3(a.x, a.z, -a.y)
+            lo = v3(least(lo.x, g.x), least(lo.y, g.y), least(lo.z, g.z))
+            hi = v3(most(hi.x, g.x), most(hi.y, g.y), most(hi.z, g.z))
+            put_v3(mut b, g)
+        }
+        let vp = glb_view(mut views, mut nv, from, n * 12, 34962)
+        from = b.len()
+        for v in ids { let a = norm(s.nrm[v.to_u64()]); put_v3(mut b, v3(a.x, a.z, -a.y)) }
+        let vn = glb_view(mut views, mut nv, from, n * 12, 34962)
+        from = b.len()
+        for v in ids { let a = s.uv[v.to_u64()]; put_f32(mut b, a.x / q.tile.x); put_f32(mut b, 1.0 - a.y / q.tile.y) }
+        let vt = glb_view(mut views, mut nv, from, n * 8, 34962)
+        from = b.len()
+        for v in ids { let a = s.tint[v.to_u64()]; put_f32(mut b, sat(a.x / peak)); put_f32(mut b, sat(a.y / peak)); put_f32(mut b, sat(a.z / peak)); put_f32(mut b, 1.0) }
+        let vc = glb_view(mut views, mut nv, from, n * 16, 34962)
+        from = b.len()
+        for v in tri { b.push_u32_le(v) }
+        let vi = glb_view(mut views, mut nv, from, tri.len() * 4, 34963)
+        if na > 0 { acc.push(",") }
+        acc.push("{\"bufferView\":$vp,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${show3(lo)}],\"max\":[${show3(hi)}]},{\"bufferView\":$vn,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":$vt,\"componentType\":5126,\"count\":$n,\"type\":\"VEC2\"},{\"bufferView\":$vc,\"componentType\":5126,\"count\":$n,\"type\":\"VEC4\"},{\"bufferView\":$vi,\"componentType\":5125,\"count\":${tri.len()},\"type\":\"SCALAR\"}")
+        if !first { prims.push(",") }
+        first = false
+        prims.push("{\"attributes\":{\"POSITION\":$na,\"NORMAL\":${na + 1},\"TEXCOORD_0\":${na + 2},\"COLOR_0\":${na + 3}},\"indices\":${na + 4},\"material\":$k}")
+        na += 5
+    }
+    glb_pad(mut b)
+    let tex = ""
+    for i in 0..seen.len() { if i > 0 { tex.push(",") }; tex.push("{\"source\":$i,\"sampler\":0}") }
+    let pic = if seen.len() > 0 { ",\"images\":[$pics],\"textures\":[$tex],\"samplers\":[{\"wrapS\":10497,\"wrapT\":10497,\"magFilter\":9729,\"minFilter\":9987}]" } else { "" }
+    let js = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"blood-render place\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"${p.name}\"}],\"meshes\":[{\"name\":\"${p.name}\",\"primitives\":[$prims]}],\"materials\":[$mats],\"accessors\":[$acc],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":${b.len()}}]$pic}"
+    while js.len() % 4 != 0 { js.push(" ") }
+    let out = std.bytes.Bytes.with_capacity(b.len() + js.len() + 64)
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le((28 + js.len() + b.len()).to_u32())
+    out.push_u32_le(js.len().to_u32())
+    out.push_str("JSON")
+    out.push_str(js)
+    out.push_u32_le(b.len().to_u32())
+    out.push_u32_le(0x004E4942)
+    out.push_bytes(b.view_of())
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}

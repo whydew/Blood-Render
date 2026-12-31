@@ -1,0 +1,78 @@
+namespace place.corner
+
+// A made-up room corner: a stool with a hung cloth seat, a curtain, a box and a ball. `corner <folder>` writes the pieces.
+// With a second word it writes the "real" room instead, a little different, whose picture stands in for a photograph.
+
+fn plank(x: f32, y: f32) -> place.Vec3 {
+    let i = (x * 9.0).floor()
+    let c = place.chance((i + 100.0).to_u64(), 4)
+    let g = place.fbm(place.v3(x * 90.0, y * 4.0 + i * 3.0, i), 4, 11)
+    let seam = place.step(0.0, 0.03, (x * 9.0 - i))
+    place.scale(place.v3(0.56, 0.40, 0.29), (0.7 + 0.3 * c + 0.16 * g) * (0.6 + 0.4 * seam))
+}
+fn white(_: f32, _: f32, _: f32) -> place.Vec3 { place.v3(1.0, 1.0, 1.0) }
+
+fn stool(real: bool) -> place.Piece {
+    let p = place.new_piece("stool")
+    let leg = p.stuff(place.Stuff { name: "steel", color: place.rgb(150.0, 135.0, 120.0), rough: 0.35, metal: 0.8 })
+    let seat = p.stuff(place.Stuff { name: "canvas", color: if real { place.rgb(70.0, 95.0, 150.0) } else { place.rgb(40.0, 54.0, 86.0) }, rough: 0.9, sheen: 0.3 })
+    let lean: f32 = if real { 0.05 } else { 0.0 }
+    let sides: [f32; 2] = [-0.17, 0.17]
+    for y in sides {
+        p.solid.join(place.rod([place.v3(-0.2, y, 0.0), place.v3(0.0, y, 0.21), place.v3(0.2 + lean, y, 0.42)], 20, true, leg, { _ => 0.011 }), place.Put {})
+        p.solid.join(place.rod([place.v3(0.2 + lean, y * 0.86, 0.0), place.v3(0.0, y * 0.86, 0.21), place.v3(-0.2, y * 0.86, 0.42)], 20, true, leg, { _ => 0.011 }), place.Put {})
+    }
+    let ends: [f32; 2] = [-0.2, 0.2 + lean]
+    for x in ends { p.solid.join(place.rod([place.v3(x, -0.18, 0.42), place.v3(x, 0.0, 0.42), place.v3(x, 0.18, 0.42)], 20, true, leg, { _ => 0.012 }), place.Put {}) }
+    let n: u64 = 70
+    let cut = place.net_points(n, n, { u, v => place.v3(-0.2 + (0.4 + lean) * u, -0.165 + 0.33 * v, 0.434 + 0.003 * place.noise(place.v3(u * 9.0, v * 9.0, 0.0), 5)) })
+    let held: Vec<bool> = []
+    for i in 0..n { for _ in 0..n { held.push(i < 2 || i > n - 3) } }
+    p.solid.join(place.sheet(place.hang(cut, n, n, held, 0.05, 0.5, 2.0), n, n, 0.4, 0.33, seat, { _, _ => 0.0015 }, { u, v, f => white(u, v, f) }), place.Put {})
+    p
+}
+fn room(floor: str) -> place.Piece {
+    let p = place.new_piece("room")
+    let wood = p.stuff(place.Stuff { name: "floor", rough: 0.4, color: place.v3(1.0, 1.0, 1.0), picture: floor.clone() })
+    let wall = p.stuff(place.Stuff { name: "wall", color: place.rgb(214.0, 208.0, 200.0), rough: 0.8 })
+    let slab = place.block(place.v3(0.0, -3.0, -0.05), place.v3(3.0, 0.0, 0.0), 0.0, 1, wood)
+    for i in 0..slab.pos.len() { slab.uv[i] = place.v2(slab.pos[i].x / 3.0, slab.pos[i].y / 3.0 + 1.0) }
+    p.solid.join(slab, place.Put {})
+    p.solid.join(place.block(place.v3(-0.1, -3.0, -0.05), place.v3(0.0, 0.1, 2.4), 0.0, 1, wall), place.Put {})
+    p.solid.join(place.block(place.v3(0.0, 0.0, -0.05), place.v3(3.0, 0.1, 2.4), 0.0, 1, wall), place.Put {})
+    p
+}
+fn things() -> place.Piece {
+    let p = place.new_piece("things")
+    let red = p.stuff(place.Stuff { name: "ball", color: place.rgb(190.0, 60.0, 45.0), rough: 0.3 })
+    let card = p.stuff(place.Stuff { name: "box", color: place.rgb(176.0, 138.0, 96.0), rough: 0.8 })
+    p.solid.join(place.ball(place.v3(1.55, -0.75, 0.11), place.v3(0.11, 0.11, 0.11), 48, red), place.Put {})
+    p.solid.join(place.block(place.v3(-0.17, -0.13, 0.0), place.v3(0.17, 0.13, 0.26), 0.004, 1, card), place.Put { at: place.v3(0.3, -1.05, 0.0), turn: place.v3(0.0, 0.0, 20.0) })
+    p
+}
+fn curtain() -> place.Piece {
+    let p = place.new_piece("curtain")
+    let linen = p.stuff(place.Stuff { name: "linen", color: place.rgb(200.0, 178.0, 120.0), rough: 0.9, sheen: 0.2 })
+    // held at the top in waves, free below
+    let nu: u64 = 110
+    let nv: u64 = 70
+    let cut = place.net_points(nu, nv, { u, v => place.v3(0.55 + 0.8 * u, -0.09 + 0.03 * (u * 50.0).sin(), 1.75 - 1.25 * v) })
+    let held: Vec<bool> = []
+    for _ in 0..nu { for j in 0..nv { held.push(j == 0) } }
+    p.solid.join(place.sheet(place.hang(cut, nu, nv, held, 0.01, 0.5, 2.0), nu, nv, 0.8, 1.25, linen, { _, _ => 0.001 }, { u, v, f => white(u, v, f) }), place.Put {})
+    p
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        try {
+            let d = a[0].clone()
+            place.make_big_picture("$d/floor.png", 1024, 1024, { q => plank(q.x * 3.0, q.y * 3.0) })?
+            place.save_piece("$d/room.pm", room("$d/floor.png"))?
+            place.save_piece("$d/stool.pm", stool(a.len() > 1))?
+            place.save_piece("$d/things.pm", things())?
+            place.save_piece("$d/curtain.pm", curtain())?
+            0
+        } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot write $path"); 1 }, place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 } }
+    }
+}

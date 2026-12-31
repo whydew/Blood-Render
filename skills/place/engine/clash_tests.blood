@@ -1,0 +1,125 @@
+namespace place
+
+priv fn box_piece(name: str, stuff: str, lo: Vec3, hi: Vec3) -> Piece {
+    let p = new_piece(name)
+    let m = p.stuff(Stuff { name: stuff.clone() })
+    p.solid.join(block(lo, hi, 0.0, 0, m), Put {})
+    p
+}
+/// Saves the pieces under t/ and checks them as one scene; `lines` are more lines of that scene.
+priv fn trial(pieces: [Piece], lines: str, job: ClashJob) -> ClashResult needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    std.sys.Fs.make_dir_all("t")?
+    let text = lines.clone()
+    for p in pieces { save_piece("t/${p.name}.pm", p)?; if !lines.contains("t/${p.name}.pm") { text.push("\npiece t/${p.name}.pm") } }
+    std.sys.Fs.write("t/scene.txt", std.bytes.of_str(text))?
+    clash(read_scene("t/scene.txt")?, job)?
+}
+priv fn kinds(r: ClashResult) -> str { let s: Vec<str> = []; for f in r.found { s.push("${f.kind} ${f.a} ${f.b}") }; std.text.join(s, "; ") }
+priv fn floor_piece() -> Piece { box_piece("floor", "stone", v3(-5.0, -5.0, -0.2), v3(5.0, 5.0, 0.0)) }
+
+test "a table on the floor is no clash, a table sunk 40 mm is one, 40 mm deep" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let good = trial([floor_piece(), box_piece("table", "oak", v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.8))], "", ClashJob { out: "a" })?
+        assert kinds(good) == ""
+        let bad = trial([floor_piece(), box_piece("table", "oak", v3(0.0, 0.0, -0.04), v3(1.0, 1.0, 0.8))], "", ClashJob { out: "b" })?
+        assert kinds(bad) == "HARD floor table"
+        assert bad.found[0].weight >= 0.02 && bad.found[0].weight <= 0.041
+        assert bad.found[0].note.starts_with("stone in oak")
+    }
+}
+test "hidden, floating, flickering, inside out" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let wrong = box_piece("rail", "oak", v3(3.0, 0.0, 0.0), v3(4.0, 0.1, 0.1))
+        wrong.solid.turn_out()
+        let r = trial([floor_piece(), box_piece("chest", "oak", v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), box_piece("coin", "gold", v3(0.4, 0.4, 0.4), v3(0.5, 0.5, 0.5)),
+            box_piece("lamp", "brass", v3(-2.0, 0.0, 1.0), v3(-1.5, 0.5, 1.5)), box_piece("rug", "wool", v3(-4.0, -4.0, -0.01), v3(-3.0, -3.0, 0.0)), wrong], "", ClashJob { out: "a" })?
+        let k = kinds(r)
+        assert k.contains("INSIDE coin chest")
+        assert k.contains("FLOATING lamp")
+        assert k.contains("ZFIGHT floor rug")
+        assert k.contains("INSIDEOUT rail")
+        assert !k.contains("INSIDEOUT chest")
+    }
+}
+test "a hollow box and a room that looks inwards are right" {
+    let p = box_piece("cup", "clay", v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))
+    let inner = block(v3(0.1, 0.1, 0.1), v3(0.9, 0.9, 0.9), 0.0, 0, 0)
+    inner.turn_out()
+    p.solid.join(inner, Put {})
+    for w in inside_out(body_of(p, Put {})) { assert !w }
+    let room = new_piece("room")
+    let m = room.stuff(Stuff { name: "wall" })
+    let skin = block(v3(-3.0, -3.0, 0.0), v3(3.0, 3.0, 3.0), 0.0, 0, m)
+    skin.turn_out()
+    room.solid.join(skin, Put {})
+    for i in 0..4 { room.solid.join(block(v3(num(i), 0.0, 0.0), v3(num(i) + 0.5, 0.5, 0.5), 0.0, 0, m), Put {}) }
+    for w in inside_out(body_of(room, Put {})) { assert !w }
+}
+test "things no view shows together do not clash; turned and moved copies stand where the scene puts them" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a = box_piece("chair", "oak", v3(0.0, 0.0, 0.0), v3(0.5, 2.0, 1.0))
+        let r = trial([floor_piece(), a.clone()], "piece t/chair.pm views=front\npiece t/chair.pm at=0.1,0,0 views=side", ClashJob { out: "a" })?
+        assert kinds(r) == ""
+        let q = trial([floor_piece(), a], "piece t/chair.pm\npiece t/chair.pm at=1.5,1,0 turn=0,0,90", ClashJob { out: "b" })?
+        assert kinds(q).starts_with("HARD chair chair#2")
+    }
+}
+test "only what changed is worked out again; numbers stay; cured ones are cleared" {
+    // the test disk keeps no times: a changed file must differ in length here
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = floor_piece()
+        let c = box_piece("chest", "oak", v3(2.0, 2.0, 0.0), v3(3.0, 3.0, 1.0))
+        let one = trial([f, c, box_piece("table_coarse", "oak", v3(0.0, 0.0, -0.04), v3(1.0, 1.0, 0.8))], "", ClashJob { out: "a" })?
+        assert one.fresh == 2 && one.found.len() == 1 && one.found[0].state == "new"
+        let sc = read_scene("t/scene.txt")?
+        assert clash(sc, ClashJob { out: "a" })?.fresh == 0
+        // the finished table under its own name, 20 mm lower: the same clash, still open
+        save_piece("t/_table.pm", box_piece("table", "oak", v3(0.0, 0.0, -0.06), v3(1.0, 1.0, 0.85)))?
+        let two = clash(sc, ClashJob { out: "a", with: "t/_table.pm" })?
+        assert two.fresh == 1 && two.found[0].id == one.found[0].id && two.found[0].state == "open"
+        save_piece("t/_table.pm", box_piece("table", "ash wood", v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.8)))?
+        let three = clash(sc, ClashJob { out: "a", with: "t/_table.pm" })?
+        assert three.found.len() == 0 && three.gone[0].state == "cleared"
+    }
+}
+test "agreed overlaps are left out, a joint that should touch and does not is a gap" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("rules", std.bytes.of_str("floor | post* | set in the floor\nshelf | wall | touch\nshelf | FLOATING | hangs"))?
+        let r = trial([floor_piece(), box_piece("post1", "oak", v3(0.0, 0.0, -0.1), v3(0.1, 0.1, 1.0)), box_piece("wall", "lime", v3(1.0, 0.0, 0.0), v3(1.1, 1.0, 2.0)), box_piece("shelf", "oak", v3(1.12, 0.0, 1.0), v3(1.3, 1.0, 1.1))], "", ClashJob { out: "a", accept: "rules" })?
+        assert kinds(r) == "GAP shelf wall" && r.agreed == 2
+    }
+}
+test "a piece is handed in by its owner only, whole and without faults" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        save_piece("my.pm", floor_piece())?
+        assert share_piece("my.pm", "shared.pm", "supplier.a", "")?.len() == 0
+        assert std.sys.Fs.read("shared.pm")? == std.sys.Fs.read("my.pm")?
+        let other: Option<Vec<str>> = try share_piece("my.pm", "shared.pm", "supplier.b", "")
+        assert other.is_none()
+        let p = floor_piece()
+        p.solid.turn_out()
+        save_piece("my.pm", p)?
+        assert share_piece("my.pm", "shared.pm", "supplier.a", "")?.len() == 1
+        assert load_piece("shared.pm")?.solid.tri[0] != p.solid.tri[0]
+    }
+}
+test "an obj from Blender is a piece too" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("t")?
+        // a unit cube of four-cornered faces, sunk 40 mm
+        std.sys.Fs.write("t/box.obj", std.bytes.of_str("# x\r\no lid|a\nv 0 0 -0.04\nv 1 0 -4e-2\nv 1 1 -0.04\nv 0 1 -0.04\nv 0 0 .96\nv 1 0 0.96\nv 1 1 0.96\nv 0 1 0.96\nvn 0 0 1\nvt 0 0\nf 4/1/1 3/1/1 2/1/1 1/1/1\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf -8 -4 -1 -5\n"))?
+        let p = load_piece("t/box.obj")?
+        assert p.solid.tri.len() == 12 && p.stuffs.len() == 1
+        assert own_faults(p, know(p, Put {}, 0.005, [])).len() == 0
+        let r = trial([floor_piece()], "piece t/box.obj", ClashJob { out: "a" })?
+        assert kinds(r) == "HARD box floor" && r.found[0].note.starts_with("lid_a in stone, 40 mm")
+    }
+}
+test "a piece that is not there yet stops nobody; its coarse one stands in" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = trial([floor_piece(), box_piece("desk_coarse", "oak", v3(0.0, 0.0, -0.04), v3(1.0, 1.0, 0.8))], "piece t/floor.pm\npiece t/desk.pm\npiece t/lamp.pm at=1,1,1\n# t/desk_coarse.pm", ClashJob { out: "a" })?
+        assert kinds(r) == "HARD floor desk"
+        assert r.missing.len() == 1 && r.missing[0] == "lamp"
+        assert clash_lines(r)[0].contains("NOT THERE YET")
+    }
+}

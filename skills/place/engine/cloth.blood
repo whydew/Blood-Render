@@ -1,0 +1,189 @@
+namespace place
+
+// Cloth that hangs from where it is held: seats, curtains, cushions' covers, a flag. Folds come from the slack and the weight.
+//
+// Way of working from Open Cloth Sim at 129885e, Apache-2.0 (core/ClothSolver.h), by way of Blood-Render's cloth.blood: one small step
+// at a time, pairs that keep their distance, tethers to the nearest held point. Changes: a plain net of nu x nv points, with slack,
+// and nothing it can lie on: hold the points that rest on something, or lift them out afterwards.
+
+const CLOTH_STEP: f32 = 1.0 / 240.0
+const CLOTH_BUCKLE: f32 = 0.9       // a pair may come this much nearer before it pushes back
+
+@derive(Copy)
+priv struct Thread { a: u64, b: u64, rest: f32, give: f32, folds: bool, long: bool }
+
+/// The points of a net, `nv` in a row: point i, j is number i * nv + j, u = i / (nu - 1), v = j / (nv - 1).
+pub fn net_points(nu: u64, nv: u64, mid: (f32, f32) -> Vec3) -> Vec<Vec3> {
+    let m: Vec<Vec3> = Vec.with_capacity(nu * nv)
+    for i in 0..nu { for j in 0..nv { m.push(mid(num(i) / num(nu - 1), num(j) / num(nv - 1))) } }
+    m
+}
+
+/// Let the net `m` hang for `seconds` (2 is mostly enough). `held` points stay where they are. `slack`: how much longer the cloth is
+/// than the net as given, 0.03 = 3%; this makes the folds. `stiff`: 0 silk, 1 nylon or canvas, 4 leather: wider folds.
+pub fn hang(m: [Vec3], nu: u64, nv: u64, held: [bool], slack: f32, stiff: f32, seconds: f32) -> Vec<Vec3> {
+    let n = nu * nv
+    let h = CLOTH_STEP
+    let pairs: Vec<Thread> = []
+    let near: Vec<Vec<(u64, f32)>> = []
+    let ways: [(i64, i64, u64); 6] = [(1, 0, 0), (0, 1, 0), (1, 1, 1), (1, -1, 1), (2, 0, 2), (0, 2, 2)]
+    for _ in 0..n { near.push([]) }
+    let bend = 1.2e-4 / most(0.02, stiff) / (h * h)
+    for i in 0..nu { for j in 0..nv {
+        let a = i * nv + j
+        // next to it, across, and two away
+        for w in ways {
+            let p = i.to_i64() + w.0
+            let q = j.to_i64() + w.1
+            if p >= nu.to_i64() || q < 0 || q >= nv.to_i64() { continue }
+            let b = (p * nv.to_i64() + q).to_u64()
+            let rest = length(sub(m[a], m[b])) * (1.0 + slack)
+            pairs.push(Thread { a, b, rest, give: if w.2 == 0 { 1e-6 / (h * h) } else if w.2 == 1 { 0.5 } else { bend }, folds: w.2 != 2, long: false })
+            if w.2 < 2 { near[a].push((b, rest)); near[b].push((a, rest)) }
+        }
+    } }
+    // a fine net gives like rubber when only neighbours hold each other: far pairs may never be further apart than the cloth between them is long
+    let far: [u64; 4] = [4, 12, 36, 108]
+    for f in far { for i in 0..nu { for j in 0..nv { for way in 0..2 {
+        let p = if way == 0 { i + f } else { i }
+        let q = if way == 1 { j + f } else { j }
+        if p >= nu || q >= nv { continue }
+        let step = if way == 0 { nv } else { 1 }
+        let rest: f32 = 0.0
+        for k in 0..f { rest += length(sub(m[i * nv + j + k * step], m[i * nv + j + (k + 1) * step])) }
+        pairs.push(Thread { a: i * nv + j, b: p * nv + q, rest: rest * (1.0 + slack), give: 0.0, folds: false, long: true })
+    } } } }
+    // how far along the cloth the nearest held point is, and which
+    let along: Vec<f32> = Vec.filled(n, 1e9)
+    let anchor: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { if held[i] { along[i] = 0.0; anchor[i] = i } }
+    let more = true
+    while more {
+        more = false
+        for a in 0..n { for e in near[a] { if along[a] + e.1 < along[e.0] - 1e-6 { along[e.0] = along[a] + e.1; anchor[e.0] = anchor[a]; more = true } } }
+    }
+    let at = m.to_vec()
+    // a hair out of flat, or cloth that is too long has no side to fold to
+    for i in 0..n { if !held[i] { let q = scale(m[i], 37.0); at[i] = add(at[i], scale(v3(noise(q, 3), noise(q, 4), noise(q, 5)), 0.0004)) } }
+    let was = at.clone()
+    let speed: Vec<Vec3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let keep = (-3.0 * h).exp()
+    for _ in 0..(seconds / h).to_u64() {
+        for i in 0..n {
+            was[i] = at[i]
+            if held[i] { continue }
+            let v = scale(speed[i], keep)
+            at[i] = add(at[i], scale(v3(v.x, v.y, v.z - 9.81 * h), h))
+        }
+        for q in pairs {
+            let wa: f32 = if held[q.a] { 0.0 } else { 1.0 }
+            let wb: f32 = if held[q.b] { 0.0 } else { 1.0 }
+            if wa + wb == 0.0 { continue }
+            let d = sub(at[q.b], at[q.a])
+            let l = length(d)
+            if l < 1e-9 { continue }
+            let c = l - q.rest
+            if q.folds && c < 0.0 { c = least(0.0, l - q.rest * CLOTH_BUCKLE) }
+            if c == 0.0 || (q.long && c < 0.0) { continue }
+            let k = c / (wa + wb + q.give) / l
+            at[q.a] = add(at[q.a], scale(d, k * wa))
+            at[q.b] = sub(at[q.b], scale(d, k * wb))
+        }
+        for i in 0..n {
+            if held[i] { continue }
+            if along[i] < 1e8 {
+                let c = at[anchor[i]]
+                let d = sub(at[i], c)
+                let l = length(d)
+                if l > along[i] && l > 1e-9 { at[i] = add(c, scale(d, along[i] / l)) }
+            }
+            speed[i] = scale(sub(at[i], was[i]), 1.0 / h)
+        }
+    }
+    at
+}
+
+/// A cloth or pad with two faces and a closed rim over the net `m`. Its front is where u x v points; `wide` and `high`, in metres, set its uv.
+/// `half`: half its thickness at u, v. `shade`: the tint at u, v; the third number is 1 on the front, 0 on the back.
+pub fn sheet(m: [Vec3], nu: u64, nv: u64, wide: f32, high: f32, mat: u32, half: (f32, f32) -> f32, shade: (f32, f32, f32) -> Vec3) -> Solid {
+    let s = new_solid()
+    for face in 0..2 {
+        let sign: f32 = if face == 0 { 1.0 } else { -1.0 }
+        for i in 0..nu { for j in 0..nv {
+            let u = num(i) / num(nu - 1)
+            let v = num(j) / num(nv - 1)
+            let i0 = if i > 0 { i - 1 } else { 0 }
+            let i1 = if i + 1 < nu { i + 1 } else { i }
+            let j0 = if j > 0 { j - 1 } else { 0 }
+            let j1 = if j + 1 < nv { j + 1 } else { j }
+            let n = norm(cross(sub(m[i1 * nv + j], m[i0 * nv + j]), sub(m[i * nv + j1], m[i * nv + j0])))
+            let k = s.point(add(m[i * nv + j], scale(n, sign * half(u, v))), v2(u * wide, v * high))
+            s.tint[k.to_u64()] = shade(u, v, 1.0 - num(face))
+        } }
+    }
+    let far = (nu * nv).to_u32()
+    let r = nv.to_u32()
+    for i in 0..(nu - 1) { for j in 0..(nv - 1) {
+        let a = (i * nv + j).to_u32()
+        s.quad(a, a + r, a + r + 1, a + 1, mat)
+        s.quad(far + a, far + a + 1, far + a + r + 1, far + a + r, mat)
+    } }
+    for i in 0..(nu - 1) {
+        let a = (i * nv).to_u32()
+        s.quad(a, far + a, far + a + r, a + r, mat)
+        let c = a + r - 1
+        s.quad(c, c + r, far + c + r, far + c, mat)
+    }
+    for j in 0..(nv - 1) {
+        let a = j.to_u32()
+        s.quad(a, a + 1, far + a + 1, far + a, mat)
+        let c = ((nu - 1) * nv + j).to_u32()
+        s.quad(c, far + c, far + c + 1, c + 1, mat)
+    }
+    s.smooth(70.0)
+    s
+}
+
+test "a cloth held at one edge hangs straight down its own length; held at both it sags as its slack says" {
+    let n: u64 = 13
+    let m = net_points(n, n, { u, v => v3(u * 0.6, v * 0.6, 1.0) })
+    let one: Vec<bool> = []
+    let two: Vec<bool> = []
+    for i in 0..n { for _ in 0..n { one.push(i == 0); two.push(i == 0 || i == n - 1) } }
+    let a = hang(m, n, n, one, 0.0, 1.0, 6.0)
+    let low = a[(n - 1) * n + 6]
+    assert low.z > 0.385 && low.z < 0.43
+    let b = hang(m, n, n, two, 0.05, 1.0, 4.0)
+    // a 0.6 m span with a curve 5% longer hangs about 0.6 * sqrt(3/8 * 0.05) = 82 mm
+    let sag = 1.0 - b[6 * n + 6].z
+    assert sag > 0.06 && sag < 0.10
+    for j in 0..n { assert b[j].z == 1.0 }
+}
+test "a flat curtain with too much cloth folds out of its own plane" {
+    let n: u64 = 24
+    let m = net_points(n, n, { u, v => v3(u, 2.0, 1.0 - v) })
+    let held: Vec<bool> = []
+    for _ in 0..n { for j in 0..n { held.push(j == 0) } }
+    let b = hang(m, n, n, held, 0.2, 0.2, 3.0)
+    let out: f32 = 0.0
+    for p in b { out = most(out, (p.y - 2.0).abs()) }
+    assert out > 0.01
+}
+test "a fine net sags no more than a coarse one" {
+    let n: u64 = 90
+    let m = net_points(n, 20, { u, v => v3(u * 0.6, v * 0.13, 1.0) })
+    let held: Vec<bool> = []
+    for i in 0..n { for _ in 0..20 { held.push(i == 0 || i == n - 1) } }
+    let b = hang(m, n, 20, held, 0.05, 1.0, 3.0)
+    let sag = 1.0 - b[45 * 20 + 10].z
+    assert sag > 0.06 && sag < 0.11
+    let t = hang(m, n, 20, held, 0.0, 1.0, 2.0)
+    assert 1.0 - t[45 * 20 + 10].z < 0.03
+}
+test "a sheet over a net is closed and faces out" {
+    let m = net_points(9, 9, { u, v => v3(u, v, 0.1 * u * v) })
+    let s = sheet(m, 9, 9, 1.0, 1.0, 0, { _, _ => 0.01 }, { _, _, _ => v3(1.0, 1.0, 1.0) })
+    let vol: f32 = 0.0
+    for t in s.tri { vol += dot(s.pos[t[0].to_u64()], cross(s.pos[t[1].to_u64()], s.pos[t[2].to_u64()])) / 6.0 }
+    assert vol > 0.019 && vol < 0.0215
+}

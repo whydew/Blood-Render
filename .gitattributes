@@ -1,2 +1,3 @@
 # Built by npm run build in blood_render/review/ui.
 blood_render/review/ui/dist/** linguist-generated -diff
+*.sh text eol=lf

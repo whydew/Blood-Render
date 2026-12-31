@@ -1,0 +1,668 @@
+namespace place
+
+// Pictures as light really goes: rays from the lens, bounced off what the pieces are made of, to lamps and sky.
+// Lamps are found directly and by chance, weighed against each other (Veach); shine is GGX with visible normals (Heitz 2018).
+
+/// A flat lamp, `u` and `v` half its sides, shining towards u x v. `power` is its brightness as seen (radiance).
+@derive(Copy)
+pub struct Lamp {
+    pub at: Vec3
+    pub u: Vec3
+    pub v: Vec3
+    pub power: Vec3
+    pub seen: bool          // by the lens
+    pub shine: bool         // mirrored in polish
+}
+
+pub struct Lens {
+    pub at: Vec3
+    pub right: Vec3
+    pub up: Vec3
+    pub ahead: Vec3
+    pub f: f32              // in pixels of the photograph
+    pub cx: f32
+    pub cy: f32
+    pub w: f32              // the photograph's size
+    pub h: f32
+    pub open: f32           // half the opening in metres, 0 for all sharp
+    pub focus: f32
+}
+
+@derive(Copy)
+pub struct Surface {
+    color: Vec3
+    emit: Vec3
+    rough: f32
+    metal: f32
+    spec: f32
+    coat: f32
+    coat_rough: f32
+    sheen: f32
+    through: f32
+    glass: f32
+    bump_much: f32
+    tu: f32
+    tv: f32
+    pic: u32
+    bump: u32
+    rpic: u32
+}
+
+/// Pictures in light, with smaller and smaller copies for far away.
+pub struct Pic { w: u64, h: u64, data: Vec<u8>, small: Vec<u64> }
+
+pub struct World {
+    pub pos: Vec<Vec3>
+    pub nrm: Vec<Vec3>
+    pub uv: Vec<V2>
+    pub tint: Vec<Vec3>
+    pub tri: Vec<[u32; 3]>
+    pub mat: Vec<u32>
+    pub surf: Vec<Surface>
+    pub names: Vec<str>     // of each surf: piece/stuff, the second piece of a kind piece#2/stuff
+    pub pics: Vec<Pic>
+    pub lamps: Vec<Lamp>
+    pub sky: Vec3           // light from everywhere outside
+    pub back: Vec3          // what the lens sees where there is nothing
+    walls: Walls
+    lut: Vec<f32>
+}
+
+const NO: u32 = 0xFFFFFFFF
+
+pub fn new_world() -> World {
+    let lut: Vec<f32> = []
+    for i in 0..256 { lut.push(to_light(num(i) / 255.0)) }
+    World { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [], surf: [], names: [], pics: [], lamps: [], sky: v3(0.0, 0.0, 0.0), back: v3(0.0, 0.0, 0.0), walls: empty_walls(), lut }
+}
+
+fn make_pic(move i: Image) -> Pic {
+    let p = Pic { w: i.w, h: i.h, data: i.data, small: [0] }
+    let w = p.w
+    let h = p.h
+    let from: u64 = 0
+    while w > 1 && h > 1 {
+        let nw = w / 2
+        let nh = h / 2
+        let at = p.data.len()
+        p.small.push(at)
+        for y in 0..nh { for x in 0..nw { for c in 0..3 {
+            let q = from + (y * 2 * w + x * 2) * 3 + c
+            let sum = p.data[q].to_u32() + p.data[q + 3].to_u32() + p.data[q + w * 3].to_u32() + p.data[q + w * 3 + 3].to_u32()
+            p.data.push(((sum + 2) / 4).to_u8())
+        } } }
+        from = at
+        w = nw
+        h = nh
+    }
+    p
+}
+
+/// `u` right, `v` up, both 0..1 over and over; `wide` is how many of the picture's pixels one look covers.
+priv fn pic_at(p: Pic, lut: [f32], light: bool, u: f32, v: f32, wide: f32) -> Vec3 {
+    let level: u64 = 0
+    let r = wide
+    while r > 1.5 && level + 1 < p.small.len() { r *= 0.5; level += 1 }
+    let w = std.num.max(p.w >> level, 1)
+    let h = std.num.max(p.h >> level, 1)
+    let x = (u - u.floor()) * num(w) - 0.5
+    let y = (1.0 - (v - v.floor())) * num(h) - 0.5
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let x0 = (x.floor().to_i64() + w.to_i64()).to_u64() % w
+    let y0 = (y.floor().to_i64() + h.to_i64()).to_u64() % h
+    let x1 = (x0 + 1) % w
+    let y1 = (y0 + 1) % h
+    let base = p.small[level]
+    let a = pic_one(p, lut, light, base + (y0 * w + x0) * 3)
+    let b = pic_one(p, lut, light, base + (y0 * w + x1) * 3)
+    let c = pic_one(p, lut, light, base + (y1 * w + x0) * 3)
+    let d = pic_one(p, lut, light, base + (y1 * w + x1) * 3)
+    mix3(mix3(a, b, fx), mix3(c, d, fx), fy)
+}
+@inline
+priv fn pic_one(p: Pic, lut: [f32], light: bool, k: u64) -> Vec3 {
+    if light { v3(lut[p.data[k].to_u64()], lut[p.data[k + 1].to_u64()], lut[p.data[k + 2].to_u64()]) } else { v3(p.data[k].to_f32() / 255.0, p.data[k + 1].to_f32() / 255.0, p.data[k + 2].to_f32() / 255.0) }
+}
+
+pub fn World.picture(mut w: World, path: str, mut known: Map<str, u32>) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    if path == "" { return NO }
+    if known.get_view(path) is .Some(k) { return k }
+    let k = w.pics.len().to_u32()
+    w.pics.push(make_pic(read_picture(path)?))
+    known.insert(path.clone(), k)
+    k
+}
+
+/// Put a piece into the world. `gain` is times its colours, by the name of the stuff.
+pub fn World.place(mut w: World, p: Piece, put: Put, gain: Map<str, Vec3>, mut known: Map<str, u32>) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let from = w.surf.len().to_u32()
+    for s in p.stuffs {
+        let g = v3(1.0, 1.0, 1.0)
+        if gain.get_view(s.name) is .Some(x) { g = v3(x.x, x.y, x.z) }
+        let e = g
+        if gain.get_view("${s.name}!") is .Some(x) { e = times(e, v3(x.x, x.y, x.z)) }
+        let pic = w.picture(s.picture, mut known)?
+        let bump = w.picture(s.bump, mut known)?
+        let rpic = w.picture(s.rough_picture, mut known)?
+        w.names.push("${p.name}/${s.name}")
+        w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic })
+    }
+    let base = w.pos.len().to_u32()
+    let inv = v3(1.0 / put.size.x, 1.0 / put.size.y, 1.0 / put.size.z)
+    for q in p.solid.pos { w.pos.push(put.of(q)) }
+    for q in p.solid.nrm { w.nrm.push(norm(turned(times(q, inv), put.turn))) }
+    for q in p.solid.uv { w.uv.push(q) }
+    for q in p.solid.tint { w.tint.push(q) }
+    for t in p.solid.tri { w.tri.push([t[0] + base, t[1] + base, t[2] + base]) }
+    for m in p.solid.mat { w.mat.push(m + from) }
+}
+pub fn World.ready(mut w: World) needs { std.tasks.Tasks } {
+    let tris: Vec<[Vec3; 3]> = Vec.with_capacity(w.tri.len())
+    for t in w.tri { tris.push([w.pos[t[0].to_u64()], w.pos[t[1].to_u64()], w.pos[t[2].to_u64()]]) }
+    w.walls = build_walls(tris)
+}
+
+@derive(Copy)
+priv struct Dice { at: u32 }
+@overflow(wrap)
+@inline
+priv fn roll(mut d: Dice) -> f32 {
+    d.at = d.at * 747796405 + 2891336453
+    let w = ((d.at >> ((d.at >> 28) + 4)) ^ d.at) * 277803737
+    (((w >> 22) ^ w) >> 8).to_f32() / 16777216.0
+}
+
+@derive(Copy)
+priv struct Spot {
+    p: Vec3
+    flat: Vec3          // the triangle's own normal, towards the ray
+    n: Vec3
+    base: Vec3
+    emit: Vec3
+    rough: f32
+    s: Surface
+    id: u32
+}
+
+@inline
+priv fn axes(n: Vec3) -> (Vec3, Vec3) {
+    let a = norm(cross(if n.x.abs() > 0.7 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }, n))
+    (a, cross(n, a))
+}
+
+/// Everything about the place a ray met. `cone` is how wide the look is there, metres.
+priv fn spot_of(w: World, hit: RayHit, o: Vec3, d: Vec3, cone: f32) -> Spot {
+    let t = w.tri[hit.id.to_u64()]
+    let i0 = t[0].to_u64()
+    let i1 = t[1].to_u64()
+    let i2 = t[2].to_u64()
+    let a = 1.0 - hit.b - hit.c
+    let s = w.surf[w.mat[hit.id.to_u64()].to_u64()]
+    let e1 = sub(w.pos[i1], w.pos[i0])
+    let e2 = sub(w.pos[i2], w.pos[i0])
+    let flat = norm(cross(e1, e2))
+    let n = norm(add(add(scale(w.nrm[i0], a), scale(w.nrm[i1], hit.b)), scale(w.nrm[i2], hit.c)))
+    let front = dot(flat, d) < 0.0
+    if !front { flat = scale(flat, -1.0) }
+    if dot(n, flat) < 0.0 { n = scale(n, -1.0) }
+    let u = (w.uv[i0].x * a + w.uv[i1].x * hit.b + w.uv[i2].x * hit.c) * s.tu
+    let v = (w.uv[i0].y * a + w.uv[i1].y * hit.b + w.uv[i2].y * hit.c) * s.tv
+    let base = times(s.color, add(add(scale(w.tint[i0], a), scale(w.tint[i1], hit.b)), scale(w.tint[i2], hit.c)))
+    let emit = times(s.emit, add(add(scale(w.tint[i0], a), scale(w.tint[i1], hit.b)), scale(w.tint[i2], hit.c)))
+    // pictures' widths this triangle shows per metre, so that uv may be metres or 0..1
+    let ax = w.uv[i1].x - w.uv[i0].x
+    let ay = w.uv[i1].y - w.uv[i0].y
+    let bx = w.uv[i2].x - w.uv[i0].x
+    let by = w.uv[i2].y - w.uv[i0].y
+    let dense = ((ax * by - ay * bx).abs() * (s.tu * s.tv).abs() / most(1e-14, length(cross(e1, e2)))).sqrt()
+    let look = cone / most(0.25, dot(n, d).abs()) * dense
+    if s.pic != NO {
+        let p = w.pics[s.pic.to_u64()]
+        let c = pic_at(p, w.lut, true, u, v, look * num(p.w * p.h).sqrt())
+        base = times(base, c)
+        emit = times(emit, c)
+    }
+    let rough = s.rough
+    if s.rpic != NO { let p = w.pics[s.rpic.to_u64()]; rough *= pic_at(p, w.lut, false, u, v, look * num(p.w * p.h).sqrt()).x }
+    if s.bump != NO && s.bump_much > 0.0 {
+        let p = w.pics[s.bump.to_u64()]
+        let c = pic_at(p, w.lut, false, u, v, look * num(p.w * p.h).sqrt())
+        // which way u and v run on this triangle
+        let du1 = (w.uv[i1].x - w.uv[i0].x) * s.tu
+        let dv1 = (w.uv[i1].y - w.uv[i0].y) * s.tv
+        let du2 = (w.uv[i2].x - w.uv[i0].x) * s.tu
+        let dv2 = (w.uv[i2].y - w.uv[i0].y) * s.tv
+        let det = du1 * dv2 - du2 * dv1
+        if det.abs() > 1e-20 {
+            let tu = scale(sub(scale(e1, dv2), scale(e2, dv1)), 1.0 / det)
+            let tv = scale(sub(scale(e2, du1), scale(e1, du2)), 1.0 / det)
+            tu = norm(sub(tu, scale(n, dot(n, tu))))
+            tv = norm(sub(tv, scale(n, dot(n, tv))))
+            let m = norm(add(add(scale(tu, (c.x * 2.0 - 1.0) * s.bump_much), scale(tv, (c.y * 2.0 - 1.0) * s.bump_much)), scale(n, most(0.05, c.z * 2.0 - 1.0))))
+            n = m
+        }
+    }
+    // a normal that looks away from the eye is bent back
+    let nd = dot(n, d)
+    if nd > -0.02 { n = norm(sub(n, scale(d, nd + 0.02))) }
+    Spot { p: add(o, scale(d, hit.far)), flat, n, base: v3(least(base.x, 0.97), least(base.y, 0.97), least(base.z, 0.97)), emit, rough: clamp(rough, 0.03, 1.0), s, id: hit.id }
+}
+
+@inline
+priv fn ggx_d(nh: f32, a: f32) -> f32 { let q = nh * nh * (a * a - 1.0) + 1.0; a * a / (PI * q * q) }
+@inline
+priv fn ggx_g1(nv: f32, a: f32) -> f32 { 2.0 * nv / (nv + (a * a + (1.0 - a * a) * nv * nv).sqrt()) }
+@inline
+priv fn fifth(c: f32) -> f32 { let q = sat(1.0 - c); let r = q * q; r * r * q }
+
+@derive(Copy)
+priv struct Shares { coat: f32, spec: f32, diff: f32, back: f32 }
+
+priv fn shares(s: Spot, nv: f32) -> Shares {
+    let f0 = add(scale(v3(1.0, 1.0, 1.0), 0.08 * s.s.spec * (1.0 - s.s.metal)), scale(s.base, s.s.metal))
+    let lum = (f0.x + f0.y + f0.z) / 3.0
+    let sp = lum + (1.0 - lum) * fifth(nv) * (1.0 - s.rough * 0.8)
+    let co = s.s.coat * (0.04 + 0.96 * fifth(nv))
+    let df = (s.base.x + s.base.y + s.base.z) / 3.0 * (1.0 - s.s.metal) + s.s.sheen * 0.2
+    let a = Shares { coat: co, spec: most(sp, 0.05), diff: df * (1.0 - s.s.through), back: df * s.s.through }
+    let sum = 1.0 / most(1e-6, a.coat + a.spec + a.diff + a.back)
+    Shares { coat: a.coat * sum, spec: a.spec * sum, diff: a.diff * sum, back: a.back * sum }
+}
+
+/// How much light from `l` goes on to `v` (times the cosine), split into scattered and mirrored, and how likely `bounce` picks `l`.
+priv fn lit(s: Spot, sh: Shares, v: Vec3, l: Vec3) -> (Vec3, Vec3, f32) {
+    let nl = dot(s.n, l)
+    let nv = most(1e-3, dot(s.n, v))
+    let none = v3(0.0, 0.0, 0.0)
+    if nl <= 0.0 || dot(s.flat, l) <= 0.0 {
+        if s.s.through <= 0.0 || nl >= 0.0 || dot(s.flat, l) >= 0.0 { return (none, none, 0.0) }
+        let c = -nl / PI
+        return (scale(s.base, s.s.through * c * (1.0 - s.s.metal)), none, sh.back * c)
+    }
+    let h = norm(add(v, l))
+    let nh = sat(dot(s.n, h))
+    let vh = sat(dot(v, h))
+    let a = s.rough * s.rough
+    let fc = fifth(vh)
+    let f0 = add(scale(v3(1.0, 1.0, 1.0), 0.08 * s.s.spec * (1.0 - s.s.metal)), scale(s.base, s.s.metal))
+    let f = add(f0, scale(sub(v3(1.0, 1.0, 1.0), f0), fc * (1.0 - s.rough * 0.5) * (if s.s.spec > 0.0 { 1.0 } else { 0.0 })))
+    let d = ggx_d(nh, a)
+    let gv = ggx_g1(nv, a)
+    let mirror = scale(f, d * gv * ggx_g1(nl, a) / (4.0 * nv))
+    let pdf = sh.spec * d * gv / (4.0 * nv) + sh.diff * nl / PI
+    let under = 1.0 - (f.x + f.y + f.z) / 3.0
+    let scatter = scale(s.base, (1.0 - s.s.metal) * (1.0 - s.s.through) * under * nl / PI)
+    if s.s.sheen > 0.0 { let q = s.s.sheen * fc * nl; scatter = add(scatter, scale(mix3(v3(1.0, 1.0, 1.0), s.base, 0.5), q)) }
+    if s.s.coat > 0.0 {
+        let b = most(s.s.coat_rough * s.s.coat_rough, 0.0009)
+        let fo = s.s.coat * (0.04 + 0.96 * fc)
+        let e = ggx_d(nh, b)
+        let g = ggx_g1(nv, b)
+        let c = fo * e * g * ggx_g1(nl, b) / (4.0 * nv)
+        pdf += sh.coat * e * g / (4.0 * nv)
+        mirror = add(scale(mirror, 1.0 - fo), v3(c, c, c))
+        scatter = scale(scatter, 1.0 - fo)
+    }
+    (scatter, mirror, pdf)
+}
+
+priv fn bounce(s: Spot, sh: Shares, v: Vec3, mut dice: Dice) -> Vec3 {
+    let pick = roll(mut dice)
+    let e = axes(s.n)
+    let r1 = roll(mut dice)
+    let r2 = roll(mut dice) * TAU
+    if pick < sh.coat + sh.spec {
+        let r = if pick < sh.coat { s.s.coat_rough } else { s.rough }
+        let a = most(r * r, 0.0009)
+        // visible normals
+        let q = v3(dot(v, e.0), dot(v, e.1), most(1e-4, dot(v, s.n)))
+        let vh = norm(v3(a * q.x, a * q.y, q.z))
+        let len = vh.x * vh.x + vh.y * vh.y
+        let t1 = if len > 0.0 { scale(v3(-vh.y, vh.x, 0.0), 1.0 / len.sqrt()) } else { v3(1.0, 0.0, 0.0) }
+        let t2 = cross(vh, t1)
+        let rr = r1.sqrt()
+        let p1 = rr * r2.cos()
+        let p2 = rr * r2.sin()
+        let k = 0.5 * (1.0 + vh.z)
+        p2 = (1.0 - k) * most(0.0, 1.0 - p1 * p1).sqrt() + k * p2
+        let m = add(add(scale(t1, p1), scale(t2, p2)), scale(vh, most(0.0, 1.0 - p1 * p1 - p2 * p2).sqrt()))
+        let hh = norm(v3(a * m.x, a * m.y, most(1e-6, m.z)))
+        let h = add(add(scale(e.0, hh.x), scale(e.1, hh.y)), scale(s.n, hh.z))
+        return norm(sub(scale(h, 2.0 * dot(v, h)), v))
+    }
+    let c = (1.0 - r1).sqrt()
+    let sn = r1.sqrt()
+    let up = if pick < sh.coat + sh.spec + sh.diff { c } else { -c }
+    norm(add(add(scale(e.0, sn * r2.cos()), scale(e.1, sn * r2.sin())), scale(s.n, up)))
+}
+
+/// What is left of light going from `o` along `d` for `far`: 0 behind a wall, tinted behind panes.
+priv fn passes(w: World, o: Vec3, d: Vec3, far: f32, from: u32) -> Vec3 {
+    let left = v3(1.0, 1.0, 1.0)
+    let at = o
+    let go = far
+    let skip = from
+    for _ in 0..12 {
+        let h = hit_wall(w.walls, at, d, go, skip)
+        if h.far >= BVH_FAR { return left }
+        let s = w.surf[w.mat[h.id.to_u64()].to_u64()]
+        if s.glass <= 0.0 { return v3(0.0, 0.0, 0.0) }
+        left = times(left, scale(s.color, 0.92))
+        at = add(at, scale(d, h.far))
+        go -= h.far
+        skip = h.id
+        if go <= 1e-4 { return left }
+    }
+    v3(0.0, 0.0, 0.0)
+}
+
+/// The nearest lamp a ray meets before `far`: which, and where.
+priv fn lamp_hit(w: World, o: Vec3, d: Vec3, far: f32) -> (u64, f32) {
+    let best = far
+    let who: u64 = 99999
+    for i in 0..w.lamps.len() {
+        let l = w.lamps[i]
+        let n = cross(l.u, l.v)
+        let c = dot(n, d)
+        if c >= 0.0 { continue }
+        let t = dot(n, sub(l.at, o)) / c
+        if t <= 1e-4 || t >= best { continue }
+        let q = sub(add(o, scale(d, t)), l.at)
+        if dot(q, l.u).abs() > dot(l.u, l.u) || dot(q, l.v).abs() > dot(l.v, l.v) { continue }
+        best = t
+        who = i
+    }
+    (who, best)
+}
+@inline
+priv fn lamp_odds(w: World, i: u64, d: Vec3, t: f32) -> f32 {
+    let l = w.lamps[i]
+    let n = cross(l.u, l.v)
+    let big = length(n)
+    t * t / most(1e-9, 4.0 * dot(n, d).abs()) / num(w.lamps.len()) * (if big > 0.0 { 1.0 } else { 0.0 })
+}
+
+pub struct Look { light: Vec3, base: Vec3, n: Vec3, far: f32 }
+
+/// One path. `most_one` cuts off the rare bright ones after the first bounce.
+priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces: u64, most_one: f32) -> Look {
+    let sum = v3(0.0, 0.0, 0.0)
+    let left = v3(1.0, 1.0, 1.0)
+    let o = from
+    let d = toward
+    let skip = NO
+    let odds: f32 = 0.0         // how likely the last bounce was; 0 straight from the lens
+    let mirrored = true
+    let first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: v3(0.0, 0.0, 0.0), far: 1e6 }
+    let seen = false
+    let deep: u64 = 0
+    let panes: u64 = 0
+    let way: f32 = 0.0
+    let wide = spread
+    while true {
+        let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
+        let lens = deep == 0
+        // lamps in the way
+        let lh = lamp_hit(w, o, d, h.far)
+        if lh.0 != 99999 {
+            let l = w.lamps[lh.0]
+            if lens { if l.seen { sum = add(sum, times(left, l.power)); break } } else if l.shine || !mirrored {
+                let q = lamp_odds(w, lh.0, d, lh.1)
+                let share = odds * odds / (odds * odds + q * q)
+                sum = add(sum, cap(times(left, scale(l.power, share)), most_one))
+            }
+        }
+        if h.far >= BVH_FAR {
+            sum = add(sum, times(left, if lens { w.back } else { w.sky }))
+            break
+        }
+        way += h.far
+        let s = spot_of(w, h, o, d, way * wide)
+        if s.s.glass > 0.0 {
+            // a thin pane: mostly straight on, now and then mirrored
+            let c = dot(s.n, d).abs()
+            let r = least(0.95, 2.0 * (0.04 + 0.96 * fifth(c)) * s.s.spec * 2.0)
+            panes += 1
+            if panes > 24 { break }
+            if roll(mut dice) < r && deep < 3 {
+                d = sub(d, scale(s.n, 2.0 * dot(d, s.n)))
+                deep += 1
+                odds = 1e6
+                mirrored = true
+            } else { left = times(left, s.s.color) }
+            o = s.p
+            skip = s.id
+            if !seen && r > 0.5 { seen = true; first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: s.n, far: way } }
+            continue
+        }
+        if !seen { seen = true; first = Look { light: sum, base: add(scale(s.base, 1.0 - s.s.metal * 0.0), v3(0.02, 0.02, 0.02)), n: s.n, far: way } }
+        sum = add(sum, if lens { times(left, s.emit) } else { cap(times(left, s.emit), most_one) })
+        let v = scale(d, -1.0)
+        let nv = most(1e-3, dot(s.n, v))
+        let sh = shares(s, nv)
+        let off = add(s.p, scale(s.flat, 2e-5 + way * 2e-6))
+        // one lamp, straight
+        if w.lamps.len() > 0 {
+            let i = std.num.min((roll(mut dice) * num(w.lamps.len())).to_u64(), w.lamps.len() - 1)
+            let l = w.lamps[i]
+            let q = add(l.at, add(scale(l.u, roll(mut dice) * 2.0 - 1.0), scale(l.v, roll(mut dice) * 2.0 - 1.0)))
+            let to = sub(q, s.p)
+            let t = length(to)
+            let dir = scale(to, 1.0 / most(t, 1e-9))
+            if dot(cross(l.u, l.v), dir) < 0.0 && t > 1e-3 {
+                let f = lit(s, sh, v, dir)
+                let both = if l.shine { add(f.0, f.1) } else { f.0 }
+                if both.x + both.y + both.z > 1e-7 {
+                    let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
+                    let clear = passes(w, start, dir, t - 1e-3, s.id)
+                    if clear.x + clear.y + clear.z > 0.0 {
+                        let pq = lamp_odds(w, i, dir, t)
+                        let share = pq * pq / (pq * pq + f.2 * f.2)
+                        let got = times(times(left, both), times(clear, scale(l.power, share / pq)))
+                        sum = add(sum, if lens { got } else { cap(got, most_one) })
+                    }
+                }
+            }
+        }
+        if deep >= bounces { break }
+        let next = bounce(s, sh, v, mut dice)
+        let f = lit(s, sh, v, next)
+        if f.2 <= 1e-9 { break }
+        left = times(left, scale(add(f.0, f.1), 1.0 / f.2))
+        mirrored = f.1.x + f.1.y + f.1.z > f.0.x + f.0.y + f.0.z
+        odds = f.2
+        o = if dot(s.flat, next) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
+        d = next
+        skip = s.id
+        deep += 1
+        wide = most(wide, if mirrored { s.rough * s.rough * 0.3 } else { 0.05 })
+        if deep > 2 {
+            let k = least(0.95, most(left.x, most(left.y, left.z)))
+            if roll(mut dice) >= k { break }
+            left = scale(left, 1.0 / k)
+        }
+    }
+    first.light = sum
+    first
+}
+@inline
+priv fn cap(c: Vec3, top: f32) -> Vec3 {
+    let m = most(c.x, most(c.y, c.z))
+    if m > top { scale(c, top / m) } else if m == m { c } else { v3(0.0, 0.0, 0.0) }
+}
+
+/// Light, and what helps to clean it: colour of the surface, its normal and distance, how unsure the light is.
+pub struct Film {
+    pub w: u64
+    pub h: u64
+    pub light: Vec<Vec3>
+    pub base: Vec<Vec3>
+    pub n: Vec<Vec3>
+    pub far: Vec<f32>
+    pub unsure: Vec<f32>
+}
+
+/// `enough`: a pixel is done when its light is known this well (0.03 = 3%; 0: every look is taken).
+/// Render the part `x0..x1, y0..y1` (0..1 of the picture) at a full width of `width` pixels, `looks` paths a pixel.
+pub fn shoot(w: World, c: Lens, width: u64, part: [f32; 4], looks: u64, bounces: u64, most_one: f32, enough: f32) -> Film needs { std.tasks.Tasks } {
+    let full_h = (num(width) * c.h / c.w).round().to_u64()
+    let px0 = (part[0] * num(width)).round().to_u64()
+    let py0 = (part[1] * num(full_h)).round().to_u64()
+    let pw = (part[2] * num(width)).round().to_u64() - px0
+    let ph = (part[3] * num(full_h)).round().to_u64() - py0
+    let k = c.w / num(width)
+    let rows: Vec<u64> = []
+    for y in 0..ph { rows.push(y) }
+    let done = std.tasks.par_map_dynamic(rows, 1, { y =>
+        let row: Vec<(Vec3, Vec3, Vec3, f32, f32)> = Vec.with_capacity(pw)
+        for x in 0..pw {
+            let dice = Dice { at: hash_u((x + px0).to_i32(), (y + py0).to_i32(), 3, 77) }
+            let sum = v3(0.0, 0.0, 0.0)
+            let base = v3(0.0, 0.0, 0.0)
+            let n = v3(0.0, 0.0, 0.0)
+            let far: f32 = 0.0
+            let sq: f32 = 0.0
+            let shift_x = roll(mut dice)
+            let shift_y = roll(mut dice)
+            let took: u64 = 0
+            for i in 0..looks {
+                // enough where one more look would change nothing the eye sees (3% of the light, a little more in the dark)
+                if i >= 24 && i % 8 == 0 {
+                    let g = lum(sum) / num(i)
+                    let v = most(0.0, sq / num(i) - g * g) / num(i)
+                    if v.sqrt() < enough * (g + 0.02) || g > 6.0 { break }
+                }
+                took += 1
+                // spread evenly over the pixel however many looks it gets (Roberts' R2), a little wider than it: a soft round filter
+                let jx = shift_x + num(i) * 0.7548776662
+                let jy = shift_y + num(i) * 0.5698402910
+                jx -= jx.floor()
+                jy -= jy.floor()
+                let u = (num(x + px0) + 0.5 + tent(jx) * 0.75) * k
+                let v = (num(y + py0) + 0.5 + tent(jy) * 0.75) * k
+                let d = add(add(scale(c.right, (u - c.cx) / c.f), scale(c.up, -(v - c.cy) / c.f)), c.ahead)
+                let o = c.at
+                if c.open > 0.0 {
+                    let r = roll(mut dice).sqrt() * c.open
+                    let a = roll(mut dice) * TAU
+                    let shift = add(scale(c.right, r * a.cos()), scale(c.up, r * a.sin()))
+                    o = add(o, shift)
+                    d = sub(scale(d, c.focus), shift)
+                }
+                let l = path(w, o, norm(d), k / c.f, mut dice, bounces, most_one)
+                sum = add(sum, l.light)
+                let g = lum(l.light)
+                sq += g * g
+                base = add(base, l.base)
+                n = add(n, l.n)
+                far += least(l.far, 1000.0)
+            }
+            let q = 1.0 / num(took)
+            let m = scale(sum, q)
+            let g = lum(m)
+            row.push((m, scale(base, q), scale(n, q), far * q, most(0.0, sq * q - g * g) * q))
+        }
+        row
+    })
+    let f = Film { w: pw, h: ph, light: [], base: [], n: [], far: [], unsure: [] }
+    for r in done { for q in r { f.light.push(q.0); f.base.push(q.1); f.n.push(q.2); f.far.push(q.3); f.unsure.push(q.4) } }
+    f
+}
+@inline
+priv fn tent(u: f32) -> f32 { if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * u).sqrt() } }
+@inline
+pub fn lum(c: Vec3) -> f32 { c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722 }
+
+/// The finished light as numbers, so that lamps drawn apart can be mixed later without drawing again.
+pub fn save_film(path: str, f: Film) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(f.light.len() * 12 + 8)
+    b.push_u32_le(f.w.to_u32())
+    b.push_u32_le(f.h.to_u32())
+    for q in f.light { put_v3(mut b, q) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+pub fn load_film(path: str) -> Film needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read(path)?
+    let d = raw.view_of()
+    if d.len() < 8 { fail Err { msg: "not a film: $path" } }
+    let f = Film { w: get_u32(d, 0).to_u64(), h: get_u32(d, 4).to_u64(), light: [], base: [], n: [], far: [], unsure: [] }
+    if d.len() != 8 + f.w * f.h * 12 { fail Err { msg: "film cut short: $path" } }
+    for i in 0..(f.w * f.h) { f.light.push(get_v3(d, 8 + i * 12)) }
+    f
+}
+
+/// Take the grain out where it is grain: neighbours count as far as they are the same surface, lie the same way and their light
+/// differs by no more than chance explains (SVGF, Schied 2017, on one picture). `much` 0 leaves the picture alone, 1 is full.
+pub fn clean(mut f: Film, much: f32) needs { std.tasks.Tasks } {
+    if much <= 0.0 { return }
+    let n = f.w * f.h
+    let cur: Vec<Vec3> = Vec.with_capacity(n)
+    for i in 0..n { cur.push(v3(f.light[i].x / most(0.02, f.base[i].x), f.light[i].y / most(0.02, f.base[i].y), f.light[i].z / most(0.02, f.base[i].z))) }
+    let vary: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { let b = most(0.02, lum(f.base[i])); vary.push(f.unsure[i] / (b * b)) }
+    // one pixel's own guess of its grain is grainy too
+    let calm: Vec<f32> = Vec.with_capacity(n)
+    for y in 0..f.h { for x in 0..f.w {
+        let sum: f32 = 0.0
+        let c: f32 = 0.0
+        for b in 0..5 { for a in 0..5 {
+            let q = (x + a).to_i64() - 2
+            let r = (y + b).to_i64() - 2
+            if q >= 0 && r >= 0 && q < f.w.to_i64() && r < f.h.to_i64() { sum += least(vary[r.to_u64() * f.w + q.to_u64()], 1e3); c += 1.0 }
+        } }
+        calm.push(sum / c)
+    } }
+    vary = calm
+    // a lone dot far above or below all its neighbours, where the light is unsure, comes back to them
+    let tame = cur.clone()
+    for y in 1..(f.h - 1) { for x in 1..(f.w - 1) {
+        let i = y * f.w + x
+        let l = lum(cur[i])
+        if vary[i].sqrt() < 0.12 * l { continue }
+        let lo: f32 = 1e9
+        let hi: f32 = 0.0
+        for b in 0..3 { for a in 0..3 { if a != 1 || b != 1 { let q = lum(cur[(y + b - 1) * f.w + x + a - 1]); lo = least(lo, q); hi = most(hi, q) } } }
+        if l > hi { tame[i] = scale(cur[i], hi / most(l, 1e-6)) } else if l < lo { tame[i] = scale(cur[i], lo / most(l, 1e-6)) }
+    } }
+    cur = tame
+    let kernel: [f32; 3] = [0.375, 0.25, 0.0625]
+    let rows: Vec<u64> = []
+    for y in 0..f.h { rows.push(y) }
+    for level in 0..5 {
+        let hop: i64 = 1
+        for _ in 0..level { hop *= 2 }
+        let out = std.tasks.par_map(rows, { y =>
+            let row: Vec<(Vec3, f32)> = Vec.with_capacity(f.w)
+            for x in 0..f.w {
+                let i = y * f.w + x
+                let c = cur[i]
+                let lc = lum(c)
+                let tol = 1.0 / (much * 3.0 * vary[i].sqrt() + 1e-5)
+                let sum = v3(0.0, 0.0, 0.0)
+                let wsum: f32 = 0.0
+                let vsum: f32 = 0.0
+                for b in 0..5 { for a in 0..5 {
+                    let dx = a.to_i64() - 2
+                    let dy = b.to_i64() - 2
+                    let q = x.to_i64() + dx * hop
+                    let r = y.to_i64() + dy * hop
+                    if q < 0 || r < 0 || q >= f.w.to_i64() || r >= f.h.to_i64() { continue }
+                    let j = r.to_u64() * f.w + q.to_u64()
+                    let dn = sub(f.n[i], f.n[j])
+                    let zz = (f.far[i] - f.far[j]).abs() / (0.02 * f.far[i] * hop.to_f32().sqrt() + 1e-4)
+                    let db = sub(f.base[i], f.base[j])
+                    let e = dot(dn, dn) * 40.0 + zz + (lum(cur[j]) - lc).abs() * tol + dot(db, db) * 30.0
+                    let k = kernel[dx.abs().to_u64()] * kernel[dy.abs().to_u64()] * (-e).exp()
+                    sum = add(sum, scale(cur[j], k))
+                    wsum += k
+                    vsum += vary[j] * k * k
+                } }
+                row.push((scale(sum, 1.0 / wsum), vsum / (wsum * wsum)))
+            }
+            row
+        })
+        for y in 0..f.h { for x in 0..f.w { cur[y * f.w + x] = out[y][x].0; vary[y * f.w + x] = out[y][x].1 } }
+    }
+    for i in 0..n { f.light[i] = v3(cur[i].x * most(0.02, f.base[i].x), cur[i].y * most(0.02, f.base[i].y), cur[i].z * most(0.02, f.base[i].z)) }
+}

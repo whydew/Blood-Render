@@ -1,0 +1,17 @@
+namespace place.demo
+
+/// An example generator: a turned, carved, painted thing. Copy it to start a piece.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let p = place.new_piece("demo")
+        let wood = p.stuff(place.Stuff { name: "demo_wood", color: place.rgb(120.0, 70.0, 45.0), rough: 0.35, coat: 0.4 })
+        let gilt = p.stuff(place.Stuff { name: "demo_gilt", color: place.rgb(212.0, 170.0, 90.0), rough: 0.3, metal: 1.0 })
+        p.solid.join(place.block(place.v3(-0.4, -0.2, 0.0), place.v3(0.4, 0.2, 0.1), 0.01, 0, wood), place.Put {})
+        p.solid.join(place.lathe([place.v2(0.05, 0.1), place.v2(0.08, 0.15), place.v2(0.04, 0.2), place.v2(0.06, 0.4), place.v2(0.001, 0.41)], 64, gilt), place.Put { at: place.v3(-0.25, 0.0, 0.0) })
+        let board = place.carve(-0.15, 0.15, 0.1, 0.45, 0.002, 0.02, wood, { x, z => 0.14 - ((x * x) + (z - 0.28) * (z - 0.28)).sqrt() }, { x, z => 0.006 * place.bead((((x * x) + (z - 0.28) * (z - 0.28)).sqrt() - 0.09), 0.012) })
+        p.solid.join(board, place.Put { at: place.v3(0.15, 0.0, 0.0) })
+        p.solid.join(place.rod(place.curve([place.v3(-0.1, 0.1, 0.1), place.v3(-0.05, 0.1, 0.4), place.v3(0.2, 0.1, 0.5), place.v3(0.35, 0.1, 0.1)], 40), 16, true, gilt, { _ => 0.012 }), place.Put {})
+        p.solid.paint({ q, _ => place.scale(place.v3(1.0, 1.0, 1.0), 0.9 + 0.2 * place.fbm(place.v3(q.x * 40.0, q.y * 40.0, q.z * 4.0), 4, 1)) })
+        try { place.save_piece(std.os.args()[0], p)?; 0 } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot write $path"); 1 } }
+    }
+}

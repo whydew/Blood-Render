@@ -1,0 +1,194 @@
+namespace place
+
+// What people read of a clash check: one line a cause, and one sheet with a picture of each of the worst places.
+
+/// "stuff in stuff, ..." and "stuff and stuff, ..." back into the two stuffs.
+priv fn stuffs_in(f: Found) -> (str, str) {
+    let head = f.note.split(",")[0].clone()
+    let p = head.split(if f.kind == "HARD" { " in " } else { " and " })
+    if p.len() < 2 { ("", "") } else { (p[0].clone(), p[1].clone()) }
+}
+/// Findings as lines. Three or more things with the same trouble with one stuff of one thing are one cause, and one line.
+pub fn clash_lines(r: ClashResult) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.missing.len() > 0 { out.push("NOT THERE YET, not checked: ${std.text.join(r.missing, ", ")}") }
+    let used: Vec<bool> = Vec.filled(r.found.len(), false)
+    let many: Map<str, Vec<u64>> = Map.new()
+    for i in 0..r.found.len() {
+        let f = r.found[i]
+        if f.kind != "HARD" && f.kind != "ZFIGHT" { continue }
+        let s = stuffs_in(f)
+        for k in ["${f.kind} ${f.a} ${s.0}", "${f.kind} ${f.b} ${s.1}"] {
+            let v = many.get_cloned(k) ?? []
+            v.push(i)
+            many.insert(k.clone(), v)
+        }
+    }
+    for i in 0..r.found.len() {
+        if used[i] { continue }
+        let f = r.found[i]
+        let s = stuffs_in(f)
+        let done = false
+        if f.kind == "HARD" || f.kind == "ZFIGHT" { for side in 0..2 {
+            let what = if side == 0 { f.a.clone() } else { f.b.clone() }
+            let stuff = if side == 0 { s.0.clone() } else { s.1.clone() }
+            let v = many.get_cloned("${f.kind} $what $stuff") ?? []
+            let left: Vec<u64> = []
+            for j in v { if !used[j] { left.push(j) } }
+            if done || left.len() < 3 { continue }
+            let names: Vec<str> = []
+            let fresh: u64 = 0
+            for j in left { let g = r.found[j]; used[j] = true; names.push("${if g.a == what { g.b } else { g.a }} ${g.id}${if f.kind == "HARD" { " ${mm(g.weight)}mm" } else { "" }}"); if g.state == "new" { fresh += 1 } }
+            out.push("ONE CAUSE? ${f.kind} $what, $stuff, with ${left.len()} things ($fresh new): ${std.text.join(names, "; ")}")
+            done = true
+        } }
+        if done { continue }
+        used[i] = true
+        out.push("${f.id} ${f.state} ${f.kind} ${f.a}${if f.b == "" { "" } else { " | ${f.b}" }}: ${f.note}, at ${at_text(f.at)}")
+    }
+    for f in r.gone { if f.state != "not looked at" { out.push("${f.id} ${f.state}: ${f.kind} ${f.a}${if f.b == "" { "" } else { " | ${f.b}" }}") } }
+    out
+}
+
+const DIGITS: [u16; 10] = [0b111101101101111, 0b010110010010111, 0b111001111100111, 0b111001111001111, 0b101101111001001, 0b111100111001111, 0b111100111101111, 0b111001001001001, 0b111101111101111, 0b111101111001111]
+priv fn put_number(mut i: Image, n: u64, x: u64, y: u64, big: u64) {
+    let t = "$n"
+    for k in 0..t.len() {
+        let d = DIGITS[(t.byte(k) - '0').to_u64()]
+        for r in 0..5 { for c in 0..3 { if (d >> (14 - r * 3 - c).to_u16()) & 1 == 1 {
+            for v in 0..big { for u in 0..big {
+                let at = ((y + r * big + v) * i.w + x + (k * 4 + c) * big + u) * 3
+                i.data[at] = 20
+                i.data[at + 1] = 20
+                i.data[at + 2] = 20
+            } }
+        } } }
+    }
+}
+
+struct Two { a: Walls, b: Walls }
+/// How bright a wall looks from where it is seen.
+@inline
+priv fn face_light(w: Walls, h: RayHit, at: Map<u32, u32>, d: Vec3) -> f32 {
+    let i = (at.lookup(h.id) ?? 0).to_u64()
+    0.3 + 0.7 * dot(norm(cross(w.ab[i], w.ac[i])), d).abs()
+}
+priv fn where_of(w: Walls) -> Map<u32, u32> { let m: Map<u32, u32> = Map.new(); for i in 0..w.tree.order.len() { m.insert(w.tree.order[i], i.to_u32()) }; m }
+
+/// One place, from the side where both things are best seen: the first orange, the second blue, what lies behind shines through.
+priv fn place_picture(t: Two, mid: Vec3, r: f32, w: u64, h: u64) -> Image {
+    let ma = where_of(t.a)
+    let mb = where_of(t.b)
+    let best = v3(0.0, -1.0, 0.0)
+    let most_seen: i64 = -1
+    for n in [v3(0.7, -0.9, 0.6), v3(-0.7, -0.9, 0.6), v3(0.7, 0.9, 0.6), v3(-0.7, 0.9, 0.6), v3(0.1, -0.4, 1.2), v3(1.0, 0.2, -0.3), v3(-0.3, -1.0, -0.3)] {
+        let d = scale(norm(n), -1.0)
+        let e = eyes(d)
+        let na: i64 = 0
+        let nb: i64 = 0
+        for y in 0..16 { for x in 0..16 {
+            let o = add(add(mid, scale(d, -r * 6.0)), add(scale(e.0, (num(x) / 7.5 - 1.0) * r * 0.6), scale(e.1, (num(y) / 7.5 - 1.0) * r * 0.6)))
+            let p = hit_wall(t.a, o, d, BVH_FAR, NONE).far
+            let q = hit_wall(t.b, o, d, BVH_FAR, NONE).far
+            if p < q { na += 1 } else if q < p { nb += 1 }
+        } }
+        let seen = if na < nb { na } else { nb }
+        if seen > most_seen { most_seen = seen; best = d }
+    }
+    let e = eyes(best)
+    let out = make_image(w, h, 236, 236, 232)
+    for y in 0..h { for x in 0..w {
+        let sum = v3(0.0, 0.0, 0.0)
+        for k in 0..4 {
+            let u = (num(x) + 0.25 + 0.5 * num(k % 2) - num(w) * 0.5) / (num(h) * 0.5) * r
+            let v = -(num(y) + 0.25 + 0.5 * num(k / 2) - num(h) * 0.5) / (num(h) * 0.5) * r
+            let o = add(add(mid, scale(best, -r * 6.0)), add(scale(e.0, u), scale(e.1, v)))
+            let p = hit_wall(t.a, o, best, BVH_FAR, NONE)
+            let q = hit_wall(t.b, o, best, BVH_FAR, NONE)
+            let ca = if p.id == NONE { v3(0.92, 0.92, 0.91) } else { scale(v3(0.95, 0.42, 0.1), face_light(t.a, p, ma, best)) }
+            let cb = if q.id == NONE { v3(0.92, 0.92, 0.91) } else { scale(v3(0.15, 0.45, 0.9), face_light(t.b, q, mb, best)) }
+            let c = if p.id == NONE && q.id == NONE { ca } else if p.far <= q.far { if q.id == NONE { ca } else { mix3(ca, cb, 0.25) } } else { if p.id == NONE { cb } else { mix3(cb, ca, 0.25) } }
+            sum = add(sum, scale(c, 0.25))
+        }
+        let at = (y * w + x) * 3
+        out.data[at] = byte_of(sum.x)
+        out.data[at + 1] = byte_of(sum.y)
+        out.data[at + 2] = byte_of(sum.z)
+    } }
+    out
+}
+priv fn eyes(d: Vec3) -> (Vec3, Vec3) { let r = norm(cross(d, v3(0.0, 0.0, 1.0))); (r, cross(r, d)) }
+
+priv fn plain(name: str) -> str { name.split("(")[0].split("#")[0].clone() }
+/// The worst `n` places between two things on one sheet, four in a row, numbered; returns which finding each number is.
+pub fn clash_sheet(r: ClashResult, n: u64, path: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let pick: Vec<Found> = []
+    // the same two things in another view or place look the same: one picture
+    let had: Map<str, bool> = Map.new()
+    for f in r.found { if pick.len() < n && f.b != "" && f.kind != "GAP" {
+        let k = "${f.kind} ${plain(f.a)} ${plain(f.b)}"
+        if !had.contains(k) { pick.push(f.clone()); had.insert(k, true) }
+    } }
+    let out: Vec<str> = []
+    if pick.len() == 0 { return out }
+    let need: Map<str, Body> = Map.new()
+    for f in pick { for t in r.things { if (t.name == f.a || t.name == f.b) && !need.contains(t.name) { need.insert(t.name.clone(), body_of(load_piece(t.file)?, t.put)) } } }
+    let jobs: Vec<(Two, Vec3, f32)> = []
+    for i in 0..pick.len() {
+        let f = pick[i].clone()
+        let q = clamp(f.across * 0.7, 0.12, 0.8)
+        let wide = v3(q * 1.5, q * 1.5, q * 1.5)
+        let walls: Vec<Walls> = []
+        for name in [f.a.clone(), f.b.clone()] { if need.get_view(name) is .Some(b) {
+            let none: Vec<bool> = Vec.filled(b.parts.len(), false)
+            walls.push(build_walls(skin_of(b, none, sub(f.at, wide), add(f.at, wide)).shape(0.0).tris))
+        } }
+        let second = walls.pop() catch { std.NotFound {} => continue }
+        let first = walls.pop() catch { std.NotFound {} => continue }
+        jobs.push((Two { a: first, b: second }, f.at, q))
+        out.push("${jobs.len()} ${f.id} ${f.kind} orange ${f.a}, blue ${f.b}")
+    }
+    let w: u64 = 400
+    let h: u64 = 320
+    let tiles = std.tasks.par_map_dynamic(jobs, 1, { j => place_picture(j.0, j.1, j.2, w, h) })
+    let cols = std.num.min(tiles.len(), 4)
+    let all = make_image(cols * (w + 6), ((tiles.len() + cols - 1) / cols) * (h + 6), 255, 255, 255)
+    for i in 0..tiles.len() {
+        put_number(mut tiles[i], i + 1, 8, 8, 5)
+        let x0 = (i % cols) * (w + 6)
+        let y0 = (i / cols) * (h + 6)
+        for y in 0..h { for x in 0..(w * 3) { all.data[((y0 + y) * all.w + x0) * 3 + x] = tiles[i].data[y * w * 3 + x] } }
+    }
+    write_png(path, all)?
+    out
+}
+
+/// Which issue of the sheet each piece was built from, as its hand-in wrote it down; a line when they differ.
+pub fn sheet_mix(things: [Thing]) -> str needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let by: Map<str, Vec<str>> = Map.new()
+    for t in things {
+        let n = text_or("${t.file}.txt", "")?.lines()
+        for l in n { if l.starts_with("sheet=") && l != "sheet=" { let v = by.get_cloned(l) ?? []; v.push(t.name.clone()); by.insert(l.clone(), v) } }
+    }
+    if by.len() < 2 { return "" }
+    let s = "MIXED SHEETS, gaps may hide here:"
+    for k in by.keys_view() { s.push(" $k ${std.text.join(by.get_cloned(k) ?? [], ",")};") }
+    s
+}
+priv fn note_word(note: str, key: str) -> str { for l in note.lines() { if l.starts_with("$key=") { return l[(key.len() + 1)..].clone() } }; "" }
+
+/// Hand a piece in: its own faults stop it, clashes go along as lines. The file appears whole or not at all, and only its owner may replace it.
+pub fn share_piece(from: str, to: str, by: str, sheet: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let was = text_or("$to.txt", "")?
+    let owner = note_word(was, "by")
+    if owner != "" && by != owner { fail Err { msg: "$to belongs to $owner, not to '$by'. ASK $owner, or let the lead delete $to.txt" } }
+    let p = load_piece(from)?
+    let k = know(p, Put {}, 0.005, [])
+    let bad: Vec<str> = []
+    for f in own_faults(p, k) { bad.push("${f.0}: ${f.2}, at ${at_text(f.1)}") }
+    if bad.len() > 0 { return bad }
+    let issue = if sheet == "" { "" } else { std.enc.hex_str(std.hash.blake3(std.sys.Fs.read(sheet)?))[..6].clone() }
+    std.sys.Fs.write_atomic(to, std.sys.Fs.read(from)?)?
+    std.sys.Fs.write_atomic("$to.txt", std.bytes.of_str("by=$by\nsheet=$issue\nfrom=$from\nfaces=${p.solid.tri.len()}\n"))?
+    []
+}

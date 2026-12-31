@@ -1,0 +1,7 @@
+# Run from the skill's folder: paths are looked for from where you stand; only the file after `use` is looked for beside this one.
+view room photo=example/photo.png w=720 pw=720 ph=540 f=760 at=2.350000,-2.750000,1.250000 right=0.815885,0.578214,-0.000000 up=-0.126109,0.177946,0.975926 ahead=-0.564294,0.796243,-0.218101
+piece example/out/room.pm
+piece example/out/stool.pm at=1.0,-0.95,0 turn=0,0,25
+piece example/out/things.pm
+piece example/out/curtain.pm
+use light.txt

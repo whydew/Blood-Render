@@ -1,0 +1,394 @@
+namespace place
+
+// The shapes everything is made of. A Piece is one deliverable: named stuffs (materials) and one triangle mesh.
+// uv is in METRES on the surface (v along the grain); a stuff's `tile` says how many metres its picture covers.
+
+/// What a surface is made of. Every field goes to Unreal as it is.
+pub struct Stuff {
+    pub name: str
+    pub color: Vec3 = v3(0.5, 0.5, 0.5)     // light, not sRGB: use rgb(r, g, b). Times the picture and the tint
+    pub rough: f32 = 0.5                    // times the rough picture
+    pub metal: f32 = 0.0
+    pub spec: f32 = 0.5                     // 0.5 = ordinary: 4% mirrored head on
+    pub coat: f32 = 0.0                     // varnish on top, 0..1
+    pub coat_rough: f32 = 0.1
+    pub sheen: f32 = 0.0                    // cloth: pale at grazing angles
+    pub through: f32 = 0.0                  // share of the scattered light that goes out at the back: leaves, thin cloth
+    pub glass: f32 = 0.0                    // 1: a thin pane, `color` is its tint
+    pub emit: Vec3 = v3(0.0, 0.0, 0.0)      // light it gives, times the picture
+    pub picture: str = ""                   // colour, jpg or png, full path
+    pub bump: str = ""                      // normal map, OpenGL form (green up)
+    pub bump_much: f32 = 1.0
+    pub rough_picture: str = ""             // grey; its red channel times `rough`
+    pub tile: V2 = v2(1.0, 1.0)             // metres one picture covers, across and up. v2(1,1) with uv 0..1 for a picture used once
+}
+
+/// Triangles with a normal, a uv and a tint (colour factor) at each corner point.
+pub struct Solid {
+    pub pos: Vec<Vec3>
+    pub nrm: Vec<Vec3>
+    pub uv: Vec<V2>
+    pub tint: Vec<Vec3>
+    pub tri: Vec<[u32; 3]>
+    pub mat: Vec<u32>           // for each triangle, which stuff
+}
+
+pub struct Piece {
+    pub name: str
+    pub stuffs: Vec<Stuff>
+    pub solid: Solid
+}
+
+pub fn new_solid() -> Solid { Solid { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [] } }
+pub fn new_piece(name: str) -> Piece { Piece { name: name.clone(), stuffs: [], solid: new_solid() } }
+/// Add a stuff; what comes back is the number the shapes want as `mat`.
+pub fn Piece.stuff(mut p: Piece, move s: Stuff) -> u32 {
+    p.stuffs.push(move s)
+    p.stuffs.len().to_u32() - 1
+}
+
+pub fn Solid.point(mut s: Solid, p: Vec3, uv: V2) -> u32 {
+    s.pos.push(p)
+    s.nrm.push(v3(0.0, 0.0, 0.0))
+    s.uv.push(uv)
+    s.tint.push(v3(1.0, 1.0, 1.0))
+    s.pos.len().to_u32() - 1
+}
+pub fn Solid.face(mut s: Solid, a: u32, b: u32, c: u32, mat: u32) {
+    s.tri.push([a, b, c])
+    s.mat.push(mat)
+}
+/// Corners against the clock, seen from outside.
+pub fn Solid.quad(mut s: Solid, a: u32, b: u32, c: u32, d: u32, mat: u32) {
+    s.face(a, b, c, mat)
+    s.face(a, c, d, mat)
+}
+
+/// Where a shape is put: turned about x, then y, then z (degrees), sized, then moved.
+@derive(Copy)
+pub struct Put {
+    pub at: Vec3 = v3(0.0, 0.0, 0.0)
+    pub turn: Vec3 = v3(0.0, 0.0, 0.0)
+    pub size: Vec3 = v3(1.0, 1.0, 1.0)      // a negative part mirrors
+}
+pub fn turned(p: Vec3, turn: Vec3) -> Vec3 {
+    let a = deg(turn.x)
+    let b = deg(turn.y)
+    let c = deg(turn.z)
+    let q = v3(p.x, p.y * a.cos() - p.z * a.sin(), p.y * a.sin() + p.z * a.cos())
+    q = v3(q.x * b.cos() + q.z * b.sin(), q.y, q.z * b.cos() - q.x * b.sin())
+    v3(q.x * c.cos() - q.y * c.sin(), q.x * c.sin() + q.y * c.cos(), q.z)
+}
+pub fn Put.of(w: Put, p: Vec3) -> Vec3 { add(turned(times(p, w.size), w.turn), w.at) }
+
+/// Add a copy of `b`, put somewhere. Its stuffs keep their numbers.
+pub fn Solid.join(mut s: Solid, b: Solid, w: Put) {
+    let base = s.pos.len().to_u32()
+    let flip = w.size.x * w.size.y * w.size.z < 0.0
+    let inv = v3(1.0 / w.size.x, 1.0 / w.size.y, 1.0 / w.size.z)
+    for i in 0..b.pos.len() {
+        s.pos.push(w.of(b.pos[i]))
+        s.nrm.push(if length(b.nrm[i]) < 1e-6 { b.nrm[i] } else { norm(turned(times(b.nrm[i], inv), w.turn)) })
+        s.uv.push(b.uv[i])
+        s.tint.push(b.tint[i])
+    }
+    for i in 0..b.tri.len() {
+        let t = b.tri[i]
+        s.tri.push(if flip { [base + t[0], base + t[2], base + t[1]] } else { [base + t[0], base + t[1], base + t[2]] })
+        s.mat.push(b.mat[i])
+    }
+}
+/// Bend, twist, sag: move every point. Normals are made again.
+pub fn Solid.warp(mut s: Solid, how: Vec3 -> Vec3) {
+    for i in 0..s.pos.len() { s.pos[i] = how(s.pos[i]) }
+    s.smooth(40.0)
+}
+/// Colour factor of every point from its place and normal: dirt in recesses, worn edges, grain that runs over a joint.
+pub fn Solid.paint(mut s: Solid, how: (Vec3, Vec3) -> Vec3) {
+    for i in 0..s.pos.len() { s.tint[i] = times(s.tint[i], how(s.pos[i], s.nrm[i])) }
+}
+
+/// Normals: smooth where faces meet at less than `edge` degrees, sharp elsewhere. Points at one place count as one.
+pub fn Solid.smooth(mut s: Solid, edge: f32) {
+    let n = s.tri.len()
+    // the same place, whatever the uv
+    let seen: Map<(i64, i64, i64), u32> = Map.new()
+    let same: Vec<u32> = Vec.with_capacity(s.pos.len())
+    let places: u32 = 0
+    for p in s.pos {
+        let key = ((p.x * 200000.0).round().to_i64(), (p.y * 200000.0).round().to_i64(), (p.z * 200000.0).round().to_i64())
+        if seen.get_view(key) is .Some(at) { same.push(at) } else { seen.insert(key, places); same.push(places); places += 1 }
+    }
+    let start: Vec<u32> = Vec.filled(places.to_u64() + 1, 0)
+    for t in s.tri { for k in 0..3 { start[same[t[k].to_u64()].to_u64() + 1] += 1 } }
+    for i in 0..places.to_u64() { start[i + 1] += start[i] }
+    let fill = start.clone()
+    let who: Vec<u32> = Vec.filled(n * 3, 0)
+    let own: Vec<Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = s.tri[i]
+        let a = s.pos[t[0].to_u64()]
+        own.push(cross(sub(s.pos[t[1].to_u64()], a), sub(s.pos[t[2].to_u64()], a)))
+        for k in 0..3 { let q = same[t[k].to_u64()].to_u64(); who[fill[q].to_u64()] = i.to_u32(); fill[q] += 1 }
+    }
+    let lim = deg(edge).cos()
+    let given: Vec<bool> = Vec.filled(s.pos.len(), false)
+    let old = s.pos.len()
+    let more: Vec<Vec<u32>> = []
+    let slot: Vec<u32> = Vec.filled(old, 0xFFFFFFFF)
+    for i in 0..n { for k in 0..3 {
+        let v = s.tri[i][k].to_u64()
+        let mine = norm(own[i])
+        let q = same[v].to_u64()
+        let sum = v3(0.0, 0.0, 0.0)
+        for j in start[q].to_u64()..start[q + 1].to_u64() {
+            let o = own[who[j].to_u64()]
+            if dot(norm(o), mine) >= lim { sum = add(sum, o) }
+        }
+        let want = norm(sum)
+        if !given[v] { given[v] = true; s.nrm[v] = want; continue }
+        if dot(s.nrm[v], want) > 0.9999 { continue }
+        // another normal at the same point: use or make a twin
+        let found: u32 = 0xFFFFFFFF
+        if slot[v] != 0xFFFFFFFF { for m in more[slot[v].to_u64()] { if dot(s.nrm[m.to_u64()], want) > 0.9999 { found = m } } }
+        if found == 0xFFFFFFFF {
+            found = s.pos.len().to_u32()
+            s.pos.push(s.pos[v])
+            s.nrm.push(want)
+            s.uv.push(s.uv[v])
+            s.tint.push(s.tint[v])
+            if slot[v] == 0xFFFFFFFF { slot[v] = more.len().to_u32(); more.push([]) }
+            more[slot[v].to_u64()].push(found)
+        }
+        let t = s.tri[i]
+        t[k] = found
+        s.tri[i] = t
+    } }
+}
+
+/// The most general shape: a net of `nu` x `nv` points, `how(u, v)` with u and v 0..1. Outside is where u x v points.
+/// `round_u`: the last row joins the first (don't let `how` repeat it: u then stops short of 1). uv is measured along the net in metres.
+pub fn net(nu: u64, nv: u64, round_u: bool, mat: u32, how: (f32, f32) -> Vec3) -> Solid {
+    let s = new_solid()
+    let across = if round_u { nu + 1 } else { nu }
+    for i in 0..across { for j in 0..nv {
+        let u = num(i) / num(if round_u { nu } else { nu - 1 })
+        let p = how(if round_u && i == nu { 0.0 } else { u }, num(j) / num(nv - 1))
+        s.point(p, v2(0.0, 0.0))
+    } }
+    // lengths along the middle lines, so that pictures lie at true size
+    let at: Vec<f32> = [0.0]
+    for i in 1..across { at.push(at[i - 1] + row_far(s, i, nv, true)) }
+    let up: Vec<f32> = [0.0]
+    for j in 1..nv { up.push(up[j - 1] + length(sub(s.pos[(across / 2) * nv + j], s.pos[(across / 2) * nv + j - 1]))) }
+    for i in 0..across { for j in 0..nv { s.uv[i * nv + j] = v2(at[i], up[j]) } }
+    for i in 0..(across - 1) { for j in 0..(nv - 1) {
+        let a = (i * nv + j).to_u32()
+        let b = a + nv.to_u32()
+        s.quad(a, b, b + 1, a + 1, mat)
+    } }
+    s.smooth(50.0)
+    s
+}
+priv fn row_far(s: Solid, i: u64, nv: u64, _wide: bool) -> f32 {
+    let far: f32 = 0.0
+    for k in 0..3 { let j = (nv - 1) * k / 2; far = most(far, length(sub(s.pos[i * nv + j], s.pos[(i - 1) * nv + j]))) }
+    far
+}
+
+/// A box from `lo` to `hi` with edges rounded by `r`. uv: v along `grain` (0 x, 1 y, 2 z).
+pub fn block(lo: Vec3, hi: Vec3, r: f32, grain: u64, mat: u32) -> Solid {
+    let s = new_solid()
+    let c = scale(add(lo, hi), 0.5)
+    let h = scale(sub(hi, lo), 0.5)
+    let q = least(r, least(h.x, least(h.y, h.z)) * 0.98)
+    let e = v3(h.x - q, h.y - q, h.z - q)
+    // each side is a 4 x 4 net whose outer ring bends round the edge
+    let steps: [f32; 6] = [-1.0, -0.7071, 0.0, 0.0, 0.7071, 1.0]
+    let n: u64 = if q < 0.0004 { 2 } else { 6 }
+    for side in 0..6 {
+        let base = s.pos.len().to_u32()
+        let k = side / 2
+        let sg: f32 = if side % 2 == 0 { 1.0 } else { -1.0 }
+        for i in 0..n { for j in 0..n {
+            let a = if n == 2 { num(i) * 2.0 - 1.0 } else { (if i < 3 { -1.0 } else { 1.0 }) }
+            let b = if n == 2 { num(j) * 2.0 - 1.0 } else { (if j < 3 { -1.0 } else { 1.0 }) }
+            let ta: f32 = if n == 2 { 0.0 } else { edge_turn(steps, i) }
+            let tb: f32 = if n == 2 { 0.0 } else { edge_turn(steps, j) }
+            let d = norm(v3(ta, tb, 1.0))
+            let w = if n == 2 { h } else { e }
+            let p = match k {
+                0 => v3(sg * w.x, a * w.y, b * w.z)
+                1 => v3(a * w.x, sg * w.y, b * w.z)
+                _ => v3(a * w.x, b * w.y, sg * w.z)
+            }
+            let nrm = match k { 0 => v3(sg * d.z, d.x, d.y), 1 => v3(d.x, sg * d.z, d.y), _ => v3(d.x, d.y, sg * d.z) }
+            if n != 2 { p = add(p, scale(nrm, q)) }
+            p = add(p, c)
+            let uv = match k { 0 => if grain == 1 { v2(p.z, p.y) } else { v2(p.y, p.z) }, 1 => if grain == 0 { v2(p.z, p.x) } else { v2(p.x, p.z) }, _ => if grain == 0 { v2(p.y, p.x) } else { v2(p.x, p.y) } }
+            let id = s.point(p, uv)
+            s.nrm[id.to_u64()] = nrm
+        } }
+        let flip = (k == 1) != (sg < 0.0)
+        for i in 0..(n - 1) { for j in 0..(n - 1) {
+            if n == 6 && (i == 2 && false) { continue }
+            let a = base + (i * n + j).to_u32()
+            let b = a + n.to_u32()
+            if flip { s.quad(a, a + 1, b + 1, b, mat) } else { s.quad(a, b, b + 1, a + 1, mat) }
+        } }
+    }
+    s
+}
+/// The slope at the i-th of 6 lines across a side: 45 degrees at the rim, so that two sides meet there.
+priv fn edge_turn(_s: [f32; 6], i: u64) -> f32 {
+    match i { 0 => -1.0, 1 => -0.41421, 2 => 0.0, 3 => 0.0, 4 => 0.41421, _ => 1.0 }
+}
+
+/// Turned on a lathe about z: `line` holds (radius, height), from the bottom up for an outside surface.
+pub fn lathe(line: [V2], around: u64, mat: u32) -> Solid {
+    let n = line.len()
+    let s = net(around, n, true, mat, { u, v =>
+        let q = line[(v * num(n - 1) + 0.5).to_u64()]
+        v3(q.x * (u * TAU).cos(), q.x * (u * TAU).sin(), q.y)
+    })
+    s.smooth(35.0)
+    s
+}
+
+/// A smooth line through `pts`, `n` points long.
+pub fn curve(pts: [Vec3], n: u64) -> Vec<Vec3> {
+    let out: Vec<Vec3> = Vec.with_capacity(n)
+    let m = pts.len()
+    for i in 0..n {
+        let t = num(i) / num(n - 1) * num(m - 1)
+        let k = std.num.min(t.to_u64(), m - 2)
+        let f = t - num(k)
+        let p1 = pts[k]
+        let p2 = pts[k + 1]
+        let p0 = if k == 0 { sub(scale(p1, 2.0), p2) } else { pts[k - 1] }
+        let p3 = if k + 2 >= m { sub(scale(p2, 2.0), p1) } else { pts[k + 2] }
+        let a = scale(p1, 2.0)
+        let b = scale(sub(p2, p0), f)
+        let c = scale(add(sub(scale(p0, 2.0), scale(p1, 5.0)), sub(scale(p2, 4.0), p3)), f * f)
+        let d = scale(add(sub(scale(p1, 3.0), p0), sub(p3, scale(p2, 3.0))), f * f * f)
+        out.push(scale(add(add(a, b), add(c, d)), 0.5))
+    }
+    out
+}
+/// The same for flat lines.
+pub fn curve2(pts: [V2], n: u64) -> Vec<V2> {
+    let q: Vec<Vec3> = []
+    for p in pts { q.push(v3(p.x, p.y, 0.0)) }
+    let out: Vec<V2> = []
+    for p in curve(q, n) { out.push(v2(p.x, p.y)) }
+    out
+}
+/// A number that follows (place, value) pairs in order of place, straight between them.
+pub fn along(pairs: [V2], x: f32) -> f32 {
+    if x <= pairs[0].x { return pairs[0].y }
+    for i in 1..pairs.len() {
+        if x <= pairs[i].x { return mix(pairs[i - 1].y, pairs[i].y, (x - pairs[i - 1].x) / most(1e-9, pairs[i].x - pairs[i - 1].x)) }
+    }
+    pairs[pairs.len() - 1].y
+}
+
+/// A flat outline carried along `path`. Outline against the clock: y towards `up`, x to the right when you look along the path. `big(t)` sizes it, t 0..1 along the way.
+/// uv: v runs along the path, so wood grain does too.
+pub fn sweep(path: [Vec3], outline: [V2], closed_outline: bool, up: Vec3, caps: bool, mat: u32, big: f32 -> V2) -> Solid {
+    let s = new_solid()
+    let n = path.len()
+    let m = outline.len()
+    let cols = if closed_outline { m + 1 } else { m }
+    let far: f32 = 0.0
+    let keep = up
+    for i in 0..n {
+        let d = norm(sub(path[if i + 1 < n { i + 1 } else { i }], path[if i > 0 { i - 1 } else { 0 }]))
+        // the frame turns no more than the path does
+        let side = norm(cross(d, keep))
+        let top = cross(side, d)
+        keep = top
+        if i > 0 { far += length(sub(path[i], path[i - 1])) }
+        let f = big(num(i) / num(n - 1))
+        let round: f32 = 0.0
+        for j in 0..cols {
+            let q = outline[j % m]
+            if j > 0 { let w = outline[j - 1]; round += v2_far(q, w) }
+            s.point(add(path[i], add(scale(side, q.x * f.x), scale(top, q.y * f.y))), v2(round, far))
+        }
+    }
+    for i in 0..(n - 1) { for j in 0..(cols - 1) {
+        let a = (i * cols + j).to_u32()
+        let b = a + cols.to_u32()
+        s.quad(a, b, b + 1, a + 1, mat)
+    } }
+    if caps && closed_outline {
+        for end in 0..2 {
+            let row = if end == 0 { 0 } else { (n - 1) * cols }
+            let pts: Vec<V2> = []
+            for q in outline { pts.push(q) }
+            let base = s.pos.len().to_u32()
+            for j in 0..m { s.point(s.pos[row + j], outline[j]) }
+            for t in fill_outline(pts) { if end == 1 { s.face(base + t[0], base + t[2], base + t[1], mat) } else { s.face(base + t[0], base + t[1], base + t[2], mat) } }
+        }
+    }
+    s.smooth(40.0)
+    // outward whatever the turn of the outline
+    if area(outline) < 0.0 && closed_outline { s.turn_out() }
+    s
+}
+pub fn v2_far(a: V2, b: V2) -> f32 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt() }
+/// Inside out.
+pub fn Solid.turn_out(mut s: Solid) {
+    for i in 0..s.tri.len() { let t = s.tri[i]; s.tri[i] = [t[0], t[2], t[1]] }
+    for i in 0..s.nrm.len() { s.nrm[i] = scale(s.nrm[i], -1.0) }
+}
+/// A round rod along `path`; `r(t)` its radius.
+pub fn rod(path: [Vec3], around: u64, caps: bool, mat: u32, r: f32 -> f32) -> Solid {
+    let ring: Vec<V2> = []
+    for i in 0..around { let a = num(i) / num(around) * TAU; ring.push(v2(a.cos(), a.sin())) }
+    let d = norm(sub(path[1], path[0]))
+    sweep(path, ring, true, if d.z.abs() > 0.8 { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }, caps, mat, { t => let q = r(t); v2(q, q) })
+}
+pub fn ball(at: Vec3, r: Vec3, around: u64, mat: u32) -> Solid {
+    net(around, around / 2 + 1, true, mat, { u, v =>
+        let a = (v - 0.5) * PI
+        add(at, v3(r.x * a.cos() * (u * TAU).cos(), r.y * a.cos() * (u * TAU).sin(), r.z * a.sin()))
+    })
+}
+
+pub fn area(p: [V2]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..p.len() { let a = p[i]; let b = p[(i + 1) % p.len()]; sum += a.x * b.y - b.x * a.y }
+    sum * 0.5
+}
+/// Triangles that fill an outline without holes, against the clock.
+pub fn fill_outline(p: [V2]) -> Vec<[u32; 3]> {
+    let left: Vec<u32> = []
+    let ccw = area(p) >= 0.0
+    for i in 0..p.len() { left.push(i.to_u32()) }
+    let out: Vec<[u32; 3]> = []
+    let tries: u64 = 0
+    let i: u64 = 0
+    while left.len() > 3 && tries < left.len() + 1 {
+        let n = left.len()
+        let ia = left[(i + n - 1) % n]
+        let ib = left[i % n]
+        let ic = left[(i + 1) % n]
+        let a = p[ia.to_u64()]
+        let b = p[ib.to_u64()]
+        let c = p[ic.to_u64()]
+        let turn = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        let ok = if ccw { turn > 0.0 } else { turn < 0.0 }
+        if ok { for q in left { if q != ia && q != ib && q != ic && within(p[q.to_u64()], a, b, c) { ok = false } } }
+        if ok { out.push([ia, ib, ic]); let _ = left.remove(i % n) ?? 0; tries = 0 } else { i += 1; tries += 1 }
+        if i >= left.len() { i = 0 }
+    }
+    if left.len() == 3 { out.push([left[0], left[1], left[2]]) }
+    out
+}
+priv fn within(q: V2, a: V2, b: V2, c: V2) -> bool {
+    let x = (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)
+    let y = (c.x - b.x) * (q.y - b.y) - (c.y - b.y) * (q.x - b.x)
+    let z = (a.x - c.x) * (q.y - c.y) - (a.y - c.y) * (q.x - c.x)
+    (x >= 0.0 && y >= 0.0 && z >= 0.0) || (x <= 0.0 && y <= 0.0 && z <= 0.0)
+}
