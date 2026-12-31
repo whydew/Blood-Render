@@ -693,7 +693,10 @@ priv fn gusset(mut w: Wear, f: [Frame]) needs { std.tasks.Tasks } {
     } }
 }
 
-pub struct ValeDressed { size: f32, hair: Strands, lashes: Strands, wears: Vec<Wear>, h: Head, seam: Vec<(u32, u32)> }
+pub struct ValeDressed { size: f32, hair: Strands, lashes: Strands, wears: Vec<Wear>, h: Head, seam: Vec<(u32, u32)>, soft: SoftRig, skin: Vec<Hold>, worn: Vec<Vec<Hold>> }
+
+/// The body of the engine itself: how its small bones follow a bend.
+const VALE_BENDS: str = "D:/Epic Games/UE_5.9/Engine/Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA/SKM_Body.dna"
 
 /// Dress her: outfit 0 is the sportswear, without hair.
 pub fn vale_dress(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> ValeDressed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
@@ -726,7 +729,15 @@ pub fn vale_dress(mut p: Sitter, model: FaceModel, work: str, outfit: u64) -> Va
     // as far off as on a sheet single lashes would break up into dots
     let lashes = vale_lashes(p.face)
     for i in 0..lashes.wide.len() { lashes.wide[i] *= 1.4 }
-    ValeDressed { size, hair, lashes, wears, h, seam }
+    // bent, she keeps her flesh as a MetaHuman does in Unreal; as she stands here nothing moves by that
+    let soft = soft_rig(VALE_BENDS)?
+    let g = stand_soft(p.rig, soft, vale_pose(p.rig)?)
+    let holds = hold_her(mut p, mut wears, f, g, stand_soft(p.rig, soft, felix_trials(p.rig)?[1].1), outfit == 2 || outfit == 3 || outfit == 5 || outfit == 8)
+    p.face.pos = unstood(g, p.face_held, stood(f, p.face_held, p.face.pos))
+    let head = joint_of(p.rig, "head")?
+    hair.pts = unstood(g, hung(hair.pts.len(), head), stood(f, hung(hair.pts.len(), head), hair.pts))
+    lashes.pts = unstood(g, hung(lashes.pts.len(), head), stood(f, hung(lashes.pts.len(), head), lashes.pts))
+    ValeDressed { size, hair, lashes, wears, h, seam, soft, skin: holds.0, worn: holds.1 }
 }
 
 priv fn tie_cube(p: Vec3) -> u64 {
@@ -1047,10 +1058,10 @@ priv fn add_solid(mut p: Part, q: Part) {
 
 /// Take her place in the studio, her joints turned as `bends` say.
 pub fn vale_enters(mut s: Studio, p: Sitter, d: ValeDressed, bends: [Bend]) fails { Err } {
-    let f = stand(p.rig, bends)
+    let f = stand_soft(p.rig, d.soft, bends)
     let head = joint_of(p.rig, "head")?
     let face = bent(p.face, stood(f, p.face_held, p.face.pos))
-    let skin = bent(p.skin, stood(f, p.skin_held, p.skin.pos))
+    let skin = bent(p.skin, stood_by(f, d.skin, p.skin.pos))
     sew(mut face, mut skin, d.seam)
     s.surf = Surf { verts: [], tris: [] }
     add_part(mut s.surf, face, [8], SURF_SKIN, 0, 0.0)
@@ -1059,7 +1070,7 @@ pub fn vale_enters(mut s: Studio, p: Sitter, d: ValeDressed, bends: [Bend]) fail
     add_part(mut s.surf, face, [0], SURF_MOUTH, 0, 0.0)
     s.eyes = [vale_eye(face, 2), vale_eye(face, 3)]
     add_part(mut s.surf, skin, [1], SURF_SKIN, 1, 1.0)
-    for i in 0..d.wears.len() { add_part(mut s.surf, bent(d.wears[i].part, stood(f, d.wears[i].held, d.wears[i].part.pos)), [], d.wears[i].kind, (i + 2).to_u32(), 0.0) }
+    for i in 0..d.wears.len() { add_part(mut s.surf, bent(d.wears[i].part, stood_by(f, d.worn[i], d.wears[i].part.pos)), [], d.wears[i].kind, (i + 2).to_u32(), 0.0) }
     s.hair = d.hair.clone_strands()
     s.hair.pts = stood(f, hung(d.hair.pts.len(), head), d.hair.pts)
     s.lashes = d.lashes.clone_strands()
@@ -1103,7 +1114,7 @@ pub fn vale_trials(mut p: Sitter, model: FaceModel, work: str, outfit: u64, only
     poses.push(("walk", felix_stride(p.rig, 0.10, false)?))
     if only >= 0i32 && only.to_u64() < poses.len() {
         let bends = poses[only.to_u64()].1.clone()
-        let f = stand(p.rig, bends)
+        let f = stand_soft(p.rig, d.soft, bends)
         let at = joint_of(p.rig, if only < 3i32 { "spine_04" } else { "pelvis" })?
         let hip = framed(f[at], p.rig.bones[at].rest)
         vale_enters(mut s, p, d, bends)?
@@ -1118,17 +1129,17 @@ pub fn vale_trials(mut p: Sitter, model: FaceModel, work: str, outfit: u64, only
     let img = make_image(poses.len() * 800, 800, 0, 0, 0)
     let says = "".clone()
     for i in 0..poses.len() {
-        let f = stand(p.rig, poses[i].1)
+        let f = stand_soft(p.rig, d.soft, poses[i].1)
         let low: f32 = 1e9
-        for q in stood(f, p.skin_held, p.skin.pos) { low = std.f32.min(low, q.z) }
-        for w in d.wears { for q in stood(f, w.held, w.part.pos) { low = std.f32.min(low, q.z) } }
+        for q in stood_by(f, d.skin, p.skin.pos) { low = std.f32.min(low, q.z) }
+        for k in 0..d.wears.len() { for q in stood_by(f, d.worn[k], d.wears[k].part.pos) { low = std.f32.min(low, q.z) } }
         vale_enters(mut s, p, d, poses[i].1)?
         for v in [(0u64, 25.0f32), (1, 90.0)] {
             let x = 800.0 * i.to_f32() + 400.0 * v.0.to_f32()
             shoot(mut img, s, Shot { yaw: v.1, x0: x, x1: x + 400.0, at_x: x + 200.0, at_y: 760.0 + 3.8 * low, px_cm: 3.8, floor_y: 760.0, ..vale_shots()[0] }, 1.0, 2, 24, 100.0, v3(0.0, 0.0, 90.0), s.paths)
         }
         says.push("${poses[i].0}:")
-        for w in d.wears { let g = most_grown(w.part, w.held, f); if g.0 > 3.0 { says.push(" ${w.name} ${g.0} cm;") } }
+        for k in 0..d.wears.len() { let g = most_grown(d.wears[k].part, stood_by(f, d.worn[k], d.wears[k].part.pos)); if g.0 > 3.0 { says.push(" ${d.wears[k].name} ${g.0} cm;") } }
         says.push("\n")
     }
     write_png(std.path.join(work, "trial_${two(outfit)}.png"), img)?

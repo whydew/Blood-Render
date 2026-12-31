@@ -232,8 +232,14 @@ pub fn vale_run(mut p: Sitter, model: FaceModel, work: str, cmd: str, more: [str
     else if cmd == "wear" { vale_dressed(mut p, model, work, if more.len() > 0 { parse_f32_or(more[0], 0.0).to_u64() } else { 0 })? }
     else if cmd == "paintbody" { vale_paint_body(mut p, model, work)? }
     else if cmd == "trials" { vale_trials(mut p, model, work, if more.len() > 0 { parse_f32_or(more[0], 0.0).to_u64() } else { 0 }, if more.len() > 1 { parse_f32_or(more[1], 0.0).to_i32() } else { -1i32 })? }
+    else if cmd == "film" {
+        let n: Vec<f32> = []
+        for q in more { n.push(parse_f32_or(q, 0.0)) }
+        if n.len() < 5 { fail Err { msg: "valentina film <work> <face-model-dir> <outfit> <act 0 squat, 1 run, 2 dance> <from> <to> <skip> [height]" } }
+        vale_film(mut p, model, work, n[0].to_u64(), n[1].to_u64(), n[2].to_u64(), n[3].to_u64(), std.f32.max(1.0, n[4]).to_u64(), if n.len() > 5 { n[5] } else { 720.0 })?
+    }
     else if cmd == "hair" { vale_hair_look(mut p, model, work)? }
-    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]|trials [outfit [pose 0-7]]" } }
+    else { fail Err { msg: "valentina look|mould|paint|paintbody|hair|wear [outfit]|trials [outfit [pose 0-7]]|film outfit act from to skip [height]" } }
 }
 
 /// The bald portraits: the first guess of each camera and the last row above the choker.
@@ -334,7 +340,7 @@ priv fn vale_lashes(face: Part) -> Strands {
         let way_out: f32 = if ball.c.x > 0.0 { 1.0 } else { -1.0 }
         let c = if way_out > 0.0 { o.over[0] } else { o.over[o.over.len() - 1] }
         for upper in [true, false] {
-            let tufts: u64 = if upper { 42 } else { 34 }
+            let tufts: u64 = if upper { 54 } else { 38 }
             for i in 0..tufts {
                 let id = w * 1000 + i + (if upper { 0 } else { 500 })
                 // 0 at the inner corner, 1 at the outer one; further out they stand on the wing of the liner
@@ -364,8 +370,8 @@ priv fn vale_lashes(face: Part) -> Strands {
                         let off = if upper { v3(fan * 1.12 * along, ahead * first, 0.16 * u + 0.74 * u * u) } else { v3(fan * first * 0.75, 0.42 * first, -0.18 * u - 0.62 * u * u) }
                         out.pts.push(v3(a.x + off.x * l + s * broad * (1.0 - u) + lean * u * u, a.y + off.y * l, a.z + off.z * l))
                     }
-                    out.tone.push(if upper { v3(0.050, 0.040, 0.040) } else { v3(0.120, 0.084, 0.074) })
-                    out.wide.push(if upper { 0.021 + 0.007 * sstep(0.6, 0.9, t) } else { 0.017 })
+                    out.tone.push(if upper { v3(0.036, 0.030, 0.030) } else { v3(0.080, 0.058, 0.052) })
+                    out.wide.push(if upper { 0.026 + 0.006 * sstep(0.6, 0.9, t) } else { 0.020 })
                 }
             }
         }
@@ -418,7 +424,11 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
             let dz = q.z - e.c.z
             let d = (dx * dx + dz * dz).sqrt()
             if q.y < e.c.y - 0.3 || d > r + 1.2 { continue }
-            let on = e.c.y + (r * r - std.f32.min(d, 0.95 * r) * std.f32.min(d, 0.95 * r)).sqrt()
+            // beyond the ball's outer side the skin runs off to the temple in one slope: down its flank it would be a step
+            let out_there = sstep(0.0, 0.7, dx * way)
+            let edge = r * std.f32.lerp(0.95, 0.80, out_there)
+            let top = (r * r - std.f32.min(d, edge) * std.f32.min(d, edge)).sqrt()
+            let on = e.c.y + top - out_there * std.f32.max(0.0, d - edge) * edge / top
             let h = q.y - on
             if h < 0.0 { if d < r && h > -0.35 { out[i].y = on + 0.02 * h }; continue }
             let k = sstep(0.3, 1.2, dx * way) * sstep(2.6, 1.8, dx * way) * sstep(-1.5, -0.8, dz) * sstep(1.8, 0.9, dz)

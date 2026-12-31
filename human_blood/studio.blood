@@ -1037,8 +1037,9 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
     white = v3(0.56 * (0.8 + 0.2 * white.x / lum) * unit01(lum * 5.0), 0.48 * (0.75 + 0.25 * white.y / lum) * unit01(lum * 5.0), 0.425 * (0.75 + 0.25 * white.z / lum) * unit01(lum * 5.0))
     // drawn whites are dim, in the lashes' shade
     if s.rim > 0.0 {
-        // darker towards both corners and under the upper lid
-        let dim = std.f32.lerp(0.66, 1.0, sstep(0.45, 0.88, v_dot(n, e.gaze))) * std.f32.lerp(1.0, 0.72, sstep(0.05, 0.42, n.z))
+        // darker towards the outer corner and under the upper lid
+        let inner = sstep(0.1, 0.4, if e.c.x > 0.0 { -n.x } else { n.x })
+        let dim = std.f32.lerp(std.f32.lerp(0.66, 1.0, inner), 1.0, sstep(0.45, 0.88, v_dot(n, e.gaze))) * std.f32.lerp(1.0, 0.72, sstep(0.05, 0.42, n.z))
         white = v3(white.x * 0.70 * dim, white.y * 0.65 * dim, white.z * 0.655 * dim)
     }
     let alb = white
@@ -1071,7 +1072,7 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64) -> L
     if s.rim > 0.0 {
         // a drawn eye is a ball between lids: shaded far down from the upper one and into both corners, pink in the inner
         let inward = if e.c.x > 0.0 { -n.x } else { n.x }
-        alb = v_scale(alb, (1.0 - 0.42 * sstep(-0.05, 0.34, n.z - e.gaze.z)) * (1.0 - 0.38 * sstep(0.62, 0.95, inward.abs())))
+        alb = v_scale(alb, (1.0 - 0.42 * sstep(-0.05, 0.34, n.z - e.gaze.z)) * (1.0 - (if inward > 0.0 { 0.10 } else { 0.38 }) * sstep(0.62, 0.95, inward.abs())))
         alb = v_mix(alb, v_mul(alb, v3(1.10, 0.72, 0.66)), sstep(0.50, 0.80, inward))
     }
     let irr = v3(0.0, 0.0, 0.0)

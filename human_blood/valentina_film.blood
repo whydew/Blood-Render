@@ -1,0 +1,231 @@
+namespace human_blood
+
+// A short film of Valentina: a squat seen all the way round, a run and a side-step dance, one picture per moment.
+// Feet stand where they are put and the legs follow; the camera moves with her, never the lamps with the camera.
+
+const FILM_FPS: f32 = 24.0
+const FILM_BEAT: f32 = 0.5357       // seconds, 112 to the minute
+
+/// One moment: how she is bent, where her hips went from where they rest, and how her hair trails.
+priv struct Moment {
+    bends: Vec<Bend>
+    gone: Vec3
+    hair: Vec3
+}
+
+priv fn ease(a: f32, b: f32, t: f32) -> f32 { sstep(a, b, t) }
+
+/// Turn `bone`, after the bends it already has, so that it keeps the direction it rests in, then turned by `tip`
+/// degrees about her left-right axis and `yaw` about the upright one.
+priv fn level(mut out: Vec<Bend>, rig: Rig, bone: str, tip: f32, yaw: f32) fails { Err } {
+    let i = joint_of(rig, bone)?
+    let f = stand(rig, out)
+    let up = f[rig.bones[i].parent.to_u64()]
+    let turn = v3(0.0, 0.0, 0.0)
+    let same: f32 = 0.0
+    let ways: [(Vec3, Vec3); 3] = [(f[i].x, v3(1.0, 0.0, 0.0)), (f[i].y, v3(0.0, 1.0, 0.0)), (f[i].z, v3(0.0, 0.0, 1.0))]
+    for w in ways {
+        let to = about(about(w.1, v3(1.0, 0.0, 0.0), tip), v3(0.0, 0.0, 1.0), yaw)
+        turn = v_add(turn, v_cross(w.0, to))
+        same += v_dot(w.0, to)
+    }
+    if v_len(turn) > 1e-4 { out.push(Bend { bone: bone.clone(), axis: v3(v_dot(turn, up.x), v_dot(turn, up.y), v_dot(turn, up.z)), deg: std.f32.atan2(v_len(turn) * 0.5, (same - 1.0) * 0.5) * 57.29578 }) }
+}
+
+/// Put an ankle at `at` (as she rests, her hips not moved), the knee bent towards `knee`.
+priv fn step_to(mut out: Vec<Bend>, rig: Rig, side: str, at: Vec3, knee: Vec3) fails { Err } {
+    let hip = joint_of(rig, "thigh$side")?
+    let mid = joint_of(rig, "calf$side")?
+    let end = joint_of(rig, "foot$side")?
+    let from = framed(stand(rig, out)[hip], rig.bones[hip].rest)
+    let a = v_len(v_sub(rig.bones[mid].rest, rig.bones[hip].rest))
+    let b = v_len(v_sub(rig.bones[end].rest, rig.bones[mid].rest))
+    let way = v_norm(v_sub(at, from))
+    let d = std.f32.min(v_len(v_sub(at, from)), (a + b) * 0.9995)
+    let along = (a * a - b * b + d * d) / (2.0 * d)
+    let off = std.f32.max(0.0, a * a - along * along).sqrt()
+    let k = v_norm(v_sub(knee, v_scale(way, v_dot(knee, way))))
+    aim(mut out, rig, "thigh$side", "calf$side", v_add(v_scale(way, along), v_scale(k, off)))?
+    let shin = framed(stand(rig, out)[mid], rig.bones[mid].rest)
+    aim(mut out, rig, "calf$side", "foot$side", v_sub(at, shin))?
+}
+
+priv fn reach(mut out: Vec<Bend>, rig: Rig, side: str, sign: f32, upper: Vec3, fore: Vec3, much: f32) fails { Err } {
+    let hang = v3(0.27, 0.05, -0.96)
+    let low = v3(0.27, 0.20, -0.94)
+    let u = v_mix(hang, upper, much)
+    let l = v_mix(low, fore, much)
+    aim(mut out, rig, "upperarm$side", "lowerarm$side", v3(u.x * sign, u.y, u.z))?
+    aim(mut out, rig, "lowerarm$side", "hand$side", v3(l.x * sign, l.y, l.z))?
+}
+
+/// Close the fingers, 1 a loose fist.
+priv fn close_hand(mut out: Vec<Bend>, rig: Rig, much: f32) fails { Err } {
+    for side in ["_r", "_l"] { for f in ["index", "middle", "ring", "pinky"] {
+        let a = rig.bones[joint_of(rig, "${f}_01$side")?].rest
+        let b = rig.bones[joint_of(rig, "${f}_02$side")?].rest
+        let c = rig.bones[joint_of(rig, "${f}_03$side")?].rest
+        let curl = v_cross(v_sub(b, a), v_sub(c, b))
+        for j in [("01", 38.0f32), ("02", 58.0), ("03", 36.0)] { out.push(Bend { bone: "${f}_${j.0}$side", axis: curl, deg: j.1 * much }) }
+    } }
+}
+
+/// Down and up, `deep` from 0 to 1.
+priv fn squat(rig: Rig, deep: f32, look: f32) -> Moment fails { Err } {
+    let across = v3(1.0, 0.0, 0.0)
+    let out = vale_pose(rig)?
+    let gone = v3(0.0, -14.0 * deep, -23.0 * deep)
+    out.push(Bend { bone: "pelvis", axis: across, deg: -9.0 * deep })
+    out.push(Bend { bone: "spine_01", axis: across, deg: -12.0 * deep })
+    out.push(Bend { bone: "spine_04", axis: across, deg: 4.0 * deep })
+    out.push(Bend { bone: "neck_01", axis: across, deg: 8.0 * deep })
+    out.push(Bend { bone: "head", axis: across, deg: 10.0 * deep })
+    out.push(Bend { bone: "head", axis: v3(0.0, 0.0, 1.0), deg: look })
+    for side in [("_r", 1.0f32), ("_l", -1.0)] {
+        let foot = rig.bones[joint_of(rig, "foot${side.0}")?].rest
+        step_to(mut out, rig, side.0, v_sub(v3(16.0 * side.1, foot.y, foot.z), gone), v3(0.30 * side.1, 1.0, 0.0))?
+        level(mut out, rig, "foot${side.0}", 0.0, -10.0 * side.1)?
+        reach(mut out, rig, side.0, side.1, v3(0.22, 0.86, -0.40), v3(-0.30, 0.90, 0.12), deep)?
+    }
+    close_hand(mut out, rig, 0.35 * deep)?
+    Moment { bends: out, gone, hair: v3(0.0, -7.0 * deep, 0.0) }
+}
+
+priv fn running(rig: Rig, t: f32) -> Moment fails { Err } {
+    let out = felix_stride(rig, t, true)?
+    close_hand(mut out, rig, 0.8)?
+    let a = 12.566371 * t
+    Moment { bends: out, gone: v3(0.0, 0.0, 0.0), hair: v3(1.5 * (0.5 * a).sin(), -7.0, 5.0 + 3.0 * (a + 0.4).sin()) }
+}
+
+/// Step to the side, bring the other foot, and back: four beats. `much` calms her down.
+priv fn side_step(rig: Rig, beat: f32, much: f32) -> Moment fails { Err } {
+    let across = v3(1.0, 0.0, 0.0)
+    let ahead = v3(0.0, 1.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let b = beat - 4.0 * (beat / 4.0).floor()
+    let out = vale_pose(rig)?
+    // -1 on her left, 1 on her right
+    let over = if b < 2.0 { 2.0 * ease(0.0, 1.7, b) - 1.0 } else { 1.0 - 2.0 * ease(2.0, 3.7, b) }
+    let bounce = 0.5 - 0.5 * (6.2831853 * beat).cos()
+    let sway = (1.5707963 * (beat - 1.0)).sin()
+    let gone = v3(13.0 * over * much, 0.0, -(2.2 + 3.6 * bounce) * (0.35 + 0.65 * much))
+    out.push(Bend { bone: "pelvis", axis: up, deg: -7.0 * sway * much })
+    out.push(Bend { bone: "spine_01", axis: ahead, deg: 4.0 * sway * much })
+    out.push(Bend { bone: "spine_03", axis: up, deg: 13.0 * sway * much })
+    out.push(Bend { bone: "spine_03", axis: across, deg: -4.0 * bounce * much })
+    out.push(Bend { bone: "neck_01", axis: up, deg: -5.0 * sway * much })
+    out.push(Bend { bone: "head", axis: ahead, deg: 5.0 * sway * much })
+    out.push(Bend { bone: "head", axis: across, deg: 3.0 * bounce * much })
+    for side in [("_r", 1.0f32), ("_l", -1.0)] {
+        let foot = rig.bones[joint_of(rig, "foot${side.0}")?].rest
+        // the outer foot leads, the other joins a beat later
+        let lead = if side.1 > 0.0 { 0.0f32 } else { 2.0 }
+        let c = if b < lead { b + 4.0 - lead } else { b - lead }
+        let out_there = ease(0.05, 0.85, c) - ease(3.05, 3.85, c)
+        let air = (3.1415927 * sstep(0.05, 0.85, c)).sin() + (3.1415927 * sstep(3.05, 3.85, c)).sin()
+        let x = side.1 * (7.0 + (3.0 + 14.0 * much) * out_there)
+        step_to(mut out, rig, side.0, v_sub(v3(x, foot.y, foot.z + 5.0 * air * much), gone), v3(0.22 * side.1, 1.0, 0.0))?
+        level(mut out, rig, "foot${side.0}", -9.0 * air * much, -8.0 * side.1)?
+        // the arms swing across, elbows bent, one ahead while the other goes back
+        let fore = 0.5 + 0.5 * sway * side.1
+        let u = v_mix(v3(0.42, -0.30, -0.86), v3(0.34, 0.42, -0.84), fore)
+        let l = v_mix(v3(0.30, 0.86, -0.10), v3(-0.30, 0.66, 0.62), fore)
+        reach(mut out, rig, side.0, side.1, u, l, much)?
+    }
+    close_hand(mut out, rig, 0.55 * much)?
+    Moment { bends: out, gone, hair: v3(-4.5 * (1.5707963 * (beat - 1.35)).sin() * much, 0.0, 0.0) }
+}
+
+/// Small marks on the ground, `by` of it gone past, wherever the paper shows.
+priv fn mark_ground(mut img: Image, back: Vec3, sh: Shot, low: f32, by: Vec3) {
+    let v = make_view(sh, 1.0, 0.0)
+    if v.d.z < 0.02 { return }
+    for i in -14i32..15i32 { for j in -14i32..15i32 {
+        let p = v3(i.to_f32() * 60.0 + by.x, j.to_f32() * 60.0 - (by.y - 60.0 * (by.y / 60.0).floor()), low)
+        let far = (p.x * p.x + p.y * p.y).sqrt()
+        let q = on_film(v, p)
+        let rx = 2.6 * v.s
+        let ry = std.f32.max(0.8, rx * v.d.z)
+        let much = 0.20 * sstep(420.0, 120.0, far) * sstep(0.02, 0.08, v.d.z)
+        for y in std.f32.max(0.0, q.y - ry - 1.0).to_u64()..std.f32.max(0.0, std.f32.min(img.h.to_f32(), q.y + ry + 2.0)).to_u64() {
+            for x in std.f32.max(0.0, q.x - rx - 1.0).to_u64()..std.f32.max(0.0, std.f32.min(img.w.to_f32(), q.x + rx + 2.0)).to_u64() {
+                let dx = (x.to_f32() - q.x) / rx
+                let dy = (y.to_f32() - q.y) / ry
+                let on = much * sstep(1.25, 0.75, (dx * dx + dy * dy).sqrt())
+                if on <= 0.0 { continue }
+                let at = (y * img.w + x) * 3
+                // only where nothing stands
+                let c = paper(back, sh, x.to_f32() + 0.5, y.to_f32() + 0.5)
+                let bare = true
+                for q in [(0u64, c.x), (1, c.y), (2, c.z)] { if (img.data[at + q.0].to_f32() - srgb_byte(q.1).to_f32()).abs() > 2.0 { bare = false } }
+                if bare { for k in 0..3 { img.data[at + k] = (img.data[at + k].to_f32() * (1.0 - on)).to_u8() } }
+            }
+        }
+    } }
+}
+
+/// Pictures `from` to `to` of an act (0 squat, 360 long; 1 run, 180; 2 dance, 180), every `skip`th: `film/act_NNN.png`.
+pub fn vale_film(mut p: Sitter, model: FaceModel, work: str, outfit: u64, act: u64, from: u64, to: u64, skip: u64, high: f32) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = vale_dress(mut p, model, work, outfit)?
+    let s = vale_studio(p, work)?
+    s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: read_png(std.path.join(work, "skin_body.png"))?, normal: read_png(std.path.join(work, "skin_body_n.png"))? })
+    if outfit != 0 { under_hair(mut s.maps[0].color, p.face, d.h) }
+    for w in d.wears { s.maps.push(Maps { gain: w.maps.gain, color: w.maps.color.clone(), normal: w.maps.normal.clone() }) }
+    std.sys.Fs.make_dir_all(std.path.join(work, "film"))?
+    let head = joint_of(p.rig, "head")?
+    let nape = p.rig.bones[joint_of(p.rig, "neck_01")?].rest
+    let back = joint_of(p.rig, "spine_04")?
+    // long hair lies on the back: below the nape it goes with that, not with the head
+    let held: Vec<Held> = []
+    for q in d.hair.pts { let k = 0.9 * sstep(nape.z + 4.0, nape.z - 16.0, q.z); held.push(held_by(head, 1.0 - k, back, k)) }
+    let floor: f32 = 1e9
+    let f0 = stand_soft(p.rig, d.soft, vale_pose(p.rig)?)
+    for k in 0..d.wears.len() { for q in stood_by(f0, d.worn[k], d.wears[k].part.pos) { floor = std.f32.min(floor, q.z) } }
+    let wide = high * 0.8
+    let i = from
+    while i < to {
+        let t = i.to_f32() / FILM_FPS
+        let m = if act == 0 {
+            // three of them, once the camera is back
+            let r = std.f32.max(0.0, std.f32.min(2.9999, (t - 5.4) / 3.1))
+            let c = r - r.floor()
+            squat(p.rig, ease(0.02, 0.44, c) - ease(0.54, 0.96, c), 7.0 * (1.0 - ease(0.4, 2.6, t)))?
+        } else if act == 1 { running(p.rig, t / 0.75)? } else { side_step(p.rig, t / FILM_BEAT, ease(0.0, 0.5, t) * (1.0 - 0.8 * ease(4.6, 6.0, t)))? }
+        let f = stand_soft(p.rig, d.soft, m.bends)
+        let gone = m.gone
+        if act == 1 {
+            let low: f32 = 1e9
+            for k in 0..d.wears.len() { for q in stood_by(f, d.worn[k], d.wears[k].part.pos) { low = std.f32.min(low, q.z) } }
+            gone = v3(0.0, 0.0, floor - low + 6.0 * std.f32.max(0.0, -(12.566371 * t / 0.75 + 1.2).cos()))
+        }
+        vale_enters(mut s, p, d, m.bends)?
+        s.hair.pts = stood(f, held, d.hair.pts)
+        for k in 0..s.hair.pts.len() {
+            let u = std.f32.max(0.0, nape.z + 2.0 - d.hair.pts[k].z) / 45.0
+            s.hair.pts[k] = v_add(s.hair.pts[k], v_scale(m.hair, u * u.sqrt()))
+        }
+        // near her face at the start of the squat and at the end of the dance
+        let near = if act == 0 { 1.0 - ease(2.6, 5.2, t) } else if act == 1 { 0.0 } else { ease(4.6, 6.7, t) }
+        let face = v_add(framed(f[head], v_add(p.rig.bones[head].rest, v3(0.0, 7.0, if outfit == 11 { 7.0 } else { 6.0 }))), gone)
+        let tall: f32 = if outfit == 11 { 184.0 } else { 172.0 }
+        let whole = v3(if act == 2 { 0.35 * gone.x } else { 0.0 }, 0.0, floor + tall * 0.5)
+        let at = v_mix(whole, face, near)
+        let far_px = high * 0.86 / tall
+        let near_px = high * (if act == 0 { 0.0335 + 0.0015 * t } else { 0.0330 })
+        let px = far_px * std.f32.exp(near * (near_px / far_px).ln())
+        let yaw = if act == 0 { 24.0 - 24.0 * ease(0.0, 5.2, t) + 360.0 * ease(5.0, 14.9, t) } else if act == 1 { 28.0 + 112.0 * ease(0.3, 7.2, t) } else { 22.0 * (1.0 - ease(3.6, 6.7, t)) - 22.0 * ease(0.0, 4.4, t) * (1.0 - ease(4.4, 6.7, t)) }
+        let pitch = 7.0 * (1.0 - near)
+        let img = make_image(wide.to_u64(), high.to_u64(), 0, 0, 0)
+        let sh = Shot { yaw, pitch, x0: 0.0, x1: wide, at_x: wide * 0.5, at_y: high * 0.5, focus: at, px_cm: px, floor_y: 0.0, ..vale_shots()[0] }
+        // the same view, told from the spot she stands on, where her shadow lies
+        let spot = v3(gone.x, 0.0, floor)
+        let seen = on_film(make_view(sh, 1.0, 0.0), spot)
+        sh = Shot { at_x: seen.x, at_y: seen.y, focus: v_sub(spot, gone), floor_y: std.f32.max(1.0, seen.y), ..sh }
+        shoot(mut img, s, sh, 1.0, 2, 32, 100.0, v_sub(v3(0.0, 0.0, 90.0), gone), s.paths)
+        mark_ground(mut img, s.paper, Shot { focus: spot, ..sh }, floor, v3(0.0, if act == 1 { 320.0 * t } else { 0.0 }, 0.0))
+        write_png(std.path.join(work, "film/${act}_${if i < 100 { "0" } else { "" }}${two(i)}.png"), img)?
+        i += skip
+    }
+    "act $act: $from to $to"
+}
