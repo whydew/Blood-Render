@@ -62,6 +62,7 @@ pub struct World {
     pub names: Vec<str>     // of each surf: piece/stuff, the second piece of a kind piece#2/stuff
     pub pics: Vec<Pic>
     pub lamps: Vec<Lamp>
+    pub day: Daylight = Daylight {}
     pub sky: Vec3           // light from everywhere outside
     pub back: Vec3          // what the lens sees where there is nothing
     walls: Walls
@@ -393,6 +394,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
     let d = toward
     let skip = NO
     let odds: f32 = 0.0         // how likely the last bounce was; 0 straight from the lens
+    let disk: f32 = 1.0
     let mirrored = true
     let first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: v3(0.0, 0.0, 0.0), far: 1e6 }
     let seen = false
@@ -414,7 +416,8 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             }
         }
         if h.far >= BVH_FAR {
-            sum = add(sum, times(left, if lens { w.back } else { w.sky }))
+            let sky = if w.day.sun.z > 0.0 { sky_light(w.day, d, disk) } else if lens { w.back } else { w.sky }
+            sum = add(sum, times(left, sky))
             break
         }
         way += h.far
@@ -428,6 +431,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             if roll(mut dice) < r && deep < 3 {
                 d = sub(d, scale(s.n, 2.0 * dot(d, s.n)))
                 deep += 1
+                disk = 1.0
                 odds = 1e6
                 mirrored = true
             } else { left = times(left, s.s.color) }
@@ -442,6 +446,18 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         let nv = most(1e-3, dot(s.n, v))
         let sh = shares(s, nv)
         let off = add(s.p, scale(s.flat, 2e-5 + way * 2e-6))
+        if w.day.sun.z > 0.0 && w.day.beam.x > 0.0 {
+            let dir = sun_ray(w.day.sun, roll(mut dice), roll(mut dice))
+            let f = lit(s, sh, v, dir)
+            let both = add(f.0, f.1)
+            if dir.z > 0.0 && both.x + both.y + both.z > 1e-7 {
+                let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
+                let clear = passes(w, start, dir, BVH_FAR, s.id)
+                let share = if deep >= bounces { 1.0 } else { sun_share(f.2) }
+                let got = times(times(left, both), times(clear, scale(w.day.beam, share)))
+                sum = add(sum, if lens { got } else { cap(got, most_one) })
+            }
+        }
         // one lamp, straight
         if w.lamps.len() > 0 {
             let i = std.num.min((roll(mut dice) * num(w.lamps.len())).to_u64(), w.lamps.len() - 1)
@@ -472,6 +488,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         left = times(left, scale(add(f.0, f.1), 1.0 / f.2))
         mirrored = f.1.x + f.1.y + f.1.z > f.0.x + f.0.y + f.0.z
         odds = f.2
+        if w.day.sun.z > 0.0 { disk = 1.0 - sun_share(odds) }
         o = if dot(s.flat, next) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
         d = next
         skip = s.id
