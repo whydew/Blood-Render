@@ -239,6 +239,19 @@ priv fn set_feet(mut p: Sitter) {
         let tip = sstep(13.45, 15.2, q.y) * sstep(0.55, 1.75, q.z)
         p.skin.pos[i] = v3(wide_toe, q.y, 0.5 * (z + (z * z + 0.004).sqrt()) + gap - 0.37 * tip)
     }
+    // no point of a toe hangs below those about it
+    let links = beside(same_place(p.skin.pos), p.skin.tri)
+    let home = same_place(p.skin.pos)
+    for _ in 0..14 {
+        let was = p.skin.pos.clone()
+        for i in 0..was.len() {
+            let j = home[i].to_u64()
+            if was[i].z > 2.2 || was[i].y < 4.0 || links[j].len() == 0 { continue }
+            let z: f32 = 0.0
+            for b in links[j] { z += was[b.to_u64()].z / links[j].len().to_f32() }
+            if z > was[i].z { p.skin.pos[i].z = std.f32.lerp(was[i].z, z, 0.6 * sstep(4.0, 7.0, was[i].y)) }
+        }
+    }
     for i in 0..p.rig.bones.len() { if p.rig.bones[i].rest.z < 11.0 && p.rig.bones[i].rest.x.abs() > 2.0 { p.rig.bones[i].rest = set(p.rig.bones[i].rest, m) } }
 }
 const FOOT: [f32; 3] = [-8.4, 15.0, 9.9]
@@ -372,7 +385,8 @@ priv fn vale_rims(face: Part) -> Part {
         if o.x.len() < 80 { continue }
         let line: Vec<Vec3> = []
         for j in 0..65 {
-            let i = (o.x.len() - 1) * (j + 3) / 70
+            let along = if ball.c.x > 0.0 { j + 3 } else { j + 19 }
+            let i = (o.x.len() - 1) * along / 86
             let q = o.under[i]
             let dx = q.x - ball.c.x
             let dz = q.z - ball.c.z
@@ -402,12 +416,12 @@ priv fn vale_lashes(face: Part) -> Strands {
         let way_out: f32 = if ball.c.x > 0.0 { 1.0 } else { -1.0 }
         let c = if way_out > 0.0 { o.over[0] } else { o.over[o.over.len() - 1] }
         for upper in [true, false] {
-            let tufts: u64 = if upper { 45 } else { 24 }
+            let tufts: u64 = if upper { 57 } else { 28 }
             for i in 0..tufts {
                 let id = w * 1000 + i + (if upper { 0 } else { 500 })
                 // 0 at the inner corner, 1 at the outer one; further out they stand on the wing of the liner
                 let t = (i.to_f32() + 0.5 + 0.26 * rnd_n(id, 91)) / tufts.to_f32() * (if upper { 1.18 } else { 0.96 })
-                if t < (if upper { 0.24 } else { 0.23 }) { continue }
+                if t < (if upper { 0.29 } else { 0.33 }) { continue }
                 // A longer central lash in each group of three.
                 let long = if upper { table_at([(0.10, 0.0), (0.30, 0.65), (0.60, 1.10), (0.90, 1.26), (1.24, 1.05)], t) * (if i % 3 == 1 { 1.0 } else { 0.42 + 0.42 * rnd(id, 95) }) } else { table_at([(0.14, 0.22), (0.32, 0.36), (0.5, 0.48), (0.85, 0.60), (1.0, 0.54)], t) * (0.7 + 0.35 * rnd(id, 95)) }
                 long = long * (0.86 + 0.14 * rnd(id, 93))
@@ -429,7 +443,7 @@ priv fn vale_lashes(face: Part) -> Strands {
                         out.pts.push(v3(a.x + off.x * long + s * (1.0 - u) - way_out * lean * u * u, a.y + off.y * long, a.z + off.z * long))
                     }
                     out.tone.push(if upper { v3(0.052, 0.042, 0.040) } else { v3(0.066, 0.048, 0.044) })
-                    out.wide.push(if upper { 0.018 + 0.025 * sstep(0.22, 0.43, t) + 0.014 * sstep(0.52, 0.86, t) } else { 0.022 })
+                    out.wide.push(if upper { 0.021 + 0.027 * sstep(0.22, 0.43, t) + 0.015 * sstep(0.52, 0.86, t) } else { 0.024 })
                 }
             }
         }
@@ -515,13 +529,26 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
         let dz = (q.z - 149.72) / 0.28
         out[i] = v3(q.x * (1.0 - 0.065 * wing), q.y, q.z - 0.13 * (-(dx * dx + dz * dz)).exp())
     }
+    // From nose to cheek she turns in one broad hollow, and the cheek falls back sooner: flat towards the front it is a line in profile
+    for i in 0..out.len() {
+        let q = out[i]
+        let x = q.x.abs()
+        let k = sstep(147.6, 149.4, q.z) * sstep(152.6, 151.3, q.z) * sstep(5.5, 7.5, q.y)
+        let a = (x - 1.95) / 0.62
+        let b = (x - 3.9) / 1.15
+        out[i].y = q.y + k * (0.24 * (-(a * a)).exp() * sstep(10.6, 9.9, q.y) * std.f32.max(sstep(150.5, 151.3, q.z), sstep(2.0, 2.7, x)) - 0.27 * (-(b * b)).exp())
+    }
     // Relax the cheek in both views. Moving only depth leaves a vertical wall in profile.
     let blend: Vec<f32> = []
     for q in out {
         let x = q.x.abs()
         let cheek = sstep(0.45, 1.15, x) * sstep(3.9, 2.6, x) * sstep(148.1, 149.7, q.z) * sstep(152.8, 152.1, q.z) * sstep(10.65, 9.55, q.y)
         let temple = sstep(2.3, 3.75, x) * std.f32.max(sstep(152.7, 153.6, q.z), 0.78 * sstep(3.35, 4.32, x)) * sstep(7.5, 6.2, x) * sstep(150.2, 151.7, q.z) * sstep(158.5, 156.3, q.z) * sstep(0.36, 0.93, (q.z - level).abs())
-        blend.push(sstep(2.4, 4.2, q.y) * std.f32.max(cheek, temple))
+        // the lids close beyond the outer corner: one slope for the wing of the liner
+        let film = seen_at(front, q)
+        let across = (film.0 - 643.0).abs()
+        let shut = sstep(150.5, 157.0, across) * sstep(222.0, 196.0, across) * sstep(44.0, 24.0, (film.1 - 459.0).abs())
+        blend.push(std.f32.max(sstep(2.4, 4.2, q.y) * std.f32.max(cheek, temple), shut * sstep(0.5, 2.0, q.y)))
     }
     for _ in 0..72 {
         let was = out.clone()
@@ -533,6 +560,7 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
         }
     }
     let side = vale_sights(work)[2]
+    round_wings(mut out, tri, side)
     let axes = sight_axes(side)
     for i in 0..out.len() {
         if out[i].x.abs() < 5.0 { continue }
@@ -567,6 +595,29 @@ priv fn vale_head(p: Sitter, m: FaceModel, work: str) -> Vec<Vec3> needs { std.s
     }
     out
 }
+
+/// The wing of each nostril is round and parted from the cheek by a fold: the fit leaves one smooth slope there.
+priv fn round_wings(mut at: Vec<Vec3>, tri: [u32], side: Sight) {
+    let n = normals_of(at, tri)
+    for i in 0..at.len() {
+        let q = at[i]
+        if q.y < 5.0 || q.x.abs() < 0.7 || q.x.abs() > 3.0 || q.z < 146.5 || q.z > 152.5 { continue }
+        let o = seen_at(side, v3(q.x.abs(), q.y, q.z))
+        // from the middle of the wing, 1 on its outline as the profile draws it
+        let a = (o.0 - 965.0) / 24.0
+        let b = (o.1 - 584.0) / 25.0
+        let r = (a * a + b * b).sqrt()
+        let behind = sstep(0.35, -0.35, a) * sstep(0.7, 1.1, q.x.abs())
+        // steep on the side of the wing, running out softly into the cheek
+        let fold = (r - 1.06) / (if r < 1.06 { 0.22 } else { 0.62 })
+        let h = WING_OUT * sstep(1.08, 0.60, r) * sstep(0.0, 0.5, r) - WING_IN * std.f32.exp(-(fold * fold))
+        at[i] = v_add(q, v_scale(n[i], h * behind))
+        // it hangs lower than the fit has it
+        at[i].z -= 0.24 * sstep(1.45, 0.85, r) * sstep(-0.1, 0.75, b) * sstep(0.75, 0.0, a) * sstep(0.7, 1.0, q.x.abs())
+    }
+}
+const WING_OUT: f32 = 0.09
+const WING_IN: f32 = 0.12
 
 /// Her ear in the profile: where the fit has a place of it and where the drawing does, in pixels.
 const VALE_EAR: [(f32, f32, f32, f32); 39] = [
@@ -635,18 +686,19 @@ priv fn vale_look(mut p: Sitter, model: FaceModel, work: str) -> str needs { std
 }
 
 /// One close picture of the bald head, `seen_near.png`, from the camera of a portrait: which one, how many times
-/// larger, and the pixel of the portrait in its middle. With a fifth word the skin is plain.
+/// larger, and the pixel of the portrait in its middle. A fifth word `plain` leaves the paint off; a sixth names another file.
 priv fn vale_near(mut p: Sitter, model: FaceModel, work: str, more: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
-    if more.len() < 4 { fail Err { msg: "valentina near VIEW TIMES X Y [plain]" } }
+    if more.len() < 4 { fail Err { msg: "valentina near VIEW TIMES X Y [skin|plain [name]]" } }
     take_head(mut p, model, work)
     let s = vale_studio(p, work)?
-    if more.len() > 4 { s.maps[0] = Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(8, 8, 205, 160, 140), normal: flat_normal() } }
+    if more.len() > 4 && more[4] == "plain" { s.maps[0] = Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(8, 8, 205, 160, 140), normal: flat_normal() } }
     let c = vale_sights(work)[parse_f32_or(more[0], 0.0).to_u64()]
     let n = parse_f32_or(more[1], 4.0)
     let img = make_image(900, 900, 0, 0, 0)
     shoot(mut img, s, shot_of(Sight { k: c.k * n, x: (c.x - parse_f32_or(more[2], 627.0)) * n + 450.0, y: (c.y - parse_f32_or(more[3], 627.0)) * n + 450.0, ..c }, 900.0), 1.0, 2, 32, 22.0, v3(0.0, 0.0, 150.0), s.paths)
-    write_png(std.path.join(work, "seen_near.png"), img)?
-    "seen_near.png"
+    let name = if more.len() > 5 { "seen_near_${more[5]}.png" } else { "seen_near.png" }
+    write_png(std.path.join(work, name), img)?
+    name
 }
 
 // --- the whole body ---

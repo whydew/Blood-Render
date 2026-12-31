@@ -541,7 +541,7 @@ priv fn drawn_maps(piece: Piece, f: [Frame], s: ValeSheet, weave: Weave, base: V
             // the sportswear is one plain grey; seams and shading of the drawing stay faint
             let l = std.num.clamp(lum(c) / std.f32.max(0.001, lum(plain_tone)), 0.35, 1.5)
             let d = ts[i].p.z - 103.4
-            let g = 0.088 * std.f32.lerp(1.0, l, 0.45) * (if layer == 1 { 1.0 - 0.24 * sstep(0.16, 0.05, d.abs()) } else { 1.0 })
+            let g = 0.088 * std.f32.lerp(1.0, l, if layer == 0 && ts[i].p.y < 1.0 { std.f32.lerp(0.45, 0.12, sstep(83.5, 81.5, ts[i].p.z)) } else { 0.45 }) * (if layer == 1 { 1.0 - 0.24 * sstep(0.16, 0.05, d.abs()) } else { 1.0 })
             // the stitched band over the hem of the shorts
             let e = ts[i].p.z - short_hem(ts[i].p)
             if layer == 0 && ts[i].p.z < 78.0 { g = g * (1.0 - 0.40 * sstep(0.13, 0.04, (e - 1.45).abs()) - 0.22 * sstep(0.09, 0.03, (e - 1.10).abs())) }
@@ -625,7 +625,7 @@ priv fn drawn_wear(name: str, c: Shell, f: [Frame], s: ValeSheet, layer: u64, we
 /// The grey sportswear of the body sheet.
 priv fn sportswear(body: Shell, f: [Frame], s: ValeSheet) -> Vec<Wear> needs { std.tasks.Tasks } {
     let grey = v3(0.16, 0.16, 0.165)
-    let bra = drawn_cloth(body, f, s, 1, { p, arm, down => arm < 0.98 && p.z > 92.0 && p.z < 134.0 }, { p, n, arm, down => 0.24 + 0.20 * sstep(0.08, 0.35, arm) }, 24, false, { p, d => if p.z < 105.0 { p.z - 101.0 } else { d } })
+    let bra = drawn_cloth(body, f, s, 1, { p, arm, down => arm < 0.98 && p.z > 92.0 && p.z < 134.0 }, { p, n, arm, down => 0.24 + 0.05 * sstep(0.08, 0.35, arm) }, 24, false, { p, d => if p.z < 105.0 { p.z - 101.0 } else { d } })
     // its band is tight about the ribs
     for i in 0..bra.pos.len() {
         let d = v_sub(bra.pos[i], bra.under[i])
@@ -653,11 +653,11 @@ priv fn flat_front(mut p: Shell) {
     for q in p.pos { if q.y < 0.0 && q.x.abs() > 3.2 && q.x.abs() < 4.8 && q.z > 64.0 && q.z < 95.0 { let k = (q.z - 64.0).to_u64(); far[k] += q.y; many[k] += 1.0 } }
     for i in 0..p.pos.len() {
         let q = p.pos[i]
-        if q.y > 0.0 || q.x.abs() > 4.6 || q.z < 71.0 || q.z > 93.0 { continue }
+        if q.y > 0.0 || q.x.abs() > 4.6 || q.z < 68.5 || q.z > 93.0 { continue }
         let k = (q.z - 64.5).to_u64()
         let y = std.f32.lerp(far[k] / std.f32.max(1.0, many[k]), far[k + 1] / std.f32.max(1.0, many[k + 1]), q.z - 64.5 - k.to_f32())
         // the seam draws it in a little all the same
-        p.pos[i].y = std.f32.lerp(q.y, std.f32.min(q.y, y + 0.55 * sstep(3.0, 0.0, q.x.abs())), sstep(4.6, 3.4, q.x.abs()) * sstep(71.0, 74.0, q.z) * sstep(93.0, 89.0, q.z))
+        p.pos[i].y = std.f32.lerp(q.y, std.f32.min(q.y, y + 0.55 * sstep(3.0, 0.0, q.x.abs())), sstep(4.6, 3.4, q.x.abs()) * sstep(68.8, 77.5, q.z) * sstep(93.0, 89.0, q.z))
     }
     let sum: Vec<f32> = Vec.filled(18, 0.0)
     let got: Vec<f32> = Vec.filled(18, 0.0)
