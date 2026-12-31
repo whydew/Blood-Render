@@ -1,0 +1,443 @@
+namespace blood_render
+
+@derive(Copy)
+pub struct Camera {
+    pub eye: Vec3
+    pub target: Vec3
+    pub half_h: f32
+    pub orbit_yaw: Option<f32> = .None
+}
+
+pub fn mat_for(c: Character, id: u32) -> Material {
+    if id == MAT_HAIR { c.hair }
+    else if id == MAT_EYE { c.eye }
+    else if id == MAT_SHIRT { c.shirt }
+    else if id == MAT_TROUSERS { c.trousers }
+    else if id == MAT_SHOES { c.shoes }
+    else { c.skin }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn powf(base: f32, exp_v: f32) -> f32 {
+    if base <= 0.0 { 0.0 } else { (exp_v * base.ln()).exp() }
+}
+
+/// ACES Filmic tone mapping curve (Narkowicz 2015 fit).
+priv fn aces_tonemap(x: f32) -> f32 {
+    let a: f32 = 2.51
+    let b: f32 = 0.03
+    let c: f32 = 2.43
+    let d: f32 = 0.59
+    let e: f32 = 0.14
+    clamp01((x * (a * x + b)) / (x * (c * x + d) + e))
+}
+
+priv fn to_srgb_u8(lin: f32) -> u8 {
+    let mapped = aces_tonemap(lin * 0.72)
+    let g = powf(mapped, 1.0 / 2.2)
+    (g * 255.0 + 0.5).to_i32().to_u8()
+}
+
+/// Sample an RGB texture at wrapped U / clamped V and decode sRGB -> linear (for albedo).
+pub fn sample_image_srgb(tex: Image, u: f32, v: f32) -> Vec3 {
+    let uf = u - u.floor()
+    let vf = clamp01(v)
+    let ix = (uf * (tex.w - 1).to_f32()).to_i32().to_u64()
+    let iy = ((1.0 - vf) * (tex.h - 1).to_f32()).to_i32().to_u64()
+    let p = (iy * tex.w + ix) * 3
+    let r = powf(tex.data[p].to_f32() / 255.0, 2.2)
+    let g = powf(tex.data[p + 1].to_f32() / 255.0, 2.2)
+    let b = powf(tex.data[p + 2].to_f32() / 255.0, 2.2)
+    v3(r, g, b)
+}
+
+/// Sample an RGB texture linearly (for normal / roughness / mask maps).
+pub fn sample_image(tex: Image, u: f32, v: f32) -> Vec3 {
+    let uf = u - u.floor()
+    let vf = clamp01(v)
+    let ix = (uf * (tex.w - 1).to_f32()).to_i32().to_u64()
+    let iy = ((1.0 - vf) * (tex.h - 1).to_f32()).to_i32().to_u64()
+    let p = (iy * tex.w + ix) * 3
+    let r = tex.data[p].to_f32() / 255.0
+    let g = tex.data[p + 1].to_f32() / 255.0
+    let b = tex.data[p + 2].to_f32() / 255.0
+    v3(r, g, b)
+}
+
+/// Optional albedo + normal + specular texture overrides per material slot.
+pub struct TextureSet {
+    pub skin: Option<Image>
+    pub skin_nrm: Option<Image>
+    pub skin_spec: Option<Image>
+    pub hair: Option<Image>
+    pub eye: Option<Image>
+    pub clothes: Option<Image>
+}
+
+pub fn empty_textures() -> TextureSet {
+    TextureSet { skin: .None, skin_nrm: .None, skin_spec: .None, hair: .None, eye: .None, clothes: .None }
+}
+
+/// Auto-load baked or supplied PBR PNG textures (`<dir>/<name>_skin_colour.png`, etc.).
+pub fn load_textures_from_dir(dir: str, who: str) -> TextureSet needs { std.sys.Fs } {
+    let sp = std.path.join(dir, "${who}_skin_colour.png")
+    let snp = std.path.join(dir, "${who}_skin_normal.png")
+    let ssp = std.path.join(dir, "${who}_skin_spec.png")
+    let hp = std.path.join(dir, "${who}_hair_colour.png")
+    let ep = std.path.join(dir, "${who}_eye_colour.png")
+    let cp = std.path.join(dir, "${who}_clothes_colour.png")
+    let skin: Option<Image> = try { .Some(read_png(sp)?) } catch { _ => .None }
+    let skin_nrm: Option<Image> = try { .Some(read_png(snp)?) } catch { _ => .None }
+    let skin_spec: Option<Image> = try { .Some(read_png(ssp)?) } catch { _ => .None }
+    let hair: Option<Image> = try { .Some(read_png(hp)?) } catch { _ => .None }
+    let eye: Option<Image> = try { .Some(read_png(ep)?) } catch { _ => .None }
+    let clothes: Option<Image> = try { .Some(read_png(cp)?) } catch { _ => .None }
+    TextureSet { skin, skin_nrm, skin_spec, hair, eye, clothes }
+}
+
+/// Box-downsample an RGB image by 2x (for 2x2 SSAA antialiasing).
+pub fn downsample_2x(src: Image) -> Image {
+    let w = src.w / 2
+    let h = src.h / 2
+    let out = make_image(w, h, 0, 0, 0)
+    for y in 0..h {
+        let sy = y * 2
+        for x in 0..w {
+            let sx = x * 2
+            let p00 = (sy * src.w + sx) * 3
+            let p10 = (sy * src.w + sx + 1) * 3
+            let p01 = ((sy + 1) * src.w + sx) * 3
+            let p11 = ((sy + 1) * src.w + sx + 1) * 3
+            let op = (y * w + x) * 3
+            for ch in 0..3 {
+                let sum = src.data[p00 + ch].to_u32() + src.data[p10 + ch].to_u32() + src.data[p01 + ch].to_u32() + src.data[p11 + ch].to_u32()
+                out.data[op + ch] = (sum >> 2).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Physically-based GGX microfacet + Schlick Fresnel + dual-lobe skin SSS shader.
+priv fn shade(mat: Material, n: Vec3, view_dir: Vec3) -> Vec3 {
+    let sun_dir = v_norm(v3(-0.48, 0.72, 0.50))
+    let fill_dir = v_norm(v3(0.65, 0.55, 0.15))
+    let rim_dir = v_norm(v3(0.55, -0.70, 0.45))
+
+    let ndl = v_dot(n, sun_dir)
+    let wrap = mat.sss
+    let diff = clamp01((ndl + wrap) / (1.0 + wrap))
+    let fill = clamp01(v_dot(n, fill_dir) * 0.5 + 0.5) * 0.24
+    let scatter = if mat.sss > 0.0 {
+        clamp01(1.0 - (ndl * 2.3).abs()) * mat.sss * 0.42
+    } else {
+        0.0
+    }
+
+    let sky_t = clamp01(n.z * 0.5 + 0.5)
+    let amb_r = 0.11 * (1.0 - sky_t) + 0.24 * sky_t
+    let amb_g = 0.11 * (1.0 - sky_t) + 0.27 * sky_t
+    let amb_b = 0.12 * (1.0 - sky_t) + 0.34 * sky_t
+
+    // GGX Normal Distribution Function + Schlick Fresnel
+    let half_v = v_norm(v_add(sun_dir, view_dir))
+    let ndh = clamp01(v_dot(n, half_v))
+    let ndv = clamp01(v_dot(n, view_dir))
+    let alpha = std.f32.max(0.04, mat.rough * mat.rough)
+    let a2 = alpha * alpha
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0
+    let ggx_d = a2 / (3.14159265 * denom * denom + 1e-6)
+    let f0 = 0.04 + mat.spec * 0.06
+    let fres = f0 + (1.0 - f0) * powf(1.0 - clamp01(v_dot(view_dir, half_v)), 5.0)
+    let spec_p = std.f32.min(2.5, ggx_d * fres * clamp01(ndl) * 1.15)
+
+    // Rim backlight
+    let rim_f = powf(1.0 - ndv, 3.2)
+    let rim = rim_f * clamp01(v_dot(n, rim_dir) * 0.6 + 0.4) * 0.40
+
+    let r = mat.r * (amb_r + fill * 0.90 + diff * 1.55 + scatter * 0.95) + spec_p * 1.00 + rim * 0.85
+    let g = mat.g * (amb_g + fill * 0.96 + diff * 1.46 + scatter * 0.24) + spec_p * 0.96 + rim * 0.92
+    let b = mat.b * (amb_b + fill * 1.08 + diff * 1.34 + scatter * 0.12) + spec_p * 0.90 + rim * 1.00
+    v3(r, g, b)
+}
+
+priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+pub fn render_panel_tex(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, tex: TextureSet, cam: Camera) {
+    let _ = render_panel_depth(mut img, ox, oy, pw, ph, m, c, tex, cam)
+}
+
+/// The same, and how far from the eye each pixel's surface is; 1e9 where there is none.
+pub fn render_panel_depth(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, tex: TextureSet, cam: Camera) -> Vec<f32> {
+    let fwd = v_norm(v_sub(cam.target, cam.eye))
+    // Keep the camera's horizontal axis defined even when looking straight down or up.
+    let right = match cam.orbit_yaw {
+        .Some(yaw) => v3(-yaw.cos(), yaw.sin(), 0.0)
+        .None => v_norm(v_cross(fwd, v3(0.0, 0.0, 1.0)))
+    }
+    let up = v_norm(v_cross(right, fwd))
+    let view_dir = v_scale(fwd, -1.0)
+    let aspect = pw.to_f32() / ph.to_f32()
+    let half_w = cam.half_h * aspect
+
+    let zbuf: Vec<f32> = Vec.filled(pw * ph, 1e9)
+
+    for y in 0..ph {
+        let t = y.to_f32() / ph.to_f32()
+        let bg = 0.12 + (1.0 - t) * 0.08
+        let r = to_srgb_u8(bg * 0.96)
+        let g = to_srgb_u8(bg * 0.99)
+        let b = to_srgb_u8(bg * 1.06)
+        for x in 0..pw {
+            let p = ((oy + y) * img.w + (ox + x)) * 3
+            img.data[p] = r
+            img.data[p + 1] = g
+            img.data[p + 2] = b
+        }
+    }
+
+    let fw = pw.to_f32()
+    let fh = ph.to_f32()
+    let has_uv = m.uv.len() == m.pos.len()
+
+    for tri in m.tris {
+        let ia = tri.a.to_u64()
+        let ib = tri.b.to_u64()
+        let ic = tri.c.to_u64()
+        let pa = m.pos[ia]
+        let pb = m.pos[ib]
+        let pc = m.pos[ic]
+
+        let da = v_sub(pa, cam.eye)
+        let db = v_sub(pb, cam.eye)
+        let dc = v_sub(pc, cam.eye)
+
+        let sax = (v_dot(da, right) / half_w * 0.5 + 0.5) * fw
+        let say = (0.5 - v_dot(da, up) / cam.half_h * 0.5) * fh
+        let sbx = (v_dot(db, right) / half_w * 0.5 + 0.5) * fw
+        let sby = (0.5 - v_dot(db, up) / cam.half_h * 0.5) * fh
+        let scx = (v_dot(dc, right) / half_w * 0.5 + 0.5) * fw
+        let scy = (0.5 - v_dot(dc, up) / cam.half_h * 0.5) * fh
+
+        let area = edge(sax, say, sbx, sby, scx, scy)
+        if area.abs() < 1e-4 { continue }
+
+        let za = v_dot(da, fwd)
+        let zb = v_dot(db, fwd)
+        let zc = v_dot(dc, fwd)
+
+        let min_x = std.f32.max(0.0, std.f32.min(sax, std.f32.min(sbx, scx)).floor()).to_i32().to_u64()
+        let max_x = std.f32.min(fw - 1.0, std.f32.max(sax, std.f32.max(sbx, scx)).ceil()).to_i32().to_u64()
+        let min_y = std.f32.max(0.0, std.f32.min(say, std.f32.min(sby, scy)).floor()).to_i32().to_u64()
+        let max_y = std.f32.min(fh - 1.0, std.f32.max(say, std.f32.max(sby, scy)).ceil()).to_i32().to_u64()
+        if max_x >= pw || max_y >= ph { continue }
+
+        let na = m.nrm[ia]
+        let nb = m.nrm[ib]
+        let nc = m.nrm[ic]
+        let uva: (f32, f32) = if has_uv { m.uv[ia] } else { (0.5, 0.5) }
+        let uvb: (f32, f32) = if has_uv { m.uv[ib] } else { (0.5, 0.5) }
+        let uvc: (f32, f32) = if has_uv { m.uv[ic] } else { (0.5, 0.5) }
+        let base_mat = mat_for(c, tri.mat)
+        let inv_a = 1.0 / area
+
+        for y in min_y..=max_y {
+            let py = y.to_f32() + 0.5
+            for x in min_x..=max_x {
+                let px = x.to_f32() + 0.5
+                let w0 = edge(sbx, sby, scx, scy, px, py) * inv_a
+                let w1 = edge(scx, scy, sax, say, px, py) * inv_a
+                let w2 = 1.0 - w0 - w1
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue }
+                let z = w0 * za + w1 * zb + w2 * zc
+                let zi = y * pw + x
+                if z < zbuf[zi] {
+                    zbuf[zi] = z
+                    let nx = w0 * na.x + w1 * nb.x + w2 * nc.x
+                    let ny = w0 * na.y + w1 * nb.y + w2 * nc.y
+                    let nz = w0 * na.z + w1 * nb.z + w2 * nc.z
+                    let mat = base_mat
+                    let u = w0 * uva.0 + w1 * uvb.0 + w2 * uvc.0
+                    let v = w0 * uva.1 + w1 * uvb.1 + w2 * uvc.1
+                    let n_vec = v_norm(v3(nx, ny, nz))
+
+                    if tri.mat == MAT_SKIN {
+                        if tex.skin is .Some(st) {
+                            let s = sample_image_srgb(st, u, v)
+                            mat.r = s.x; mat.g = s.y; mat.b = s.z
+                        }
+                        if tex.skin_nrm is .Some(sn) {
+                            let nm = sample_image(sn, u, v)
+                            n_vec = v_norm(v3(n_vec.x + (nm.x - 0.5) * 0.55, n_vec.y + (nm.y - 0.5) * 0.55, n_vec.z))
+                        }
+                        if tex.skin_spec is .Some(sp) {
+                            let sv = sample_image(sp, u, v)
+                            let lum = sv.x * 0.299 + sv.y * 0.587 + sv.z * 0.114
+                            mat.rough = std.f32.max(0.22, std.f32.min(0.88, 0.24 + (1.0 - lum) * 0.58))
+                            mat.spec = 0.12 + lum * 0.72
+                        }
+                    } else if tri.mat == MAT_HAIR {
+                        if tex.hair is .Some(ht) {
+                            let s = sample_image_srgb(ht, u, v)
+                            mat.r = s.x; mat.g = s.y; mat.b = s.z
+                        }
+                    } else if tri.mat == MAT_EYE {
+                        if tex.eye is .Some(et) {
+                            let s = sample_image_srgb(et, u, v)
+                            mat.r = s.x; mat.g = s.y; mat.b = s.z
+                        }
+                        mat.rough = 0.05
+                        mat.spec = 1.0
+                        mat.sss = 0.0
+                    } else if tri.mat == MAT_SHIRT || tri.mat == MAT_TROUSERS {
+                        if tex.clothes is .Some(ct) {
+                            let s = sample_image_srgb(ct, u, v)
+                            mat.r = mat.r * 0.55 + s.x * 0.45
+                            mat.g = mat.g * 0.55 + s.y * 0.45
+                            mat.b = mat.b * 0.55 + s.z * 0.45
+                        }
+                    }
+
+                    let col = shade(mat, n_vec, view_dir)
+                    let p = ((oy + y) * img.w + (ox + x)) * 3
+                    img.data[p] = to_srgb_u8(col.x)
+                    img.data[p + 1] = to_srgb_u8(col.y)
+                    img.data[p + 2] = to_srgb_u8(col.z)
+                }
+            }
+        }
+    }
+    zbuf
+}
+
+pub fn render_panel(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m: Mesh, c: Character, cam: Camera) {
+    render_panel_tex(mut img, ox, oy, pw, ph, m, c, empty_textures(), cam)
+}
+
+pub fn auto_frame(m: Mesh) -> (Vec3, f32) {
+    let bounds = mesh_bounds(m)
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = v3((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5)
+    let dz = (hi.z - lo.z) * 0.5
+    let dx = (hi.x - lo.x) * 0.5
+    let dy = (hi.y - lo.y) * 0.5
+    // Ensure wide A-pose / T-pose fingertips fit inside the 5:8 panel aspect ratio.
+    let r = std.f32.max(dz, std.f32.max(dx * 1.62, dy * 1.62))
+    (center, std.f32.max(0.05, r * 1.12))
+}
+
+priv fn cam_for_view(m: Mesh, c: Character, view_name: str) -> Camera {
+    let frame = auto_frame(m)
+    let center = frame.0
+    let half_h = frame.1
+    let dist = half_h * 3.2
+    if view_name.starts_with("yaw:") {
+        let parts = view_name.split(":")
+        let degrees = if parts.len() >= 2 { parse_f32_or(parts[1], 0.0) } else { 0.0 }
+        let angle = degrees * 0.01745329252
+        let pitch = if parts.len() >= 3 { parse_f32_or(parts[2], 0.0) * 0.01745329252 } else { 0.0 }
+        let radius = dist * pitch.cos()
+        let eye = v_add(center, v3(radius * angle.sin(), radius * angle.cos(), dist * pitch.sin()))
+        return Camera { eye, target: center, half_h, orbit_yaw: .Some(angle) }
+    }
+    if view_name == "side" || view_name == "profile" {
+        return Camera { eye: v_add(center, v3(dist, 0.0, 0.0)), target: center, half_h }
+    }
+    if view_name == "back" {
+        return Camera { eye: v_add(center, v3(0.0, -dist, 0.0)), target: center, half_h }
+    }
+    if view_name == "3q" {
+        return Camera { eye: v_add(center, v3(dist * 0.58, dist * 0.80, dist * 0.14)), target: center, half_h }
+    }
+    if view_name == "head" {
+        let head_z = if c.base_mesh.len() > 0 { center.z } else { 1.605 * (c.height_m / 1.76) }
+        let hh = if c.base_mesh.len() > 0 { half_h * 0.9 } else { 0.21 * (c.height_m / 1.76) }
+        let ht = v3(center.x, center.y, head_z)
+        return Camera { eye: v_add(ht, v3(hh * 5.0, hh * 10.0, hh * 0.3)), target: ht, half_h: hh }
+    }
+    Camera { eye: v_add(center, v3(0.0, dist, 0.0)), target: center, half_h }
+}
+
+priv fn draw_dividers(mut img: Image, pw: u64, ph: u64, count: u64) {
+    for d in 1..count {
+        let dx = pw * d
+        for y in 0..ph {
+            let p = (y * img.w + dx) * 3
+            img.data[p] = 74
+            img.data[p + 1] = 78
+            img.data[p + 2] = 86
+        }
+    }
+}
+
+pub fn render_single(m: Mesh, c: Character, view_name: str, height: u64) -> Image {
+    let img = make_image(height, height, 24, 26, 30)
+    render_panel(mut img, 0, 0, height, height, m, c, cam_for_view(m, c, view_name))
+    img
+}
+
+/// 4-panel turnaround sheet rendered with optional PBR textures & 2x2 SSAA antialiasing.
+pub fn render_turnaround_tex(m: Mesh, c: Character, tex: TextureSet, panel_h: u64, ssaa: bool) -> Image {
+    let h = if ssaa { panel_h * 2 } else { panel_h }
+    let pw = (h * 5) / 8
+    let ph = h
+    let img = make_image(pw * 4, ph, 24, 26, 30)
+    render_panel_tex(mut img, 0, 0, pw, ph, m, c, tex, cam_for_view(m, c, "front"))
+    render_panel_tex(mut img, pw, 0, pw, ph, m, c, tex, cam_for_view(m, c, "side"))
+    render_panel_tex(mut img, pw * 2, 0, pw, ph, m, c, tex, cam_for_view(m, c, "back"))
+    render_panel_tex(mut img, pw * 3, 0, pw, ph, m, c, tex, cam_for_view(m, c, "head"))
+    draw_dividers(mut img, pw, ph, 4)
+    if ssaa { downsample_2x(img) } else { img }
+}
+
+/// 4-panel turnaround sheet (Front, Right Profile, Back, Head 3/4 Closeup).
+pub fn render_turnaround(m: Mesh, c: Character, panel_h: u64) -> Image {
+    render_turnaround_tex(m, c, empty_textures(), panel_h, false)
+}
+
+/// 4-panel side-by-side comparison sheet (A Front | B Front | A Profile | B Profile).
+pub fn render_compare(ma: Mesh, ca: Character, mb: Mesh, cb: Character, panel_h: u64) -> Image {
+    let pw = (panel_h * 5) / 8
+    let ph = panel_h
+    let img = make_image(pw * 4, ph, 24, 26, 30)
+    let frame = auto_frame(ma)
+    let center = frame.0
+    let half_h = frame.1
+    let dist = half_h * 3.2
+    let cam_f = Camera { eye: v_add(center, v3(0.0, dist, 0.0)), target: center, half_h }
+    let cam_s = Camera { eye: v_add(center, v3(dist, 0.0, 0.0)), target: center, half_h }
+    render_panel(mut img, 0, 0, pw, ph, ma, ca, cam_f)
+    render_panel(mut img, pw, 0, pw, ph, mb, cb, cam_f)
+    render_panel(mut img, pw * 2, 0, pw, ph, ma, ca, cam_s)
+    render_panel(mut img, pw * 3, 0, pw, ph, mb, cb, cam_s)
+    draw_dividers(mut img, pw, ph, 4)
+    img
+}
+
+/// Render an N-frame horizontal filmstrip contact sheet for an animation (`idle`, `walk`, `run`, `turntable`, `tpose`).
+pub fn render_anim_strip(m: Mesh, rig: Rig, c: Character, anim: str, count: u64, panel_h: u64) -> Image {
+    let n = if count == 0 { 1 } else { count }
+    let pw = (panel_h * 5) / 8
+    let ph = panel_h
+    let img = make_image(pw * n, ph, 24, 26, 30)
+    let frame = auto_frame(m)
+    let center = frame.0
+    let half_h = frame.1 * 1.06
+    let dist = half_h * 3.2
+    let two_pi: f32 = 6.28318530718
+    for i in 0..n {
+        let phase = i.to_f32() / n.to_f32()
+        let posed = pose_dressed(m, rig, c, anim, phase)
+        let angle = if anim == "turntable" { phase * two_pi } else { 0.85 } // 3/4 view shows stride & arms
+        let eye = v_add(center, v3(dist * angle.sin(), dist * angle.cos(), 0.0))
+        render_panel(mut img, pw * i, 0, pw, ph, posed, c, Camera { eye, target: center, half_h })
+    }
+    draw_dividers(mut img, pw, ph, n)
+    img
+}

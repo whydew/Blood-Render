@@ -1,0 +1,142 @@
+namespace blood_render.cli
+
+/// The viewer is optional. A missing Windows desktop must never fail a build.
+pub fn open_review(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if (std.sys.Env.var("BLOOD_REVIEW") ?? "") == "0" { return }
+    let root = std.sys.Env.var("SystemRoot") ?? ""
+    if root.len() == 0 { return }
+    let raw = std.sys.Env.arg0_bytes() ?? return
+    let exe = raw.to_str() catch { std.Malformed { .. } => return }
+    let dir = std.path.parent_in(.Windows, exe) catch { std.NotFound => "." }
+    let review = std.path.join_in(.Windows, dir, "review")
+    let app = std.path.join_in(.Windows, review, "BloodReview.exe")
+    let source = std.path.join_in(.Windows, review, "Review.cs")
+    let src = std.sys.Fs.stat(source) catch { std.sys.IoError { .. } => return }
+    let built = std.sys.Fs.stat(app) catch { std.sys.IoError { .. } => src }
+    if built.modified.ns <= src.modified.ns {
+        let compiler = std.sys.command(std.path.join_in(.Windows, root, "Microsoft.NET/Framework64/v4.0.30319/csc.exe"))
+        std.sys.arg(mut compiler, "@BloodReview.rsp")
+        std.sys.in_dir(mut compiler, review)
+        let _ = std.sys.Process.run(compiler) catch {
+            std.sys.IoError { .. } => return
+            std.sys.Nonzero { .. } => return
+        }
+    }
+    let launch = std.sys.command(app)
+    std.sys.arg(mut launch, "--follow")
+    std.sys.arg(mut launch, path)
+    let child = std.sys.spawn_io(launch, .{ stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true }) catch {
+        std.sys.IoError { .. } => return
+    }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: failed, .. }) => failed.abort()
+    }
+}
+
+priv fn swap_red_blue(mut img: blood_render.Image) {
+    for i in 0..(img.w * img.h) {
+        let r = img.data[i * 3]
+        img.data[i * 3] = img.data[i * 3 + 2]
+        img.data[i * 3 + 2] = r
+    }
+}
+
+/// One picture's grid for the review page. `ask` is `grid`, view name, picture path, a panel's width and height, zoom
+/// (1 shows the whole picture), millimetres to move the zero right and up, and the zero as X,Y,Z or `-` for the middle.
+/// Read pictures and fitted cameras stay in `seen` until the file changes.
+priv fn grid_frame(m: blood_render.Mesh, c: blood_render.Character, ask: Vec<str>, mut seen: Vec<blood_render.Seen>) -> (str, blood_render.Image) needs { std.sys.Fs } fails { std.sys.IoError, blood_render.Err } {
+    if ask.len() != 9 { fail blood_render.Err { msg: "bad grid request" } }
+    let changed = std.sys.Fs.stat(ask[2])?.modified.ns
+    let n = seen.len()
+    for i in 0..seen.len() { if seen[i].path == ask[2] && seen[i].view_name == ask[1] { n = i } }
+    if n == seen.len() { seen.push(blood_render.see_picture(m, c, ask[1], ask[2])?) }
+    else if seen[n].changed != changed { seen[n] = blood_render.see_picture(m, c, ask[1], ask[2])? }
+    let w = std.num.clamp(blood_render.parse_u64_or(ask[3], 480), 32, 4096)
+    let h = std.num.clamp(blood_render.parse_u64_or(ask[4], 480), 32, 4096)
+    let across = blood_render.whole_picture_mm(seen[n], w, h) / std.f32.max(0.01, blood_render.parse_f32_or(ask[5], 1.0))
+    let right = blood_render.parse_f32_or(ask[6], 0.0)
+    let up = blood_render.parse_f32_or(ask[7], 0.0)
+    let xyz = ask[8].split(",")
+    let zero = if xyz.len() == 3 { blood_render.v3(blood_render.parse_f32_or(xyz[0], 0.0), blood_render.parse_f32_or(xyz[1], 0.0), blood_render.parse_f32_or(xyz[2], 0.0)) } else { blood_render.middle_spot(m, c, seen[n]) }
+    if right != 0.0 || up != 0.0 { zero = blood_render.spot_beside(m, c, seen[n], zero, right, up) }
+    let img = blood_render.grid_view(m, c, seen[n], zero, across, w, h, 0.0)
+    ("{\"width\":${img.w},\"height\":${img.h},\"panel\":$w,\"gap\":${blood_render.grid_gap()},\"across\":$across,\"at\":\"${zero.x},${zero.y},${zero.z}\",\"scale\":${std.json.encode(blood_render.scale_says(seen[n]))}}", img)
+}
+
+/// Keep one mesh hot while orbiting. Each input line requests a square BGR24 frame.
+/// Small frames keep up with a drag or a spin. The view at rest is large enough to
+/// stay sharp on a big window, and is what the reviewer marks and sends.
+/// `yaw:45:30:drag pose:4` asks for the fifth trial pose; without a pose the character rests.
+/// `says pose:4` is answered with a line of text, what stretches in that pose. A hanging skirt makes a pose take
+/// a moment, so each is worked out when it is first asked for.
+pub fn stream_review(path: str, with_pictures: bool, with_poses: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, blood_render.Err } {
+    let c = blood_render.load_any_character(path)?
+    if with_pictures { std.sys.Stdio.write_out("${blood_render.pictures_json(c)}\n")? }
+    let figure = blood_render.studio_project(path)?
+    // a studio figure is dressed for one stance, so there is nothing to pick from
+    if with_poses && figure.is_some() { std.sys.Stdio.write_out("[]\n")? }
+    let p = blood_render.poser_of(c, blood_render.build_character(c)?)
+    let trials = blood_render.trial_poses(p.rig)
+    if with_poses && figure.is_none() {
+        let names: Vec<(str, str)> = []
+        for t in trials { names.push((t.name.clone(), "")) }
+        std.sys.Stdio.write_out("${blood_render.trials_json(names)}\n")?
+    }
+    let now: u64 = 0
+    let posed = blood_render.try_pose(p, c, trials[0])
+    let seen: Vec<blood_render.Seen> = []
+    let reader = std.io.StdinLineReader.new(.{})
+    while true {
+        let request = reader.next_line() catch {
+            std.io.TooLong { .. } => return
+            std.Malformed { .. } => return
+            std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        }
+        let whole = match request { .Some(s) => s.trim(), .None => return }
+        // pictures are measured against the character at rest, as they were drawn
+        if whole.starts_with("grid\t") {
+            let head = ""
+            let img = blood_render.make_image(0, 0, 0, 0, 0)
+            try {
+                let got = grid_frame(p.m, c, whole.split("\t"), mut seen)?
+                head = got.0
+                img = got.1
+            } catch {
+                blood_render.Err { msg } => { head = "{\"error\":${std.json.encode(msg)}}" }
+                std.sys.IoError { path: q, .. } => { head = "{\"error\":${std.json.encode("cannot read $q")}}" }
+            }
+            let start = std.bytes.Bytes.new()
+            start.push_u32_le(head.len().to_u32())
+            start.push_str(head)
+            std.sys.Stdio.write_out(start.view_of())?
+            swap_red_blue(mut img)
+            std.sys.Stdio.write_out(img.data.view_of())?
+            continue
+        }
+        let asked = whole.split(" pose:")
+        let line = asked[0]
+        let pose = if asked.len() > 1 { blood_render.parse_u64_or(asked[1], 0) } else { 0 }
+        if pose != now && pose < trials.len() {
+            posed = blood_render.try_pose(p, c, trials[pose])
+            now = pose
+        }
+        if line == "says" { std.sys.Stdio.write_out("${posed.1}\n")?; continue }
+        let size: u64 = if line.ends_with(":drag") { 384 } else if line.ends_with(":play") { 640 } else { 1280 }
+        let img = if figure is .Some(f) { f.picture(line, size) } else { blood_render.render_single(posed.0, c, line, size) }
+        swap_red_blue(mut img)
+        std.sys.Stdio.write_out(img.data.view_of())?
+    }
+}
+
+/// Write the character for the page to turn on the graphics card.
+pub fn write_live(path: str, out: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, blood_render.Err } {
+    let model = match blood_render.studio_project(path)? {
+        .Some(v) => blood_render.live_model(v.stage, v.stage.hair, v.stage.lashes, v.at)
+        .None => {
+            let c = blood_render.load_any_character(path)?
+            blood_render.live_mesh(blood_render.build_character(c)?, c)
+        }
+    }
+    std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move model))?
+}

@@ -2,15 +2,15 @@
 .blood/
 *.exe
 *.dll
-!human_blood/review/webview2/*.dll
+!blood_render/review/webview2/*.dll
 *.lib
 *.obj
 *.pdb
 
 # Generated renders & test artifacts
-human_blood/out/
-human_blood/test_run/
-human_blood/review/live/
+blood_render/out/
+blood_render/test_run/
+blood_render/review/live/
 **/.review/
 *.refs/
 __pycache__/

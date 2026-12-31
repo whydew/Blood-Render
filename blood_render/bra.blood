@@ -1,0 +1,1205 @@
+namespace blood_render
+
+// Parametric bra pattern design, biomechanical material constants, scoring,
+// Gaussian-process evolutionary helpers, and Q1/P0 hyperelastic FEM force kernels.
+//
+// Ported from https://github.com/Yu-muimi/evolved-bra at 66680015355ca42b1a811e2f4ea246933764ee4a (MIT licence):
+// - materials.py (tissue, running kinematics, fabric moduli and literature ranges)
+// - design.py, design_soft.py, design_full.py (53-parameter sports bra pattern)
+// - design_bra.py, design_bra_full.py (34-parameter regular bra pattern)
+// - score.py, pick.py (tightness penalty, composite score, Evolved selection)
+// - evolve.py (Pareto front + crowding distance, GP Matérn 5/2 surrogate)
+// - solver.py (Q1/P0 8-node hex Mooney-Rivlin + ligament fiber FEM, 4-node 2-stage membrane)
+// - logs/{sports,regular}.jsonl (published Standard and Evolved vectors: sports #0/#306, regular #0/#368)
+// Changes: runs on CPU in pure Blood without NVIDIA Warp or Python.
+
+// ---- Tissue & kinematics constants (materials.py) ----
+
+pub const BRA_FAT_SCALE: f32 = 0.235
+pub const BRA_GLAND_RATIO: f32 = 2.3
+pub const BRA_MUSCLE_E: f32 = 10000.0
+pub const BRA_SKIN_K1: f32 = 10000.0
+pub const BRA_SKIN_K2: f32 = 344000.0
+pub const BRA_SKIN_H: f32 = 0.00155
+pub const BRA_LIG_E: f32 = 5800000.0
+pub const BRA_LIG_PHI: f32 = 0.010
+pub const BRA_SEPTUM: f32 = 3.0
+pub const BRA_SLACK: f32 = 1.215
+pub const BRA_VISC: f32 = 30.0
+pub const BRA_SLIDE_E: f32 = 370.0
+pub const BRA_K_BULK: f32 = 50000.0
+pub const BRA_FRIC: f32 = 0.23
+pub const BRA_ANISO_MAX: f32 = 2.0
+
+// 5-term Mooney-Rivlin base coefficients [Pa] (Liu et al.): C10, C01, C11, C20, C02
+pub fn bra_fat_coeffs() -> [f32; 5] { [71.0, 81.0, 615.0, 630.0, 885.0] }
+
+// Scaled Mooney-Rivlin coefficients used in the simulation [Pa]
+pub fn bra_fat_scaled() -> [f32; 5] {
+    let f = bra_fat_coeffs()
+    let s = BRA_FAT_SCALE
+    [f[0] * s, f[1] * s, f[2] * s, f[3] * s, f[4] * s]
+}
+
+// Running kinematics defaults (White et al., ISBS)
+pub const BRA_RUN_YAW_DEG: f32 = 12.4
+pub const BRA_RUN_ROLL_DEG: f32 = 5.7
+pub const BRA_RUN_PITCH_DEG: f32 = 6.7
+pub const BRA_RUN_RISE_M: f32 = 0.100
+pub const BRA_RUN_PIVOT_M: f32 = 0.30
+pub const BRA_RUN_CONTACT_S: f32 = 0.265
+
+// Score reference pressures [kPa] and default weights (score.py)
+pub const BRA_REF_BODY_KPA: f32 = 1.50
+pub const BRA_REF_SIDE_KPA: f32 = 1.51
+pub const BRA_REF_STRAP_KPA: f32 = 2.65
+pub const BRA_WEIGHT_TIGHT: f32 = 15.0
+pub const BRA_WEIGHT_HARD: f32 = 30.0
+
+// Pattern dimensions
+pub const BRA_SPORTS_GX: u64 = 6
+pub const BRA_SPORTS_GY: u64 = 5
+pub const BRA_SPORTS_N_MAP: u64 = 30
+pub const BRA_SPORTS_DX: u64 = 4
+pub const BRA_SPORTS_DY: u64 = 3
+pub const BRA_SPORTS_N_DIR: u64 = 12
+pub const BRA_SPORTS_N: u64 = 53
+
+pub const BRA_REGULAR_GX: u64 = 5
+pub const BRA_REGULAR_GY: u64 = 4
+pub const BRA_REGULAR_N_MAP: u64 = 20
+pub const BRA_REGULAR_N: u64 = 34
+
+pub const BRA_REGULAR_STRAP_W: f32 = 0.016
+pub const BRA_REGULAR_DROP: f32 = 0.015
+
+@derive(Copy)
+pub struct BraFabric {
+    pub young_pa: f32
+    pub thick_m: f32
+    pub mass_kg_m2: f32
+    pub cost: f32
+}
+
+/// Six measured sports-bra knit fabrics (design_soft.py CLOTHS).
+pub fn bra_sports_cloths() -> [BraFabric; 6] {
+    let ke0 = 0.205e6 * 0.46e-3
+    let ke5 = 3.1025e6 * 0.822e-3
+    let span = ke5 - ke0
+    [
+        BraFabric { young_pa: 0.205e6,  thick_m: 0.46e-3,  mass_kg_m2: 0.0741, cost: 0.0 },
+        BraFabric { young_pa: 0.6328e6, thick_m: 0.811e-3, mass_kg_m2: 0.2515, cost: (0.6328e6 * 0.811e-3 - ke0) / span },
+        BraFabric { young_pa: 1.3429e6, thick_m: 0.783e-3, mass_kg_m2: 0.2202, cost: (1.3429e6 * 0.783e-3 - ke0) / span },
+        BraFabric { young_pa: 1.6761e6, thick_m: 0.804e-3, mass_kg_m2: 0.2309, cost: (1.6761e6 * 0.804e-3 - ke0) / span },
+        BraFabric { young_pa: 2.5132e6, thick_m: 0.831e-3, mass_kg_m2: 0.3102, cost: (2.5132e6 * 0.831e-3 - ke0) / span },
+        BraFabric { young_pa: 3.1025e6, thick_m: 0.822e-3, mass_kg_m2: 0.3056, cost: 1.0 },
+    ]
+}
+
+/// Four measured regular-bra cup fabrics (design_bra_full.py CUPS):
+/// soft knit, 1.34 MPa knit, 3.10 MPa knit, foam cup.
+pub fn bra_regular_cups() -> [BraFabric; 4] {
+    let sp = bra_sports_cloths()
+    [
+        BraFabric { young_pa: 0.205e6, thick_m: 0.46e-3, mass_kg_m2: 0.0741, cost: 0.0 },
+        BraFabric { young_pa: sp[2].young_pa, thick_m: sp[2].thick_m, mass_kg_m2: sp[2].mass_kg_m2, cost: sp[2].cost },
+        BraFabric { young_pa: sp[5].young_pa, thick_m: sp[5].thick_m, mass_kg_m2: sp[5].mass_kg_m2, cost: sp[5].cost },
+        BraFabric { young_pa: 1.50e6, thick_m: 3.97e-3, mass_kg_m2: 0.46, cost: 0.4 },
+    ]
+}
+
+pub fn bra_wire_stiffness(wire: u64) -> f32 {
+    if wire == 0 { 0.0 } else if wire == 1 { 0.05 } else { 1.0 }
+}
+
+pub fn bra_wire_name(wire: u64) -> str {
+    if wire == 0 { "none" } else if wire == 1 { "resin" } else { "steel" }
+}
+
+// ---- Scoring & selection (score.py, pick.py) ----
+
+@derive(Copy)
+pub struct BraMetrics {
+    pub sway: f32      // % reduction in tip sway vs braless
+    pub root: f32      // % reduction in base load vs braless
+    pub cut: f32       // combined reduction score used by evolve.py
+    pub body: f32      // body contact pressure [kPa]
+    pub side: f32      // side band pressure [kPa]
+    pub strap: f32     // shoulder strap pressure [kPa]
+    pub hard: f32      // normalized stiff-fabric amount
+}
+
+priv fn pow15(x: f32) -> f32 {
+    if x <= 0.0 { 0.0 } else { x * x.sqrt() }
+}
+
+/// Tightness metric: 1.0 corresponds to the reference sports bra.
+/// Shoulder pressure above 4.0 kPa adds a steep linear penalty.
+pub fn bra_tight(m: BraMetrics) -> f32 {
+    let tb = pow15(std.f32.max(m.body, 0.0) / BRA_REF_BODY_KPA)
+    let ts = pow15(std.f32.max(m.side, 0.0) / BRA_REF_SIDE_KPA)
+    let tp = pow15(std.f32.max(m.strap, 0.0) / BRA_REF_STRAP_KPA)
+    let over = std.f32.max(m.strap - 4.0, 0.0) * 2.0
+    (tb + ts + tp) / 3.0 + over
+}
+
+/// Composite score: motion/load reduction minus weighted tightness and stiff-fabric penalty.
+pub fn bra_score(m: BraMetrics, w_tight: f32, w_hard: f32) -> f32 {
+    m.cut - w_tight * bra_tight(m) - w_hard * m.hard
+}
+
+pub fn bra_score_default(m: BraMetrics) -> f32 {
+    bra_score(m, BRA_WEIGHT_TIGHT, BRA_WEIGHT_HARD)
+}
+
+/// Whether candidate `r` qualifies as an Evolved improvement over standard `s` (pick.py).
+pub fn bra_wins_over(r: BraMetrics, s: BraMetrics) -> bool {
+    r.sway >= s.sway + 1.0 && bra_tight(r) < bra_tight(s) && r.root >= s.root && r.strap < s.strap
+}
+
+/// Non-dominated sorting + crowding distance ordering (evolve.py front).
+/// Each entry in `goals` is a 3-objective tuple to maximize: (cut, -tight, -hard).
+pub fn bra_pareto_order(goals: [(f32, f32, f32)]) -> Vec<u64> {
+    let n = goals.len()
+    if n == 0 { return [] }
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    let done: Vec<bool> = Vec.filled(n, false)
+    let remaining = n
+    let cur_rank: u64 = 0
+    while remaining > 0 {
+        let wave: Vec<u64> = []
+        for i in 0..n {
+            if done[i] { continue }
+            let pi = goals[i]
+            let dominated = false
+            for j in 0..n {
+                if done[j] || i == j { continue }
+                let pj = goals[j]
+                let ge_all = pj.0 >= pi.0 && pj.1 >= pi.1 && pj.2 >= pi.2
+                let gt_any = pj.0 > pi.0 || pj.1 > pi.1 || pj.2 > pi.2
+                if ge_all && gt_any {
+                    dominated = true
+                    break
+                }
+            }
+            if !dominated { wave.push(i) }
+        }
+        for idx in wave {
+            rank[idx] = cur_rank
+            done[idx] = true
+            remaining -= 1
+        }
+        cur_rank += 1
+    }
+    let crowd: Vec<f32> = Vec.filled(n, 0.0)
+    for r in 0..cur_rank {
+        let group: Vec<u64> = []
+        for i in 0..n { if rank[i] == r { group.push(i) } }
+        if group.len() == 0 { continue }
+        for obj in 0..3 {
+            let order = group.clone()
+            // insertion sort by objective value
+            for a in 1..order.len() {
+                let key = order[a]
+                let kv = if obj == 0 { goals[key].0 } else if obj == 1 { goals[key].1 } else { goals[key].2 }
+                let b = a
+                while b > 0 {
+                    let prev = order[b - 1]
+                    let pv = if obj == 0 { goals[prev].0 } else if obj == 1 { goals[prev].1 } else { goals[prev].2 }
+                    if pv <= kv { break }
+                    order[b] = prev
+                    b -= 1
+                }
+                order[b] = key
+            }
+            let first = order[0]
+            let last = order[order.len() - 1]
+            let lo = if obj == 0 { goals[first].0 } else if obj == 1 { goals[first].1 } else { goals[first].2 }
+            let hi = if obj == 0 { goals[last].0 } else if obj == 1 { goals[last].1 } else { goals[last].2 }
+            let span = hi - lo + 1e-9
+            crowd[first] = 9.0
+            crowd[last] = 9.0
+            if order.len() > 2 {
+                for a in 1..(order.len() - 1) {
+                    let p_idx = order[a - 1]
+                    let n_idx = order[a + 1]
+                    let pv = if obj == 0 { goals[p_idx].0 } else if obj == 1 { goals[p_idx].1 } else { goals[p_idx].2 }
+                    let nv = if obj == 0 { goals[n_idx].0 } else if obj == 1 { goals[n_idx].1 } else { goals[n_idx].2 }
+                    crowd[order[a]] += (nv - pv) / span
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(i) }
+    // Sort by (rank asc, crowd desc)
+    for a in 1..out.len() {
+        let key = out[a]
+        let b = a
+        while b > 0 {
+            let prev = out[b - 1]
+            let better = rank[key] < rank[prev] || (rank[key] == rank[prev] && crowd[key] > crowd[prev])
+            if !better { break }
+            out[b] = prev
+            b -= 1
+        }
+        out[b] = key
+    }
+    out
+}
+
+// ---- Pattern interpolation & decoding (design*.py) ----
+
+priv fn bra_clamp01(v: f32) -> f32 {
+    std.f32.max(0.0, std.f32.min(1.0, v))
+}
+
+priv fn bra_lerp(lo: f32, hi: f32, v: f32) -> f32 {
+    lo + (hi - lo) * v
+}
+
+/// Smooth Gaussian RBF interpolation over a `gy x gx` control grid (matches upstream `_net`).
+/// Coordinates `x`, `y` are in `[0, 1]`.
+pub fn bra_net(z: [f32], gx: u64, gy: u64, x: f32, y: f32) -> f32 {
+    let fx: Vec<f32> = Vec.filled(gx, 0.0)
+    let sx: f32 = 0.0
+    for i in 0..gx {
+        let d = (x * (gx - 1).to_f32() - i.to_f32()) / 0.55
+        let w = (-0.5 * d * d).exp()
+        fx[i] = w
+        sx += w
+    }
+    let fy: Vec<f32> = Vec.filled(gy, 0.0)
+    let sy: f32 = 0.0
+    for j in 0..gy {
+        let d = (y * (gy - 1).to_f32() - j.to_f32()) / 0.55
+        let w = (-0.5 * d * d).exp()
+        fy[j] = w
+        sy += w
+    }
+    let acc: f32 = 0.0
+    for j in 0..gy {
+        let wy = fy[j] / sy
+        for i in 0..gx {
+            let wx = fx[i] / sx
+            acc += wx * wy * z[j * gx + i]
+        }
+    }
+    acc
+}
+
+pub fn bra_digitize_sports(val: f32) -> u64 {
+    let k: u64 = 0
+    for t in 1..6 {
+        if val >= t.to_f32() / 6.0 { k = t }
+    }
+    k
+}
+
+pub fn bra_digitize_regular(val: f32) -> u64 {
+    let k: u64 = 0
+    for t in 1..4 {
+        if val >= t.to_f32() * 0.25 { k = t }
+    }
+    k
+}
+
+pub struct SportsBraPattern {
+    pub map_ctrl: Vec<f32>      // 6x5 = 30 values in [0,1]
+    pub dir_ctrl: Vec<f32>      // 4x3 = 12 values in [-1,1]
+    pub ease_cup: f32
+    pub ease_band: f32
+    pub strap_w: f32
+    pub strap_pos: f32
+    pub strap_p: f32
+    pub neck: f32
+    pub strap_fabric: u64       // 0..5
+    pub band_fabric: u64        // 0..5
+    pub back_fabric: u64        // 0..5
+    pub back_h: f32
+    pub back_x: f32
+}
+
+pub fn decode_sports_bra(raw: [f32]) -> SportsBraPattern fails { Err } {
+    if raw.len() != BRA_SPORTS_N {
+        fail Err { msg: "sports bra vector needs $BRA_SPORTS_N values, got ${raw.len()}" }
+    }
+    let map_ctrl: Vec<f32> = Vec.with_capacity(BRA_SPORTS_N_MAP)
+    for i in 0..BRA_SPORTS_N_MAP { map_ctrl.push(bra_clamp01(raw[i])) }
+    let dir_ctrl: Vec<f32> = Vec.with_capacity(BRA_SPORTS_N_DIR)
+    for i in 0..BRA_SPORTS_N_DIR { dir_ctrl.push(bra_lerp(-1.0, 1.0, bra_clamp01(raw[BRA_SPORTS_N_MAP + i]))) }
+    let o = BRA_SPORTS_N_MAP + BRA_SPORTS_N_DIR
+    let sf = (bra_lerp(0.0, 6.0, bra_clamp01(raw[o + 6]))).to_u64()
+    let bf = (bra_lerp(0.0, 6.0, bra_clamp01(raw[o + 7]))).to_u64()
+    let kf = (bra_lerp(0.0, 6.0, bra_clamp01(raw[o + 8]))).to_u64()
+    SportsBraPattern {
+        map_ctrl,
+        dir_ctrl,
+        ease_cup: bra_lerp(0.00, 0.10, bra_clamp01(raw[o + 0])),
+        ease_band: bra_lerp(0.05, 0.20, bra_clamp01(raw[o + 1])),
+        strap_w: bra_lerp(0.015, 0.050, bra_clamp01(raw[o + 2])),
+        strap_pos: bra_lerp(0.062, 0.098, bra_clamp01(raw[o + 3])),
+        strap_p: bra_lerp(1000.0, 4500.0, bra_clamp01(raw[o + 4])),
+        neck: bra_lerp(-0.010, 0.030, bra_clamp01(raw[o + 5])),
+        strap_fabric: if sf > 5 { 5 } else { sf },
+        band_fabric: if bf > 5 { 5 } else { bf },
+        back_fabric: if kf > 5 { 5 } else { kf },
+        back_h: bra_lerp(0.25, 1.0, bra_clamp01(raw[o + 9])),
+        back_x: bra_lerp(0.025, 0.085, bra_clamp01(raw[o + 10])),
+    }
+}
+
+pub fn sports_bra_field(p: SportsBraPattern, x: f32, y: f32) -> f32 {
+    bra_net(p.map_ctrl, BRA_SPORTS_GX, BRA_SPORTS_GY, x, y)
+}
+
+pub fn sports_bra_level(p: SportsBraPattern, x: f32, y: f32) -> u64 {
+    bra_digitize_sports(sports_bra_field(p, x, y))
+}
+
+pub fn sports_bra_aniso(p: SportsBraPattern, x: f32, y: f32) -> f32 {
+    let e = bra_net(p.dir_ctrl, BRA_SPORTS_DX, BRA_SPORTS_DY, x, y)
+    (e * BRA_ANISO_MAX.ln()).exp()
+}
+
+pub struct RegularBraPattern {
+    pub map_ctrl: Vec<f32>      // 5x4 = 20 values in [0,1]
+    pub cup_top: f32
+    pub cup_slope: f32
+    pub cup_fit: f32
+    pub ease_band: f32
+    pub band_top: f32
+    pub band_e_mpa: f32
+    pub strap_w: f32            // fixed 0.016 m
+    pub strap_pos: f32
+    pub strap_p: f32
+    pub strap_e_mpa: f32
+    pub wire: u64               // 0=none, 1=resin, 2=steel
+    pub wing_e_mpa: f32
+    pub back_h: f32
+    pub back_x: f32
+    pub drop_m: f32             // fixed 0.015 m
+}
+
+/// Pin fixed regular-bra dimensions (strap_w = 16 mm) matching design_bra_full.py.
+pub fn pin_regular_bra(raw: [f32]) -> Vec<f32> {
+    let out = raw.to_vec()
+    if out.len() == BRA_REGULAR_N {
+        out[BRA_REGULAR_N_MAP + 6] = (BRA_REGULAR_STRAP_W - 0.008) / (0.045 - 0.008)
+    }
+    out
+}
+
+pub fn decode_regular_bra(raw: [f32]) -> RegularBraPattern fails { Err } {
+    if raw.len() != BRA_REGULAR_N {
+        fail Err { msg: "regular bra vector needs $BRA_REGULAR_N values, got ${raw.len()}" }
+    }
+    let map_ctrl: Vec<f32> = Vec.with_capacity(BRA_REGULAR_N_MAP)
+    for i in 0..BRA_REGULAR_N_MAP { map_ctrl.push(bra_clamp01(raw[i])) }
+    let o = BRA_REGULAR_N_MAP
+    let w = (bra_lerp(0.0, 3.0, bra_clamp01(raw[o + 10]))).to_u64()
+    RegularBraPattern {
+        map_ctrl,
+        cup_top: bra_lerp(0.55, 0.75, bra_clamp01(raw[o + 0])),
+        cup_slope: bra_lerp(0.08, 0.25, bra_clamp01(raw[o + 1])),
+        cup_fit: bra_lerp(0.00, 0.15, bra_clamp01(raw[o + 2])),
+        ease_band: bra_lerp(0.02, 0.20, bra_clamp01(raw[o + 3])),
+        band_top: bra_lerp(-0.045, -0.015, bra_clamp01(raw[o + 4])),
+        band_e_mpa: bra_lerp(0.5, 1.5, bra_clamp01(raw[o + 5])),
+        strap_w: BRA_REGULAR_STRAP_W,
+        strap_pos: bra_lerp(0.15, 0.55, bra_clamp01(raw[o + 7])),
+        strap_p: bra_lerp(1000.0, 6000.0, bra_clamp01(raw[o + 8])),
+        strap_e_mpa: bra_lerp(1.0, 3.0, bra_clamp01(raw[o + 9])),
+        wire: if w > 2 { 2 } else { w },
+        wing_e_mpa: bra_lerp(0.1, 1.5, bra_clamp01(raw[o + 11])),
+        back_h: bra_lerp(0.40, 1.00, bra_clamp01(raw[o + 12])),
+        back_x: bra_lerp(0.025, 0.085, bra_clamp01(raw[o + 13])),
+        drop_m: BRA_REGULAR_DROP,
+    }
+}
+
+pub fn regular_bra_field(p: RegularBraPattern, x: f32, y: f32) -> f32 {
+    bra_net(p.map_ctrl, BRA_REGULAR_GX, BRA_REGULAR_GY, x, y)
+}
+
+pub fn regular_bra_level(p: RegularBraPattern, x: f32, y: f32) -> u64 {
+    bra_digitize_regular(regular_bra_field(p, x, y))
+}
+
+// ---- Published presets (upstream logs/sports.jsonl #0/#306, logs/regular.jsonl #0/#368) ----
+
+pub struct BraPreset {
+    pub name: str
+    pub kind: str          // "sports" | "regular"
+    pub id: u64
+    pub g: Vec<f32>
+    pub log_metrics: BraMetrics
+    pub six_move_sway: f32
+    pub six_move_root: f32
+    pub six_move_strap_kpa: f32
+    pub six_move_tight: f32
+    pub six_move_hard: f32
+}
+
+pub fn bra_preset(name: str) -> BraPreset fails { Err } {
+    if name == "sports_standard" {
+        return BraPreset {
+            name: "sports_standard",
+            kind: "sports",
+            id: 0,
+            g: [
+                0.5833, 0.5833, 0.5833, 0.5833, 0.5833, 0.5833,
+                0.5833, 0.5833, 0.5833, 0.5833, 0.5833, 0.5833,
+                0.5833, 0.5833, 0.5833, 0.5833, 0.5833, 0.5833,
+                0.5833, 0.5833, 0.5833, 0.5833, 0.5833, 0.5833,
+                0.5833, 0.5833, 0.5833, 0.5833, 0.5833, 0.5833,
+                0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+                0.7, 0.6667, 0.7143, 0.5, 0.6571, 0.25, 0.5833, 0.5833, 0.5833, 1.0, 0.67,
+            ],
+            log_metrics: BraMetrics { sway: 53.2181, root: 47.6133, cut: 51.5367, body: 1.5000, side: 1.5100, strap: 2.9200, hard: 0.6300 },
+            six_move_sway: 57.78, six_move_root: 39.41, six_move_strap_kpa: 2.66, six_move_tight: 1.00, six_move_hard: 0.65,
+        }
+    }
+    if name == "sports_evolved" {
+        return BraPreset {
+            name: "sports_evolved",
+            kind: "sports",
+            id: 306,
+            g: [
+                0.1224, 0.2299, 0.0157, 0.0256, 0.8128, 0.7268,
+                0.9322, 0.0, 0.257, 0.1268, 0.4847, 0.6584,
+                0.6648, 0.8991, 0.8639, 0.8039, 0.1157, 0.8428,
+                0.8991, 0.5477, 0.4691, 0.4354, 0.4155, 1.0,
+                0.4474, 0.6572, 0.2802, 0.3922, 1.0, 0.7825,
+                0.0, 0.9574, 0.1172, 0.6173, 0.9654, 0.0, 0.0188, 0.1963, 0.9456, 0.4566, 0.3077, 0.0,
+                1.0, 1.0, 0.9792, 0.724, 0.0, 0.5483, 0.4334, 0.1117, 0.2959, 0.7735, 0.1987,
+            ],
+            log_metrics: BraMetrics { sway: 54.7029, root: 64.4461, cut: 57.6258, body: 0.9474, side: 0.8478, strap: 1.9001, hard: 0.4294 },
+            six_move_sway: 59.42, six_move_root: 52.50, six_move_strap_kpa: 1.77, six_move_tight: 0.49, six_move_hard: 0.45,
+        }
+    }
+    if name == "regular_standard" {
+        return BraPreset {
+            name: "regular_standard",
+            kind: "regular",
+            id: 0,
+            g: [
+                0.875, 0.875, 0.875, 0.875, 0.875,
+                0.875, 0.875, 0.875, 0.875, 0.875,
+                0.875, 0.875, 0.875, 0.875, 0.875,
+                0.875, 0.875, 0.875, 0.875, 0.875,
+                0.35, 0.4706, 0.4667, 0.7222, 0.5667, 0.4, 0.2162, 0.5, 0.66, 0.25, 0.8333, 0.5714, 0.3333, 0.6667,
+            ],
+            log_metrics: BraMetrics { sway: 25.8691, root: 32.9135, cut: 27.9824, body: 0.6326, side: 1.1118, strap: 4.8761, hard: 0.3141 },
+            six_move_sway: 32.52, six_move_root: 28.89, six_move_strap_kpa: 4.64, six_move_tight: 2.32, six_move_hard: 0.34,
+        }
+    }
+    if name == "regular_evolved" {
+        return BraPreset {
+            name: "regular_evolved",
+            kind: "regular",
+            id: 368,
+            g: [
+                0.0, 0.0777, 0.1127, 0.0745, 0.9969,
+                0.4649, 0.1952, 0.1241, 0.353, 0.2778,
+                0.0748, 0.5676, 0.4856, 0.1238, 0.1638,
+                0.5197, 0.3493, 0.5258, 0.0125, 0.3492,
+                0.0, 0.0943, 1.0, 0.5859, 1.0, 0.2848, 0.2162, 0.4441, 0.0432, 0.0, 0.0, 0.8247, 0.6256, 0.9644,
+            ],
+            log_metrics: BraMetrics { sway: 28.5758, root: 34.6184, cut: 30.3886, body: 0.5382, side: 0.8532, strap: 2.8738, hard: 0.1109 },
+            six_move_sway: 33.42, six_move_root: 30.40, six_move_strap_kpa: 2.74, six_move_tight: 0.56, six_move_hard: 0.12,
+        }
+    }
+    fail Err { msg: "unknown bra preset '$name' (expected sports_standard, sports_evolved, regular_standard, or regular_evolved)" }
+}
+
+pub fn bra_preset_names() -> [str; 4] {
+    ["sports_standard", "sports_evolved", "regular_standard", "regular_evolved"]
+}
+
+// ---- Gaussian Process surrogate (evolve.py Features & GP) ----
+
+pub fn bra_features(kind: str, g: [f32]) -> Vec<f32> {
+    let is_sports = kind == "sports"
+    let gx = if is_sports { BRA_SPORTS_GX } else { BRA_REGULAR_GX }
+    let gy = if is_sports { BRA_SPORTS_GY } else { BRA_REGULAR_GY }
+    let n_map = gx * gy
+    let out: Vec<f32> = Vec.with_capacity(g.len())
+    for j in 0..gy {
+        let y = j.to_f32() / (gy - 1).to_f32()
+        for i in 0..gx {
+            let x = i.to_f32() / (gx - 1).to_f32()
+            let z = bra_net(g[0..n_map], gx, gy, x, y)
+            if is_sports {
+                out.push(z)
+            } else {
+                let s: f32 = 0.0
+                for c in [0.25f32, 0.50, 0.75] {
+                    s += 1.0 / (1.0 + (-(z - c) / 0.05).exp())
+                }
+                out.push(s / 3.0)
+            }
+        }
+    }
+    for i in n_map..g.len() { out.push(g[i]) }
+    out
+}
+
+priv fn gp_kernel_val(a: [f32], b: [f32], n_map: u64, la: f32, lb: f32) -> f32 {
+    let dm: f32 = 0.0
+    for i in 0..n_map {
+        let d = a[i] - b[i]
+        dm += d * d
+    }
+    let dr: f32 = 0.0
+    for i in n_map..a.len() {
+        let d = a[i] - b[i]
+        dr += d * d
+    }
+    let r = dm / (la * la) + dr / (lb * lb)
+    let q = (5.0 * r).sqrt()
+    (1.0 + q + 5.0 * r / 3.0) * (-q).exp()
+}
+
+priv fn cholesky_lower(k: [f32], n: u64) -> Option<Vec<f32>> {
+    let l: Vec<f32> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..=i {
+            let sum = k[i * n + j]
+            for p in 0..j { sum -= l[i * n + p] * l[j * n + p] }
+            if i == j {
+                if sum <= 1e-12 { return .None }
+                l[i * n + j] = sum.sqrt()
+            } else {
+                l[i * n + j] = sum / l[j * n + j]
+            }
+        }
+    }
+    .Some(l)
+}
+
+priv fn solve_lower(l: [f32], n: u64, b: [f32]) -> Vec<f32> {
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let s = b[i]
+        for j in 0..i { s -= l[i * n + j] * x[j] }
+        x[i] = s / l[i * n + i]
+    }
+    x
+}
+
+priv fn solve_upper_t(l: [f32], n: u64, b: [f32]) -> Vec<f32> {
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    for ri in 0..n {
+        let i = n - 1 - ri
+        let s = b[i]
+        for j in (i + 1)..n { s -= l[j * n + i] * x[j] }
+        x[i] = s / l[i * n + i]
+    }
+    x
+}
+
+pub struct BraGP {
+    pub xs: Vec<Vec<f32>>
+    pub n_map: u64
+    pub mean: f32
+    pub std_y: f32
+    pub la: f32
+    pub lb: f32
+    pub chol: Vec<f32>
+    pub alpha: Vec<f32>
+    pub v2: f32
+}
+
+pub fn bra_gp_fit(xs: [Vec<f32>], y: [f32], n_map: u64) -> BraGP fails { Err } {
+    let n = xs.len()
+    if n == 0 || y.len() != n {
+        fail Err { msg: "bra_gp_fit: need matching non-empty X and y" }
+    }
+    let mean: f32 = 0.0
+    for v in y { mean += v }
+    mean /= n.to_f32()
+    let var: f32 = 0.0
+    for v in y {
+        let d = v - mean
+        var += d * d
+    }
+    let std_y = (var / n.to_f32()).sqrt() + 1e-9
+    let t: Vec<f32> = Vec.with_capacity(n)
+    for v in y { t.push((v - mean) / std_y) }
+
+    let best_ll: f32 = -1e18
+    let best_la: f32 = 1.5
+    let best_lb: f32 = 0.7
+    let best_chol: Vec<f32> = []
+    let best_alpha: Vec<f32> = []
+    let best_v2: f32 = 1.0
+    let found = false
+
+    for la in [1.5f32, 3.0, 6.0] {
+        for lb in [0.7f32, 1.4, 2.8] {
+            for nz in [3e-3f32, 3e-2] {
+                let k: Vec<f32> = Vec.filled(n * n, 0.0)
+                for i in 0..n {
+                    for j in 0..=i {
+                        let kv = gp_kernel_val(xs[i], xs[j], n_map, la, lb)
+                        if i == j { kv += nz }
+                        k[i * n + j] = kv
+                        k[j * n + i] = kv
+                    }
+                }
+                if cholesky_lower(k, n) is .Some(chol) {
+                    let w = solve_lower(chol, n, t)
+                    let al = solve_upper_t(chol, n, w)
+                    let v2: f32 = 0.0
+                    for i in 0..n { v2 += t[i] * al[i] }
+                    v2 /= n.to_f32()
+                    let logdet: f32 = 0.0
+                    for i in 0..n { logdet += chol[i * n + i].ln() }
+                    let ll = -0.5 * n.to_f32() * std.f32.max(v2, 1e-12).ln() - logdet
+                    if !found || ll > best_ll {
+                        found = true
+                        best_ll = ll
+                        best_la = la
+                        best_lb = lb
+                        best_chol = chol
+                        best_alpha = al
+                        best_v2 = v2
+                    }
+                }
+            }
+        }
+    }
+    if !found { fail Err { msg: "bra_gp_fit: Cholesky failed for all hyperparameters" } }
+    BraGP { xs: xs.to_vec(), n_map, mean, std_y, la: best_la, lb: best_lb, chol: best_chol, alpha: best_alpha, v2: best_v2 }
+}
+
+/// Posterior (mean, std) at query feature vector `z`.
+pub fn bra_gp_predict(gp: BraGP, z: [f32]) -> (f32, f32) {
+    let n = gp.xs.len()
+    let k: Vec<f32> = Vec.with_capacity(n)
+    let dot_a: f32 = 0.0
+    for i in 0..n {
+        let kv = gp_kernel_val(z, gp.xs[i], gp.n_map, gp.la, gp.lb)
+        k.push(kv)
+        dot_a += kv * gp.alpha[i]
+    }
+    let v = solve_lower(gp.chol, n, k)
+    let v2_sum: f32 = 0.0
+    for x in v { v2_sum += x * x }
+    let pred_mean = gp.mean + gp.std_y * dot_a
+    let pred_var = std.f32.max(gp.v2 * (1.0 - v2_sum), 1e-9)
+    (pred_mean, gp.std_y * pred_var.sqrt())
+}
+
+// ---- Hyperelastic Q1/P0 FEM & 2-stage membrane force kernels (solver.py) ----
+
+@derive(Copy)
+pub struct Mat3 {
+    pub c0: Vec3
+    pub c1: Vec3
+    pub c2: Vec3
+}
+
+priv fn m3_zero() -> Mat3 { Mat3 { c0: v3(0.0, 0.0, 0.0), c1: v3(0.0, 0.0, 0.0), c2: v3(0.0, 0.0, 0.0) } }
+
+priv fn m3_add(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 { c0: v_add(a.c0, b.c0), c1: v_add(a.c1, b.c1), c2: v_add(a.c2, b.c2) }
+}
+
+priv fn m3_scale(a: Mat3, s: f32) -> Mat3 {
+    Mat3 { c0: v_scale(a.c0, s), c1: v_scale(a.c1, s), c2: v_scale(a.c2, s) }
+}
+
+priv fn m3_outer(u: Vec3, w: Vec3) -> Mat3 {
+    Mat3 { c0: v_scale(u, w.x), c1: v_scale(u, w.y), c2: v_scale(u, w.z) }
+}
+
+priv fn m3_mul_v(a: Mat3, u: Vec3) -> Vec3 {
+    v_add(v_add(v_scale(a.c0, u.x), v_scale(a.c1, u.y)), v_scale(a.c2, u.z))
+}
+
+priv fn m3_transpose(a: Mat3) -> Mat3 {
+    Mat3 {
+        c0: v3(a.c0.x, a.c1.x, a.c2.x),
+        c1: v3(a.c0.y, a.c1.y, a.c2.y),
+        c2: v3(a.c0.z, a.c1.z, a.c2.z),
+    }
+}
+
+priv fn m3_mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 { c0: m3_mul_v(a, b.c0), c1: m3_mul_v(a, b.c1), c2: m3_mul_v(a, b.c2) }
+}
+
+priv fn m3_det(a: Mat3) -> f32 {
+    v_dot(a.c0, v_cross(a.c1, a.c2))
+}
+
+priv fn m3_cof(a: Mat3) -> Mat3 {
+    Mat3 { c0: v_cross(a.c1, a.c2), c1: v_cross(a.c2, a.c0), c2: v_cross(a.c0, a.c1) }
+}
+
+priv fn m3_inv(a: Mat3) -> Mat3 {
+    let cf = m3_cof(a)
+    let det = v_dot(a.c0, cf.c0)
+    m3_scale(m3_transpose(cf), 1.0 / det)
+}
+
+priv fn m3_ddot(a: Mat3, b: Mat3) -> f32 {
+    v_dot(a.c0, b.c0) + v_dot(a.c1, b.c1) + v_dot(a.c2, b.c2)
+}
+
+priv fn hex_corner(a: u64) -> Vec3 {
+    let sx: f32 = if (a == 1 || a == 2 || a == 5 || a == 6) { 1.0 } else { -1.0 }
+    let sy: f32 = if (a == 2 || a == 3 || a == 6 || a == 7) { 1.0 } else { -1.0 }
+    let sz: f32 = if a >= 4 { 1.0 } else { -1.0 }
+    v3(sx, sy, sz)
+}
+
+@derive(Copy)
+pub struct BraHexMat {
+    pub c10: f32
+    pub c01: f32
+    pub c11: f32
+    pub c20: f32
+    pub c02: f32
+    pub k_bulk: f32
+    pub eta: f32
+    pub kf: f32
+    pub ls: f32
+}
+
+/// Precomputed reference gradients dN/dX and integration weights for one 8-node hex element.
+pub struct BraHexRef {
+    pub conn: [u64; 8]
+    pub dn: [Vec3; 64]       // q * 8 + a
+    pub wq: [f32; 8]
+}
+
+pub fn bra_hex_ref(x: [Vec3], conn: [u64; 8]) -> BraHexRef {
+    let g: f32 = 1.0 / 3.0f32.sqrt()
+    let dn: [Vec3; 64] = [v3(0.0, 0.0, 0.0); 64]
+    let wq: [f32; 8] = [0.0; 8]
+    for q in 0..8 {
+        let qc = hex_corner(q)
+        let rx = qc.x * g
+        let ry = qc.y * g
+        let rz = qc.z * g
+        let dloc: [Vec3; 8] = [v3(0.0, 0.0, 0.0); 8]
+        let jac = m3_zero()
+        for a in 0..8 {
+            let ac = hex_corner(a)
+            let dx = ac.x * 0.125 * (1.0 + ac.y * ry) * (1.0 + ac.z * rz)
+            let dy = ac.y * 0.125 * (1.0 + ac.z * rz) * (1.0 + ac.x * rx)
+            let dz = ac.z * 0.125 * (1.0 + ac.x * rx) * (1.0 + ac.y * ry)
+            let dv = v3(dx, dy, dz)
+            dloc[a] = dv
+            jac = m3_add(jac, m3_outer(x[conn[a]], dv))
+        }
+        wq[q] = m3_det(jac)
+        let inv_t = m3_transpose(m3_inv(jac))
+        for a in 0..8 {
+            dn[q * 8 + a] = m3_mul_v(inv_t, dloc[a])
+        }
+    }
+    BraHexRef { conn, dn, wq }
+}
+
+/// Accumulate internal nodal forces for one Q1/P0 8-node Mooney-Rivlin + ligament fiber hex element.
+pub fn bra_hex_force_add(hr: BraHexRef, x: [Vec3], v: [Vec3], mat: BraHexMat, a0: Vec3, mut f: Vec<Vec3>) {
+    let v0: f32 = 0.0
+    let vol: f32 = 0.0
+    for q in 0..8 {
+        let fm = m3_zero()
+        for a in 0..8 {
+            fm = m3_add(fm, m3_outer(x[hr.conn[a]], hr.dn[q * 8 + a]))
+        }
+        v0 += hr.wq[q]
+        vol += hr.wq[q] * m3_det(fm)
+    }
+    let p_vol = mat.k_bulk * (vol / v0 - 1.0)
+    for q in 0..8 {
+        let fm = m3_zero()
+        let fd = m3_zero()
+        for a in 0..8 {
+            let idx = hr.conn[a]
+            let g = hr.dn[q * 8 + a]
+            fm = m3_add(fm, m3_outer(x[idx], g))
+            fd = m3_add(fd, m3_outer(v[idx], g))
+        }
+        let j_det = std.f32.max(m3_det(fm), 0.05)
+        let cof = m3_cof(fm)
+        let cm = m3_mul(m3_transpose(fm), fm)
+        let i1 = cm.c0.x + cm.c1.y + cm.c2.z
+        let i2 = 0.5 * (i1 * i1 - m3_ddot(cm, cm))
+        let j3 = (-j_det.ln() / 3.0).exp()
+        let j23 = j3 * j3
+        let j43 = j23 * j23
+        let e1 = std.f32.max(j23 * i1 - 3.0, 0.0)
+        let e2 = std.f32.max(j43 * i2 - 3.0, 0.0)
+        let w1 = 2.0 * j23 * (mat.c10 + mat.c11 * e2 + 2.0 * mat.c20 * e1)
+        let w2 = 2.0 * j43 * (mat.c01 + mat.c11 * e1 + 2.0 * mat.c02 * e2)
+        let pm = m3_add(
+            m3_scale(m3_add(fm, m3_scale(cof, -i1 / (3.0 * j_det))), w1),
+            m3_add(
+                m3_scale(m3_add(m3_scale(fm, i1), m3_add(m3_scale(m3_mul(fm, cm), -1.0), m3_scale(cof, -2.0 * i2 / (3.0 * j_det)))), w2),
+                m3_scale(cof, p_vol)
+            )
+        )
+        if mat.eta > 0.0 {
+            let am = m3_mul(m3_transpose(fm), fd)
+            let sym = m3_add(am, m3_transpose(am))
+            pm = m3_add(pm, m3_scale(m3_mul(fm, sym), mat.eta * 0.5))
+        }
+        if mat.kf > 0.0 {
+            let fa = m3_mul_v(fm, a0)
+            let lf = v_len(fa)
+            if lf > mat.ls {
+                pm = m3_add(pm, m3_scale(m3_outer(fa, a0), mat.kf * (lf - mat.ls) / lf))
+            }
+        }
+        let w = hr.wq[q]
+        for a in 0..8 {
+            let idx = hr.conn[a]
+            let g = hr.dn[q * 8 + a]
+            f[idx] = v_sub(f[idx], v_scale(m3_mul_v(pm, g), w))
+        }
+    }
+}
+
+/// Precomputed reference in-plane gradients for a 4-node membrane quad.
+pub struct BraQuadRef {
+    pub conn: [u64; 4]
+    pub dn0: [f32; 16]      // q * 4 + a (along axis 1)
+    pub dn1: [f32; 16]      // q * 4 + a (along axis 2)
+    pub wq: [f32; 4]
+}
+
+priv fn quad_corner(a: u64) -> (f32, f32) {
+    let sx: f32 = if a == 1 || a == 2 { 1.0 } else { -1.0 }
+    let sy: f32 = if a >= 2 { 1.0 } else { -1.0 }
+    (sx, sy)
+}
+
+pub fn bra_quad_ref(x: [Vec3], conn: [u64; 4]) -> BraQuadRef {
+    let g: f32 = 1.0 / 3.0f32.sqrt()
+    let dn0: [f32; 16] = [0.0; 16]
+    let dn1: [f32; 16] = [0.0; 16]
+    let wq: [f32; 4] = [0.0; 4]
+    for q in 0..4 {
+        let qc = quad_corner(q)
+        let rx = qc.0 * g
+        let ry = qc.1 * g
+        let d0: [f32; 4] = [0.0; 4]
+        let d1: [f32; 4] = [0.0; 4]
+        let t0 = v3(0.0, 0.0, 0.0)
+        let t1 = v3(0.0, 0.0, 0.0)
+        for a in 0..4 {
+            let ac = quad_corner(a)
+            let gx = ac.0 * 0.25 * (1.0 + ac.1 * ry)
+            let gy = ac.1 * 0.25 * (1.0 + ac.0 * rx)
+            d0[a] = gx
+            d1[a] = gy
+            t0 = v_add(t0, v_scale(x[conn[a]], gx))
+            t1 = v_add(t1, v_scale(x[conn[a]], gy))
+        }
+        let n = v_cross(t0, t1)
+        let area = v_len(n)
+        wq[q] = area
+        n = v_scale(n, 1.0 / area)
+        let e1 = v_norm(t0)
+        let e2 = v_cross(n, e1)
+        let j00 = v_dot(e1, t0)
+        let j01 = v_dot(e1, t1)
+        let j10 = v_dot(e2, t0)
+        let j11 = v_dot(e2, t1)
+        let idet = 1.0 / (j00 * j11 - j01 * j10)
+        let i00 = j11 * idet
+        let i01 = -j01 * idet
+        let i10 = -j10 * idet
+        let i11 = j00 * idet
+        for a in 0..4 {
+            dn0[q * 4 + a] = d0[a] * i00 + d1[a] * i10
+            dn1[q * 4 + a] = d0[a] * i01 + d1[a] * i11
+        }
+    }
+    BraQuadRef { conn, dn0, dn1, wq }
+}
+
+/// Accumulate internal nodal forces for a 4-node anisotropic two-stage membrane (skin or fabric).
+pub fn bra_quad_mem_force_add(qr: BraQuadRef, x: [Vec3], v: [Vec3], k1: f32, k2: f32, lc: f32, eta: f32, ratio: f32, comp_lim: f32, mut f: Vec<Vec3>) {
+    for q in 0..4 {
+        let a1 = v3(0.0, 0.0, 0.0)
+        let a2 = v3(0.0, 0.0, 0.0)
+        let d1 = v3(0.0, 0.0, 0.0)
+        let d2 = v3(0.0, 0.0, 0.0)
+        for a in 0..4 {
+            let idx = qr.conn[a]
+            let g0 = qr.dn0[q * 4 + a]
+            let g1 = qr.dn1[q * 4 + a]
+            a1 = v_add(a1, v_scale(x[idx], g0))
+            a2 = v_add(a2, v_scale(x[idx], g1))
+            d1 = v_add(d1, v_scale(v[idx], g0))
+            d2 = v_add(d2, v_scale(v[idx], g1))
+        }
+        let aa = v_dot(a1, a1)
+        let bb = v_dot(a1, a2)
+        let cc = v_dot(a2, a2)
+        let th = 0.5 * std.f32.atan2(2.0 * bb, aa - cc + 1e-12)
+        let p1 = v3(0.0, 0.0, 0.0)
+        let p2 = v3(0.0, 0.0, 0.0)
+        for k in 0..2 {
+            let ang = th + k.to_f32() * 1.5707963
+            let cs = ang.cos()
+            let sn = ang.sin()
+            let m = v_add(v_scale(a1, cs), v_scale(a2, sn))
+            let l = std.f32.max(v_len(m), 1e-4)
+            m = v_scale(m, 1.0 / l)
+            let ld = v_dot(m, v_add(v_scale(d1, cs), v_scale(d2, sn)))
+            let kd = k1 * (cs * cs + ratio * sn * sn)
+            let t = std.f32.max(kd * (l - 1.0), -comp_lim) + k2 * std.f32.max(l - lc, 0.0) + eta * ld
+            p1 = v_add(p1, v_scale(m, t * cs))
+            p2 = v_add(p2, v_scale(m, t * sn))
+        }
+        let w = qr.wq[q]
+        for a in 0..4 {
+            let idx = qr.conn[a]
+            let df = v_scale(v_add(v_scale(p1, qr.dn0[q * 4 + a]), v_scale(p2, qr.dn1[q * 4 + a])), w)
+            f[idx] = v_sub(f[idx], df)
+        }
+    }
+}
+
+// ---- Visualization (renders stiffness/fabric map as PNG for Blood Review / PRs) ----
+
+priv fn fabric_color_sports(level: u64) -> (u8, u8, u8) {
+    if level == 0 { (232, 241, 246) }
+    else if level == 1 { (186, 222, 232) }
+    else if level == 2 { (126, 190, 206) }
+    else if level == 3 { (73, 146, 178) }
+    else if level == 4 { (42, 99, 148) }
+    else { (25, 53, 102) }
+}
+
+priv fn fabric_color_regular(level: u64) -> (u8, u8, u8) {
+    if level == 0 { (245, 234, 232) }
+    else if level == 1 { (222, 182, 176) }
+    else if level == 2 { (176, 118, 124) }
+    else { (110, 68, 92) }
+}
+
+priv fn bra_put_px(mut img: Image, x: u64, y: u64, r: u8, g: u8, b: u8) {
+    if x >= img.w || y >= img.h { return }
+    let p = (y * img.w + x) * 3
+    img.data[p] = r
+    img.data[p + 1] = g
+    img.data[p + 2] = b
+}
+
+priv fn bra_draw_rect(mut img: Image, x0: u64, y0: u64, w: u64, h: u64, r: u8, g: u8, b: u8) {
+    for y in y0..(y0 + h) {
+        for x in x0..(x0 + w) {
+            bra_put_px(mut img, x, y, r, g, b)
+        }
+    }
+}
+
+priv fn bra_lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a.to_f32() + (b.to_f32() - a.to_f32()) * bra_clamp01(t)).to_u8()
+}
+
+/// Render a symmetric two-cup stiffness/fabric map for a bra preset.
+pub fn render_bra_map(preset: BraPreset, width: u64) -> Image fails { Err } {
+    let w = if width < 256 { 256 } else { width }
+    let h = (w * 56) / 100
+    let img = make_image(w, h, 244, 244, 246)
+    let is_sports = preset.kind == "sports"
+    let pad = w / 16
+    let panel_w = (w - pad * 3) / 2
+    let panel_h = h - pad * 2 - 28
+    let py0 = pad
+
+    // Left panel: smooth RBF stiffness field (mirrored left-right for both sides)
+    // Right panel: quantized fabric levels
+    if is_sports {
+        let p = decode_sports_bra(preset.g)?
+        for y in 0..panel_h {
+            let v = 1.0 - y.to_f32() / (panel_h - 1).to_f32()
+            for x in 0..panel_w {
+                let u_full = x.to_f32() / (panel_w - 1).to_f32()
+                let u = (u_full * 2.0 - 1.0).abs()
+                let val = sports_bra_field(p, u, v)
+                let lvl = bra_digitize_sports(val)
+                let t = bra_clamp01(val)
+                let sr = bra_lerp_u8(232, 25, t)
+                let sg = bra_lerp_u8(241, 53, t)
+                let sb = bra_lerp_u8(246, 102, t)
+                bra_put_px(mut img, pad + x, py0 + y, sr, sg, sb)
+                let qc = fabric_color_sports(lvl)
+                bra_put_px(mut img, pad * 2 + panel_w + x, py0 + y, qc.0, qc.1, qc.2)
+            }
+        }
+        // Colorbar along the bottom for 6 sports fabrics
+        let bw = w - pad * 2
+        let by0 = py0 + panel_h + 10
+        for i in 0..6 {
+            let bx = pad + (bw * i) / 6
+            let bx_next = pad + (bw * (i + 1)) / 6
+            let c = fabric_color_sports(i)
+            bra_draw_rect(mut img, bx, by0, bx_next - bx, 14, c.0, c.1, c.2)
+        }
+    } else {
+        let p = decode_regular_bra(preset.g)?
+        for y in 0..panel_h {
+            let v = 1.0 - y.to_f32() / (panel_h - 1).to_f32()
+            for x in 0..panel_w {
+                let u_full = x.to_f32() / (panel_w - 1).to_f32()
+                let u = (u_full * 2.0 - 1.0).abs()
+                let val = regular_bra_field(p, u, v)
+                let lvl = bra_digitize_regular(val)
+                let t = bra_clamp01(val)
+                let sr = bra_lerp_u8(245, 110, t)
+                let sg = bra_lerp_u8(234, 68, t)
+                let sb = bra_lerp_u8(232, 92, t)
+                bra_put_px(mut img, pad + x, py0 + y, sr, sg, sb)
+                let qc = fabric_color_regular(lvl)
+                bra_put_px(mut img, pad * 2 + panel_w + x, py0 + y, qc.0, qc.1, qc.2)
+            }
+        }
+        // Colorbar along the bottom for 4 regular fabrics
+        let bw = w - pad * 2
+        let by0 = py0 + panel_h + 10
+        for i in 0..4 {
+            let bx = pad + (bw * i) / 4
+            let bx_next = pad + (bw * (i + 1)) / 4
+            let c = fabric_color_regular(i)
+            bra_draw_rect(mut img, bx, by0, bx_next - bx, 14, c.0, c.1, c.2)
+        }
+    }
+    // Thin frame around both panels
+    for x in 0..panel_w {
+        bra_put_px(mut img, pad + x, py0, 90, 90, 96)
+        bra_put_px(mut img, pad + x, py0 + panel_h - 1, 90, 90, 96)
+        bra_put_px(mut img, pad * 2 + panel_w + x, py0, 90, 90, 96)
+        bra_put_px(mut img, pad * 2 + panel_w + x, py0 + panel_h - 1, 90, 90, 96)
+    }
+    for y in 0..panel_h {
+        bra_put_px(mut img, pad, py0 + y, 90, 90, 96)
+        bra_put_px(mut img, pad + panel_w - 1, py0 + y, 90, 90, 96)
+        bra_put_px(mut img, pad * 2 + panel_w, py0 + y, 90, 90, 96)
+        bra_put_px(mut img, pad * 2 + panel_w + panel_w - 1, py0 + y, 90, 90, 96)
+    }
+    img
+}
+
+// ---- Verification tests (matching evolved-bra test_fem.py & score/pick/GP) ----
+
+priv fn box_idx(i: u64, j: u64, k: u64, ny: u64, nz: u64) -> u64 {
+    (i * (ny + 1) + j) * (nz + 1) + k
+}
+
+priv fn make_box(nx: u64, ny: u64, nz: u64, lx: f32, ly: f32, lz: f32) -> (Vec<Vec3>, Vec<[u64; 8]>) {
+    let pts: Vec<Vec3> = []
+    for i in 0..=nx {
+        for j in 0..=ny {
+            for k in 0..=nz {
+                pts.push(v3(
+                    i.to_f32() * lx / nx.to_f32(),
+                    j.to_f32() * ly / ny.to_f32(),
+                    k.to_f32() * lz / nz.to_f32(),
+                ))
+            }
+        }
+    }
+    let hexes: Vec<[u64; 8]> = []
+    for i in 0..nx {
+        for j in 0..ny {
+            for k in 0..nz {
+                hexes.push([
+                    box_idx(i, j, k, ny, nz), box_idx(i + 1, j, k, ny, nz), box_idx(i + 1, j + 1, k, ny, nz), box_idx(i, j + 1, k, ny, nz),
+                    box_idx(i, j, k + 1, ny, nz), box_idx(i + 1, j, k + 1, ny, nz), box_idx(i + 1, j + 1, k + 1, ny, nz), box_idx(i, j + 1, k + 1, ny, nz),
+                ])
+            }
+        }
+    }
+    (pts, hexes)
+}
+
+test "bra presets decode and evolved beats standard on score and criteria" {
+    let ss = bra_preset("sports_standard") catch { Err { .. } => { assert false; return } }
+    let se = bra_preset("sports_evolved") catch { Err { .. } => { assert false; return } }
+    let rs = bra_preset("regular_standard") catch { Err { .. } => { assert false; return } }
+    let re = bra_preset("regular_evolved") catch { Err { .. } => { assert false; return } }
+    let sd = decode_sports_bra(se.g) catch { Err { .. } => { assert false; return } }
+    let rd = decode_regular_bra(re.g) catch { Err { .. } => { assert false; return } }
+    assert sd.strap_w > 0.014 && sd.strap_w < 0.051
+    assert rd.wire == 0
+    assert rd.strap_w == BRA_REGULAR_STRAP_W
+    assert bra_wins_over(se.log_metrics, ss.log_metrics)
+    assert bra_wins_over(re.log_metrics, rs.log_metrics)
+    assert bra_score_default(se.log_metrics) > bra_score_default(ss.log_metrics)
+    assert bra_score_default(re.log_metrics) > bra_score_default(rs.log_metrics)
+}
+
+test "bra Q1/P0 hex FEM matches Mooney-Rivlin and slack ligament tension" {
+    let box = make_box(2, 2, 2, 0.03, 0.03, 0.03)
+    let x0 = box.0
+    let hexes = box.1
+    let lam: f32 = 1.5
+    let inv_s = 1.0 / lam.sqrt()
+    let x1: Vec<Vec3> = []
+    for p in x0 { x1.push(v3(p.x * lam, p.y * inv_s, p.z * inv_s)) }
+    let v0: Vec<Vec3> = Vec.filled(x0.len(), v3(0.0, 0.0, 0.0))
+    let f: Vec<Vec3> = Vec.filled(x0.len(), v3(0.0, 0.0, 0.0))
+    let c = bra_fat_coeffs()
+    let mat = BraHexMat { c10: c[0], c01: c[1], c11: c[2], c20: c[3], c02: c[4], k_bulk: 5e5, eta: 0.0, kf: 58000.0, ls: 1.15 }
+    for h in hexes {
+        let hr = bra_hex_ref(x0, h)
+        bra_hex_force_add(hr, x1, v0, mat, v3(1.0, 0.0, 0.0), mut f)
+    }
+    let area: f32 = 0.03 * 0.03
+    let fx: f32 = 0.0
+    let fy: f32 = 0.0
+    for i in 0..x0.len() {
+        if x0[i].x > 0.0299 { fx -= f[i].x }
+        if x0[i].y > 0.0299 { fy -= f[i].y }
+    }
+    let sx = fx / area * lam
+    let sy = fy / area * inv_s
+    let i1 = lam * lam + 2.0 / lam - 3.0
+    let i2 = 2.0 * lam + 1.0 / (lam * lam) - 3.0
+    let w1 = c[0] + c[2] * i2 + 2.0 * c[3] * i1
+    let w2 = c[1] + c[2] * i1 + 2.0 * c[4] * i2
+    let theory = 2.0 * (lam * lam - 1.0 / lam) * (w1 + w2 / lam) + 58000.0 * (lam - 1.15) * lam
+    let err = ((sx - sy) / theory - 1.0).abs()
+    assert err < 0.01
+}
+
+test "bra 2-stage skin membrane matches analytical tension" {
+    let x0: Vec<Vec3> = [
+        v3(0.0, 0.0, 0.0), v3(0.02, 0.0, 0.0), v3(0.02, 0.02, 0.0), v3(0.0, 0.02, 0.0),
+    ]
+    let x1: Vec<Vec3> = [
+        v3(0.0, 0.0, 0.0), v3(0.02 * 1.3, 0.0, 0.0), v3(0.02 * 1.3, 0.02, 0.0), v3(0.0, 0.02, 0.0),
+    ]
+    let v0: Vec<Vec3> = Vec.filled(4, v3(0.0, 0.0, 0.0))
+    let f: Vec<Vec3> = Vec.filled(4, v3(0.0, 0.0, 0.0))
+    let qr = bra_quad_ref(x0, [0, 1, 2, 3])
+    bra_quad_mem_force_add(qr, x1, v0, 10.0, 700.0, 1.2, 0.0, 1.0, 1e9, mut f)
+    let fx = -(f[1].x + f[2].x)
+    let theory = (10.0 * 0.3 + 700.0 * 0.1) * 0.02
+    assert (fx / theory - 1.0).abs() < 0.01
+}
+
+test "bra Pareto front and GP surrogate predict training points closely" {
+    let goals: [(f32, f32, f32); 3] = [(10.0, -1.0, -0.5), (20.0, -2.0, -0.5), (5.0, -3.0, -0.8)]
+    let ord = bra_pareto_order(goals)
+    assert ord[2] == 2
+    let p0 = bra_preset("sports_standard") catch { Err { .. } => { assert false; return } }
+    let p1 = bra_preset("sports_evolved") catch { Err { .. } => { assert false; return } }
+    let xs: Vec<Vec<f32>> = [bra_features("sports", p0.g), bra_features("sports", p1.g)]
+    let y: Vec<f32> = [bra_score_default(p0.log_metrics), bra_score_default(p1.log_metrics)]
+    let gp = bra_gp_fit(xs, y, BRA_SPORTS_N_MAP) catch { Err { .. } => { assert false; return } }
+    let pr = bra_gp_predict(gp, xs[1])
+    assert (pr.0 - y[1]).abs() < 1.5
+}

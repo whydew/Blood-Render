@@ -1,0 +1,902 @@
+namespace blood_render
+
+// The hard things Valentina wears: belts with studs and buckles, studded wristbands, boots and shoes, hoops, choker,
+// nose stud and necklace. Places are read off her sheets (points of a 1774 x 887 sheet) and laid on the cloth there.
+
+const STEEL: Vec3 = Vec3 { x: 0.40, y: 0.38, z: 0.345 }
+
+priv fn front_x(px: f32) -> f32 { (304.0 - px) / VALE_PX }
+priv fn sheet_z(py: f32) -> f32 { (866.0 - py) / VALE_PX }
+
+/// A four-sided stud with sharp edges, `u` and `v` its half sides.
+priv fn add_pyramid(mut p: Part, c: Vec3, u: Vec3, v: Vec3, n: Vec3, high: f32) {
+    let foot = [v_add(c, v_add(u, v)), v_add(c, v_sub(v, u)), v_sub(c, v_add(u, v)), v_add(c, v_sub(u, v))]
+    let tip = v_add(c, v_scale(n, high))
+    let turn = v_dot(v_cross(u, v), n) < 0.0
+    for k in 0..4 {
+        let a = foot[k]
+        let b = foot[(k + 1) % 4]
+        // blunt: the top is a small flat
+        let a1 = v_mix(a, tip, 0.86)
+        let b1 = v_mix(b, tip, 0.86)
+        for q in [[a, b, b1], [a, b1, a1], [a1, b1, tip]] {
+            for i in 0..3 { p.tri.push(p.pos.len().to_u32()); p.pos.push(q[if turn { 2 - i } else { i }]) }
+            p.slot.push(0)
+            for _ in 0..6 { p.uv.push(0.5) }
+        }
+    }
+    part_normals(mut p)
+}
+
+/// The place of a cloth seen at a point from the front (`way` 1) or from behind (-1), and the way it faces.
+priv fn cloth_at(s: Shell, nrm: [Vec3], x: f32, z: f32, way: f32) -> (Vec3, Vec3) {
+    let best: f32 = 1e9
+    let hit: u64 = 0
+    for i in 0..s.pos.len() {
+        if nrm[i].y * way < 0.05 { continue }
+        let d = (s.pos[i].x - x) * (s.pos[i].x - x) + (s.pos[i].z - z) * (s.pos[i].z - z)
+        if d < best { best = d; hit = i }
+    }
+    (v3(x, s.pos[hit].y, z), nrm[hit])
+}
+
+/// Rows of studs round a belt: `deep` centimetres under its cloth's upper edge, between two bearings (degrees from the
+/// front) on each side of her.
+priv fn belt_spot(belt: Shell, nrm: [Vec3], deep: [f32], side: f32, r: f32, g: f32) -> (Vec3, Vec3) {
+    let best: f32 = 1e9
+    let hit: u64 = 0
+    for i in 0..belt.pos.len() {
+        let q = belt.pos[i]
+        if q.x * side < 0.0 { continue }
+        let d = (std.f32.atan2(q.x.abs(), q.y + 1.0) * 57.29578 - g).abs() * 0.21
+        let e = deep[i] - r
+        if d * d + e * e < best { best = d * d + e * e; hit = i }
+    }
+    (belt.pos[hit], nrm[hit])
+}
+
+priv fn stud_rows(belt: Shell, deep: [f32], rows: [f32], from: (f32, f32), to: f32, step: f32, size: f32, round: bool) -> Part {
+    let p = empty_part()
+    let nrm = normals_of(belt.pos, belt.tri)
+    for side in [1.0f32, -1.0] {
+        // the same columns in every row
+        let turns: Vec<f32> = []
+        let g0 = if side > 0.0 { from.0 } else { from.1 }
+        while g0 < to {
+            turns.push(g0)
+            let r: f32 = 0.0
+            let near: f32 = 1e9
+            for q in belt.pos { if q.x * side < 0.0 { continue }; let d = (std.f32.atan2(q.x.abs(), q.y + 1.0) * 57.29578 - g0).abs(); if d < near { near = d; r = (q.x * q.x + (q.y + 1.0) * (q.y + 1.0)).sqrt() } }
+            g0 += step / std.f32.max(6.0, r) * 57.29578
+        }
+        for g in turns {
+          let mid = belt_spot(belt, nrm, deep, side, rows[1], g)
+          for r in rows {
+            let side_way = v_norm(v_cross(v3(0.0, 0.0, 1.0), mid.1))
+            let best: f32 = 1e9
+            let hit: u64 = 0
+            for i in 0..belt.pos.len() {
+                let q = belt.pos[i]
+                if v_len(v_sub(q, mid.0)) > 4.0 || q.x * side < -0.5 { continue }
+                let d = v_dot(v_sub(q, mid.0), side_way)
+                let e = deep[i] - r
+                if d * d + e * e < best { best = d * d + e * e; hit = i }
+            }
+            // between the points of the mesh, or the rows would waver
+            let c = v3(0.0, 0.0, 0.0)
+            let n = v3(0.0, 0.0, 0.0)
+            let all: f32 = 0.0
+            for i in 0..belt.pos.len() {
+                let q = belt.pos[i]
+                if v_len(v_sub(q, belt.pos[hit])) > 0.9 { continue }
+                let d = v_dot(v_sub(q, mid.0), side_way)
+                let e = deep[i] - r
+                let w = std.f32.exp(-(d * d + e * e) / 0.06) + 1e-6
+                c = v_add(c, v_scale(q, w))
+                n = v_add(n, v_scale(nrm[i], w))
+                all += w
+            }
+            c = v_scale(c, 1.0 / all)
+            n = v_norm(n)
+            let up = v_norm(v_sub(v3(0.0, 0.0, 1.0), v_scale(n, n.z)))
+            let along = v_cross(up, n)
+            if round { add_lump(mut p, c, v_scale(along, size), v_scale(up, size), v_scale(n, size * 0.7), 2.0) }
+            else { add_pyramid(mut p, v_sub(c, v_scale(n, 0.05)), v_scale(along, size), v_scale(up, size), n, size * 0.62) }
+        }
+    } }
+    p
+}
+
+/// A frame buckle on the front of the belt, its bar and its prong; the box is in points of the sheet.
+priv fn frame_buckle(belt: Shell, box: (f32, f32, f32, f32), one: bool) -> Part {
+    let nrm = normals_of(belt.pos, belt.tri)
+    let p = empty_part()
+    let x0 = front_x(box.0)
+    let x1 = front_x(box.2)
+    let z1 = sheet_z(box.1)
+    let z0 = sheet_z(box.3)
+    // it leans as the belt does
+    let xm = 0.5 * (x0 + x1)
+    let y0: f32 = -1e9
+    let y1: f32 = -1e9
+    for x in [x0, xm, x1] { y0 = std.f32.max(y0, cloth_at(belt, nrm, x, z0 + 0.5, 1.0).0.y); y1 = std.f32.max(y1, cloth_at(belt, nrm, x, z1 - 0.5, 1.0).0.y) }
+    let lean = std.f32.max(-0.5, std.f32.min(0.5, (y1 - y0) / std.f32.max(0.5, z1 - z0 - 1.0)))
+    let y = 0.5 * (y0 + y1) + 0.42
+    let line: Vec<Vec3> = []
+    let r: f32 = 0.35
+    for c in [(x0 - r, z1 - r, 0.0f32), (x1 + r, z1 - r, 90.0), (x1 + r, z0 + r, 180.0), (x0 - r, z0 + r, 270.0)] {
+        for k in 0..5 { let g = (c.2 + 22.5 * k.to_f32()) / 57.29578; line.push(v3(c.0 + r * g.cos(), y + lean * (c.1 + r * g.sin() - 0.5 * (z0 + z1)), c.1 + r * g.sin())) }
+    }
+    let zm = 0.5 * (z0 + z1)
+    if one {
+        add_cord(mut p, line, 0.22, 0.26, { k => v3(0.0, 1.0, 0.0) }, false, true)
+        add_cord(mut p, [v3(x0 + 0.22, y + 0.20, zm), v3(x0 - 0.15, y + 0.26, zm), v3(std.f32.lerp(x0, x1, 0.36), y + 0.02, zm - 0.03)], 0.17, 0.15, { k => v3(0.0, 0.0, 1.0) }, false, false)
+    } else {
+        add_cord(mut p, line, 0.29, 0.19, { k => v3(0.0, 0.0, 1.0) }, true, true)
+        for e in [(x0, 1.0f32), (x1, -1.0)] { add_cord(mut p, [v3(e.0 + 0.2 * e.1, y + 0.18, zm), v3(e.0 - 0.6 * e.1, y + 0.12, zm)], 0.15, 0.13, { k => v3(0.0, 0.0, 1.0) }, false, false) }
+    }
+    p
+}
+
+/// A bone of steel in place of the buckle: one bent plate with round edges and a slot.
+priv fn bone_buckle(belt: Shell, box: (f32, f32, f32, f32)) -> Part {
+    let nrm = normals_of(belt.pos, belt.tri)
+    let p = empty_part()
+    let x1 = front_x(box.0)
+    let x0 = front_x(box.2)
+    let xm = 0.5 * (x0 + x1)
+    let zm = 0.5 * (sheet_z(box.1) + sheet_z(box.3))
+    let ym = cloth_at(belt, nrm, xm, zm, 1.0).0.y + 0.28
+    let bow = std.f32.min(1.2, ym - 0.28 - 0.5 * (cloth_at(belt, nrm, x0, zm, 1.0).0.y + cloth_at(belt, nrm, x1, zm, 1.0).0.y))
+    let far: fn(f32, f32) -> f32 = { x, z =>
+        let k = v3(x.abs() - 4.05, 0.0, z.abs() - 1.72)
+        let knob = (k.x * k.x + k.z * k.z).sqrt() - 0.98
+        let a = std.f32.max(0.0, x.abs() - 3.7)
+        let b = std.f32.max(0.0, z.abs() - 1.25)
+        let bar = (a * a + b * b).sqrt() - 0.5
+        let h = std.num.clamp(0.5 + 0.5 * (bar - knob) / 0.45, 0.0, 1.0)
+        std.f32.lerp(bar, knob, h) - 0.45 * h * (1.0 - h) }
+    let rings: Vec<Vec3> = []
+    let n: u64 = 180
+    for i in 0..(n + 1) {
+        // the slot goes evenly round, the outside where a ray through it ends
+        let g = 6.2831853 * i.to_f32() / n.to_f32()
+        let pw: fn(f32) -> f32 = { v => if v < 0.0 { -std.f32.pow(-v, 0.35) } else { std.f32.pow(v, 0.35) } }
+        let ix = 3.05 * pw(g.cos())
+        let iz = 0.62 * pw(g.sin())
+        let w = v_norm(v3(ix * 0.28, 0.0, iz * 1.4))
+        let t: f32 = 0.0
+        for _ in 0..200 { if far(ix + w.x * t, iz + w.z * t) > 0.0 && t > 0.5 { break }; t += 0.02 }
+        for k in 0..16 {
+            let a = 6.2831853 * k.to_f32() / 16.0
+            let u = 0.5 - 0.5 * a.cos()
+            let x = ix + w.x * t * u
+            let high = 0.42 * (if a.sin() < 0.0 { -std.f32.pow(-a.sin(), 0.6) * 0.5 } else { std.f32.pow(a.sin(), 0.6) })
+            rings.push(v3(xm + x, ym - bow * x * x / 25.0 + high, zm + iz + w.z * t * u))
+        }
+    }
+    add_rings(mut p, rings, 16, true, false)
+    p
+}
+
+/// A band round each forearm, `to.0`..`to.1` centimetres above the wrist joint, with rows of studs.
+priv fn wrist_band(body: Shell, j: Joints, name: str, to: (f32, f32), rows: [f32], around: u64, size: f32, square: bool, leather: Vec3) -> Vec<Wear> needs { std.tasks.Tasks } {
+    let all = down_arm(j, j.wrist)
+    let hi = all - to.0
+    let lo = all - to.1
+    let s = finer_shell(finer_shell(part_shell(body, { p, arm, down => arm > 0.9 && down > lo - 3.0 && down < hi + 3.0 })))
+    loosen(mut s, { p, n, arm, down => 0.22 }, 30)
+    s = cut(s, { p, n, arm, down => std.f32.min(down - lo, hi - down) })
+    let metal = empty_part()
+    let nrm = normals_of(s.pos, s.tri)
+    let v = v_norm(v_sub(j.wrist, j.elbow))
+    for side in [1.0f32, -1.0] {
+        let way = v3(v.x * side, v.y, v.z)
+        let e = v_norm(v_cross(way, v3(0.0, 1.0, 0.0)))
+        let g = v_cross(way, e)
+        for r in rows { for k in 0..around {
+            let a = 6.2831853 * (k.to_f32() + 0.5) / around.to_f32()
+            let want = v_add(v_scale(e, a.cos()), v_scale(g, a.sin()))
+            let best: f32 = 1e9
+            let hit: u64 = 0
+            let at = all - r
+            for i in 0..s.pos.len() {
+                if s.pos[i].x * side < 0.0 { continue }
+                let d = v_sub(v3(s.pos[i].x, s.pos[i].y, s.pos[i].z), v3(j.wrist.x * side, j.wrist.y, j.wrist.z))
+                let f = v_norm(v_sub(d, v_scale(way, v_dot(d, way))))
+                let q = 2.6 * v_len(v_sub(f, want))
+                let l = s.down[i] - at
+                if q * q + l * l < best { best = q * q + l * l; hit = i }
+            }
+            let n = nrm[hit]
+            let up = v_norm(v_sub(way, v_scale(n, v_dot(way, n))))
+            let across = v_cross(up, n)
+            if square { add_pyramid(mut metal, v_sub(s.pos[hit], v_scale(n, 0.05)), v_scale(across, size), v_scale(up, size), n, size * 0.62) }
+            else { add_lump(mut metal, s.pos[hit], v_scale(across, size), v_scale(up, size), v_scale(n, size * 0.75), 2.0) }
+        } }
+    }
+    turn_edges(mut s, 0.24)
+    let held = cling(metal.pos, s)
+    let piece = piece_of([s])
+    let ink = leather_maps(piece, leather)
+    [Wear { name: "$name", part: piece.part, held: piece.held, maps: ink, kind: SURF_LEATHER }, Wear { name: "$name studs", part: metal, held, maps: plain(STEEL), kind: SURF_METAL }]
+}
+
+/// Leather that no sheet shows in detail.
+priv fn leather_maps(piece: Piece, c: Vec3) -> Maps needs { std.tasks.Tasks } {
+    let n: u64 = 1024
+    let ts = texels(piece.part, 0, 0.0, n, piece.part.pos, piece.part.nrm)
+    let look: Vec<(Vec3, f32)> = Vec.filled(n * n, (c, 0.0))
+    std.tasks.par_for_chunks_mut(mut look, n, { y, mut row => for x in 0..n { let t = ts[y * n + x]; if t.on { let w = weave_at(.Leather, t.p); row[x] = (v_scale(c, w.0), w.1) } } })
+    maps_of(ts, look, n)
+}
+
+/// Hoops, choker and nose stud, which she always wears.
+priv fn jewels(p: Sitter, body: Shell, h: Head) -> Vec<Wear> needs { std.tasks.Tasks } fails { Err } {
+    let head = joint_of(p.rig, "head")?
+    let neck = joint_of(p.rig, "neck_01")?
+    let eyes = v_mix(vale_eye(p.face, 2).c, vale_eye(p.face, 3).c, 0.5)
+    let steel = empty_part()
+    // the lowest place of each lobe
+    for side in [1.0f32, -1.0] {
+        let lobe = v3(0.0, 0.0, 1e9)
+        for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 {
+            let q = p.face.pos[p.face.tri[t * 3].to_u64()]
+            if on_ear(p.face.uv[t * 6], p.face.uv[t * 6 + 1]) > 0.5 && q.x * side > 5.5 && q.z < lobe.z { lobe = q }
+        } }
+        let r: f32 = 1.95
+        let u = v3(0.50 * side, 0.72, 0.0)
+        let c = v3(lobe.x + side * 0.45, lobe.y + 0.55, lobe.z + 0.55 - r)
+        let ring: Vec<Vec3> = []
+        for k in 0..48 { let g = 6.2831853 * k.to_f32() / 48.0; ring.push(v_add(c, v_add(v_scale(u, r * g.sin()), v3(0.0, 0.0, r * g.cos())))) }
+        add_cord(mut steel, ring, 0.115, 0.115, { k => v3(0.82 * side, -0.57, 0.0) }, false, true)
+    }
+    let tri: Vec<u32> = []
+    for t in 0..p.face.slot.len() { if p.face.slot[t] == 8 { for c in 0..3 { tri.push(p.face.tri[t * 3 + c]) } } }
+    let nose = on_skin(p.face, tri, v3(eyes.x - 1.36, eyes.y + 2.0, eyes.z - 3.16))
+    add_lump(mut steel, v_add(nose, v3(-0.05, 0.05, 0.0)), v3(0.11, 0.0, 0.0), v3(0.0, 0.11, 0.0), v3(0.0, 0.0, 0.11), 2.0)
+    let held = hung(steel.pos.len(), head)
+    // two cords that wind round each other
+    let tilt = v_norm(v3(0.0, 1.0, -0.16))
+    let line = even_loop(loop_round([body.clone_shell()], v3(0.0, -0.4, eyes.z - 12.7), v3(1.0, 0.0, 0.0), tilt, 72, 0.3, (8.5, 9.0), 0.10), 192)
+    let black = empty_part()
+    for way in [1.0f32, -1.0] {
+        let cord: Vec<Vec3> = []
+        for k in 0..192 {
+            let g = 6.2831853 * k.to_f32() / 192.0 * 24.0
+            let out = v_norm(v3(line[k].x, line[k].y + 0.4, 0.0))
+            cord.push(v_add(line[k], v_add(v3(0.0, 0.0, way * 0.42 * g.sin()), v_scale(out, way * 0.055 * (g * 1.0).cos()))))
+        }
+        add_cord(mut black, cord, 0.12, 0.12, { k => v3(0.0, 0.0, 1.0) }, false, true)
+    }
+    let held_black = cling(black.pos, body)
+    let _ = neck
+    [Wear { name: "hoops and nose stud", part: steel, held, maps: plain(STEEL), kind: SURF_METAL }, Wear { name: "choker", part: black, held: held_black, maps: plain(v3(0.012, 0.011, 0.012)), kind: SURF_RUBBER }]
+}
+
+// --- shoes ---
+
+/// First and last inside point of a row of an outline, between two columns.
+priv fn row_of(s: ValeSheet, y: f32, x0: u64, x1: u64) -> Option<(f32, f32)> {
+    let a: f32 = -1.0
+    let b: f32 = -1.0
+    for x in x0..x1 { if edge_near(s, x.to_f32() + 0.5, y, 2) > 0.0 { if a < 0.0 { a = x.to_f32() }; b = x.to_f32() + 1.0 } }
+    if b - a < 8.0 || a < 0.0 { .None } else { .Some((a, b)) }
+}
+
+/// Both shoes as slices laid on each other, each as wide as drawn from the front and as long as drawn from the side.
+priv fn drawn_shoes(rig: Rig, s: ValeSheet, most: f32) -> Shell fails { Err } {
+    let calf = joint_of(rig, "calf_r")?
+    let foot = joint_of(rig, "foot_r")?
+    let toes = joint_of(rig, "ball_r")?
+    let calf_l = joint_of(rig, "calf_l")?
+    let foot_l = joint_of(rig, "foot_l")?
+    let toes_l = joint_of(rig, "ball_l")?
+    let ball = rig.bones[toes].rest
+    let step: f32 = 0.25
+    let rows: Vec<(f32, f32, f32, f32, f32)> = []       // height, inner and outer x, back and front y
+    for i in 0..160 {
+        let z = i.to_f32() * step
+        if z > most { break }
+        let py = 866.0 - std.f32.max(0.35, z) * VALE_PX
+        let a = row_of(s, py, 90, (303.0 + s.aside[0]).to_u64())
+        let b = row_of(s, py, 905, 1235)
+        if a is .Some(f) && b is .Some(d) { rows.push((z, front_x(f.1 - s.aside[0]), front_x(f.0 - s.aside[0]), (d.0 - 1070.0 - s.aside[2]) / VALE_PX, (d.1 - 1070.0 - s.aside[2]) / VALE_PX)) } else if rows.len() > 8 { break }
+    }
+    let sock = rows.len() < 72
+    // the shaft ends where it is still whole; its tongue stands a little higher in front
+    let shaft = rows[rows.len() / 2]
+    while !sock && rows.len() > 10 && rows[rows.len() - 1].4 - rows[rows.len() - 1].3 < 0.80 * (shaft.4 - shaft.3) { rows.truncate(rows.len() - 1) }
+    // laces and buckles stand out from the shaft
+    if !sock { for turn in 0..2 { let was = rows.clone(); for i in 0..rows.len() {
+        if rows[i].0 < 9.0 { continue }
+        let q = was[i]
+        for k in 0..13 { let o = i.to_i32() + k.to_i32() - 6; if o < 0 || o >= rows.len().to_i32() || was[o.to_u64()].0 < 9.0 { continue }
+            let w = was[o.to_u64()]
+            if turn == 0 { q = (q.0, std.f32.max(q.1, w.1), std.f32.min(q.2, w.2), std.f32.max(q.3, w.3), std.f32.min(q.4, w.4)) } else { q = (q.0, std.f32.min(q.1, w.1), std.f32.max(q.2, w.2), std.f32.min(q.3, w.3), std.f32.max(q.4, w.4)) } }
+        rows[i] = q
+    } } }
+    for _ in 0..6 { let was = rows.clone(); for i in 1..(rows.len() - 1) {
+        if rows[i].0 < 3.6 { continue }
+        rows[i] = (was[i].0, 0.25 * was[i - 1].1 + 0.5 * was[i].1 + 0.25 * was[i + 1].1, 0.25 * was[i - 1].2 + 0.5 * was[i].2 + 0.25 * was[i + 1].2, 0.25 * was[i - 1].3 + 0.5 * was[i].3 + 0.25 * was[i + 1].3, 0.25 * was[i - 1].4 + 0.5 * was[i].4 + 0.25 * was[i + 1].4)
+    } }
+    if most < 20.0 { for i in 0..rows.len() { let w = 1.4 * sstep(8.0, 13.0, rows[i].0); let q = rows[i]; rows[i] = (q.0, q.1 - w, q.2 + w, q.3 + w, q.4 - 0.6 * w) } }
+    // the leg goes into the top
+    if !sock && most > 20.0 { for i in 0..rows.len() { let w = (if most < 90.0 { 0.95 } else { 0.35 }) * sstep(rows[rows.len() - 1].0 - 5.0, rows[rows.len() - 1].0, rows[i].0); let q = rows[i]; rows[i] = (q.0, q.1 - w, q.2 + w, q.3 - (if most > 98.0 { 3.4 * w } else { w }), q.4 + w) } }
+    let m: u64 = 72
+    let ring: fn((f32, f32, f32, f32, f32), f32, f32) -> Vec<Vec3> = { q, shrink, lift =>
+        let out: Vec<Vec3> = []
+        let cx = 0.5 * (q.1 + q.2)
+        let cy = 0.5 * (q.3 + q.4)
+        let hw = 0.5 * (q.2 - q.1) * shrink
+        let hd = 0.5 * (q.4 - q.3) * shrink
+        // a long slice is a foot: narrow in the waist, round at the toes
+        let k = sstep(1.20, 1.75, hd / std.f32.max(0.1, hw))
+        for j in 0..72 {
+            let g = 6.2831853 * j.to_f32() / 72.0
+            let c = g.cos()
+            let d = g.sin()
+            let e: f32 = 0.86
+            let x = (if c < 0.0 { -1.0 } else { 1.0 }) * std.f32.pow(c.abs(), e)
+            let y = (if d < 0.0 { -1.0 } else { 1.0 }) * std.f32.pow(d.abs(), e)
+            let wide = table_at([(0.0, 0.84), (0.22, 0.80), (0.42, 0.78), (0.60, 0.94), (0.74, 1.0), (0.90, 0.96), (1.0, 0.90)], 0.5 + 0.5 * y)
+            let bow = 0.35 * k * sstep(0.2, 1.0, y)
+            out.push(v3(cx + hw * x * std.f32.lerp(1.0, wide, k) - bow, cy + hd * y, q.0 + lift * std.f32.max(0.0, y)))
+        }
+        out
+    }
+    let o = Shell { pos: [], under: [], out: [], arm: [], down: [], held: [], tri: [] }
+    let top = rows.len() - 1
+    for side in [1.0f32, -1.0] {
+        let all: Vec<Vec3> = []
+        // a western shaft rises in front; the others end level, a little above where the drawn leather can be measured
+        let fore: f32 = if sock { 0.0 } else if most > 98.0 || most == 30.0 { 0.5 } else { 1.6 }
+        let more: f32 = if most > 98.0 { 1.7 } else { 0.0 }
+        for i in 0..rows.len() { let r = rows[i]; all.append_cloned(ring((r.0 + more * unit01((i.to_f32() - top.to_f32() + 5.0) / 5.0), r.1, r.2, r.3, r.4), 1.0, fore * sstep((top - 14).to_f32(), top.to_f32(), i.to_f32()))) }
+        // over the rim and down inside
+        let last = rows[top]
+        all.append_cloned(ring((last.0 + more + 0.05, last.1, last.2, last.3, last.4), 0.93, fore))
+        all.append_cloned(ring((last.0 - 3.0, last.1, last.2, last.3, last.4), 0.90, 1.0))
+        let base = o.pos.len().to_u32()
+        let n = all.len() / m
+        for i in 0..n { for j in 0..m {
+            let p = all[i * m + j]
+            let q = v3(p.x * side, p.y, p.z)
+            o.pos.push(q)
+            o.under.push(q)
+            let r = rows[std.num.min(i, top)]
+            o.out.push(v_norm(v3(q.x - side * 0.5 * (r.1 + r.2), q.y - 0.5 * (r.3 + r.4), 0.0)))
+            o.arm.push(0.0)
+            o.down.push(0.0)
+            let up = sstep(9.0, 14.0, p.z)
+            let fore = sstep(ball.y - 1.5, ball.y + 1.5, p.y) * (1.0 - up)
+            let ids = if side > 0.0 { [calf, foot, toes] } else { [calf_l, foot_l, toes_l] }
+            o.held.push(if up > 0.0 { held_by(ids[0], up, ids[1], 1.0 - up) } else { held_by(ids[1], 1.0 - fore, ids[2], fore) })
+        } }
+        for i in 0..(n - 1) { for j in 0..m {
+            let a = base + (i * m + j).to_u32()
+            let b = base + (i * m + (j + 1) % m).to_u32()
+            let c = a + m.to_u32()
+            let d = b + m.to_u32()
+            for v in (if side > 0.0 { [a, b, d, a, d, c] } else { [b, a, c, b, c, d] }) { o.tri.push(v) }
+        } }
+        // the sole
+        let mid = o.pos.len().to_u32()
+        let r = rows[0]
+        push_from(mut o, o.clone_shell(), base.to_u64())
+        o.pos[mid.to_u64()] = v3(side * 0.5 * (r.1 + r.2), 0.5 * (r.3 + r.4), rows[0].0)
+        o.under[mid.to_u64()] = o.pos[mid.to_u64()]
+        o.out[mid.to_u64()] = v3(0.0, 0.0, -1.0)
+        for j in 0..m { let a = base + j.to_u32(); let b = base + ((j + 1) % m).to_u32(); for v in (if side > 0.0 { [b, a, mid] } else { [a, b, mid] }) { o.tri.push(v) } }
+    }
+    o
+}
+
+/// The tongue of each laced boot and the bow of its lace. `shoes` and `body` stand.
+priv fn boot_tongues(shoes: Shell, body: Shell, tied: bool, up: f32) -> Vec<Wear> needs { std.tasks.Tasks } {
+    let nrm = normals_of(shoes.pos, shoes.tri)
+    let skin = normals_of(body.pos, body.tri)
+    let p = empty_part()
+    let lace = empty_part()
+    for side in [1.0f32, -1.0] {
+        let lo: f32 = 1e9
+        let hi: f32 = -1e9
+        for q in shoes.pos { if q.x * side > 0.0 && q.z > 20.0 && q.z < 22.0 { lo = std.f32.min(lo, q.x); hi = std.f32.max(hi, q.x) } }
+        let mid = 0.5 * (lo + hi)
+        let grid: [Vec<Vec3>; 2] = [Vec.new(), Vec.new()]
+        for i in 0..=10 { for j in 0..=12 {
+            let u = j.to_f32() / 6.0 - 1.0
+            let z = up + std.f32.lerp(21.5, 28.3 - 1.1 * std.f32.pow(u.abs(), 7.0), i.to_f32() / 10.0)
+            let x = mid + 3.75 * u
+            let y = cloth_at(shoes, nrm, x, 23.0 + up, 1.0).0.y - 0.30 + 0.05 * (z - 23.0 - up)
+            y = std.f32.max(y, cloth_at(body, skin, x, z, 1.0).0.y + 0.22)
+            grid[0].push(v3(x, y, z))
+            grid[1].push(v3(x, y - 0.35, z))
+        } }
+        for _ in 0..4 { for g in 0..2 { let was = grid[g].clone(); for i in 1..10 { for j in 1..12 { let k = i * 13 + j; grid[g][k].y = 0.2 * (was[k].y + was[k - 1].y + was[k + 1].y + was[k - 13].y + was[k + 13].y) } } } }
+        for g in 0..2 {
+            let base = p.pos.len().to_u32()
+            for q in grid[g] { p.pos.push(q) }
+            for i in 0..10u32 { for j in 0..12u32 {
+                let a = base + i * 13 + j
+                for v in (if g == 0 { [a, a + 14, a + 1, a, a + 13, a + 14] } else { [a, a + 1, a + 14, a, a + 14, a + 13] }) { p.tri.push(v) }
+            } }
+        }
+        // round its edge
+        let edge: Vec<Vec3> = []
+        for i in 0..=10 { edge.push(v_mix(grid[0][i * 13], grid[1][i * 13], 0.5)) }
+        for j in 1..12 { edge.push(v_mix(grid[0][130 + j], grid[1][130 + j], 0.5)) }
+        for i in 0..=10 { edge.push(v_mix(grid[0][(10 - i) * 13 + 12], grid[1][(10 - i) * 13 + 12], 0.5)) }
+        let trim = empty_part()
+        add_cord(mut trim, edge, 0.24, 0.24, { k => v3(0.0, 1.0, 0.0) }, false, false)
+        add_solid(mut lace, trim)
+        if !tied { continue }
+        let y = cloth_at(shoes, nrm, mid, 20.9 + 0.4 * up, 1.0).0.y + 0.25
+        let knot = v3(mid, y, 20.9 + 0.4 * up)
+        let ways: [Vec<(f32, f32, f32)>; 4] = [[(0.0, 0.0, 0.0), (2.0, 0.1, 0.7), (4.0, -1.3, -2.2), (4.4, -1.4, -6.6), (3.7, -1.0, -6.9), (3.0, -0.5, -2.8), (0.0, 0.0, 0.0)],
+            [(0.0, 0.0, 0.0), (-1.7, 0.1, 0.5), (-3.3, -0.7, -1.4), (-3.7, -1.1, -4.4), (-3.1, -0.7, -4.7), (-2.4, 0.0, -2.0), (0.0, 0.0, 0.0)],
+            [(0.0, 0.0, 0.0), (1.3, 0.3, -1.6), (2.4, 0.1, -5.0), (3.0, -0.2, -9.0)], [(0.0, 0.0, 0.0), (-1.0, 0.3, -1.6), (-1.9, 0.2, -4.4), (-2.2, 0.0, -7.2)]]
+        for w in ways {
+            let line: Vec<Vec3> = []
+            for i in 0..=48 {
+                let t = i.to_f32() / 48.0 * (w.len() - 1).to_f32()
+                let k = std.num.min(t.to_u64(), w.len() - 2)
+                let a = w[k]
+                let b = w[k + 1]
+                let q = v_mix(v3(a.0, a.1, a.2), v3(b.0, b.1, b.2), t - k.to_f32())
+                line.push(v3(knot.x + side * q.x, knot.y + q.y, knot.z + q.z))
+            }
+            for _ in 0..14 { let was = line.clone(); for i in 1..48 { line[i] = v_add(v_scale(was[i], 0.5), v_scale(v_add(was[i - 1], was[i + 1]), 0.25)) } }
+            for i in 3..49 { let c = cloth_at(shoes, nrm, line[i].x, line[i].z, 1.0).0; if (c.x - line[i].x).abs() < 0.1 && (line[i].x - mid).abs() < 3.0 { line[i].y = std.f32.max(line[i].y, c.y + 0.16) } }
+            add_cord(mut lace, line, 0.13, 0.13, { k => v3(0.0, 1.0, 0.0) }, false, false)
+        }
+        add_lump(mut lace, knot, v3(0.42, 0.0, 0.0), v3(0.0, 0.30, 0.0), v3(0.0, 0.0, 0.34), 2.0)
+    }
+    let tongue = Shell { pos: p.pos.clone(), under: p.pos.clone(), out: normals_of(p.pos, p.tri), arm: Vec.filled(p.pos.len(), 0.0), down: Vec.filled(p.pos.len(), 0.0), held: cling(p.pos, shoes), tri: p.tri.clone() }
+    let piece = piece_of([tongue])
+    let maps = leather_maps(piece, v3(0.018, 0.017, 0.017))
+    [Wear { name: "tongues", part: piece.part, held: piece.held, maps, kind: SURF_LEATHER }, Wear { name: "laces", held: cling(lace.pos, shoes), part: lace, maps: plain(v3(0.013, 0.012, 0.012)), kind: SURF_RUBBER }]
+}
+
+// --- what only some outfits have ---
+
+/// Links round a line, lying flat and upright by turns.
+priv fn add_links(mut p: Part, line: [Vec3], long: f32, wide: f32, thick: f32, out: (Vec3) -> Vec3) {
+    for i in 0..(line.len() - 1) {
+        let t = v_norm(v_sub(line[i + 1], line[i]))
+        let n = out(line[i])
+        n = v_norm(v_sub(n, v_scale(t, v_dot(n, t))))
+        let a = v_cross(t, n)
+        let side = v_norm(if i % 2 == 0 { v_add(a, v_scale(n, 0.45)) } else { v_sub(a, v_scale(n, 0.45)) })
+        let up = v_cross(side, t)
+        let c = v_mix(line[i], line[i + 1], 0.5)
+        let ring: Vec<Vec3> = []
+        for k in 0..14 { let g = 6.2831853 * k.to_f32() / 14.0; ring.push(v_add(c, v_add(v_scale(t, long * g.cos()), v_scale(side, wide * g.sin())))) }
+        add_cord(mut p, ring, thick, thick, { k => up }, false, true)
+    }
+}
+
+/// A place on the skin round the back of the neck, `t` of the way from `from`.
+priv fn behind_neck(body: Shell, from: Vec3, t: f32) -> Vec3 {
+    let side: f32 = if from.x < 0.0 { -1.0 } else { 1.0 }
+    let g = std.f32.lerp(std.f32.atan2(from.x.abs(), from.y + 2.0), 3.0, t)
+    let z = from.z + 2.2 * t
+    let r: f32 = 0.0
+    for q in body.pos { if (q.z - z).abs() < 0.8 && q.x * side > 0.0 && (std.f32.atan2(q.x.abs(), q.y + 2.0) - g).abs() < 0.14 { r = std.f32.max(r, (q.x * q.x + (q.y + 2.0) * (q.y + 2.0)).sqrt()) } }
+    v3(side * (r + 0.14) * g.sin(), (r + 0.14) * g.cos() - 2.0, z)
+}
+
+/// A cross on a chain: round the neck and down to `low`, the cross `tall` high under it.
+priv fn necklace(body: Shell, low: f32, mid: f32, tall: f32, wide: f32, heavy: bool) -> Wear needs { std.tasks.Tasks } {
+    let nrm = normals_of(body.pos, body.tri)
+    let raw: Vec<Vec3> = []
+    let n: u64 = 41
+    for k in 0..n {
+        let t = k.to_f32() / (n - 1).to_f32() * 2.0 - 1.0
+        let a = t.abs()
+        // down the front as a V, round the back of the neck hidden by hair
+        let x = 5.9 * (if t < 0.0 { -1.0 } else { 1.0 }) * std.f32.pow(a, 0.95)
+        let z = low + (126.9 - low) * std.f32.pow(a, 1.05)
+        let q = cloth_at(body, nrm, x, z, 1.0).0
+        raw.push(v3(x, q.y + 0.16, z))
+    }
+    for _ in 0..3 { let was = raw.clone(); for k in 1..(n - 1) { if k == n / 2 { continue }; raw[k] = v_add(v_scale(was[k], 0.5), v_scale(v_add(was[k - 1], was[k + 1]), 0.25)) } }
+    for k in 0..n { raw[k].y = std.f32.max(raw[k].y, cloth_at(body, nrm, raw[k].x, raw[k].z, 1.0).0.y + (if heavy { 0.18 } else { 0.10 })) }
+    // and round behind, under the hair
+    let left = raw[0]
+    let right = raw[n - 1]
+    let all: Vec<Vec3> = []
+    // on the skin all the way
+    for k in 0..8 { all.push(behind_neck(body, left, (8 - k).to_f32() / 8.0)) }
+    all.append_cloned(raw)
+    for k in 1..=8 { all.push(behind_neck(body, right, k.to_f32() / 8.0)) }
+    raw = all
+    n = raw.len()
+    let far: Vec<f32> = [0.0]
+    for k in 1..n { far.push(far[k - 1] + v_len(v_sub(raw[k], raw[k - 1]))) }
+    let step: f32 = if heavy { 0.66 } else { 0.40 }
+    let line: Vec<Vec3> = []
+    let s: u64 = 0
+    let want: f32 = 0.0
+    while want < far[n - 1] { while s + 2 < n && far[s + 1] < want { s += 1 }; line.push(v_mix(raw[s], raw[s + 1], (want - far[s]) / std.f32.max(1e-4, far[s + 1] - far[s]))); want += step }
+    let p = empty_part()
+    if heavy { add_links(mut p, line, 0.46, 0.30, 0.10, { q => v3(0.3 * q.x / 6.0, 1.0, 0.3) }) } else { add_links(mut p, line, 0.27, 0.13, 0.045, { q => v3(0.3 * q.x / 6.0, 1.0, 0.3) }) }
+    // the cross lies on the breastbone
+    let (c, up, n1) = cross_place(body, nrm, mid, tall)
+    let side = v3(1.0, 0.0, 0.0)
+    let hy = 0.5 * tall
+    let hx = 0.5 * wide
+    let arm = v_add(c, v_scale(up, 0.16 * tall))
+    add_lump(mut p, c, v_scale(side, 0.26), v_scale(up, hy - 0.3), v_scale(n1, 0.16), 4.0)
+    add_lump(mut p, arm, v_scale(side, hx - 0.3), v_scale(up, 0.26), v_scale(n1, 0.16), 4.0)
+    // its arms end in points
+    for e in cross_ends(c, up, hy, hx, tall) { add_lump(mut p, e, v_scale(side, 0.62), v_scale(up, 0.62), v_scale(n1, 0.20), 1.25) }
+    add_lump(mut p, arm, v_scale(side, 0.40), v_scale(up, 0.40), v_scale(n1, 0.24), 2.0)
+    let ring: Vec<Vec3> = []
+    let r0 = v_add(c, v_scale(up, hy + 0.30))
+    for k in 0..14 { let g = 6.2831853 * k.to_f32() / 14.0; ring.push(v_add(r0, v_add(v_scale(up, 0.34 * g.cos()), v_scale(n1, 0.22 * g.sin())))) }
+    add_cord(mut p, ring, 0.07, 0.07, { k => side }, false, true)
+    Wear { name: "cross necklace", held: cling(p.pos, body), part: p, maps: plain(v_scale(STEEL, 0.24)), kind: SURF_METAL }
+}
+
+/// Where the cross lies on the breastbone: its middle, its up, and what faces out.
+priv fn cross_place(body: Shell, nrm: [Vec3], mid: f32, tall: f32) -> (Vec3, Vec3, Vec3) {
+    let top = cloth_at(body, nrm, 0.0, mid + 0.4 * tall, 1.0).0
+    let end = cloth_at(body, nrm, 0.0, mid - 0.4 * tall, 1.0).0
+    let up = v_norm(v3(0.0, std.f32.max(-0.8, std.f32.min(0.0, (top.y - end.y) / (0.8 * tall))), 1.0))
+    let n1 = v_norm(v3(0.0, up.z, -up.y))
+    (v_add(v3(0.0, 0.5 * (top.y + end.y), mid), v_scale(n1, 0.42)), up, n1)
+}
+
+priv fn cross_ends(c: Vec3, up: Vec3, hy: f32, hx: f32, tall: f32) -> Vec<Vec3> {
+    let arm = v_add(c, v_scale(up, 0.16 * tall))
+    let side = v3(1.0, 0.0, 0.0)
+    [v_add(c, v_scale(up, hy - 0.45)), v_sub(c, v_scale(up, hy - 0.45)), v_add(arm, v_scale(side, hx - 0.5)), v_sub(arm, v_scale(side, hx - 0.5))]
+}
+
+/// The dark stones in the cross.
+priv fn cross_gems(body: Shell, mid: f32, tall: f32, wide: f32) -> Wear needs { std.tasks.Tasks } {
+    let nrm = normals_of(body.pos, body.tri)
+    let (c, up, n1) = cross_place(body, nrm, mid, tall)
+    let side = v3(1.0, 0.0, 0.0)
+    let p = empty_part()
+    for e in cross_ends(c, up, 0.5 * tall, 0.5 * wide, tall) { add_lump(mut p, e, v_scale(side, 0.32), v_scale(up, 0.32), v_scale(n1, 0.27), 1.6) }
+    add_lump(mut p, v_add(c, v_scale(up, 0.16 * tall)), v_scale(side, 0.26), v_scale(up, 0.26), v_scale(n1, 0.31), 2.0)
+    add_lump(mut p, c, v_scale(side, 0.12), v_scale(up, 0.5 * tall - 0.9), v_scale(n1, 0.21), 4.0)
+    Wear { name: "stones", held: cling(p.pos, body), part: p, maps: plain(v3(0.010, 0.011, 0.018)), kind: SURF_RUBBER }
+}
+
+/// A flat band that runs over the shoulder at `x`, from `z0` in front to `z1` behind.
+priv fn add_strap(mut p: Part, body: Shell, face: Part, x: f32, z0: f32, z1: f32, half: f32) {
+    let line: Vec<Vec3> = []
+    for i in 0..46 {
+        let a = (-10.0 + 200.0 * i.to_f32() / 45.0) / 57.29578
+        let d = (a.cos(), a.sin())
+        let best: f32 = -1.0
+        for m in 0..(body.pos.len() + face.pos.len()) {
+            let q = if m < body.pos.len() { body.pos[m] } else { face.pos[m - body.pos.len()] }
+            if (q.x - x).abs() > 0.45 { continue }
+            let y = q.y + 1.0
+            let z = q.z - 110.0
+            let r = (y * y + z * z).sqrt()
+            if r < 4.0 || r > 22.0 { continue }
+            if (y * d.0 + z * d.1) / r > 0.9950 { best = std.f32.max(best, r) }
+        }
+        if best < 0.0 { continue }
+        let z = 110.0 + (best + 0.14) * d.1
+        if d.0 > 0.0 && z < z0 || d.0 <= 0.0 && z < z1 { continue }
+        line.push(v3(x, -1.0 + (best + 0.14) * d.0, z))
+    }
+    let laid = line.clone()
+    for _ in 0..16 { let was = line.clone(); for k in 1..(line.len() - 1) { line[k] = v_add(v_scale(was[k], 0.5), v_scale(v_add(was[k - 1], was[k + 1]), 0.25)) } }
+    // pulled smooth it would sink into the shoulder: out again to where the skin lies
+    for pass in 0..2 {
+        for k in 0..line.len() {
+            let d = v_sub(line[k], v3(x, -1.0, 110.0))
+            let least: f32 = 0.0
+            let near: f32 = -1.0
+            for q in laid { let e = v_sub(q, v3(x, -1.0, 110.0)); let c = v_dot(v_norm(e), v_norm(d)); if c > near { near = c; least = v_len(e) } }
+            line[k] = v_add(v3(x, -1.0, 110.0), v_scale(v_norm(d), std.f32.max(v_len(d), least) + (if pass == 1 { 0.18 } else { 0.04 })))
+        }
+        if pass == 0 { for _ in 0..3 { let was = line.clone(); for k in 1..(line.len() - 1) { line[k] = v_add(v_scale(was[k], 0.5), v_scale(v_add(was[k - 1], was[k + 1]), 0.25)) } } }
+    }
+    // flat on the skin, which slopes from the neck to the arm
+    let skin = normals_of(body.pos, body.tri)
+    let side: Vec<Vec3> = []
+    for q in line {
+        let near: f32 = 1e9
+        let n = v3(0.0, 0.0, 1.0)
+        for i in 0..body.pos.len() { let d = v_sub(body.pos[i], q); let l = v_dot(d, d); if l < near { near = l; n = skin[i] } }
+        side.push(v_norm(v_sub(v3(1.0, 0.0, 0.0), v_scale(n, n.x))))
+    }
+    for _ in 0..6 { let was = side.clone(); for k in 1..(side.len() - 1) { side[k] = v_norm(v_add(was[k], v_add(was[k - 1], was[k + 1]))) } }
+    if line.len() > 3 { add_cord(mut p, line, half, 0.07, { k => side[k] }, true, false) }
+}
+
+/// Suspenders from the shorts to the stockings.
+priv fn suspenders(body: Shell) -> Wear needs { std.tasks.Tasks } {
+    let nrm = normals_of(body.pos, body.tri)
+    let p = empty_part()
+    for q in [(8.6f32, 1.0f32), (-9.1, 1.0), (8.4, -1.0), (-8.6, -1.0)] {
+        let line: Vec<Vec3> = []
+        for i in 0..16 {
+            let z = 57.6 + (if q.1 > 0.0 { 17.4 } else { 14.0 }) * i.to_f32() / 15.0
+            let x = q.0 - q.0 * 0.075 * i.to_f32() / 15.0
+            let s = cloth_at(body, nrm, x, z, q.1)
+            line.push(v3(x, s.0.y + q.1 * 0.03, z))
+        }
+        for _ in 0..2 { let was = line.clone(); for k in 1..15 { line[k] = v_add(v_scale(was[k], 0.5), v_scale(v_add(was[k - 1], was[k + 1]), 0.25)) } }
+        for k in 0..16 { let y: f32 = q.1 * -99.0; for e in [-0.45f32, 0.0, 0.45] { let o = cloth_at(body, nrm, line[k].x + e, line[k].z, q.1).0.y + q.1 * 0.14; y = if q.1 > 0.0 { std.f32.max(y, o) } else { std.f32.min(y, o) } }; line[k].y = if q.1 > 0.0 { std.f32.max(line[k].y, y) } else { std.f32.min(line[k].y, y) } }
+        let n = cloth_at(body, nrm, q.0, 65.0, q.1).1
+        let side = v_norm(v3(n.y, -n.x, 0.0))
+        add_cord(mut p, line, 0.42, 0.08, { k => side }, true, false)
+        // the clip on the stocking's edge
+        add_lump(mut p, v3(line[0].x, line[0].y, line[0].z + 0.75), v_scale(side, 0.85), v3(0.0, 0.10, 0.0), v3(0.0, 0.0, 0.45), 1.6)
+    }
+    Wear { name: "suspenders", held: cling(p.pos, body), part: p, maps: plain(v3(0.016, 0.015, 0.016)), kind: SURF_RUBBER }
+}
+
+/// The ends of the vest's lace.
+priv fn lace_ends(top: Shell, body: Shell) -> Wear needs { std.tasks.Tasks } {
+    let nrm = normals_of(top.pos, top.tri)
+    let skin = normals_of(body.pos, body.tri)
+    let p = empty_part()
+    let y0 = cloth_at(top, nrm, 0.6, 96.5, 1.0).0.y + 0.2
+    for q in [(-0.35f32, 1.2f32, 84.2f32), (0.35, -0.9, 83.8)] {
+        let line: Vec<Vec3> = []
+        for i in 0..20 {
+            let t = i.to_f32() / 19.0
+            let z = std.f32.lerp(96.5, q.2, t)
+            let x = std.f32.lerp(q.0, q.1, t) + 0.12 * (t * 9.0 + q.0).sin()
+            line.push(v3(x, std.f32.max(y0 - 0.6 * t, cloth_at(body, skin, x, z, 1.0).0.y + 0.55), z))
+        }
+        add_cord(mut p, line, 0.13, 0.13, { k => v3(1.0, 0.0, 0.0) }, false, false)
+    }
+    for s in [1.0f32, -1.0] {
+        let bow: Vec<Vec3> = []
+        for i in 0..18 { let g = 6.2831853 * i.to_f32() / 18.0; bow.push(v3(s * (0.9 - 0.9 * g.cos()), y0 + 0.15, 96.4 + 0.42 * g.sin() - 0.25 * (0.9 - 0.9 * g.cos()))) }
+        add_cord(mut p, bow, 0.12, 0.12, { k => v3(0.0, 1.0, 0.0) }, false, true)
+    }
+    add_lump(mut p, v3(0.0, y0 + 0.15, 96.4), v3(0.34, 0.0, 0.0), v3(0.0, 0.25, 0.0), v3(0.0, 0.0, 0.28), 2.0)
+    Wear { name: "lace ends", held: cling(p.pos, top), part: p, maps: plain(v3(0.013, 0.012, 0.012)), kind: SURF_RUBBER }
+}
+
+/// Threads along the lower edge of cut-off shorts.
+priv fn frayed(cloth: Shell, long: f32) -> Wear needs { std.tasks.Tasks } {
+    let times: Map<u64, u32> = Map.new<u64, u32>()
+    for t in 0..(cloth.tri.len() / 3) { for q in 0..3 { let k = edge_key(cloth.tri[t * 3 + q], cloth.tri[t * 3 + (q + 1) % 3]); times.insert(k, (times.lookup(k) ?? 0u32) + 1) } }
+    let nrm = normals_of(cloth.pos, cloth.tri)
+    let p = empty_part()
+    for t in 0..(cloth.tri.len() / 3) { for q in 0..3 {
+        let a = cloth.tri[t * 3 + q].to_u64()
+        let b = cloth.tri[t * 3 + (q + 1) % 3].to_u64()
+        if (times.lookup(edge_key(a.to_u32(), b.to_u32())) ?? 0u32) != 1 || cloth.pos[a].z > 78.0 || cloth.pos[a].x.abs() < 2.0 { continue }
+        let gap = v_len(v_sub(cloth.pos[a], cloth.pos[b]))
+        let many = (gap / 0.075 + rnd(t, 801)).to_u64()
+        for m in 0..many {
+            let i = t * 16 + m
+            let c = v_mix(cloth.pos[a], cloth.pos[b], rnd(i, 802))
+            let n = v_norm(nrm[a])
+            let l = long * (0.25 + 1.0 * rnd(i, 803) * rnd(i, 804))
+            let d = v_norm(v3(n.x * 0.12 + 0.45 * rnd_n(i, 805), n.y * 0.12 + 0.45 * rnd_n(i, 806), -1.0))
+            let s = v_add(c, v_add(v_scale(n, 0.03), v3(0.0, 0.0, 0.12)))
+            let e = v_add(s, v_scale(d, l))
+            add_cord(mut p, [s, v_add(v_mix(s, e, 0.5), v3(0.05 * rnd_n(i, 807), 0.05 * rnd_n(i, 808), 0.0)), e], 0.028, 0.028, { k => v3(1.0, 0.0, 0.0) }, false, false)
+        }
+    } }
+    Wear { name: "threads", held: cling(p.pos, cloth), part: p, maps: plain(v3(0.60, 0.60, 0.58)), kind: SURF_RUBBER }
+}
+
+/// Dark glasses pushed up into her hair.
+/// Dark lenses with the sky in them.
+priv fn glass(p: Part, head: u64, o: Vec3) -> Wear {
+    let n: u64 = 512
+    let piece = piece_of([Shell { pos: p.pos.clone(), under: p.pos.clone(), out: normals_of(p.pos, p.tri), arm: Vec.filled(p.pos.len(), 0.0), down: Vec.filled(p.pos.len(), 0.0), held: hung(p.pos.len(), head), tri: p.tri.clone() }])
+    let ts = texels(piece.part, 0, 0.0, n, piece.part.pos, piece.part.nrm)
+    let img = make_image(n, n, 5, 5, 6)
+    for i in 0..ts.len() {
+        if !ts[i].on { continue }
+        let q = ts[i].p
+        let high = (q.z - o.z - 9.3) * 0.45 + 0.35 * noise3(v3(q.x * 0.9 + 9.0, q.z * 0.8, 4.0), 581) + 0.12 * noise3(v3(q.x * 3.0 + 9.0, q.z * 2.4, 4.0), 582)
+        let sky = sstep(0.0, 0.5, high)
+        for c in 0..3 { img.data[i * 3 + c] = srgb_byte(std.f32.lerp(0.012, [0.17f32, 0.20, 0.25][c], sky)) }
+    }
+    Wear { name: "lenses", part: piece.part, held: piece.held, maps: Maps { gain: v3(1.0, 1.0, 1.0), color: img, normal: flat_normal() }, kind: SURF_LEATHER }
+}
+
+priv fn dark_glasses(head: u64, o: Vec3) -> Vec<Wear> {
+    let lens = empty_part()
+    let frame = empty_part()
+    let inner: Vec<Vec3> = []
+    for s in [1.0f32, -1.0] {
+        let c = v3(s * 3.72, o.y + 7.6, o.z + 9.75)
+        let n = v_norm(v3(s * 0.42, 0.74, 0.60))
+        let up = v_norm(v3(s * 0.08, -0.60, 0.76))
+        let a = v_norm(v_cross(up, n))
+        let u = v_cross(n, a)
+        add_lump(mut lens, c, v_scale(a, 3.3), v_scale(u, 1.75), v_scale(n, 0.30), 2.8)
+        let rim: Vec<Vec3> = []
+        for k in 0..40 {
+            let g = 6.2831853 * k.to_f32() / 40.0
+            let x = (if g.cos() < 0.0 { -1.0 } else { 1.0 }) * std.f32.pow(g.cos().abs(), 0.72)
+            let y = (if g.sin() < 0.0 { -1.0 } else { 1.0 }) * std.f32.pow(g.sin().abs(), 0.72)
+            rim.push(v_add(c, v_add(v_scale(a, 3.45 * x), v_scale(u, (1.90 + 0.18 * x * s) * y))))
+        }
+        add_cord(mut frame, rim, 0.24, 0.22, { k => n }, false, true)
+        let arm: Vec<Vec3> = []
+        for q in [(6.5f32, 6.4f32, 8.9f32), (7.7, 4.9, 7.0), (8.7, 3.5, 4.8), (9.3, 2.2, 2.4), (9.5, 1.0, 0.2), (9.2, 0.0, -1.6)] { arm.push(v3(s * q.0, o.y + q.1, o.z + q.2)) }
+        add_lump(mut frame, v3(s * 7.35, o.y + 4.7, o.z + 7.0), v3(s * 0.75, -1.35, -1.75), v3(0.0, 0.62, -0.50), v3(s * 0.28, 0.0, 0.10), 2.6)
+        add_cord(mut frame, arm, 0.34, 0.20, { k => v3(0.0, 0.75, 0.66) }, true, false)
+        add_cord(mut frame, [arm[0], arm[1], arm[2]], 0.55, 0.22, { k => v3(0.0, 0.75, 0.66) }, true, false)
+        inner.push(rim[if s > 0.0 { 17u64 } else { 3u64 }])
+        inner.push(rim[if s > 0.0 { 20u64 } else { 0u64 }])
+    }
+
+    add_cord(mut frame, [inner[2], v_add(v_mix(inner[0], inner[2], 0.5), v3(0.0, 0.45, 0.15)), inner[0]], 0.75, 0.42, { k => v3(0.0, 1.0, 0.0) }, false, false)
+    [glass(lens, head, o), Wear { name: "glasses", held: hung(frame.pos.len(), head), part: frame, maps: plain(v3(0.017, 0.017, 0.019)), kind: SURF_RUBBER }]
+}
+
+// --- the hat ---
+
+const HAT_M: u64 = 128
+
+/// Half the width and the front and back of the crown at its foot, and its middle.
+const HAT_HALF: f32 = 7.6
+const HAT_AHEAD: f32 = 9.7
+const HAT_BACK: f32 = -10.3
+
+/// A place of the brim: `g` round it from the front, `s` 0 at the crown .. 1 at the rim.
+priv fn brim_at(g: f32, s: f32) -> Vec3 {
+    let side = g.sin()
+    let c = g.cos()
+    let my = 0.5 * (HAT_AHEAD + HAT_BACK)
+    let hy = 0.5 * (HAT_AHEAD - HAT_BACK)
+    let round = std.f32.pow(side.abs(), 1.6)
+    let a = v3(HAT_HALF * side, my + hy * c, 142.3 + 2.6 * c)
+    let b = v3(13.6 * side, if c > 0.0 { my + (16.4 - my) * std.f32.pow(c, 0.40) } else { my - (14.6 + my) * std.f32.pow(-c, 0.34) }, 139.4 + (if c > 0.0 { 5.8 } else { 3.0 }) * c)
+    // out first, then up: the sides are rolled like a gutter
+    let far = std.f32.lerp(s, (1.62 * s).sin(), round)
+    let rise = 8.2 * std.f32.pow(s, 2.0) - 2.2 * (3.1415927 * std.f32.pow(s, 0.8)).sin()
+    let z = std.f32.lerp(a.z, b.z, s) + round * rise + 0.5 * c * c * (3.1415927 * s).sin() + (if c > 0.0 { 1.3 * c * c } else { 0.4 * c * c }) * (sstep(0.60, 1.0, s) - sstep(0.0, 0.45, s))
+    v3(std.f32.lerp(a.x, b.x, far), std.f32.lerp(a.y, b.y, s), z)
+}
+
+priv fn crown_at(g: f32, t: f32) -> Vec3 {
+    let my = 0.5 * (HAT_AHEAD + HAT_BACK)
+    let hy = 0.5 * (HAT_AHEAD - HAT_BACK)
+    let c = g.cos()
+    let side = g.sin()
+    // t: 0 the foot, 0.7 the shoulder, 1 the middle of the top
+    let r = table_at([(0.0, 1.0), (0.25, 0.93), (0.45, 0.83), (0.60, 0.70), (0.74, 0.52), (0.88, 0.27), (1.0, 0.0)], t)
+    let z = table_at([(0.0, 0.0), (0.25, 0.36), (0.45, 0.65), (0.60, 0.83), (0.74, 0.95), (0.88, 1.0), (1.0, 1.0)], t)
+    let foot = brim_at(g, 0.0)
+    let x = HAT_HALF * side * r
+    let y = my + hy * c * r - 0.9 * z
+    let top: f32 = 154.8
+    let h = foot.z + (top - foot.z) * z + 0.17 * (y - my) * sstep(0.35, 0.8, t)
+    // the crease along the top and a dent on each side in front
+    let crease = 1.9 * sstep(2.6, 0.0, x.abs()) * sstep(0.62, 0.86, t) * sstep(8.5, 4.0, (y - my).abs())
+    let dent = 0.45 * sstep(0.45, 0.70, t) * (1.0 - sstep(0.80, 0.95, t)) * std.f32.max(0.0, 1.0 - ((g.abs() - 0.95) / 0.5) * ((g.abs() - 0.95) / 0.5))
+    let oval = ((g.abs() - 1.62) / 0.80) * ((g.abs() - 1.62) / 0.80) + ((t - 0.56) / 0.21) * ((t - 0.56) / 0.21)
+    let hollow = sstep(1.0, 0.45, oval)
+    v3(x * (1.0 - 0.22 * dent - 0.24 * hollow), y, h - crease - 0.8 * dent)
+}
+
+/// The place of the crown that is seen at `x`, `z` from before, or from behind.
+priv fn on_crown(fore: bool, x: f32, z: f32) -> Vec3 {
+    let g: f32 = 0.0
+    let t: f32 = 0.3
+    for _ in 0..12 {
+        let lo: f32 = 0.0
+        let hi: f32 = 0.88
+        for _ in 0..14 { let m = 0.5 * (lo + hi); if crown_at(if fore { g } else { 3.1415927 - g }, m).z < z { lo = m } else { hi = m } }
+        t = 0.5 * (lo + hi)
+        let a: f32 = -1.5
+        let b: f32 = 1.5
+        for _ in 0..14 { let m = 0.5 * (a + b); if crown_at(if fore { m } else { 3.1415927 - m }, t).x < x { a = m } else { b = m } }
+        g = 0.5 * (a + b)
+    }
+    crown_at(if fore { g } else { 3.1415927 - g }, t)
+}
+
+/// A cowboy's hat with its cord, conchos and beaded crosses.
+priv fn cow_hat(head: u64) -> Vec<Wear> needs { std.tasks.Tasks } {
+    let p = empty_part()
+    let rings: Vec<Vec3> = []
+    let round: fn(u64) -> f32 = { j => let g = 6.2831853 * j.to_f32() / HAT_M.to_f32(); if g > 3.1415927 { g - 6.2831853 } else { g } }
+    for i in 0..=26 { for j in 0..HAT_M { rings.push(crown_at(round(j), 1.0 - i.to_f32() / 26.0)) } }
+    add_rings(mut p, rings, HAT_M, true, false)
+    let rim = empty_part()
+    rings = []
+    for i in 0..=14 { for j in 0..HAT_M { rings.push(brim_at(round(j), i.to_f32() / 14.0)) } }
+    for i in 0..=14 { for j in 0..HAT_M { let q = brim_at(round(j), 1.0 - i.to_f32() / 14.0); rings.push(v3(q.x, q.y, q.z - 0.28)) } }
+    add_rings(mut rim, rings, HAT_M, true, false)
+    let shell = Shell { pos: p.pos.clone(), under: p.pos.clone(), out: normals_of(p.pos, p.tri), arm: Vec.filled(p.pos.len(), 0.0), down: Vec.filled(p.pos.len(), 0.0), held: hung(p.pos.len(), head), tri: p.tri.clone() }
+    let piece = piece_of([shell])
+    let maps = leather_maps(piece, v3(0.012, 0.0115, 0.0115))
+    let brim = piece_of([Shell { pos: rim.pos.clone(), under: rim.pos.clone(), out: normals_of(rim.pos, rim.tri), arm: Vec.filled(rim.pos.len(), 0.0), down: Vec.filled(rim.pos.len(), 0.0), held: hung(rim.pos.len(), head), tri: rim.tri.clone() }])
+    let plain_leather = leather_maps(brim, v3(0.017, 0.016, 0.016))
+    let steel = empty_part()
+    for way in [1.0f32, -1.0] {
+        let cord: Vec<Vec3> = []
+        for j in 0..240 {
+            let g = 6.2831853 * j.to_f32() / 240.0
+            let t = g * 34.0
+            let q = brim_at(if g > 3.1415927 { g - 6.2831853 } else { g }, 1.0)
+            cord.push(v_add(q, v3(way * 0.10 * t.cos() * g.sin(), way * 0.10 * t.cos() * g.cos(), way * 0.12 * t.sin() - 0.1)))
+        }
+        add_cord(mut steel, cord, 0.10, 0.10, { k => v3(0.0, 0.0, 1.0) }, false, true)
+    }
+    // conchos under the curled sides
+    for side in [1.0f32, -1.0] { for g in [0.95f32, 1.25, 1.58, 1.90, 2.20] {
+        let q = brim_at(side * g, 0.80)
+        let e = brim_at(side * g, 0.92)
+        let b = brim_at(side * (g + 0.08), 0.80)
+        let u = v_norm(v_sub(e, q))
+        let v = v_norm(v_sub(b, q))
+        let n = v_norm(v_cross(u, v))
+        if n.x * side < 0.0 { n = v_scale(n, -1.0) }
+        add_lump(mut steel, v_add(v3(q.x, q.y, q.z - 0.14), v_scale(n, 0.22)), v_scale(u, 0.62), v_scale(v, 0.62), v_scale(n, 0.20), 2.0)
+    } }
+    // the studs in the middle of both crosses
+    for g in [0.0f32, 3.1415927] { let q = crown_at(g, 0.29); let c = g.cos(); add_lump(mut steel, v3(q.x, q.y + 0.1 * c, q.z), v3(0.62, 0.0, 0.0), v3(0.0, 0.42, 0.0), v3(0.0, 0.0, 0.62), 2.0) }
+    // and their beads: an outline each, and rows through the middle; points of the sheet from that stud
+    let rows: [Vec<(f32, f32)>; 6] = [
+        [(0.0, 28.0), (-14.5, 28.0), (-9.0, 10.0), (-9.0, 6.0), (-26.0, 6.0), (-31.0, -4.0), (-28.0, -15.0), (-10.0, -8.5), (-12.0, -20.0), (0.0, -20.0)],
+        [(-6.0, 0.0), (-30.0, -4.0)], [(0.0, 25.0), (0.0, -18.0)],
+        [(0.0, 31.0), (-14.0, 31.0), (-9.0, 10.0), (-26.0, 9.5), (-31.0, 0.0), (-25.0, -11.0), (-9.0, -7.0), (-11.0, -23.0), (0.0, -30.0)],
+        [(-6.0, 0.0), (-29.0, 0.0)], [(0.0, 27.0), (0.0, -26.0)]]
+    for r in 0..6 {
+        let g0: f32 = if r < 3 { 0.0 } else { 3.1415927 }
+        let c = crown_at(g0, 0.29)
+        let fine = r % 3 == 0
+        let w = rows[r].clone()
+        let run: f32 = 0.0
+        for k in 1..w.len() {
+            let a = w[k - 1]
+            let b = w[k]
+            let long = ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt()
+            while run < long {
+                let u = run / long
+                let x = std.f32.lerp(a.0, b.0, u) / VALE_PX
+                let z = c.z + std.f32.lerp(a.1, b.1, u) / VALE_PX
+                for side in [1.0f32, -1.0] {
+                    if side < 0.0 && x.abs() < 0.05 { continue }
+                    let q = on_crown(g0 == 0.0, side * x, z)
+                    let n = v_norm(v_cross(v_sub(on_crown(g0 == 0.0, side * x + 0.2, z), q), v_sub(on_crown(g0 == 0.0, side * x, z + 0.2), q)))
+                    if n.y * g0.cos() < 0.0 { n = v_scale(n, -1.0) }
+                    let across = v_norm(v_cross(n, v3(0.0, 0.0, 1.0)))
+                    let size: f32 = if fine { 0.17 } else { 0.21 }
+                    add_lump(mut steel, v_add(q, v_scale(n, 0.04)), v_scale(across, size), v_scale(v_cross(across, n), size), v_scale(n, size), 2.0)
+                }
+                run += if fine { 1.95 } else { 4.2 }
+            }
+            run -= long
+        }
+    }
+    [Wear { name: "hat", part: piece.part, held: piece.held, maps, kind: SURF_LEATHER }, Wear { name: "brim", part: brim.part, held: brim.held, maps: plain_leather, kind: SURF_LEATHER }, Wear { name: "hat cord and conchos", held: hung(steel.pos.len(), head), part: steel, maps: plain(v_scale(STEEL, 1.25)), kind: SURF_METAL }]
+}
+
+/// Hair under the hat lies flat.
+priv fn under_hat(mut h: Strands, head: Head) {
+    let my = 0.5 * (HAT_AHEAD + HAT_BACK)
+    let hy = 0.5 * (HAT_AHEAD - HAT_BACK)
+    for i in 0..h.pts.len() {
+        let q = h.pts[i]
+        let c = (q.y - my) / hy
+        let foot = 142.3 + 2.6 * c - 2.2
+        // at the temples it is let go at once, behind it stays pressed for longer
+        let low = foot - std.f32.lerp(5.0, 12.0, sstep(2.0, -3.0, q.y))
+        if q.z < low { continue }
+        let k = sstep(low, foot + 0.4, q.z)
+        let t = unit01((q.z - foot) / (154.0 - foot))
+        let r = 0.90 * table_at([(0.0, 1.0), (0.44, 0.93), (0.78, 0.82), (0.92, 0.64), (1.0, 0.4)], t)
+        let f = ((q.x / HAT_HALF) * (q.x / HAT_HALF) + c * c).sqrt()
+        if f > r { let g = std.f32.lerp(1.0, r / f, k); h.pts[i] = v3(q.x * g, my + (q.y - my) * g, q.z) }
+        if h.pts[i].z > 151.0 { h.pts[i].z = 151.0 }
+        // never into her head
+        let e = v_sub(v_sub(h.pts[i], head.o), CORE)
+        let least = skull_at(head, v_norm(e)) + 0.10 + 0.25 * rnd(i / h.k, 561)
+        if v_len(e) < least && q.z < foot + 1.0 { h.pts[i] = v_add(head.o, v_add(CORE, v_scale(v_norm(e), least))) }
+    }
+}

@@ -1,0 +1,241 @@
+namespace blood_render
+
+// Which bones hold which skin, by how far away they are through the body: a hand beside a hip does not hold it.
+//
+// Ported from Unreal Engine 5.9 (Unreal Engine EULA): GeometryProcessing, Operations/SkinWeightBinding.cpp, the
+// geodesic voxel binding. Changes: inside is told by looking out along six
+// directions instead of a winding number, the bone groups of its constrained mode are the bones that run
+// through each separate piece, bones without children get a tip of their own, a limb
+// holds nothing on the other side of the body, and pieces that touch no bone go by straight distance.
+
+const BIND_CELLS: f32 = 192.0       // along the longest side
+const BIND_STIFF: f32 = 1.0           // Unreal starts at 0.2, which lets hips hold half the thigh
+
+/// Weight of a bone at distance `d`, as a share of the body's size.
+@inline
+priv fn pull_at(d: f32) -> f32 {
+    let x = std.f32.max(1e-4, d)
+    let k = 1.0 / ((1.0 - BIND_STIFF) * x + BIND_STIFF * x * x)
+    k * k
+}
+
+@derive(Copy)
+priv struct Voxels {
+    lo: Vec3
+    cell: f32
+    nx: u64
+    ny: u64
+}
+
+@inline
+priv fn voxel_at(g: Voxels, p: Vec3) -> u64 {
+    (((p.z - g.lo.z) / g.cell).to_u64() * g.ny + ((p.y - g.lo.y) / g.cell).to_u64()) * g.nx + ((p.x - g.lo.x) / g.cell).to_u64()
+}
+
+@inline
+priv fn along_axis(p: Vec3, axis: u64) -> f32 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+/// Look from every voxel both ways along an axis: a vote for each way that leaves the body more often than it
+/// enters it. A sleeve open at its ends is still seen as closed from four of the six sides.
+priv fn vote_inside(mut votes: Vec<u8>, pos: [Vec3], tris: [Tri], g: Voxels, nz: u64, axis: u64) {
+    let size: [u64; 3] = [g.nx, g.ny, nz]
+    let step: [u64; 3] = [1, g.nx, g.nx * g.ny]
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    let turn: Vec<i16> = Vec.filled(g.nx * g.ny * nz, 0)
+    for t in tris {
+        let a = v_scale(v_sub(pos[t.a.to_u64()], g.lo), 1.0 / g.cell)
+        let b = v_scale(v_sub(pos[t.b.to_u64()], g.lo), 1.0 / g.cell)
+        let c = v_scale(v_sub(pos[t.c.to_u64()], g.lo), 1.0 / g.cell)
+        let au = along_axis(a, u)
+        let av = along_axis(a, v)
+        let bu = along_axis(b, u) - au
+        let bv = along_axis(b, v) - av
+        let cu = along_axis(c, u) - au
+        let cv = along_axis(c, v) - av
+        let det = bu * cv - bv * cu
+        if det.abs() < 1e-9 { continue }
+        for y in (av + std.f32.min(0.0, std.f32.min(bv, cv))).to_u64()..=(av + std.f32.max(0.0, std.f32.max(bv, cv))).to_u64() {
+            for x in (au + std.f32.min(0.0, std.f32.min(bu, cu))).to_u64()..=(au + std.f32.max(0.0, std.f32.max(bu, cu))).to_u64() {
+                // not the very middle, where edges of tidy meshes run
+                let px = x.to_f32() + 0.5137 - au
+                let py = y.to_f32() + 0.4871 - av
+                let k1 = (px * cv - py * cu) / det
+                let k2 = (bu * py - bv * px) / det
+                if k1 < 0.0 || k2 < 0.0 || k1 + k2 >= 1.0 { continue }
+                let deep = along_axis(a, axis) + (along_axis(b, axis) - along_axis(a, axis)) * k1 + (along_axis(c, axis) - along_axis(a, axis)) * k2
+                let q = x * step[u] + y * step[v] + deep.to_u64() * step[axis]
+                turn[q] = turn[q] + (if det > 0.0 { 1 } else { -1 })
+            }
+        }
+    }
+    for y in 0..size[v] { for x in 0..size[u] {
+        let base = x * step[u] + y * step[v]
+        let all: i16 = 0
+        for d in 0..size[axis] { all += turn[base + d * step[axis]] }
+        let before: i16 = 0
+        for d in 0..size[axis] {
+            let q = base + d * step[axis]
+            before += turn[q]
+            if before != 0 { votes[q] += 1 }
+            if before != all { votes[q] += 1 }
+        }
+    } }
+}
+
+/// For every point the first point of the piece it is part of; points that lie on each other count as joined.
+priv fn pieces(pos: [Vec3], tris: [Tri]) -> Vec<u32> {
+    let up: Vec<u32> = []
+    let same: Map<u64, u32> = Map.new<u64, u32>()
+    for i in 0..pos.len() {
+        let p = pos[i]
+        let key = (((p.x + 10.0) * 50000.0 + 0.5).to_u64() << 42) | (((p.y + 10.0) * 50000.0 + 0.5).to_u64() << 21) | ((p.z + 10.0) * 50000.0 + 0.5).to_u64()
+        let hit = same.lookup(key) ?? i.to_u32()
+        if hit.to_u64() == i { same.insert(key, hit) }
+        up.push(hit)
+    }
+    for t in tris { for e in [(t.a, t.b), (t.b, t.c)] {
+        let a = top_of(up, e.0)
+        let b = top_of(up, e.1)
+        if a < b { up[b.to_u64()] = a } else { up[a.to_u64()] = b }
+    } }
+    for i in 0..pos.len() { up[i] = top_of(up, i.to_u32()) }
+    up
+}
+
+/// Weights for the points `pos` of a body with the surface `tris`. A bone reaches from its joint to those of its
+/// children, or to its place in `tips` if it has none.
+pub fn bind_through(pos: [Vec3], tris: [Tri], bones: [Bone], tips: [Vec3]) -> Vec<Held> {
+    let nb = bones.len()
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    for p in pos {
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    }
+    let size = v_sub(hi, lo)
+    let whole = std.f32.max(1e-6, v_len(size))
+    let cell = std.f32.max(size.x, std.f32.max(size.y, size.z)) / BIND_CELLS + 1e-6
+    lo = v_sub(lo, v3(cell * 1.5, cell * 1.5, cell * 1.5))          // an empty layer all round
+    let nx = (size.x / cell).to_u64() + 4
+    let ny = (size.y / cell).to_u64() + 4
+    let nz = (size.z / cell).to_u64() + 4
+    let total = nx * ny * nz
+    let g = Voxels { lo, cell, nx, ny }
+
+    // 0 inside, 1 surface, 2 outside
+    let votes: Vec<u8> = Vec.filled(total, 0)
+    for axis in 0..3 { vote_inside(mut votes, pos, tris, g, nz, axis) }
+    let kind: Vec<u8> = Vec.filled(total, 2)
+    for i in 0..total { if votes[i] >= 4 { kind[i] = 0 } }
+    for t in tris {
+        let a = pos[t.a.to_u64()]
+        let b = v_sub(pos[t.b.to_u64()], a)
+        let c = v_sub(pos[t.c.to_u64()], a)
+        let long = std.f32.max(v_len(b), std.f32.max(v_len(c), v_len(v_sub(b, c))))
+        let n = (long / cell * 2.5).to_u64() + 1
+        for i in 0..=n { for j in 0..=(n - i) {
+            kind[voxel_at(g, v_add(a, v_add(v_scale(b, i.to_f32() / n.to_f32()), v_scale(c, j.to_f32() / n.to_f32()))))] = 1
+        } }
+    }
+    for p in pos { kind[voxel_at(g, p)] = 1 }
+
+    let steps: Vec<(i64, f32)> = []
+    for z in 0..3 { for y in 0..3 { for x in 0..3 {
+        if x == 1 && y == 1 && z == 1 { continue }
+        let l = v_len(v3(x.to_f32() - 1.0, y.to_f32() - 1.0, z.to_f32() - 1.0)) * cell
+        steps.push((((z.to_i64() - 1) * ny.to_i64() + y.to_i64() - 1) * nx.to_i64() + x.to_i64() - 1, l))
+    } } }
+
+    // a body in pieces: each is held by the bones that run through it
+    let piece = pieces(pos, tris)
+    let from: Vec<Vec3> = Vec.filled(pos.len(), v3(1e9, 1e9, 1e9))
+    let upto: Vec<Vec3> = Vec.filled(pos.len(), v3(-1e9, -1e9, -1e9))
+    for i in 0..pos.len() {
+        let k = piece[i].to_u64()
+        let p = pos[i]
+        from[k] = v3(std.f32.min(from[k].x, p.x), std.f32.min(from[k].y, p.y), std.f32.min(from[k].z, p.z))
+        upto[k] = v3(std.f32.max(upto[k].x, p.x), std.f32.max(upto[k].y, p.y), std.f32.max(upto[k].z, p.z))
+    }
+    let through: Vec<bool> = Vec.filled(pos.len() * nb, false)
+    let w: Vec<f32> = Vec.filled(pos.len() * nb, 0.0)
+    for b in 0..nb {
+        let ends: Vec<Vec3> = []
+        for k in bones { if k.parent == b.to_i32() { ends.push(k.rest) } }
+        if ends.len() == 0 { ends.push(tips[b]) }
+        let far: Vec<f32> = Vec.filled(total, 1e9)
+        let line: Vec<u64> = []
+        for e in ends {
+            let n = (v_len(v_sub(e, bones[b].rest)) / cell * 2.0).to_u64() + 1
+            for i in 0..=n {
+                let p = v_mix(bones[b].rest, e, i.to_f32() / n.to_f32())
+                for k in 0..pos.len() {
+                    if piece[k].to_u64() == k && p.x >= from[k].x && p.y >= from[k].y && p.z >= from[k].z && p.x <= upto[k].x && p.y <= upto[k].y && p.z <= upto[k].z { through[k * nb + b] = true }
+                }
+                if p.x < lo.x + cell || p.y < lo.y + cell || p.z < lo.z + cell || p.x > hi.x || p.y > hi.y || p.z > hi.z { continue }
+                let q = voxel_at(g, p)
+                if far[q] > 0.0 { far[q] = 0.0; line.push(q) }
+            }
+        }
+        let head: u64 = 0
+        while head < line.len() {
+            let q = line[head]
+            head += 1
+            let d = far[q]
+            for s in steps {
+                let r = q.to_i64() + s.0
+                // the empty layer keeps this inside the grid, except round a bone that sticks out
+                if r < 0 || r >= total.to_i64() { continue }
+                let to = r.to_u64()
+                if kind[to] == 2 || far[to] <= d + s.1 { continue }
+                far[to] = d + s.1
+                line.push(to)
+            }
+        }
+        let side = bones[b].rest.x
+        for i in 0..pos.len() {
+            // thighs touch: still neither leg holds the other
+            if (side < -0.04 && pos[i].x > 0.01) || (side > 0.04 && pos[i].x < -0.01) { continue }
+            let q = voxel_at(g, pos[i])
+            let mid = v_add(lo, v3((q % nx).to_f32() * cell, (q / nx % ny).to_f32() * cell, (q / (nx * ny)).to_f32() * cell))
+            let d = far[q] + v_len(v_sub(pos[i], v_add(mid, v3(cell * 0.5, cell * 0.5, cell * 0.5))))
+            if far[q] > 1e8 {
+                d = 1e9
+                for e in ends { d = std.f32.min(d, seg_dist(pos[i], bones[b].rest, e)) }
+                // a bone that is out of reach counts for nothing beside one that is not
+                w[i * nb + b] = -pull_at(d / whole)
+            } else { w[i * nb + b] = pull_at(d / whole) }
+        }
+    }
+    let out: Vec<Held> = Vec.with_capacity(pos.len())
+    for i in 0..pos.len() {
+        let mine: Vec<f32> = w[i * nb..(i + 1) * nb].to_vec()
+        let k = piece[i].to_u64() * nb
+        let own = false
+        for b in 0..nb { if through[k + b] && mine[b] > 0.0 { own = true } }
+        if own { for b in 0..nb { if !through[k + b] { mine[b] = 0.0 } } }
+        let reached = false
+        for x in mine { if x > 0.0 { reached = true } }
+        for b in 0..nb { mine[b] = if reached { std.f32.max(0.0, mine[b]) } else { -mine[b] } }
+        out.push(held_strongest(mine))
+    }
+    out
+}
+
+test "skin is held by the bone inside it, not by one nearer through the air" {
+    // two rods side by side, 6 cm apart, joined at the top
+    let m = empty_mesh()
+    add_tube(mut m, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0.05, 0.05, 0.05, 0.05, 20, 12, 0)
+    add_tube(mut m, v3(0.12, 0.0, 0.0), v3(0.12, 0.0, 1.0), 0.02, 0.02, 0.02, 0.02, 20, 12, 0)
+    add_tube(mut m, v3(-0.02, 0.0, 0.97), v3(0.14, 0.0, 0.97), 0.03, 0.03, 0.03, 0.03, 8, 12, 0)
+    let bones: Vec<Bone> = [Bone { parent: -1, rest: v3(-0.03, 0.0, 0.9) }, Bone { parent: -1, rest: v3(0.12, 0.0, 0.9) }]
+    let held = bind_through(m.pos, m.tris, bones, [v3(-0.03, 0.0, 0.05), v3(0.12, 0.0, 0.05)])
+    let seen: u64 = 0
+    for i in 0..m.pos.len() {
+        let p = m.pos[i]
+        if p.z > 0.4 || p.z < 0.1 || p.x < 0.045 || p.x > 0.06 { continue }       // the thick rod's side to the thin one
+        seen += 1
+        assert held[i].b[0] == 0 && held[i].w[0] > 0.9
+    }
+    assert seen > 3
+}

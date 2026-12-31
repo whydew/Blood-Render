@@ -1,0 +1,412 @@
+namespace blood_render
+
+// One of our people as a MetaHuman: Epic's head and body meshes laid onto her skin, bones and all.
+//
+// Ported from MetaHuman Maker at dfd4c40, MIT licence: create_metahuman/mesh_ops.py (`_solve_wrap`: marks first, then
+// step by step onto the nearest skin that faces the same way, keeping the mesh even) and geometry.py. Changes: the marks
+// are found instead of placed by hand, she is bent into MetaHuman's stance first so that its bones keep their turns,
+// the skins meet coarse to fine, hands keep Epic's shape at her size, and everything under the skin follows it.
+
+const WRAP_CLOTH: f32 = 0.2         // centimetres from the outside of cloth to the skin under it
+
+pub struct Wrapped {
+    pub face: Vec<Vec3>         // every vertex of every mesh of the face file
+    pub face_bones: Vec<Vec3>
+    pub body: Vec<Vec3>
+    pub body_bones: Vec<Vec3>
+    pub off: f32                // how far the skins lie apart on average, metres
+    pub folded: u64             // triangles turned over
+}
+
+/// Turn that takes direction `u` to `v`, as the places of the axes.
+priv fn turn_onto(u: Vec3, v: Vec3) -> [Vec3; 3] {
+    let k = v_cross(u, v)
+    let c = 1.0 + v_dot(u, v)
+    if c < 1e-4 { return [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)] }
+    let f: fn(Vec3, Vec3, f32) -> Vec3 = { p, k, c => v_add(p, v_add(v_cross(k, p), v_scale(v_cross(k, v_cross(k, p)), 1.0 / c))) }
+    [f(v3(1.0, 0.0, 0.0), k, c), f(v3(0.0, 1.0, 0.0), k, c), f(v3(0.0, 0.0, 1.0), k, c)]
+}
+
+priv fn dna_bone(d: Dna, name: str) -> Vec3 fails { Err } {
+    for i in 0..d.names.len() { if d.names[i] == name { return v_scale(d.bones[i].rest, 100.0) } }
+    fail Err { msg: "the DNA file has no bone $name" }
+}
+
+priv fn hand_bone(n: str) -> bool {
+    for w in ["hand_", "thumb_", "index_", "middle_", "ring_", "pinky_", "wrist_"] { if n.starts_with(w) { return true } }
+    false
+}
+
+/// The point furthest from `from` among those `held` says yes to.
+priv fn furthest(pos: [Vec3], yes: [bool], from: Vec3) -> Vec3 {
+    let best = from
+    for i in 0..pos.len() { if yes[i] && v_len(v_sub(pos[i], from)) > v_len(v_sub(best, from)) { best = pos[i] } }
+    best
+}
+
+priv fn skin_normals(pos: [Vec3], tris: [Tri], same: [u32]) -> Vec<Vec3> {
+    let n: Vec<Vec3> = Vec.filled(pos.len(), v3(0.0, 0.0, 0.0))
+    for t in tris {
+        let f = v_cross(v_sub(pos[t.b.to_u64()], pos[t.a.to_u64()]), v_sub(pos[t.c.to_u64()], pos[t.a.to_u64()]))
+        for i in [t.a, t.b, t.c] { let k = same[i.to_u64()].to_u64(); n[k] = v_add(n[k], f) }
+    }
+    let out: Vec<Vec3> = Vec.with_capacity(pos.len())
+    for i in 0..pos.len() { out.push(v_norm(n[same[i].to_u64()])) }
+    out
+}
+
+/// How far the neighbours of a point have moved on average.
+priv fn calm(at: [Vec3], rest: [Vec3], near: [u32]) -> Vec3 {
+    let sum = v3(0.0, 0.0, 0.0)
+    for j in near { sum = v_add(sum, v_sub(at[j.to_u64()], rest[j.to_u64()])) }
+    v_scale(sum, 1.0 / std.f32.max(1.0, near.len().to_f32()))
+}
+
+/// Move `pos` as the skin round it moves by `by`: broad where the skin is far, close where it is near.
+priv fn moved_with(pos: [Vec3], skin: [Vec3], by: [Vec3]) -> Vec<Vec3> needs { std.tasks.Tasks } {
+    std.tasks.par_map(pos, { p =>
+        let sum = v3(0.0, 0.0, 0.0)
+        let all: f32 = 0.0
+        for i in 0..skin.len() {
+            let d = v_sub(skin[i], p)
+            let q = v_dot(d, d) + 0.04
+            let w = 1.0 / (q * q)
+            sum = v_add(sum, v_scale(by[i], w))
+            all += w
+        }
+        v_add(p, v_scale(sum, 1.0 / all))
+    })
+}
+
+/// Lay the meshes of `face` and `body` onto the person `m` (metres, the slots of `carry`) with the bones `rig`.
+/// `own_joints`: her elbows and wrists are where `rig` has them; otherwise they are put where MetaHuman has them on an
+/// arm as long as hers.
+pub fn wrap_human(m: Mesh, rig: Rig, own_joints: bool, face: Dna, body: Dna) -> Wrapped needs { std.tasks.Tasks } fails { Err } {
+    // the two skins as one
+    let from: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    let hand: Vec<f32> = []
+    let split: u64 = 0
+    let face_tris: u64 = 0
+    let eyes = empty_mesh()
+    for pass in 0..2 { for p in (if pass == 0 { face.parts } else { body.parts }) {
+        if !p.fine { continue }
+        if pass == 0 && (p.name.contains("eyeLeft") || p.name.contains("eyeRight")) {
+            let base = eyes.pos.len().to_u32()
+            for q in p.mesh.pos { eyes.pos.push(v_scale(q, 100.0)) }
+            for t in p.mesh.tris { eyes.tris.push(Tri { a: t.a + base, b: t.b + base, c: t.c + base, mat: if p.name.contains("eyeLeft") { SLOT_EYE_L } else { SLOT_EYE_R } }) }
+        }
+        if pass == 0 && !p.name.contains("head") { continue }
+        let base = from.len().to_u32()
+        for i in 0..p.mesh.pos.len() {
+            from.push(v_scale(p.mesh.pos[i], 100.0))
+            let w: f32 = 0.0
+            if pass == 1 { for k in 0..4 { if hand_bone(body.names[p.held[i].b[k].to_u64()]) { w += p.held[i].w[k] } } }
+            hand.push(w)
+        }
+        for t in p.mesh.tris { tris.push(Tri { a: t.a + base, b: t.b + base, c: t.c + base, mat: SLOT_FACE }) }
+        if pass == 0 { split = from.len(); face_tris = tris.len() }
+    } }
+    if split == 0 || split == from.len() { fail Err { msg: "one of the DNA files has no head or no body" } }
+    // the neck ends on the same points in both files, but for a few hundredths of a millimetre
+    let shell = nearby(from, tris[..face_tris], 0.8)
+    for i in split..from.len() {
+        if nearest_spot(shell, from[i], 0.01) is .Some(h) {
+            for k in [h.tri.a, h.tri.b, h.tri.c] { if v_len(v_sub(from[k.to_u64()], from[i])) < 0.01 { from[i] = from[k.to_u64()] } }
+        }
+    }
+    let ids: Vec<u32> = []
+    for i in 0..from.len() { ids.push(i.to_u32()) }
+    let same = one_place(from, ids)
+
+    // her, bent into the stance of the bones
+    let to: Vec<Vec3> = []
+    for p in m.pos { to.push(v_scale(p, 100.0)) }
+    let marks_a: Vec<Vec3> = []
+    let marks_b: Vec<Vec3> = []
+    let turns: Vec<([Vec3; 3], Vec3, Vec3)> = Vec.filled(NUM_BONES, ([v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)], v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)))
+    let hands: Vec<(Vec3, Vec3, f32)> = []
+    for side in 0..2 {
+        let l = if side == 0 { "l" } else { "r" }
+        // the arm: her joints lie where MetaHuman has them between shoulder and fingertip
+        let k0 = if side == 0 { BONE_UPPERARM_L } else { BONE_UPPERARM_R }
+        let a = [dna_bone(body, "upperarm_$l")?, dna_bone(body, "lowerarm_$l")?, dna_bone(body, "hand_$l")?]
+        let mine: Vec<bool> = []
+        for i in 0..from.len() { mine.push(hand[i] > 0.5 && from[i].x * a[2].x > 0.0) }
+        let tip_a = furthest(from, mine, a[2])
+        let hers: Vec<bool> = []
+        for i in 0..to.len() { hers.push(i < rig.held.len() && rig.held[i].b[0].to_u64() == k0 + 2 && rig.held[i].w[0] > 0.5) }
+        let s = v_scale(rig.bones[k0].rest, 100.0)
+        let bend = v_scale(rig.bones[k0 + 1].rest, 100.0)
+        let tip = furthest(to, hers, bend)
+        let long = [v_len(v_sub(a[1], a[0])), v_len(v_sub(a[2], a[1])), v_len(v_sub(tip_a, a[2]))]
+        let k = (v_len(v_sub(bend, s)) + v_len(v_sub(tip, bend))) / (long[0] + long[1] + long[2])
+        let e = v_add(s, v_scale(v_norm(v_sub(bend, s)), long[0] * k))
+        let w = v_add(e, v_scale(v_norm(v_sub(tip, e)), long[1] * k))
+        if own_joints {
+            e = bend
+            w = v_scale(rig.bones[k0 + 2].rest, 100.0)
+            k = v_len(v_sub(tip, w)) / long[2]
+        }
+        let r1 = turn_onto(v_norm(v_sub(e, s)), v_norm(v_sub(a[1], a[0])))
+        let r2 = turn_onto(v_norm(v_sub(if own_joints { w } else { tip }, e)), v_norm(v_sub(a[2], a[1])))
+        let e2 = v_add(s, dna_turned(v_sub(e, s), r1, 1.0))
+        let w2 = v_add(e2, dna_turned(v_sub(w, e), r2, 1.0))
+        turns[k0] = (r1, s, s)
+        turns[k0 + 1] = (r2, e, e2)
+        turns[k0 + 2] = if own_joints { (turn_onto(v_norm(v_sub(tip, w)), v_norm(v_sub(tip_a, a[2]))), w, w2) } else { (r2, e, e2) }
+        hands.push((a[2], w2, k))
+        for q in [(a[0], s), (a[1], e2), (a[2], w2), (tip_a, v_add(w2, v_scale(v_sub(tip_a, a[2]), k)))] { marks_a.push(q.0); marks_b.push(q.1) }
+        // the leg; the foot stays level
+        let j0 = if side == 0 { BONE_THIGH_L } else { BONE_THIGH_R }
+        let g = [dna_bone(body, "thigh_$l")?, dna_bone(body, "calf_$l")?, dna_bone(body, "foot_$l")?]
+        let h = [v_scale(rig.bones[j0].rest, 100.0), v_scale(rig.bones[j0 + 1].rest, 100.0), v_scale(rig.bones[j0 + 2].rest, 100.0)]
+        let q1 = turn_onto(v_norm(v_sub(h[1], h[0])), v_norm(v_sub(g[1], g[0])))
+        let q2 = turn_onto(v_norm(v_sub(h[2], h[1])), v_norm(v_sub(g[2], g[1])))
+        let h1 = v_add(h[0], dna_turned(v_sub(h[1], h[0]), q1, 1.0))
+        let h2 = v_add(h1, dna_turned(v_sub(h[2], h[1]), q2, 1.0))
+        turns[j0] = (q1, h[0], h[0])
+        turns[j0 + 1] = (q2, h[1], h1)
+        turns[j0 + 2].1 = h[2]
+        turns[j0 + 2].2 = h2
+        for q in [(g[0], h[0]), (g[1], h1), (g[2], h2)] { marks_a.push(q.0); marks_b.push(q.1) }
+    }
+    // where cloth covers her there is no skin: it lies a little under the cloth
+    let sunk: Vec<bool> = Vec.filled(to.len(), false)
+    for t in m.tris { if t.mat == SLOT_TOP || t.mat == SLOT_LEGS { for i in [t.a, t.b, t.c] {
+        if !sunk[i.to_u64()] { sunk[i.to_u64()] = true; to[i.to_u64()] = v_sub(to[i.to_u64()], v_scale(m.nrm[i.to_u64()], WRAP_CLOTH)) }
+    } } }
+    for i in 0..std.num.min(to.len(), rig.held.len()) {
+        let p = to[i]
+        let q = v3(0.0, 0.0, 0.0)
+        for k in 0..4 {
+            let w = rig.held[i].w[k]
+            if w <= 0.0 { continue }
+            let t = turns[rig.held[i].b[k].to_u64()]
+            q = v_add(q, v_scale(v_add(t.2, dna_turned(v_sub(p, t.1), t.0, 1.0)), w))
+        }
+        to[i] = q
+    }
+
+    // marks of the face, and the first rough warp
+    let front: Vec<Tri> = []
+    let skin: Vec<Tri> = []
+    for t in m.tris {
+        if t.mat == SLOT_FACE || t.mat == SLOT_BODY || t.mat == SLOT_TOP || t.mat == SLOT_LEGS { skin.push(t) }
+        if t.mat == SLOT_FACE || t.mat == SLOT_EYE_L || t.mat == SLOT_EYE_R || t.mat == SLOT_RIM { front.push(t) }
+    }
+    let seen = from.clone()
+    seen.append_cloned(eyes.pos)
+    let look: Vec<Tri> = []
+    for t in tris { if t.a.to_u64() < split { look.push(t) } }
+    for t in eyes.tris { look.push(Tri { a: t.a + from.len().to_u32(), b: t.b + from.len().to_u32(), c: t.c + from.len().to_u32(), mat: t.mat }) }
+    let fa: Vec<Vec3> = face_marks(seen, look) ?? []
+    let fb: Vec<Vec3> = face_marks(to, front) ?? []
+    if fa.len() == 0 || fa.len() != fb.len() { fail Err { msg: "eyes, nose and lips could not be found from in front (${fa.len()} and ${fb.len()} marks)" } }
+    // the ears: where the head is widest between brow and lips
+    let ears: Vec<Vec3> = []
+    for side in [-1.0f32, 1.0] { for her in 0..2 {
+        let q = v3(0.0, 0.0, 0.0)
+        let f = if her == 0 { fa.clone() } else { fb.clone() }
+        for t in (if her == 0 { look } else { front }) { if t.mat == SLOT_FACE { for i in [t.a, t.b, t.c] {
+            let p = if her == 0 { seen[i.to_u64()] } else { to[i.to_u64()] }
+            if p.z > f[10].z && p.z < f[0].z + 2.5 && p.x * side > q.x * side { q = p }
+        } } }
+        ears.push(q)
+        if her == 0 { marks_a.push(q) } else { marks_b.push(q) }
+    } }
+    marks_a.append_cloned(fa)
+    marks_b.append_cloned(fb)
+    let warp = warp_from(marks_a, marks_b)
+    let at = std.tasks.par_map(from, { p => warped(warp, p) })
+
+    // skin nobody sees from in front (mouth, nostrils, behind the eyes) has nothing to lie on and follows the rest
+    let eye = v_mix(fa[0], fa[5], 0.5)
+    let view = front_view(seen, look, eye.x - 8.0, eye.z - 15.0, MARK_CM, 400, 500)
+    let inside: Vec<bool> = []
+    for i in 0..from.len() {
+        let p = from[i]
+        let hid = false
+        if i < split && (p.x - eye.x).abs() < 5.0 && p.z > fa[fa.len() - 3].z && p.z < eye.z + 1.6 && p.y > eye.y - 7.0 {
+            let y = view.ahead[((p.z - view.z0) / MARK_CM).to_u64() * view.w + ((p.x - view.x0) / MARK_CM).to_u64()]
+            hid = y - p.y > 0.22
+        }
+        // and ears are too folded to find their own skin
+        for k in 0..2 { let e = ears[k * 2]; hid = hid || (i < split && p.x * e.x > 0.0 && p.x.abs() > e.x.abs() - 1.7 && v_len(v_sub(p, e)) < 6.0) }
+        inside.push(hid)
+    }
+
+    // let the skins meet, coarse to fine
+    let grid = nearby(to, skin, 0.8)
+    let wear: Vec<Tri> = []
+    for t in skin { if t.mat == SLOT_TOP || t.mat == SLOT_LEGS { wear.push(t) } }
+    let cloth = nearby(to, wear, 0.8)
+    let free: Vec<u32> = []
+    for i in 0..from.len() { if !inside[i] && hand[i] < 0.3 { free.push(i.to_u32()) } }
+    for step in [(18.0f32, 7.0f32, 7u64), (12.0, 4.0, 7), (8.0, 2.2, 5), (4.0, 1.2, 3), (2.0, 0.7, 2)] {
+        let nrm = skin_normals(at, tris, same)
+        let some: Vec<u32> = []
+        for i in 0..free.len() { if i % step.2 == 0 { some.push(free[i]) } }
+        let pull = std.tasks.par_map(some, { i =>
+            let p = at[i.to_u64()]
+            if nearest_facing(grid, p, step.0, nrm[i.to_u64()], 0.6) is .Some(h) { (p, v_sub(h.p, p), true) } else { (p, p, false) }
+        })
+        let w = Warp { from: [], k: Vec.filled(4, v3(0.0, 0.0, 0.0)), pulls: [([], [], step.1)] }
+        for q in pull { if q.2 { w.pulls[0].0.push(q.0); w.pulls[0].1.push(q.1) } }
+        at = std.tasks.par_map(at, { p => warped(w, p) })
+    }
+
+    // hands keep Epic's shape at her size
+    for i in 0..from.len() { if hand[i] > 0.0 {
+        let h = hands[if from[i].x < 0.0 { 0 } else { 1 }]
+        at[i] = v_mix(at[i], v_add(h.1, v_scale(v_sub(from[i], h.0), h.2)), sstep(0.0, 0.6, hand[i]))
+    } }
+
+    let near: Vec<Vec<u32>> = []
+    for _ in from { near.push([]) }
+    for t in tris { for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+        let a = same[e.0.to_u64()]
+        let b = same[e.1.to_u64()]
+        near[a.to_u64()].push(b)
+        near[b.to_u64()].push(a)
+    } }
+    let rest = at.clone()
+    for turn in 0..14 {
+        let nrm = skin_normals(at, tris, same)
+        let next = std.tasks.par_map(ids, { i =>
+            let k = same[i.to_u64()].to_u64()
+            let p = at[k]
+            if inside[k] || hand[k] > 0.6 { return p }
+            if nearest_facing(grid, p, 1.5, nrm[k], 0.3) is .Some(h) { v_mix(p, h.p, 0.8 * (1.0 - hand[k])) } else { p }
+        })
+        let even: f32 = if turn < 12 { 0.5 } else { 0.15 }
+        at = std.tasks.par_map(ids, { i =>
+            let k = same[i.to_u64()].to_u64()
+            if hand[k] > 0.6 { return next[k] }
+            let d = calm(next, rest, near[k])
+            v_add(rest[k], v_mix(v_sub(next[k], rest[k]), d, if inside[k] { 1.0 } else { even }))
+        })
+    }
+    // no hem shows on skin
+    let worn = std.tasks.par_map(ids, { i =>
+        if hand[i.to_u64()] > 0.0 || wear.len() == 0 { return 0.0f32 }
+        if nearest_spot(cloth, at[i.to_u64()], 7.0) is .Some(h) { 0.6 * sstep(7.0, 1.0, h.far) } else { 0.0f32 }
+    })
+    for _ in 0..24 { at = std.tasks.par_map(ids, { i =>
+        let k = same[i.to_u64()].to_u64()
+        if worn[k] <= 0.0 || inside[k] { return at[k] }
+        let sum = v3(0.0, 0.0, 0.0)
+        for j in near[k] { sum = v_add(sum, at[j.to_u64()]) }
+        v_mix(at[k], v_scale(sum, 1.0 / near[k].len().to_f32()), worn[k])
+    }) }
+    for _ in 0..80 { at = std.tasks.par_map(ids, { i => let k = same[i.to_u64()].to_u64(); if inside[k] { v_add(rest[k], calm(at, rest, near[k])) } else { at[k] } }) }
+
+    let off: f32 = 0.0
+    for q in std.tasks.par_map(free, { i => if nearest_spot(grid, at[i.to_u64()], 6.0) is .Some(h) { h.far } else { 6.0 } }) { off += q }
+    let folded: u64 = 0
+    for t in tris {
+        let f: fn([Vec3], Tri) -> Vec3 = { p, t => v_cross(v_sub(p[t.b.to_u64()], p[t.a.to_u64()]), v_sub(p[t.c.to_u64()], p[t.a.to_u64()])) }
+        if v_dot(f(at, t), f(rest, t)) < 0.0 { folded += 1 }
+    }
+
+    // all that is not skin
+    let by: Vec<Vec3> = []
+    for i in 0..from.len() { by.push(v_sub(at[i], from[i])) }
+    let balls: Vec<(Eyeball, Eyeball)> = []
+    for s in [SLOT_EYE_L, SLOT_EYE_R] {
+        let a = ball_of(eyes.pos, eyes.tris, s) ?? fail Err { msg: "the face file has no eyes" }
+        let b = ball_of(to, m.tris, s) ?? fail Err { msg: "she has no eyes" }
+        balls.push((a, b))
+    }
+    let sample: Vec<Vec3> = []
+    let sample_by: Vec<Vec3> = []
+    for i in 0..from.len() { if i % 5 == 0 && !inside[i] { sample.push(from[i]); sample_by.push(by[i]) } }
+    let whole = nearby(from, tris, 0.8)
+    let head: Vec<Vec3> = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)]     // where the mouth is and where it goes
+    for k in 10..fa.len() { head[0] = v_add(head[0], v_scale(fa[k], 1.0 / (fa.len() - 10).to_f32())); head[1] = v_add(head[1], v_scale(fb[k], 1.0 / (fa.len() - 10).to_f32())) }
+    let mouth = v_len(v_sub(fb[fb.len() - 1], fb[fb.len() - 2])) / v_len(v_sub(fa[fa.len() - 1], fa[fa.len() - 2]))
+    let out = Wrapped { face: [], face_bones: [], body: [], body_bones: [], off: off * 0.01 / free.len().to_f32(), folded }
+    for pass in 0..2 { for p in (if pass == 0 { face.parts } else { body.parts }) {
+        let is_skin = p.fine && (pass == 1 || p.name.contains("head"))
+        let mine: Vec<Vec3> = []
+        if is_skin {
+            let base = if pass == 0 { 0 } else { split }
+            for i in 0..p.mesh.pos.len() { mine.push(at[base + i]) }
+        } else {
+            for q in p.mesh.pos { mine.push(v_scale(q, 100.0)) }
+            if p.name.contains("eyeLeft") || p.name.contains("eyeRight") {
+                let b = balls[if p.name.contains("eyeLeft") { 0 } else { 1 }]
+                for i in 0..mine.len() { mine[i] = v_add(b.1.c, v_scale(v_sub(mine[i], b.0.c), b.1.r / b.0.r)) }
+            } else if p.name.contains("teeth") || p.name.contains("saliva") {
+                for i in 0..mine.len() { mine[i] = v_add(head[1], v_scale(v_sub(mine[i], head[0]), mouth)) }
+            } else {
+                mine = std.tasks.par_map(mine, { q =>
+                    if nearest_spot(whole, q, 3.0) is .Some(h) {
+                        v_add(q, v_add(v_scale(by[h.tri.a.to_u64()], h.w.x), v_add(v_scale(by[h.tri.b.to_u64()], h.w.y), v_scale(by[h.tri.c.to_u64()], h.w.z))))
+                    } else { q }
+                })
+            }
+        }
+        for q in mine { if pass == 0 { out.face.push(v_scale(q, 0.01)) } else { out.body.push(v_scale(q, 0.01)) } }
+    } }
+    for pass in 0..2 {
+        let old: Vec<Vec3> = []
+        for b in (if pass == 0 { face.bones } else { body.bones }) { old.push(v_scale(b.rest, 100.0)) }
+        let new = moved_with(old, sample, sample_by)
+        for i in 0..old.len() {
+            for b in balls { if v_len(v_sub(old[i], b.0.c)) < b.0.r * 0.6 { new[i] = v_add(b.1.c, v_scale(v_sub(old[i], b.0.c), b.1.r / b.0.r)) } }
+            if (if pass == 0 { face.names[i].clone() } else { body.names[i].clone() }) == "root" { new[i] = old[i] }
+        }
+        for q in new { if pass == 0 { out.face_bones.push(v_scale(q, 0.01)) } else { out.body_bones.push(v_scale(q, 0.01)) } }
+    }
+    out
+}
+
+/// `wrap_human` for a folder of fitted parts or a rigged `.gltf`, written as two new DNA files. `look` shapes only
+/// fitted parts. Says how it went.
+pub fn wrap_person(dir: str, who: str, look: PersonLook, face: str, body: str, out: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let m = empty_mesh()
+    let rig = Rig { names: [], bones: [], held: [] }
+    if dir.ends_with(".gltf") {
+        let r = load_rigged(dir)?
+        m = sort_slots(r)
+        rig = seventeen(r.rig)?
+    } else {
+        let got = load_studio(dir, who, look, true, false)?
+        m = whole_mesh(got.0, got.1.o)
+        let tall: f32 = 0.0
+        for q in got.0.surf.verts { tall = std.f32.max(tall, q.p.z * 0.01) }
+        rig = fitted_rig(m, arm_points(got.0.surf), tall)
+    }
+    let fb = std.sys.Fs.read(face)?
+    let bb = std.sys.Fs.read(body)?
+    let fd = read_dna(fb)?
+    let bd = read_dna(bb)?
+    let w = wrap_human(m, rig, dir.ends_with(".gltf"), fd, bd)?
+    std.sys.Fs.make_dir_all(out)?
+    reshape_all(mut fb, fd, w.face)
+    move_dna_bones(mut fb, fd, w.face_bones)
+    reshape_all(mut bb, bd, w.body)
+    move_dna_bones(mut bb, bd, w.body_bones)
+    std.sys.Fs.write(std.path.join(out, "${who}_face.dna"), fb)?
+    std.sys.Fs.write(std.path.join(out, "${who}_body.dna"), bb)?
+    "the skin and MetaHuman's lie ${w.off * 1000.0} mm apart on average, ${w.folded} triangles turned over"
+}
+
+test "a turn takes one direction to the other, and what sits near skin goes along with it" {
+    provide { std.tasks.PoolTasks } {
+        let u = v_norm(v3(0.3, -0.5, 0.8))
+        let v = v_norm(v3(-0.6, 0.2, 0.4))
+        let r = turn_onto(u, v)
+        let got = v_add(v_scale(r[0], u.x), v_add(v_scale(r[1], u.y), v_scale(r[2], u.z)))
+        assert v_len(v_sub(got, v)) < 1e-5
+        for k in 0..3 { assert (v_len(r[k]) - 1.0).abs() < 1e-5 }
+
+        // one side stays, the other is lifted: the point near the lifted side goes up with it
+        let skin: [Vec3; 2] = [v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 0.0)]
+        let by: [Vec3; 2] = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)]
+        let pos: [Vec3; 3] = [v3(0.5, 0.0, 0.0), v3(9.5, 0.0, 0.0), v3(5.0, 0.0, 0.0)]
+        let m = moved_with(pos, skin, by)
+        assert m[0].z < 0.01 && m[1].z > 0.99 && (m[2].z - 0.5).abs() < 1e-3
+    }
+}

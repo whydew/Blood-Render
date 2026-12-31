@@ -1,0 +1,424 @@
+namespace blood_render
+
+/// Material slot IDs (matches UE material slot table).
+pub const MAT_SKIN: u32 = 0
+pub const MAT_HAIR: u32 = 1
+pub const MAT_EYE: u32 = 2
+pub const MAT_SHIRT: u32 = 3
+pub const MAT_TROUSERS: u32 = 4
+pub const MAT_SHOES: u32 = 5
+
+@derive(Copy)
+pub struct Tri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub mat: u32
+}
+
+pub struct Mesh {
+    pub pos: Vec<Vec3>
+    pub nrm: Vec<Vec3>
+    pub uv: Vec<(f32, f32)>
+    pub tris: Vec<Tri>
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh { pos: [], nrm: [], uv: [], tris: [] }
+}
+
+priv const PI: f32 = 3.14159265359
+
+/// Compute axis-aligned bounding box (min, max) of a mesh.
+pub fn mesh_bounds(m: Mesh) -> (Vec3, Vec3) {
+    if m.pos.len() == 0 {
+        return (v3(-0.3, -0.3, 0.0), v3(0.3, 0.3, 1.8))
+    }
+    let lo = m.pos[0]
+    let hi = m.pos[0]
+    for p in m.pos {
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.z < lo.z { lo.z = p.z }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+        if p.z > hi.z { hi.z = p.z }
+    }
+    (lo, hi)
+}
+
+priv fn mat_from_name(name: str, fallback: u32) -> u32 {
+    if name.contains("hair") || name.contains("Hair") || name.contains("brow") || name.contains("lash") { MAT_HAIR }
+    else if name.contains("eye") || name.contains("Eye") || name.contains("iris") { MAT_EYE }
+    else if name.contains("shirt") || name.contains("Shirt") || name.contains("top") || name.contains("jacket") { MAT_SHIRT }
+    else if name.contains("trouser") || name.contains("pant") || name.contains("skirt") || name.contains("Trouser") { MAT_TROUSERS }
+    else if name.contains("shoe") || name.contains("boot") || name.contains("Shoe") { MAT_SHOES }
+    else if name.contains("skin") || name.contains("Skin") || name.contains("head") || name.contains("body") { MAT_SKIN }
+    else { fallback }
+}
+
+priv fn parse_obj_index(tok: str, num_verts: i64) -> i64 {
+    let slash = tok.split("/")
+    let first = slash[0]
+    let b = std.bytes.of_str(first)
+    if b.len() == 0 { return -1 }
+    let neg = false
+    let i: u64 = 0
+    if b[0] == '-' { neg = true; i = 1 }
+    let acc: i64 = 0
+    while i < b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return -1 }
+        acc = acc * 10 + (ch - '0').to_i64()
+        i += 1
+    }
+    if neg { num_verts - acc } else { acc - 1 }
+}
+
+/// Load a Wavefront .obj mesh (supports v, usemtl, triangles/quads/n-gons, negative indices).
+pub fn load_obj(path: str, default_mat: u32) -> Mesh needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in OBJ: $path" }
+    }
+    let m = parse_obj(text, default_mat)
+    if m.pos.len() == 0 || m.tris.len() == 0 {
+        fail Err { msg: "OBJ file has no geometry: $path" }
+    }
+    recompute_normals(mut m)
+    m
+}
+
+/// The points and triangles of an .obj text, without normals.
+pub fn parse_obj(text: str, default_mat: u32) -> Mesh {
+    let m = empty_mesh()
+    let raw_uv: Vec<(f32, f32)> = []
+    let cur_mat = default_mat
+    let lines = text.split("\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() < 2 || line.starts_with("#") { continue }
+        if line.starts_with("v ") {
+            let parts = split_ws(line)
+            if parts.len() >= 4 {
+                let x = parse_f32_or(parts[1], 0.0)
+                let y = parse_f32_or(parts[2], 0.0)
+                let z = parse_f32_or(parts[3], 0.0)
+                m.pos.push(v3(x, y, z))
+                m.nrm.push(v3(0.0, 0.0, 1.0))
+                m.uv.push((0.5, 0.5))
+            }
+        } else if line.starts_with("vt ") {
+            let parts = split_ws(line)
+            if parts.len() >= 3 {
+                raw_uv.push((parse_f32_or(parts[1], 0.0), parse_f32_or(parts[2], 0.0)))
+            }
+        } else if line.starts_with("usemtl ") {
+            let parts = split_ws(line)
+            if parts.len() >= 2 {
+                cur_mat = mat_from_name(parts[1], default_mat)
+            }
+        } else if line.starts_with("f ") {
+            let parts = split_ws(line)
+            if parts.len() >= 4 {
+                let nv = m.pos.len().to_i64()
+                let idxs: Vec<u32> = []
+                for k in 1..parts.len() {
+                    let idx = parse_obj_index(parts[k], nv)
+                    if idx >= 0 && idx < nv {
+                        idxs.push(idx.to_u32())
+                        let sl = parts[k].split("/")
+                        if sl.len() >= 2 && sl[1].len() > 0 && raw_uv.len() > 0 {
+                            let ti = parse_obj_index(sl[1], raw_uv.len().to_i64())
+                            if ti >= 0 && ti < raw_uv.len().to_i64() {
+                                m.uv[idx.to_u64()] = raw_uv[ti.to_u64()]
+                            }
+                        }
+                    }
+                }
+                if idxs.len() >= 3 {
+                    let a = idxs[0]
+                    for k in 1..(idxs.len() - 1) {
+                        m.tris.push(Tri { a, b: idxs[k], c: idxs[k + 1], mat: cur_mat })
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Append a UV ellipsoid centered at `center` with radii `(rx, ry, rz)`.
+/// Coordinate system: +X = right, +Y = forward (face points +Y), +Z = up.
+pub fn add_ellipsoid(mut m: Mesh, center: Vec3, rx: f32, ry: f32, rz: f32, rings: u64, segs: u64, mat: u32, is_head: bool, jaw_width: f32) {
+    let base = m.pos.len().to_u32()
+    for r in 0..=rings {
+        let v = r.to_f32() / rings.to_f32()
+        let phi = PI * v
+        let sp = phi.sin()
+        let cp = phi.cos()
+        for s in 0..segs {
+            let u = s.to_f32() / segs.to_f32()
+            let theta = 2.0 * PI * u
+            let lx = rx * sp * theta.cos()
+            let ly = ry * sp * theta.sin()
+            let lz = rz * cp
+            if is_head && lz < 0.0 {
+                let t = -lz / rz
+                let taper = (1.0 - 0.30 * t) * (1.0 + (jaw_width - 1.0) * t * 0.85)
+                lx = lx * taper
+                if ly > 0.0 {
+                    ly = ly * (1.0 - 0.08 * t)
+                }
+            }
+            m.pos.push(v3(center.x + lx, center.y + ly, center.z + lz))
+            m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.uv.push((u, v))
+        }
+    }
+    let su = segs.to_u32()
+    for r in 0..rings {
+        let r0 = base + r.to_u32() * su
+        let r1 = r0 + su
+        for s in 0..segs {
+            let sn = (s + 1) % segs
+            let a = r0 + s.to_u32()
+            let b = r0 + sn.to_u32()
+            let c = r1 + sn.to_u32()
+            let d = r1 + s.to_u32()
+            if r > 0 {
+                m.tris.push(Tri { a, b: c, c: b, mat })
+            }
+            if r + 1 < rings {
+                m.tris.push(Tri { a, b: d, c, mat })
+            }
+        }
+    }
+}
+
+/// Append a tapered tube/limb between p0 and p1 with radii r0 and r1.
+pub fn add_tube(mut m: Mesh, p0: Vec3, p1: Vec3, r0x: f32, r0y: f32, r1x: f32, r1y: f32, rings: u64, segs: u64, mat: u32) {
+    let base = m.pos.len().to_u32()
+    let axis = v_sub(p1, p0)
+    let dir = v_norm(axis)
+    let ref_v = if dir.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let side = v_norm(v_cross(ref_v, dir))
+    let fwd = v_norm(v_cross(dir, side))
+    for r in 0..=rings {
+        let t = r.to_f32() / rings.to_f32()
+        let c = v_add(p0, v_scale(axis, t))
+        let rx = r0x + (r1x - r0x) * t
+        let ry = r0y + (r1y - r0y) * t
+        for s in 0..segs {
+            let theta = 2.0 * PI * s.to_f32() / segs.to_f32()
+            let off = v_add(v_scale(side, rx * theta.cos()), v_scale(fwd, ry * theta.sin()))
+            m.pos.push(v_add(c, off))
+            m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.uv.push((s.to_f32() / segs.to_f32(), t))
+        }
+    }
+    let su = segs.to_u32()
+    for r in 0..rings {
+        let row0 = base + r.to_u32() * su
+        let row1 = row0 + su
+        for s in 0..segs {
+            let sn = (s + 1) % segs
+            let a = row0 + s.to_u32()
+            let b = row0 + sn.to_u32()
+            let c = row1 + sn.to_u32()
+            let d = row1 + s.to_u32()
+            m.tris.push(Tri { a, b, c, mat })
+            m.tris.push(Tri { a, b: c, c: d, mat })
+        }
+    }
+}
+
+/// Apply smooth Gaussian-RBF landmark translations (mirrors meta_looks.translate_face_landmarks).
+pub fn apply_landmarks(mut m: Mesh, edits: [LandmarkEdit], min_z: f32) {
+    if edits.len() == 0 { return }
+    for i in 0..m.pos.len() {
+        let p = m.pos[i]
+        if p.z < min_z { continue }
+        let dx: f32 = 0.0
+        let dy: f32 = 0.0
+        let dz: f32 = 0.0
+        for e in edits {
+            let d = v_sub(p, e.at)
+            let d2 = v_dot(d, d)
+            let r2 = e.radius * e.radius
+            if d2 < r2 * 4.0 && r2 > 1e-8 {
+                let w = (-d2 / r2).exp()
+                dx = dx + e.delta.x * w
+                dy = dy + e.delta.y * w
+                dz = dz + e.delta.z * w
+            }
+        }
+        m.pos[i] = v3(p.x + dx, p.y + dy, p.z + dz)
+    }
+}
+
+pub fn recompute_normals(mut m: Mesh) {
+    for i in 0..m.nrm.len() {
+        m.nrm[i] = v3(0.0, 0.0, 0.0)
+    }
+    for t in m.tris {
+        let pa = m.pos[t.a.to_u64()]
+        let pb = m.pos[t.b.to_u64()]
+        let pc = m.pos[t.c.to_u64()]
+        let fn_v = v_cross(v_sub(pb, pa), v_sub(pc, pa))
+        m.nrm[t.a.to_u64()] = v_add(m.nrm[t.a.to_u64()], fn_v)
+        m.nrm[t.b.to_u64()] = v_add(m.nrm[t.b.to_u64()], fn_v)
+        m.nrm[t.c.to_u64()] = v_add(m.nrm[t.c.to_u64()], fn_v)
+    }
+    for i in 0..m.nrm.len() {
+        m.nrm[i] = v_norm(m.nrm[i])
+    }
+}
+
+/// Build the character mesh: loads `c.base_mesh` (.obj, .gltf or MetaHuman .dna) if set, otherwise builds the procedural mannequin.
+/// Applies all built-in face offsets and custom named RBF landmarks.
+pub fn build_character(c: Character) -> Mesh needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    if c.base_mesh.len() > 0 {
+        let m = if c.base_mesh.ends_with(".gltf") {
+            load_gltf(c.base_mesh, MAT_SKIN)?
+        } else if c.base_mesh.ends_with(".dna") {
+            dna_mesh(read_dna(std.sys.Fs.read(c.base_mesh)?)?, false)
+        } else {
+            load_obj(c.base_mesh, MAT_SKIN)?
+        }
+        let lo = mesh_bounds(m).0
+        apply_landmarks(mut m, c.landmarks.view_of(), lo.z - 1.0)
+        recompute_normals(mut m)
+        return m
+    }
+
+    let m = empty_mesh()
+    let s = c.height_m / 1.76
+    let sh = c.shoulder_scale
+    let wa = c.waist_scale
+    let hi = c.hip_scale
+    let hs = c.head_scale * s
+
+    let m_top = if c.has_clothes { MAT_SHIRT } else { MAT_SKIN }
+    let m_bot = if c.has_clothes { MAT_TROUSERS } else { MAT_SKIN }
+    let m_shoe = if c.has_clothes { MAT_SHOES } else { MAT_SKIN }
+
+    let head_z = 1.605 * s
+    add_ellipsoid(mut m, v3(0.0, 0.0, head_z), 0.082 * hs, 0.098 * hs, 0.118 * hs, 18, 28, MAT_SKIN, true, c.jaw_width)
+    add_tube(mut m, v3(0.0, -0.008 * s, 1.41 * s), v3(0.0, -0.002 * s, 1.525 * s), 0.056 * s, 0.054 * s, 0.050 * s, 0.048 * s, 4, 16, MAT_SKIN)
+    add_ellipsoid(mut m, v3(-0.082 * hs, -0.008 * hs, head_z - 0.006 * hs), 0.012 * hs, 0.020 * hs, 0.032 * hs, 6, 10, MAT_SKIN, false, 1.0)
+    add_ellipsoid(mut m, v3(0.082 * hs, -0.008 * hs, head_z - 0.006 * hs), 0.012 * hs, 0.020 * hs, 0.032 * hs, 6, 10, MAT_SKIN, false, 1.0)
+    add_ellipsoid(mut m, v3(0.0, 0.096 * hs, head_z - 0.006 * hs), 0.014 * hs, 0.024 * hs, 0.028 * hs, 8, 12, MAT_SKIN, false, 1.0)
+    add_ellipsoid(mut m, v3(-0.031 * hs, 0.082 * hs, head_z + 0.016 * hs), 0.011 * hs, 0.009 * hs, 0.009 * hs, 6, 10, MAT_EYE, false, 1.0)
+    add_ellipsoid(mut m, v3(0.031 * hs, 0.082 * hs, head_z + 0.016 * hs), 0.011 * hs, 0.009 * hs, 0.009 * hs, 6, 10, MAT_EYE, false, 1.0)
+    add_ellipsoid(mut m, v3(0.0, 0.080 * hs, head_z + 0.034 * hs), 0.052 * hs, 0.014 * hs, 0.010 * hs, 5, 12, MAT_SKIN, false, 1.0)
+    add_ellipsoid(mut m, v3(0.0, 0.064 * hs, head_z - 0.082 * hs), 0.028 * hs, 0.024 * hs, 0.022 * hs, 6, 12, MAT_SKIN, false, 1.0)
+
+    if c.has_hair {
+        add_hair_style(mut m, c.hair_style, c)
+    }
+    if c.accessory != "none" && c.accessory.len() > 0 {
+        add_accessory(mut m, c.accessory, c)
+    }
+
+    let edits: Vec<LandmarkEdit> = []
+    for e in c.landmarks {
+        edits.push(LandmarkEdit { name: e.name.clone(), at: e.at, delta: e.delta, radius: e.radius })
+    }
+    if c.nose_proj_mm.abs() > 0.01 {
+        edits.push(LandmarkEdit {
+            name: "_nose",
+            at: v3(0.0, 0.105 * hs, head_z - 0.006 * hs),
+            delta: v3(0.0, c.nose_proj_mm * 0.001, 0.0),
+            radius: 0.032 * hs,
+        })
+    }
+    if c.chin_proj_mm.abs() > 0.01 {
+        edits.push(LandmarkEdit {
+            name: "_chin",
+            at: v3(0.0, 0.072 * hs, head_z - 0.088 * hs),
+            delta: v3(0.0, c.chin_proj_mm * 0.001, 0.0),
+            radius: 0.040 * hs,
+        })
+    }
+    if c.brow_proj_mm.abs() > 0.01 {
+        edits.push(LandmarkEdit {
+            name: "_brow",
+            at: v3(0.0, 0.086 * hs, head_z + 0.034 * hs),
+            delta: v3(0.0, c.brow_proj_mm * 0.001, 0.0),
+            radius: 0.048 * hs,
+        })
+    }
+    apply_landmarks(mut m, edits.view_of(), 1.44 * s)
+
+    let extra_c = if c.has_clothes { 0.009 * s } else { 0.0 }
+    add_tube(mut m, v3(0.0, 0.0, 0.94 * s), v3(0.0, 0.008 * s, 1.25 * s), 0.132 * wa * s + extra_c, 0.098 * wa * s + extra_c, 0.168 * sh * s + extra_c, 0.116 * s + extra_c, 6, 20, m_top)
+    add_tube(mut m, v3(0.0, 0.008 * s, 1.22 * s), v3(0.0, 0.0, 1.43 * s), 0.168 * sh * s + extra_c, 0.116 * s + extra_c, 0.132 * sh * s + extra_c, 0.088 * s + extra_c, 4, 20, m_top)
+    add_ellipsoid(mut m, v3(-0.178 * sh * s, 0.0, 1.37 * s), 0.068 * s + extra_c, 0.064 * s + extra_c, 0.064 * s + extra_c, 8, 14, m_top, false, 1.0)
+    add_ellipsoid(mut m, v3(0.178 * sh * s, 0.0, 1.37 * s), 0.068 * s + extra_c, 0.064 * s + extra_c, 0.064 * s + extra_c, 8, 14, m_top, false, 1.0)
+    add_ellipsoid(mut m, v3(0.0, -0.006 * s, 0.92 * s), 0.156 * hi * s + extra_c, 0.110 * hi * s + extra_c, 0.098 * s + extra_c, 8, 18, m_bot, false, 1.0)
+
+    for side in 0..2 {
+        let sx: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let sh_p = v3(sx * 0.198 * sh * s, 0.0, 1.36 * s)
+        let el_p = v3(sx * 0.242 * sh * s, -0.014 * s, 1.09 * s)
+        let wr_p = v3(sx * 0.268 * sh * s, 0.018 * s, 0.84 * s)
+        let hand_p = v3(sx * 0.273 * sh * s, 0.022 * s, 0.79 * s)
+        add_tube(mut m, sh_p, el_p, 0.054 * s + extra_c * 0.7, 0.052 * s + extra_c * 0.7, 0.043 * s + extra_c * 0.5, 0.042 * s + extra_c * 0.5, 4, 12, m_top)
+        add_tube(mut m, el_p, wr_p, 0.041 * s, 0.040 * s, 0.028 * s, 0.026 * s, 4, 12, MAT_SKIN)
+        add_ellipsoid(mut m, hand_p, 0.027 * s, 0.036 * s, 0.064 * s, 6, 10, MAT_SKIN, false, 1.0)
+    }
+
+    for side in 0..2 {
+        let sx: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let hx = sx * 0.094 * hi * s
+        let hip_p = v3(hx, 0.0, 0.90 * s)
+        let kn_p = v3(hx * 0.96, 0.008 * s, 0.49 * s)
+        let an_p = v3(hx * 0.92, -0.006 * s, 0.05 * s)
+        add_tube(mut m, hip_p, kn_p, 0.082 * hi * s + extra_c, 0.084 * hi * s + extra_c, 0.056 * s + extra_c, 0.058 * s + extra_c, 6, 16, m_bot)
+        add_tube(mut m, kn_p, an_p, 0.056 * s + extra_c, 0.058 * s + extra_c, 0.038 * s + extra_c, 0.040 * s + extra_c, 6, 14, m_bot)
+        add_ellipsoid(mut m, v3(hx * 0.92, 0.056 * s, 0.044 * s), 0.046 * s + extra_c * 0.5, 0.118 * s, 0.046 * s, 6, 14, m_shoe, false, 1.0)
+    }
+
+    if c.has_clothes && c.skirt != "none" && c.skirt.len() > 0 {
+        add_skirt(mut m, c.skirt, c)
+    }
+    recompute_normals(mut m)
+    m
+}
+
+priv fn mat_to_name(id: u32) -> str {
+    if id == MAT_HAIR { "M_Hair" }
+    else if id == MAT_EYE { "M_Eye" }
+    else if id == MAT_SHIRT { "M_Shirt" }
+    else if id == MAT_TROUSERS { "M_Trousers" }
+    else if id == MAT_SHOES { "M_Shoes" }
+    else { "M_Skin" }
+}
+
+pub fn write_obj(path: str, m: Mesh) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity((m.pos.len() * 2 + m.tris.len()) * 24)
+    out.push_str("# Generated by blood_render (standalone Blood model creator/editor)\n")
+    for p in m.pos {
+        out.push_str("v ${p.x} ${p.y} ${p.z}\n")
+    }
+    for n in m.nrm {
+        out.push_str("vn ${n.x} ${n.y} ${n.z}\n")
+    }
+    for u in m.uv {
+        out.push_str("vt ${u.0} ${u.1}\n")
+    }
+    let last_mat: u32 = 999
+    for t in m.tris {
+        if t.mat != last_mat {
+            last_mat = t.mat
+            out.push_str("usemtl ${mat_to_name(t.mat)}\n")
+        }
+        let a = t.a + 1
+        let b = t.b + 1
+        let c = t.c + 1
+        out.push_str("f $a/$a/$a $b/$b/$b $c/$c/$c\n")
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    std.sys.Fs.write(path, bytes)?
+}

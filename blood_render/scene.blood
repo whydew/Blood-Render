@@ -1,0 +1,617 @@
+namespace blood_render
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn v_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn v_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn v_scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn v_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn v_len(a: Vec3) -> f32 {
+    v_dot(a, a).sqrt()
+}
+
+pub fn v_norm(a: Vec3) -> Vec3 {
+    let l = v_len(a)
+    if l < 1e-8 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { v_scale(a, 1.0 / l) }
+}
+
+@derive(Copy)
+pub struct Material {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub rough: f32
+    pub spec: f32
+    pub sss: f32
+}
+
+/// Named face/body landmark displacement (position & radius in metres, delta in metres).
+pub struct LandmarkEdit {
+    pub name: str
+    pub at: Vec3
+    pub delta: Vec3
+    pub radius: f32
+}
+
+/// Where a picture was seen from, without perspective: the model's point `at` (metres) shows at pixel `x`, `y`, counted
+/// from the picture's top left corner, and a centimetre across the view is `px_cm` pixels.
+@derive(Copy)
+pub struct PictureCamera {
+    pub px_cm: f32
+    pub x: f32
+    pub y: f32
+    pub at: Vec3
+    pub yaw: f32
+    pub pitch: f32
+}
+
+/// Editable character project file (`blood_render.project/v1`).
+pub struct Character {
+    pub name: str
+    pub preset: str
+    pub base_mesh: str // optional .obj path; empty = procedural mannequin
+    pub pictures: Vec<(str, str)> // camera view and original modeling input
+    pub picture_cameras: Vec<(str, PictureCamera)> // where a picture was seen from, when that is known
+    pub height_m: f32
+    pub shoulder_scale: f32
+    pub waist_scale: f32
+    pub hip_scale: f32
+    pub head_scale: f32
+    pub jaw_width: f32
+    pub nose_proj_mm: f32
+    pub chin_proj_mm: f32
+    pub brow_proj_mm: f32
+    pub has_clothes: bool
+    pub has_hair: bool
+    pub skirt: str      // "none" | "pencil_skirt" | "straight_skirt" | "skater_skirt" | "midi_skirt" | "ruffled_skirt" | "tiered_skirt"
+    pub hair_style: str // "short" | "buzz" | "bob" | "long" | "ponytail"
+    pub accessory: str  // "none" | "hat" | "glasses"
+    pub skin: Material
+    pub hair: Material
+    pub eye: Material
+    pub shirt: Material
+    pub trousers: Material
+    pub shoes: Material
+    pub landmarks: Vec<LandmarkEdit>
+}
+
+/// Split a string on ASCII spaces/tabs/CR/LF, dropping empty tokens.
+pub fn split_ws(s: str) -> Vec<str> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') { i += 1 }
+        if i >= raw.len() { break }
+        let start = i
+        while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' { i += 1 }
+        let buf = std.bytes.Bytes.with_capacity(i - start)
+        buf.push_bytes(raw.view_of()[start..i])
+        let tok = buf.to_str() catch { std.Malformed { .. } => continue }
+        if tok.len() > 0 { out.push(tok) }
+    }
+    out
+}
+
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 { return fallback }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return fallback }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    acc
+}
+
+pub fn parse_f32_or(s: str, fallback: f32) -> f32 {
+    let x = std.num.parse_f64(s) catch { _ => return fallback }
+    if x.abs() < 3.4e38 { x.to_f32() } else { fallback }
+}
+
+test "numbers are read in every form files write them" {
+    assert parse_f32_or("-1.25", 9.0) == -1.25 && parse_f32_or("5e-05", 9.0) == 5e-5 && parse_f32_or("1.5E2", 9.0) == 150.0
+    assert parse_f32_or("+2", 9.0) == 2.0 && parse_f32_or(".5", 9.0) == 0.5 && parse_f32_or("3.", 9.0) == 3.0
+    assert parse_f32_or("", 9.0) == 9.0 && parse_f32_or("nan", 9.0) == 9.0 && parse_f32_or("1x", 9.0) == 9.0
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10 }
+    else { -1 }
+}
+
+/// Parse color from `#rrggbb` hex or `r,g,b` floats in 0..1.
+pub fn parse_rgb(s: str) -> (f32, f32, f32) fails { Err } {
+    let raw = std.bytes.of_str(s)
+    if raw.len() == 7 && raw[0] == '#' {
+        let r0 = hex_val(raw[1])
+        let r1 = hex_val(raw[2])
+        let g0 = hex_val(raw[3])
+        let g1 = hex_val(raw[4])
+        let b0 = hex_val(raw[5])
+        let b1 = hex_val(raw[6])
+        if r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0 {
+            fail Err { msg: "invalid hex color: $s" }
+        }
+        let r = (r0 * 16 + r1).to_f32() / 255.0
+        let g = (g0 * 16 + g1).to_f32() / 255.0
+        let b = (b0 * 16 + b1).to_f32() / 255.0
+        return (r, g, b)
+    }
+    let parts = s.split(",")
+    if parts.len() != 3 {
+        fail Err { msg: "expected color as #rrggbb or r,g,b, got: $s" }
+    }
+    let r = parse_f32_or(parts[0], -1.0)
+    let g = parse_f32_or(parts[1], -1.0)
+    let b = parse_f32_or(parts[2], -1.0)
+    if r < 0.0 || g < 0.0 || b < 0.0 {
+        fail Err { msg: "invalid r,g,b color: $s" }
+    }
+    (r, g, b)
+}
+
+priv fn parse_bool_strict(s: str) -> bool fails { Err } {
+    if s == "true" || s == "1" || s == "yes" || s == "on" { return true }
+    if s == "false" || s == "0" || s == "no" || s == "off" { return false }
+    fail Err { msg: "expected true/false, got: $s" }
+}
+
+pub fn make_preset(preset: str, name: str) -> Character {
+    let c = Character {
+        name: name.clone(),
+        preset: preset.clone(),
+        base_mesh: "",
+        pictures: [],
+        picture_cameras: [],
+        height_m: 1.76,
+        shoulder_scale: 1.00,
+        waist_scale: 1.00,
+        hip_scale: 1.00,
+        head_scale: 1.00,
+        jaw_width: 1.00,
+        nose_proj_mm: 0.0,
+        chin_proj_mm: 0.0,
+        brow_proj_mm: 0.0,
+        has_clothes: true,
+        has_hair: true,
+        skirt: "none",
+        hair_style: "short",
+        accessory: "none",
+        skin: Material { r: 0.78, g: 0.57, b: 0.44, rough: 0.52, spec: 0.28, sss: 0.45 },
+        hair: Material { r: 0.14, g: 0.09, b: 0.06, rough: 0.62, spec: 0.24, sss: 0.0 },
+        eye: Material { r: 0.16, g: 0.28, b: 0.36, rough: 0.08, spec: 0.85, sss: 0.0 },
+        shirt: Material { r: 0.22, g: 0.34, b: 0.44, rough: 0.82, spec: 0.08, sss: 0.0 },
+        trousers: Material { r: 0.18, g: 0.19, b: 0.21, rough: 0.88, spec: 0.05, sss: 0.0 },
+        shoes: Material { r: 0.12, g: 0.09, b: 0.07, rough: 0.48, spec: 0.30, sss: 0.0 },
+        landmarks: [],
+    }
+    if preset == "walter" {
+        c.height_m = 1.74
+        c.shoulder_scale = 0.96
+        c.waist_scale = 1.14
+        c.jaw_width = 1.06
+        c.nose_proj_mm = 3.5
+        c.chin_proj_mm = -1.5
+        c.brow_proj_mm = 2.5
+        c.skin = Material { r: 0.80, g: 0.62, b: 0.50, rough: 0.58, spec: 0.22, sss: 0.42 }
+        c.hair = Material { r: 0.62, g: 0.61, b: 0.59, rough: 0.66, spec: 0.20, sss: 0.0 }
+        c.shirt = Material { r: 0.36, g: 0.38, b: 0.31, rough: 0.84, spec: 0.06, sss: 0.0 }
+        c.trousers = Material { r: 0.24, g: 0.21, b: 0.17, rough: 0.86, spec: 0.05, sss: 0.0 }
+    } else if preset == "nora" {
+        c.height_m = 1.66
+        c.shoulder_scale = 0.86
+        c.waist_scale = 0.84
+        c.hip_scale = 1.08
+        c.head_scale = 0.96
+        c.jaw_width = 0.90
+        c.nose_proj_mm = -1.5
+        c.skin = Material { r: 0.82, g: 0.63, b: 0.52, rough: 0.48, spec: 0.30, sss: 0.48 }
+        c.hair = Material { r: 0.34, g: 0.16, b: 0.09, rough: 0.52, spec: 0.32, sss: 0.0 }
+        c.eye = Material { r: 0.22, g: 0.36, b: 0.20, rough: 0.08, spec: 0.85, sss: 0.0 }
+        c.shirt = Material { r: 0.56, g: 0.22, b: 0.22, rough: 0.78, spec: 0.08, sss: 0.0 }
+        c.trousers = Material { r: 0.15, g: 0.17, b: 0.22, rough: 0.86, spec: 0.05, sss: 0.0 }
+    } else if preset == "omar" {
+        c.height_m = 1.82
+        c.shoulder_scale = 1.08
+        c.waist_scale = 0.96
+        c.jaw_width = 1.04
+        c.nose_proj_mm = 2.0
+        c.chin_proj_mm = 2.0
+        c.skin = Material { r: 0.42, g: 0.26, b: 0.17, rough: 0.44, spec: 0.36, sss: 0.38 }
+        c.hair = Material { r: 0.05, g: 0.04, b: 0.04, rough: 0.68, spec: 0.18, sss: 0.0 }
+        c.eye = Material { r: 0.12, g: 0.08, b: 0.05, rough: 0.08, spec: 0.85, sss: 0.0 }
+        c.shirt = Material { r: 0.72, g: 0.66, b: 0.54, rough: 0.80, spec: 0.07, sss: 0.0 }
+        c.trousers = Material { r: 0.16, g: 0.17, b: 0.16, rough: 0.86, spec: 0.05, sss: 0.0 }
+    }
+    c
+}
+
+/// Apply a single key=value edit to a Character (used by both `set` CLI and `edit` REPL).
+pub fn set_field(mut c: Character, key: str, val: str) fails { Err } {
+    if key == "name" { c.name = val.clone() }
+    else if key == "preset" { c.preset = val.clone() }
+    else if key == "base_mesh" { c.base_mesh = if val == "none" || val == "" { "" } else { val.clone() } }
+    else if key == "pictures" {
+        let pics = std.json.Value.parse(val) catch { _ => fail Err { msg: "invalid pictures JSON" } }
+        read_pictures(mut c, pics)?
+    }
+    else if key == "picture_cameras" {
+        let cams = std.json.Value.parse(val) catch { _ => fail Err { msg: "invalid picture_cameras JSON" } }
+        read_picture_cameras(mut c, cams)?
+    }
+    else if key == "height_m" { c.height_m = parse_f32_or(val, c.height_m) }
+    else if key == "shoulder_scale" { c.shoulder_scale = parse_f32_or(val, c.shoulder_scale) }
+    else if key == "waist_scale" { c.waist_scale = parse_f32_or(val, c.waist_scale) }
+    else if key == "hip_scale" { c.hip_scale = parse_f32_or(val, c.hip_scale) }
+    else if key == "head_scale" { c.head_scale = parse_f32_or(val, c.head_scale) }
+    else if key == "jaw_width" { c.jaw_width = parse_f32_or(val, c.jaw_width) }
+    else if key == "nose_proj_mm" { c.nose_proj_mm = parse_f32_or(val, c.nose_proj_mm) }
+    else if key == "chin_proj_mm" { c.chin_proj_mm = parse_f32_or(val, c.chin_proj_mm) }
+    else if key == "brow_proj_mm" { c.brow_proj_mm = parse_f32_or(val, c.brow_proj_mm) }
+    else if key == "hair" { c.has_hair = parse_bool_strict(val)? }
+    else if key == "clothes" { c.has_clothes = parse_bool_strict(val)? }
+    else if key == "skirt" { c.skirt = val.clone() }
+    else if key == "hair_style" { c.hair_style = val.clone() }
+    else if key == "accessory" { c.accessory = val.clone() }
+    else if key == "skin.color" { let t = parse_rgb(val)?; c.skin.r = t.0; c.skin.g = t.1; c.skin.b = t.2 }
+    else if key == "hair.color" { let t = parse_rgb(val)?; c.hair.r = t.0; c.hair.g = t.1; c.hair.b = t.2 }
+    else if key == "eye.color" { let t = parse_rgb(val)?; c.eye.r = t.0; c.eye.g = t.1; c.eye.b = t.2 }
+    else if key == "shirt.color" { let t = parse_rgb(val)?; c.shirt.r = t.0; c.shirt.g = t.1; c.shirt.b = t.2 }
+    else if key == "trousers.color" { let t = parse_rgb(val)?; c.trousers.r = t.0; c.trousers.g = t.1; c.trousers.b = t.2 }
+    else if key == "shoes.color" { let t = parse_rgb(val)?; c.shoes.r = t.0; c.shoes.g = t.1; c.shoes.b = t.2 }
+    else if key == "skin.rough" { c.skin.rough = parse_f32_or(val, c.skin.rough) }
+    else if key == "skin.sss" { c.skin.sss = parse_f32_or(val, c.skin.sss) }
+    else if key == "hair.rough" { c.hair.rough = parse_f32_or(val, c.hair.rough) }
+    else if key == "shirt.rough" { c.shirt.rough = parse_f32_or(val, c.shirt.rough) }
+    else if key == "trousers.rough" { c.trousers.rough = parse_f32_or(val, c.trousers.rough) }
+    else if key == "shoes.rough" { c.shoes.rough = parse_f32_or(val, c.shoes.rough) }
+    else { fail Err { msg: "unknown field '$key'" } }
+}
+
+/// Add or replace a named landmark edit.
+pub fn upsert_landmark(mut c: Character, edit: LandmarkEdit) {
+    for i in 0..c.landmarks.len() {
+        if c.landmarks[i].name == edit.name {
+            c.landmarks[i] = LandmarkEdit { name: edit.name.clone(), at: edit.at, delta: edit.delta, radius: edit.radius }
+            return
+        }
+    }
+    c.landmarks.push(LandmarkEdit { name: edit.name.clone(), at: edit.at, delta: edit.delta, radius: edit.radius })
+}
+
+/// Remove a named landmark edit. Returns true if removed.
+pub fn remove_landmark(mut c: Character, lm_name: str) -> bool {
+    let kept: Vec<LandmarkEdit> = []
+    let found = false
+    for e in c.landmarks {
+        if e.name == lm_name { found = true }
+        else { kept.push(LandmarkEdit { name: e.name.clone(), at: e.at, delta: e.delta, radius: e.radius }) }
+    }
+    c.landmarks = kept
+    found
+}
+
+priv fn json_esc(s: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(s)
+    let buf = std.bytes.Bytes.with_capacity(b.len())
+    for ch in b {
+        if ch == '\\' { buf.push_str("\\\\") }
+        else if ch == '"' { buf.push_str("\\\"") }
+        else { buf.push_byte(ch) }
+    }
+    out = buf.to_str() catch { std.Malformed { .. } => s.clone() }
+    out
+}
+
+priv fn j_mat_str(m: Material) -> str {
+    "{ \"color\": [${m.r}, ${m.g}, ${m.b}], \"rough\": ${m.rough}, \"spec\": ${m.spec}, \"sss\": ${m.sss} }"
+}
+
+pub fn pictures_json(c: Character) -> str {
+    let sb = "{"
+    for i in 0..c.pictures.len() {
+        if i > 0 { sb.push(",") }
+        sb.push("\"${json_esc(c.pictures[i].0)}\":\"${json_esc(c.pictures[i].1)}\"")
+    }
+    sb.push("}")
+    sb
+}
+
+test "model picture paths survive project serialization" {
+    let c = make_preset("nora", "test")
+    c.pictures.push(("front", "images\\design A.jpg"))
+    c.pictures.push(("45_20", "../sketch.png"))
+    let json = to_project_json(c)
+    assert json.contains("\"pictures\": {\"front\":\"images\\\\design A.jpg\",\"45_20\":\"../sketch.png\"}")
+}
+
+test "picture cameras survive project serialization" {
+    let c = make_preset("nora", "test")
+    let given = std.json.Value.parse("{\"45_20\":{\"px_per_cm\":38.5,\"x\":633,\"y\":448,\"at\":[0,0.02,1.53]},\"side\":{\"px_per_cm\":10,\"x\":1,\"y\":2,\"yaw\":88.5}}") catch { _ => std.json.Value.Null }
+    read_picture_cameras(mut c, given)?
+    let back = make_preset("nora", "test")
+    set_field(mut back, "picture_cameras", picture_cameras_json(c))?
+    assert back.picture_cameras.len() == 2
+    let a = back.picture_cameras[0].1
+    assert a.yaw == 45.0 && a.pitch == 20.0 && a.px_cm == 38.5 && a.x == 633.0 && a.at.z == c.picture_cameras[0].1.at.z
+    assert back.picture_cameras[1].1.yaw == 88.5 && back.picture_cameras[1].1.pitch == 0.0
+}
+
+pub fn read_pictures(mut c: Character, pictures: view std.json.Value) fails { Err } {
+    if pictures is .Object { keys, values } {
+        c.pictures = []
+        for i in 0..keys.len() {
+            let path = values.get(i).as_str() ?? fail Err { msg: "expected an image path in pictures" }
+            c.pictures.push((keys.get(i).clone(), path.clone()))
+        }
+    } else {
+        fail Err { msg: "pictures must map views to image paths" }
+    }
+}
+
+/// Yaw and pitch of a picture's view name: `front`, `body_side`, `three` or `45_20`. The review page reads the same names.
+pub fn view_angles(view_name: str) -> Option<(f32, f32)> {
+    let name = if view_name.starts_with("body_") { view_name.replace("body_", "") } else { view_name.clone() }
+    if name == "front" || name == "body" { return .Some((0.0, 0.0)) }
+    if name == "side" || name == "right" { return .Some((90.0, 0.0)) }
+    if name == "three" { return .Some((45.0, 0.0)) }
+    if name == "back" { return .Some((180.0, 0.0)) }
+    if name == "left" { return .Some((270.0, 0.0)) }
+    if name == "top" { return .Some((0.0, 90.0)) }
+    if name == "bottom" { return .Some((0.0, -90.0)) }
+    let parts = name.split("_")
+    if parts.len() != 2 { return .None }
+    let yaw = parse_f32_or(parts[0], 1e9)
+    let pitch = parse_f32_or(parts[1], 1e9)
+    if yaw > 1e8 || pitch > 1e8 { .None } else { .Some((yaw, pitch)) }
+}
+
+pub fn picture_cameras_json(c: Character) -> str {
+    let sb = "{"
+    for i in 0..c.picture_cameras.len() {
+        let k = c.picture_cameras[i].1
+        if i > 0 { sb.push(",") }
+        sb.push("\"${json_esc(c.picture_cameras[i].0)}\":{\"px_per_cm\":${k.px_cm},\"x\":${k.x},\"y\":${k.y},\"at\":[${k.at.x},${k.at.y},${k.at.z}],\"yaw\":${k.yaw},\"pitch\":${k.pitch}}")
+    }
+    sb.push("}")
+    sb
+}
+
+pub fn read_picture_cameras(mut c: Character, cameras: view std.json.Value) fails { Err } {
+    if cameras is .Object { keys, values } {
+        c.picture_cameras = []
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            let v = values.get(i)
+            let named = view_angles(name)
+            let k = PictureCamera {
+                px_cm: j_f32(v, "px_per_cm", 0.0),
+                x: j_f32(v, "x", 1e9),
+                y: j_f32(v, "y", 1e9),
+                at: j_vec3(v, "at", v3(0.0, 0.0, 0.0)),
+                yaw: j_f32(v, "yaw", match named { .Some(a) => a.0, .None => 1e9 }),
+                pitch: j_f32(v, "pitch", match named { .Some(a) => a.1, .None => 1e9 }),
+            }
+            if !(k.px_cm > 0.0) || k.x > 1e8 || k.y > 1e8 || k.yaw > 1e8 || k.pitch > 1e8 { fail Err { msg: "picture_cameras: '$name' needs px_per_cm, x and y, and yaw and pitch when its name is not a view" } }
+            c.picture_cameras.push((name, k))
+        }
+    } else {
+        fail Err { msg: "picture_cameras must map views to cameras" }
+    }
+}
+
+/// Serialize a Character project file (`blood_render.project/v1`).
+pub fn to_project_json(c: Character) -> str {
+    let clothes_s = if c.has_clothes { "true" } else { "false" }
+    let hair_s = if c.has_hair { "true" } else { "false" }
+    let sb = "{\n"
+    sb.push("  \"schema\": \"blood_render.project/v1\",\n")
+    sb.push("  \"name\": \"${json_esc(c.name)}\",\n")
+    sb.push("  \"preset\": \"${json_esc(c.preset)}\",\n")
+    sb.push("  \"base_mesh\": \"${json_esc(c.base_mesh)}\",\n")
+    if c.pictures.len() > 0 { sb.push("  \"pictures\": ${pictures_json(c)},\n") }
+    if c.picture_cameras.len() > 0 { sb.push("  \"picture_cameras\": ${picture_cameras_json(c)},\n") }
+    sb.push("  \"height_m\": ${c.height_m},\n")
+    sb.push("  \"shoulder_scale\": ${c.shoulder_scale},\n")
+    sb.push("  \"waist_scale\": ${c.waist_scale},\n")
+    sb.push("  \"hip_scale\": ${c.hip_scale},\n")
+    sb.push("  \"head_scale\": ${c.head_scale},\n")
+    sb.push("  \"jaw_width\": ${c.jaw_width},\n")
+    sb.push("  \"nose_proj_mm\": ${c.nose_proj_mm},\n")
+    sb.push("  \"chin_proj_mm\": ${c.chin_proj_mm},\n")
+    sb.push("  \"brow_proj_mm\": ${c.brow_proj_mm},\n")
+    sb.push("  \"hair\": $hair_s,\n")
+    sb.push("  \"clothes\": $clothes_s,\n")
+    sb.push("  \"skirt\": \"${json_esc(c.skirt)}\",\n")
+    sb.push("  \"hair_style\": \"${json_esc(c.hair_style)}\",\n")
+    sb.push("  \"accessory\": \"${json_esc(c.accessory)}\",\n")
+    sb.push("  \"materials\": {\n")
+    sb.push("    \"skin\": ${j_mat_str(c.skin)},\n")
+    sb.push("    \"hair\": ${j_mat_str(c.hair)},\n")
+    sb.push("    \"eye\": ${j_mat_str(c.eye)},\n")
+    sb.push("    \"shirt\": ${j_mat_str(c.shirt)},\n")
+    sb.push("    \"trousers\": ${j_mat_str(c.trousers)},\n")
+    sb.push("    \"shoes\": ${j_mat_str(c.shoes)}\n")
+    sb.push("  },\n")
+    sb.push("  \"landmarks\": [\n")
+    for i in 0..c.landmarks.len() {
+        let e = c.landmarks[i]
+        let comma = if i + 1 < c.landmarks.len() { "," } else { "" }
+        sb.push("    { \"name\": \"${json_esc(e.name)}\", \"at\": [${e.at.x}, ${e.at.y}, ${e.at.z}], \"delta\": [${e.delta.x}, ${e.delta.y}, ${e.delta.z}], \"radius\": ${e.radius} }$comma\n")
+    }
+    sb.push("  ]\n")
+    sb.push("}\n")
+    sb
+}
+
+priv fn j_f32(v: view std.json.Value, key: str, fallback: f32) -> f32 {
+    let field = v.get_view(key) ?? return fallback
+    let n = field.as_f64() ?? return fallback
+    n.to_f32()
+}
+
+priv fn j_str(v: view std.json.Value, key: str, fallback: str) -> str {
+    let field = v.get_view(key) ?? return fallback.clone()
+    let s = field.as_str() ?? return fallback.clone()
+    s.clone()
+}
+
+priv fn j_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    let field = v.get_view(key) ?? return fallback
+    field.as_bool() ?? fallback
+}
+
+priv fn j_vec3(v: view std.json.Value, key: str, fallback: Vec3) -> Vec3 {
+    let arr = v.get_view(key) ?? return fallback
+    if arr.len() != 3 { return fallback }
+    let x = (arr.at_view(0) ?? return fallback).as_f64() ?? return fallback
+    let y = (arr.at_view(1) ?? return fallback).as_f64() ?? return fallback
+    let z = (arr.at_view(2) ?? return fallback).as_f64() ?? return fallback
+    v3(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+priv fn j_mat(mats: view std.json.Value, key: str, fallback: Material) -> Material {
+    let mv = mats.get_view(key) ?? return fallback
+    let c = j_vec3(mv, "color", v3(fallback.r, fallback.g, fallback.b))
+    Material {
+        r: c.x,
+        g: c.y,
+        b: c.z,
+        rough: j_f32(mv, "rough", fallback.rough),
+        spec: j_f32(mv, "spec", fallback.spec),
+        sss: j_f32(mv, "sss", fallback.sss),
+    }
+}
+
+pub fn save_character(path: str, c: Character) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, to_project_json(c))?
+}
+
+pub fn strip_bom(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        let out = std.bytes.Bytes.with_capacity(b.len() - 3)
+        out.push_bytes(b.view_of()[3..b.len()])
+        return out.to_str() catch { std.Malformed { .. } => s.clone() }
+    }
+    s.clone()
+}
+
+pub fn load_character(path: str) -> Character needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw_text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in $path" }
+    }
+    let text = strip_bom(raw_text)
+    let doc = std.json.Value.parse(text) catch { _ => fail Err { msg: "invalid JSON in $path" } }
+    let preset = j_str(doc, "preset", "default")
+    let name = j_str(doc, "name", "hero")
+    let c = make_preset(preset, name)
+    c.base_mesh = j_str(doc, "base_mesh", "")
+    if doc.get_view("pictures") is .Some(pics) { read_pictures(mut c, pics)? }
+    if doc.get_view("picture_cameras") is .Some(cams) { read_picture_cameras(mut c, cams)? }
+    c.height_m = j_f32(doc, "height_m", c.height_m)
+    c.shoulder_scale = j_f32(doc, "shoulder_scale", c.shoulder_scale)
+    c.waist_scale = j_f32(doc, "waist_scale", c.waist_scale)
+    c.hip_scale = j_f32(doc, "hip_scale", c.hip_scale)
+    c.head_scale = j_f32(doc, "head_scale", c.head_scale)
+    c.jaw_width = j_f32(doc, "jaw_width", c.jaw_width)
+    c.nose_proj_mm = j_f32(doc, "nose_proj_mm", c.nose_proj_mm)
+    c.chin_proj_mm = j_f32(doc, "chin_proj_mm", c.chin_proj_mm)
+    c.brow_proj_mm = j_f32(doc, "brow_proj_mm", c.brow_proj_mm)
+    c.has_hair = j_bool(doc, "hair", c.has_hair)
+    c.has_clothes = j_bool(doc, "clothes", c.has_clothes)
+    c.skirt = j_str(doc, "skirt", c.skirt)
+    c.hair_style = j_str(doc, "hair_style", c.hair_style)
+    c.accessory = j_str(doc, "accessory", c.accessory)
+
+    let mats = doc.get_view("materials")
+    if mats is .Some(mv) {
+        c.skin = j_mat(mv, "skin", c.skin)
+        c.hair = j_mat(mv, "hair", c.hair)
+        c.eye = j_mat(mv, "eye", c.eye)
+        c.shirt = j_mat(mv, "shirt", c.shirt)
+        c.trousers = j_mat(mv, "trousers", c.trousers)
+        c.shoes = j_mat(mv, "shoes", c.shoes)
+    }
+
+    let lms = doc.get_view("landmarks")
+    if lms is .Some(lv) {
+        for i in 0..lv.len() {
+            let item = lv.at_view(i) ?? continue
+            let lname = j_str(item, "name", "lm_$i")
+            let at = j_vec3(item, "at", v3(0.0, 0.0, 0.0))
+            let delta = j_vec3(item, "delta", v3(0.0, 0.0, 0.0))
+            let rad = j_f32(item, "radius", 0.03)
+            c.landmarks.push(LandmarkEdit { name: lname, at, delta, radius: rad })
+        }
+    }
+    c
+}
+
+/// Emit a UE5-ready JSON manifest matching what scripts/unreal/*.py consumes.
+pub fn to_manifest_json(c: Character, num_verts: u64, num_tris: u64) -> str {
+    let clothes_s = if c.has_clothes { "true" } else { "false" }
+    let hair_s = if c.has_hair { "true" } else { "false" }
+    let sb = "{\n"
+    sb.push("  \"schema\": \"blood_render.manifest/v1\",\n")
+    sb.push("  \"name\": \"${json_esc(c.name)}\",\n")
+    sb.push("  \"preset\": \"${json_esc(c.preset)}\",\n")
+    sb.push("  \"base_mesh\": \"${json_esc(c.base_mesh)}\",\n")
+    sb.push("  \"unreal_blueprint\": \"/Game/Humans/${json_esc(c.name)}/BP_${json_esc(c.name)}\",\n")
+    sb.push("  \"skeleton\": \"/MetaHumanCharacter/Skeleton/SKM_Manny_Simple\",\n")
+    sb.push("  \"geometry\": { \"verts\": $num_verts, \"tris\": $num_tris, \"obj\": \"${json_esc(c.name)}.obj\", \"gltf\": \"${json_esc(c.name)}.gltf\", \"walk_strip\": \"${json_esc(c.name)}_walk_strip.png\" },\n")
+    sb.push("  \"rig\": { \"bones\": 17, \"root\": \"pelvis\", \"compatible\": \"UE5_Mannequin\" },\n")
+    sb.push("  \"body\": { \"height_m\": ${c.height_m}, \"shoulder_scale\": ${c.shoulder_scale}, \"waist_scale\": ${c.waist_scale}, \"hip_scale\": ${c.hip_scale} },\n")
+    sb.push("  \"face_landmarks_mm\": { \"nose_proj\": ${c.nose_proj_mm}, \"chin_proj\": ${c.chin_proj_mm}, \"brow_proj\": ${c.brow_proj_mm}, \"jaw_width\": ${c.jaw_width} },\n")
+    sb.push("  \"custom_landmark_count\": ${c.landmarks.len()},\n")
+    sb.push("  \"parts\": { \"hair\": $hair_s, \"clothes\": $clothes_s },\n")
+    sb.push("  \"materials\": {\n")
+    sb.push("    \"M_Skin\": { \"base_color\": [${c.skin.r}, ${c.skin.g}, ${c.skin.b}], \"roughness\": ${c.skin.rough}, \"sss\": ${c.skin.sss}, \"shading_model\": \"MSM_SUBSURFACE_PROFILE\" },\n")
+    sb.push("    \"M_Hair\": { \"base_color\": [${c.hair.r}, ${c.hair.g}, ${c.hair.b}], \"roughness\": ${c.hair.rough} },\n")
+    sb.push("    \"M_Shirt\": { \"base_color\": [${c.shirt.r}, ${c.shirt.g}, ${c.shirt.b}], \"roughness\": ${c.shirt.rough} },\n")
+    sb.push("    \"M_Trousers\": { \"base_color\": [${c.trousers.r}, ${c.trousers.g}, ${c.trousers.b}], \"roughness\": ${c.trousers.rough} },\n")
+    sb.push("    \"M_Shoes\": { \"base_color\": [${c.shoes.r}, ${c.shoes.g}, ${c.shoes.b}], \"roughness\": ${c.shoes.rough} }\n")
+    sb.push("  },\n")
+    sb.push("  \"lighting_rig\": {\n")
+    sb.push("    \"sun_rot_deg\": [0, -42, -65],\n")
+    sb.push("    \"sun_color\": [1.0, 0.95, 0.88],\n")
+    sb.push("    \"sky_cubemap\": \"/Engine/MapTemplates/Sky/DaylightAmbientCubemap\",\n")
+    sb.push("    \"backdrop\": [0.16, 0.17, 0.19]\n")
+    sb.push("  }\n")
+    sb.push("}\n")
+    sb
+}

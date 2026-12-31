@@ -1,0 +1,205 @@
+namespace blood_render
+
+// Her bust on two springs, one a side: a soft bone each, whose share of the skin fades out all round, and every garment
+// takes the same share, so cloth moves with her. How firm the springs are depends on what she wears.
+
+/// One side: the bones its place goes with, and that place at rest.
+@derive(Copy)
+priv struct Bust { hold: Hold, rest: Vec3 }
+
+const SWAY_HZ: f32 = 96.0       // moments a second of a path
+
+/// The share of the movement each outfit takes away. Sports bra and cups as measured for `bra.blood`, the rest set between.
+priv fn vale_support(outfit: u64) -> f32 fails { Err } {
+    let sports = bra_preset("sports_evolved")?.log_metrics.sway / 100.0
+    let cups = bra_preset("regular_evolved")?.log_metrics.sway / 100.0
+    if outfit == 0 { sports }
+    else if outfit == 7 { 0.90 }                                        // the corset
+    else if outfit == 10 || outfit == 11 { 0.60 }                       // laced and buttoned vests
+    else if outfit == 4 || outfit == 6 { 0.50 }                         // leather tops
+    else if outfit == 2 || outfit == 5 || outfit == 8 { 0.0 }           // loose tees
+    else { cups }                                                       // close jersey tops
+}
+
+/// How much a place goes with the bust whose middle is `tip`: all of the breast alike, from its foremost point back to
+/// the ribs, fading out only where it is grown on: below the collarbones, under the arm, at the fold and on the ribs.
+/// Between the two the skin goes with both, half as far.
+priv fn bust_share(q: Vec3, tip: Vec3) -> f32 {
+    let x = if tip.x > 0.0 { q.x } else { -q.x }
+    let wide = tip.x.abs()
+    let mine = sstep(-2.5, 2.5, x) * (0.5 + 0.5 * sstep(0.0, 4.0, x.abs()))
+    let across = mine * sstep(wide + 7.5, wide + 3.5, x)
+    let upright = sstep(tip.z + 13.5, tip.z + 3.0, q.z) * sstep(tip.z - 13.5, tip.z - 5.5, q.z)
+    0.95 * across * upright * sstep(tip.y - 13.3, tip.y - 7.3, q.y)
+}
+
+/// The middle of each side as she stands, as far ahead as its foremost point: right, left.
+priv fn bust_tips(now: [Vec3]) -> [Vec3; 2] {
+    let tips: [Vec3; 2] = [v3(0.0, -99.0, 0.0), v3(0.0, -99.0, 0.0)]
+    for q in now { if q.x.abs() > 3.0 && q.x.abs() < 12.0 && q.z > 104.0 && q.z < 118.0 { let k: u64 = if q.x > 0.0 { 0 } else { 1 }; if q.y > tips[k].y { tips[k] = q } } }
+    // most of it lies further out than where it comes foremost
+    for k in 0..2 { tips[k].x = tips[k].x * 1.45 }
+    tips
+}
+
+/// `f` with her two soft bones after all others, out of their places by `sway`.
+priv fn with_bust(move f: Vec<Frame>, bust: [Bust; 2], sway: [Vec3; 2]) -> Vec<Frame> {
+    let n = v3(0.0, 0.0, 0.0)
+    for s in 0..2 {
+        let b = Frame { x: n, y: n, z: n, at: sway[s] }
+        for k in 0..8 {
+            let w = bust[s].hold.w[k]
+            if w <= 0.0 { continue }
+            let q = f[bust[s].hold.b[k].to_u64()]
+            b = Frame { x: v_add(b.x, v_scale(q.x, w)), y: v_add(b.y, v_scale(q.y, w)), z: v_add(b.z, v_scale(q.z, w)), at: v_add(b.at, v_scale(q.at, w)) }
+        }
+        f.push(b)
+    }
+    f
+}
+
+/// Holds that leave its share to the soft bone of each side, `first` and the one after it.
+priv fn with_share(held: [Hold], at: [Vec3], tips: [Vec3; 2], first: u32) -> Vec<Hold> {
+    let out: Vec<Hold> = []
+    for i in 0..at.len() {
+        let h = held[i]
+        let a = bust_share(at[i], tips[0])
+        let b = bust_share(at[i], tips[1])
+        if a + b > 0.0 {
+            let right = Hold { b: [0; 8], w: [0.0; 8] }
+            let left = right
+            right.b[0] = first
+            right.w[0] = 1.0
+            left.b[0] = first + 1
+            left.w[0] = 1.0
+            h = hold_mean([(h, 1.0 - a - b), (right, a), (left, b)])
+        }
+        out.push(h)
+    }
+    out
+}
+
+/// A direction of the body as it was modelled (`up`), carried on to how it is now.
+priv fn turned_with(now: Frame, up: Frame, v: Vec3) -> Vec3 {
+    v_norm(v_add(v_add(v_scale(now.x, v_dot(up.x, v)), v_scale(now.y, v_dot(up.y, v))), v_scale(now.z, v_dot(up.z, v))))
+}
+
+/// Give the soft bones their share of skin, the head's down to her chest too, and clothes. `g`: as she stands on the
+/// sheets, where nothing moves by it.
+priv fn hang_bust(mut p: Sitter, mut wears: Vec<Wear>, mut skin: Vec<Hold>, mut worn: Vec<Vec<Hold>>, mut face: Vec<Hold>, g: [Frame]) -> [Bust; 2] needs { std.tasks.Tasks } {
+    let now = stood_by(g, skin, p.skin.pos)
+    let tips = bust_tips(now)
+    let bust: [Bust; 2] = [Bust { hold: skin[0], rest: tips[0] }, Bust { hold: skin[0], rest: tips[1] }]
+    for s in 0..2 {
+        let of: Vec<(Hold, f32)> = []
+        for i in 0..now.len() { let k = bust_share(now[i], tips[s]); if k > 0.80 { of.push((skin[i], k)) } }
+        // a few at a time, a mean holds only so many bones
+        while of.len() > 1 {
+            let next: Vec<(Hold, f32)> = []
+            let i: u64 = 0
+            while i < of.len() { let part = of[i..std.num.min(i + 4, of.len())]; let sum: f32 = 0.0; for q in part { sum += q.1 }; next.push((hold_mean(part), sum)); i += 4 }
+            of = next
+        }
+        if of.len() == 1 { bust[s].hold = of[0].0 }
+        bust[s].rest = unstood_by(g, [bust[s].hold], [tips[s]])[0]
+    }
+    let first = g.len().to_u32()
+    let all: Vec<Frame> = []
+    for q in g { all.push(q) }
+    all = with_bust(move all, bust, [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)])
+    skin = with_share(skin, now, tips, first)
+    p.skin.pos = unstood_by(all, skin, now)
+    let bare = stood_by(g, face, p.face.pos)
+    face = with_share(face, bare, tips, first)
+    p.face.pos = unstood_by(all, face, bare)
+    for k in 0..wears.len() {
+        let at = stood_by(g, worn[k], wears[k].part.pos)
+        let near = false
+        for q in at { if bust_share(q, tips[0]) > 0.0 || bust_share(q, tips[1]) > 0.0 { near = true; break } }
+        if !near { continue }
+        let held = with_share(worn[k], at, tips, first)
+        if wears[k].kind == SURF_METAL { held = as_pieces(held, at, wears[k].part.tri) }
+        wears[k].part.pos = unstood_by(all, held, at)
+        worn[k] = held
+    }
+    bust
+}
+
+/// Where the skeleton carries each side now, `up` being how she was modelled.
+priv fn bust_carried(f: [Frame], up: [Frame], bust: [Bust; 2], gone: Vec3) -> [Carried; 2] {
+    let none: [Vec3; 2] = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)]
+    let a = with_bust([q for q in f], bust, none)
+    let b = with_bust([q for q in up], bust, none)
+    let out: [Carried; 2] = [Carried { at: none[0], down: none[0], out: none[0] }, Carried { at: none[0], down: none[0], out: none[0] }]
+    for s in 0..2 {
+        let n = a[f.len() + s]
+        let m = b[up.len() + s]
+        out[s] = Carried { at: v_add(framed(n, bust[s].rest), gone), down: turned_with(n, m, v3(0.0, 0.0, -1.0)), out: turned_with(n, m, v3(0.0, 1.0, 0.0)) }
+    }
+    out
+}
+
+/// Her bones in a pose, the soft ones too: out of place by `sway`, or hanging as they do when she keeps still.
+priv fn vale_frames(rig: Rig, d: ValeDressed, bends: [Bend], sway: Option<[Vec3; 2]>) -> Vec<Frame> fails { Err } {
+    let f = stand_soft(rig, d.soft, bends)
+    if sway is .Some(q) { return with_bust(move f, d.bust, q) }
+    let c = bust_carried(f, stand_soft(rig, d.soft, vale_pose(rig)?), d.bust, v3(0.0, 0.0, 0.0))
+    with_bust(move f, d.bust, [sway_settled(d.spring, c[0]), sway_settled(d.spring, c[1])])
+}
+
+/// Both sides along an act of the film, `SWAY_HZ` moments a second from `start` seconds on; `up`: how high she is there.
+priv fn bust_path(rig: Rig, d: ValeDressed, act: u64, start: f32, until: f32, lift: [f32]) -> [Vec<Carried>; 2] needs { std.tasks.Tasks } fails { Err } {
+    let g = stand_soft(rig, d.soft, vale_pose(rig)?)
+    let moments: Vec<(f32, Moment)> = []
+    for i in 0..(std.f32.max(0.0, until - start) * SWAY_HZ + 2.0).to_u64() { let t = start + i.to_f32() / SWAY_HZ; moments.push((t, film_moment(rig, act, t)?)) }
+    let all = std.tasks.par_map([i for i in 0..moments.len()], { i =>
+        let t = moments[i].0
+        let gone = moments[i].1.gone
+        if act == 1 { gone = v3(0.0, 0.0, run_lift(lift, t)) }
+        bust_carried(stand_soft(rig, d.soft, moments[i].1.bends), g, d.bust, gone)
+    })
+    // legs and spine soften each footfall before it comes to her chest; the bends here do not
+    let sides: [Vec<Carried>; 2] = [[c[0] for c in all], [c[1] for c in all]]
+    for s in 0..2 { for _ in 0..2 {
+        let was = [c.at for c in sides[s]]
+        for i in 0..was.len() {
+            let from = if i < 4 { 0u64 } else { i - 4 }
+            let to = std.num.min(i + 5, was.len())
+            let sum = v3(0.0, 0.0, 0.0)
+            for j in from..to { sum = v_add(sum, was[j]) }
+            sides[s][i].at = v_scale(sum, 1.0 / (to - from).to_f32())
+        }
+    } }
+    sides
+}
+
+/// How far her bust moves against her ribs in a run, a squat and a dance, outfit by outfit.
+pub fn vale_sway(mut p: Sitter, model: FaceModel, work: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let d = vale_dress(mut p, model, work, 0)?
+    let lift = run_lifts(p, d)?
+    let paths = [bust_path(p.rig, d, 0, 5.0, 9.0, lift)?, bust_path(p.rig, d, 1, -2.0, 1.5, lift)?, bust_path(p.rig, d, 2, 0.0, 6.0, lift)?]
+    let says = "outfit  taken away  swings a second  up and down in a squat, a run, a dance (cm)\n".clone()
+    for o in 0..14u64 {
+        let cut = vale_support(o)?
+        let s = soft_spring(cut)
+        says.push("$o  ${(cut * 100.0).round()} %  ${(s.hz * 100.0).round() / 100.0}")
+        for a in 0..3 {
+            let most: f32 = 0.0
+            for side in 0..2 { let q = swings(s, paths[a][side], SWAY_HZ); let skip: u64 = if a == 1 { 192 } else { 0 }; most = std.f32.max(most, sway_rise(q[skip..q.len()])) }
+            says.push("  ${(most * 100.0).round() / 100.0}")
+        }
+        says.push("\n")
+    }
+    says
+}
+
+test "all of a breast moves alike, not its tip alone, and the ribs keep still" {
+    let tip = v3(6.7, 15.8, 110.0)
+    let most = bust_share(tip, tip)
+    for q in [v3(6.0, 14.0, 113.0), v3(9.0, 10.0, 110.0), v3(5.0, 13.0, 105.0), v3(10.0, 9.0, 108.0)] { assert(bust_share(q, tip) > 0.85 * most) }
+    for q in [v3(7.0, 2.0, 110.0), v3(6.0, 10.0, 124.0), v3(6.0, 12.0, 96.0), v3(15.0, 9.0, 110.0)] { assert(bust_share(q, tip) < 0.01) }
+    // the two sides take over from each other without a step
+    let left = v3(-6.7, 15.8, 110.0)
+    let mid = v3(0.0, 14.0, 110.0)
+    assert((bust_share(mid, tip) - bust_share(mid, left)).abs() < 1e-4 && bust_share(mid, tip) > 0.2)
+}
