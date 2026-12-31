@@ -11,6 +11,7 @@
 blood_render/out/
 blood_render/test_run/
 blood_render/review/live/
+blood_render/humans/_workshop/
 **/.review/
 *.refs/
 __pycache__/

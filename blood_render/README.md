@@ -189,10 +189,10 @@ These read the kit's `humans/<who>.py` files. The kit itself does not call this 
 ```powershell
 .\blood_render.exe init --project MyGame.uproject --route metahuman --quality high
 .\blood_render.exe check cole
-.\blood_render.exe import cole --project MyGame.uproject --editor UnrealEditor.exe --json
+.\blood_render.exe import cole --project MyGame.uproject --json
 ```
 
-`import` prepares the files and prints the Unreal command, which brings in the rigged mesh with its materials and a walk. See [Into Unreal](#into-unreal).
+`import` writes the person out and brings them into the project with their materials and a walk. See [Into Unreal](#into-unreal).
 
 ## Sculpting GNM heads and bodies
 
@@ -254,6 +254,29 @@ Lays Epic's head and body onto the person, moves the bones along and writes `<wh
 Traces single hairs along the locks of a solid hair mesh (metres, z up) and writes them as an Unreal Groom (`hair.abc`).
 
 ## Into Unreal
+
+One command for everything made here. Close the project in Unreal first.
+
+```powershell
+.\blood_render.exe import C:/path/room --project MyGame.uproject
+```
+
+| Give it | You get |
+|---|---|
+| The folder of `place unreal` (has a `scene.json`) | The whole room as a level: every piece in its place, with its materials, lamps and cameras |
+| A `.gltf` or `.glb`, or a folder of them | Props, animals or people side by side in a level, with skeletons, animations and hair |
+| A person's `.json` or `.py` | The same, after writing the person out |
+| A folder of a person's dressed exports (`<who>_00.gltf` …, `<who>_body.dna`) | Every outfit in a line in the level `LineUp`, with hair, face shapes, helper joints and soft motion |
+
+Without `--project` it only says what it would do. It finds Unreal by itself, or takes `--engine DIR`. A project that lacks plugins is left alone until you add `--setup`, which switches them on, keeps the old file as `.uproject.before` and builds the `BloodMotion` plugin (this needs Visual Studio).
+
+Afterwards it reads back what Unreal holds and compares it with the files: triangles, size, bones, animations, face shapes, places, lamps and hair. It then starts the game, takes a picture from every camera and measures the soft motion in a run. Each line says PASS or FAIL, and the program ends with 1 if one failed. Pictures and logs are in `<project>/Saved/BloodRender/<name>/`. A room or a prop takes about a minute; dressed people take several minutes the first time in a project.
+
+Run it again after a change. It replaces what it brought and leaves alone what you added to the level. Outfits already there are kept; `--again` brings them anew.
+
+### The scripts by themselves
+
+The command does not add a MetaHuman's head and body. This does:
 
 ```powershell
 UnrealEditor.exe MyGame.uproject -ExecCmds="py C:/full/path/ue_bridge/import_human.py --who maya --carry C:/full/path/export --metahuman C:/full/path/metahuman"
@@ -405,6 +428,9 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `bra.blood` | `bra`: parametric sports/regular bra patterns (`evolved-bra`), measured fabric/tissue constants, tightness scoring, Pareto + GP surrogate, Q1/P0 Mooney-Rivlin + ligament FEM and 2-stage membrane kernels |
 | `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
 | `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
+| `unreal.blood` | `import`: works out what goes where in Unreal, starts it, and checks what arrived against the files |
+| `ue_bridge/bring.py` | Inside Unreal: does what `import` worked out and reports what is there |
+| `ue_bridge/play.py` | Inside the running game: a picture from every camera, and the path of the soft bones |
 | `ue_bridge/import_human.py` | Brings a person into Unreal: rigged mesh, materials, hair, MetaHuman |
 | `ue_bridge/line_up.py` | Brings every outfit of a person into Unreal and stands them side by side in a level |
 | `ue_bridge/BloodMotion/` | Unreal plugin: helper joints, soft-body motion and blinking on top of any animation |

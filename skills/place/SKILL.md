@@ -36,7 +36,7 @@ mkdir -p example/out && bash build.sh example/corner.blood example/out   # the e
    - `MATERIAL`: that colour, unless the photograph has a shadow there that ours lacks.
    - `WORSE: was 3.0 in r5.png`: an earlier draft had this better.
 7. **Clash.** Reports what stands in, hides in, flickers with, floats beside or is missing next to what. Write meant overlaps into `accepted.txt` in the clash folder: `a | b | reason`, `a | FLOATING | reason`, or `a | b | touch` where two must meet.
-8. **Finals.** `looks=256` or more. `glb` and `unreal` export.
+8. **Finals.** `looks=256` or more. `glb` and `unreal` export. `blood_render.exe import <folder of unreal> --project X.uproject` brings the room into an Unreal project and checks it.
 
 The numbers find faults, they do not judge. A contrast change once cut a chair's error from 14.9 to 3.7 and made the picture hazier. Look before you keep it.
 
