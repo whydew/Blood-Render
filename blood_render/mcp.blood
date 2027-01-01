@@ -32,10 +32,20 @@ priv fn mcp_words(n: std.json.DocNode, key: str) -> Vec<str> fails { Err } {
     out
 }
 
-/// This program, or Place beside it in the repository. `BLOOD_PLACE` names another place.exe.
+/// `blood_render.exe` in the server's own folder. On Windows a running program cannot be overwritten, so a rebuild
+/// first renames the server aside; its commands then still run the new build.
+priv fn mcp_fresh(own: str) -> str {
+    let mine = own.replace("\\", "/")
+    std.path.join(std.path.parent(mine) ?? ".", if mine.ends_with(".exe") { "blood_render.exe" } else { "blood_render" })
+}
+
+/// This program, or the one built in its place, or Place beside it in the repository. `BLOOD_PLACE` names another place.exe.
 priv fn mcp_program(name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Err } {
     let own = std.sys.Process.self_path()?
-    if name == "blood_render" { return own }
+    if name == "blood_render" {
+        let fresh = mcp_fresh(own)
+        return if fresh != own.replace("\\", "/") && (std.sys.Fs.exists(fresh) ?? false) { fresh } else { own }
+    }
     if name != "place" { fail Err { msg: "program is blood_render or place, not $name" } }
     let given = std.sys.Env.var("BLOOD_PLACE") ?? ""
     if given != "" { return given }
@@ -74,8 +84,9 @@ priv fn mcp_picture(path: str) -> str needs { std.sys.Fs } {
 priv fn mcp_call(name: str, n: std.json.DocNode) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Err } {
     let of = mcp_word(n, "program", "blood_render")?
     if name == "commands" {
-        if of == "blood_render" { return mcp_content([mcp_text(schema_json())], false) }
-        let r = mcp_child(mcp_program(of)?, ["help"], "")?
+        let program = mcp_program(of)?
+        if program == (std.sys.Process.self_path()?) { return mcp_content([mcp_text(schema_json())], false) }
+        let r = mcp_child(program, [if of == "blood_render" { "schema" } else { "help" }], "")?
         return mcp_content([mcp_text(r.0)], !r.1)
     }
     let args = mcp_words(n, "args")?
@@ -154,6 +165,12 @@ test "mcp: a client connects, lists two tools, and mistakes get the protocol's o
         assert((mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}") ?? "").contains("-32601"))
         assert((mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}") ?? "").contains("-32602"))
     }
+}
+
+test "mcp: commands run the blood_render built beside the server, even after it was renamed aside" {
+    assert(mcp_fresh("C:\\b\\blood_render\\blood_render.old.exe") == "C:/b/blood_render/blood_render.exe")
+    assert(mcp_fresh("C:/b/blood_render/blood_render.exe") == "C:/b/blood_render/blood_render.exe")
+    assert(mcp_fresh("/b/blood_render/blood_render") == "/b/blood_render/blood_render")
 }
 
 test "mcp: a picture is looked for from the folder, unless its path is whole" {

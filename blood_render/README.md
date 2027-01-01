@@ -46,6 +46,7 @@ Other clients take JSON: `{"mcpServers": {"blood-render": {"command": "C:\\full\
 | `run` | Runs one command and returns what it printed, its exit code and the pictures named in `show` |
 
 - It finds `skills/place/place.exe` of this repository. `BLOOD_PLACE` names another one.
+- Windows cannot overwrite a running program, so rebuild with the server connected by renaming it aside first: `Move-Item blood_render.exe blood_render.old.exe`, then build. Its commands run the new `blood_render.exe` at once, with no reconnect. Delete `blood_render.old.exe` once the client has closed the server.
 - One command runs at a time and the client waits for it. Raise the client's time limit for path-traced pictures.
 - Pictures over 3.7 MB are not sent: write them smaller.
 - Commands write and overwrite the files they are told to, so only connect an agent you trust.
