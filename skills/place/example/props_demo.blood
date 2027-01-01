@@ -1,0 +1,28 @@
+namespace place.props_demo
+
+/// Shapes to cut and break, for the props section of blood_render/SCENES.md: an arched doorway to cut out of a wall,
+/// a round hole for a cabinet, a hollow pot. Writes arch.pm, bore.pm and pot.pm in the folder given.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let arch = place.new_piece("arch")
+        let cut = arch.stuff(place.Stuff { name: "cut_stone", color: place.rgb(176.0, 120.0, 88.0), rough: 0.8 })
+        // a pointed doorway with a step on each side: concave all round
+        let line: Vec<place.V2> = [place.v2(-0.45, -0.2), place.v2(0.45, -0.2), place.v2(0.45, 1.1), place.v2(0.55, 1.1)]
+        for i in 0..=12 { let a = place.deg(5.0 * place.num(i)); line.push(place.v2(-0.55 + 1.1 * a.cos(), 1.2 + 1.1 * a.sin())) }
+        for i in 1..=12 { let a = place.deg(60.0 - 5.0 * place.num(i)); line.push(place.v2(0.55 - 1.1 * a.cos(), 1.2 + 1.1 * a.sin())) }
+        line.push(place.v2(-0.55, 1.1))
+        line.push(place.v2(-0.45, 1.1))
+        arch.solid = place.sweep([place.v3(1.5, -0.5, 0.0), place.v3(1.5, 0.7, 0.0)], line, true, place.v3(0.0, 0.0, 1.0), true, cut, { _ => place.v2(1.0, 1.0) })
+        let bore = place.new_piece("bore")
+        let bare = bore.stuff(place.Stuff { name: "bare_wood", color: place.rgb(222.0, 184.0, 132.0), rough: 0.7 })
+        bore.solid.join(place.lathe([place.v2(0.0, -1.0), place.v2(0.17, -1.0), place.v2(0.17, 1.0), place.v2(0.0, 1.0)], 64, bare), place.Put { at: place.v3(0.56, 0.2, 0.5), turn: place.v3(70.0, 0.0, 20.0) })
+        let pot = place.new_piece("pot")
+        let glaze = pot.stuff(place.Stuff { name: "glaze", color: place.rgb(38.0, 92.0, 118.0), rough: 0.25, coat: 0.6 })
+        let side: Vec<place.V2> = [place.v2(0.0, 0.0)]
+        for q in place.curve2([place.v2(0.09, 0.0), place.v2(0.17, 0.12), place.v2(0.15, 0.26), place.v2(0.085, 0.34), place.v2(0.11, 0.4)], 24) { side.push(q) }
+        for q in place.curve2([place.v2(0.095, 0.4), place.v2(0.07, 0.34), place.v2(0.133, 0.26), place.v2(0.152, 0.12), place.v2(0.075, 0.02)], 24) { side.push(q) }
+        side.push(place.v2(0.0, 0.02))
+        pot.solid = place.lathe(side, 64, glaze)
+        try { for p in [arch, bore, pot] { place.save_piece("${std.os.args()[0]}/${p.name}.pm", p)? }; 0 } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot write $path"); 1 } }
+    }
+}

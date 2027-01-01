@@ -1,0 +1,126 @@
+namespace blood_render
+
+// The .hair format for hair and fur, which other hair tools read and write.
+//
+// Ported from cyCodeBase, github.com/cemyuksel/cyCodeBase at 62da186 (cyStrandFile.h), MIT licence,
+// Copyright (c) 2016, Cem Yuksel <cem@cemyuksel.com>. Changed: sizes are checked before anything is read.
+// Left out: writing transparency, and the directions for shading.
+
+/// Hairs of any number of points. Every list but `first` has one entry a point.
+pub struct StrandFile {
+    pub first: Vec<u32>         // hair i owns the points first[i] .. first[i + 1]
+    pub pts: Vec<Vec3>
+    pub wide: Vec<f32>
+    pub tone: Vec<Vec3>
+}
+
+pub fn hair_bytes(h: StrandFile) -> Vec<u8> fails { Err } {
+    if h.first.len() == 0 || h.first[0] != 0 || h.first[h.first.len() - 1].to_u64() != h.pts.len() {
+        fail Err { msg: "a .hair file needs valid point offsets" }
+    }
+    let n = h.first.len() - 1
+    if h.wide.len() != h.pts.len() || h.tone.len() != h.pts.len() { fail Err { msg: "a .hair file needs a width and a colour for every point" } }
+    let b = std.bytes.Bytes.with_capacity(128 + n * 2 + h.pts.len() * 28)
+    b.push_str("HAIR")
+    b.push_u32_le(n.to_u32())
+    b.push_u32_le(h.pts.len().to_u32())
+    b.push_u32_le(1 + 2 + 4 + 16)       // segments, points, thickness, colours
+    b.push_u32_le(0)
+    for x in [0.0f32, 0.0, 0.0, 0.0, 0.0] { push_f32_le(mut b, x) }
+    b.push_str("blood_render, metres, Z up")
+    while b.len() < 128 { b.push_byte(0) }
+    for i in 0..n {
+        if h.first[i + 1] < h.first[i] { fail Err { msg: "hair $i has reversed point offsets" } }
+        let k = h.first[i + 1] - h.first[i]
+        if k < 2 || k > 65536 { fail Err { msg: "hair $i has $k points, a .hair file holds 2 to 65536" } }
+        b.push_u16_le((k - 1).to_u16())
+    }
+    for p in h.pts { push_f32_le(mut b, p.x); push_f32_le(mut b, p.y); push_f32_le(mut b, p.z) }
+    for x in h.wide { push_f32_le(mut b, x) }
+    for p in h.tone { push_f32_le(mut b, p.x); push_f32_le(mut b, p.y); push_f32_le(mut b, p.z) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn parse_hair(b: [u8]) -> StrandFile fails { Err } {
+    if b.len() < 128 || b[0] != 'H' || b[1] != 'A' || b[2] != 'I' || b[3] != 'R' { fail Err { msg: "not a .hair file" } }
+    let n = read_u32_le(b, 4).to_u64()
+    let all = read_u32_le(b, 8).to_u64()
+    let has = read_u32_le(b, 12)
+    if has & 2 == 0 { fail Err { msg: "the .hair file has no points" } }
+    let want: u64 = 128 + (if has & 1 != 0 { n * 2 } else { 0 }) + all * 12 + (if has & 4 != 0 { all * 4 } else { 0 }) + (if has & 8 != 0 { all * 4 } else { 0 }) + (if has & 16 != 0 { all * 12 } else { 0 })
+    if b.len() < want { fail Err { msg: "the .hair file is cut short: ${b.len()} of $want bytes" } }
+    let h = StrandFile { first: [0], pts: [], wide: [], tone: [] }
+    let at: u64 = 128
+    let sum: u64 = 0
+    for i in 0..n {
+        sum += 1 + (if has & 1 != 0 { read_u16_le(b, at + i * 2) } else { read_u32_le(b, 16) }).to_u64()
+        if sum > all { fail Err { msg: "the hairs of the .hair file have more points than it holds" } }
+        h.first.push(sum.to_u32())
+    }
+    if sum != all { fail Err { msg: "the hairs of the .hair file use $sum of its $all points" } }
+    if has & 1 != 0 { at += n * 2 }
+    let triple: fn([u8], u64) -> Vec3 = { q, i => v3(read_f32_le(q, i), read_f32_le(q, i + 4), read_f32_le(q, i + 8)) }
+    for i in 0..all {
+        let p = triple(b, at + i * 12)
+        if !(p.x.abs() < 1e9 && p.y.abs() < 1e9 && p.z.abs() < 1e9) { fail Err { msg: "point $i of the .hair file is not a number" } }
+        h.pts.push(p)
+    }
+    at += all * 12
+    for i in 0..all { h.wide.push(read_f32_le(b, if has & 4 != 0 { at + i * 4 } else { 20 })) }
+    if has & 4 != 0 { at += all * 4 }
+    if has & 8 != 0 { at += all * 4 }
+    for i in 0..all { h.tone.push(triple(b, if has & 16 != 0 { at + i * 12 } else { 28 })) }
+    h
+}
+
+/// The coat as hairs for a file, coloured by its materials.
+priv fn coat_hair(c: Coat, mats: [GltfMaterial]) -> StrandFile {
+    let h = StrandFile { first: [0], pts: c.pts.clone(), wide: [], tone: [] }
+    for i in 0..c.wide.len() {
+        h.first.push(((i + 1) * c.k).to_u32())
+        let m = mats[c.mat[i].to_u64()]
+        for j in 0..c.k {
+            h.wide.push(2.0 * c.wide[i] * (1.0 - 0.9 * j.to_f32() / (c.k - 1).to_f32()))
+            h.tone.push(v3(m.r, m.g, m.b))
+        }
+    }
+    h
+}
+
+/// A coat for `f` from the hairs of a file: each is held where its root meets the skin, in the nearest of the colours.
+/// Hairs that start more than 2 cm from the skin (times `scale`) are left out; gives how many.
+priv fn hair_coat(h: StrandFile, f: Fused, mats: [GltfMaterial], scale: f32) -> (Coat, u64) {
+    let c = no_coat()
+    let m = f.a.mesh
+    let near = nearby(m.pos, m.tris, 2.0 * f.field.step)
+    let lost: u64 = 0
+    for i in 0..h.first.len() - 1 {
+        let p = h.pts[h.first[i].to_u64()..h.first[i + 1].to_u64()]
+        let hit = nearest_spot(near, p[0], 0.02 * scale)
+        if hit is .Some(s) && p.len() > 1 {
+            let t = s.tri
+            let w = s.w
+            c.held.push(coat_held([f.a.rig.held[t.a.to_u64()], f.a.rig.held[t.b.to_u64()], f.a.rig.held[t.c.to_u64()]], [w.x, w.y, w.z], f.a.rig.bones.len()))
+            c.nrm.push(v_norm(v_add(v_scale(m.nrm[t.a.to_u64()], w.x), v_add(v_scale(m.nrm[t.b.to_u64()], w.y), v_scale(m.nrm[t.c.to_u64()], w.z)))))
+            // as many points as ours have, evenly along it
+            let at: Vec<f32> = [0.0]
+            for j in 1..p.len() { at.push(at[j - 1] + v_len(v_sub(p[j], p[j - 1]))) }
+            let q: u64 = 0
+            for j in 0..c.k {
+                let goal = at[p.len() - 1] * j.to_f32() / (c.k - 1).to_f32()
+                while q + 2 < p.len() && at[q + 1] < goal { q += 1 }
+                c.pts.push(if p.len() == c.k { p[j] } else { v_mix(p[q], p[q + 1], (goal - at[q]) / std.f32.max(1e-9, at[q + 1] - at[q])) })
+            }
+            c.wide.push(0.5 * h.wide[h.first[i].to_u64()])
+            let tone = h.tone[h.first[i].to_u64()]
+            let best: u32 = 0
+            let far: f32 = 1e9
+            for j in 0..mats.len() {
+                let d = v_len(v_sub(tone, v3(mats[j].r, mats[j].g, mats[j].b)))
+                if d < far { far = d; best = j.to_u32() }
+            }
+            c.mat.push(best)
+        } else { lost += 1 }
+    }
+    (c, lost)
+}

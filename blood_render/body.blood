@@ -1,0 +1,391 @@
+namespace blood_render
+
+// An animal described once, as chains of balls. The same balls give its skin (a field of distances), its bones and,
+// with heat.blood, its weights.
+//
+// Distances and blends ported from sdf, github.com/fogleman/sdf at d58a6fc (sdf/d3.py: rounded_cone, ellipsoid;
+// sdf/dn.py: union, difference with `k`), MIT licence, Copyright (c) 2021 Michael Fogleman.
+// The description follows Dust3D, github.com/huxingyi/dust3d at 12d5e9b (dust3d/mesh/tube_mesh_builder.cc: balls with a
+// radius and a stretch across, filled in between; centripetal_catmull_rom_spline.cc; rig/rig_generator.cc: the links
+// name the bones), MIT licence, Copyright (c) 2018 Dust3D Project.
+// Changed: a cone's round section becomes an ellipse by sdf's ellipsoid formula, so Dust3D's stretch and sdf's blends
+// work together and no meshes are joined. Left out of sdf: its other shapes and its mesher (organic.blood has one).
+// Left out of Dust3D: cut faces, cloth, hair, eyelids, its editor file and its movements.
+
+/// A ball of a chain. `wide` stretches it along the chain's `side`. A named `bone` starts there, or goes on there when
+/// the body has one of that name; "" keeps the bone of the ball before.
+priv struct Ball { p: Vec3, r: f32, wide: f32, mat: u32, bone: str }
+
+/// A piece between two balls.
+@derive(Copy)
+priv struct Link { a: Vec3, b: Vec3, ra: f32, rb: f32, wa: f32, wb: f32, side: Vec3, bone: u32, mat: u32 }
+
+priv struct BodyPart {
+    links: Vec<Link>
+    blend: f32          // how far it melts into what came before, metres
+    cut: bool           // taken away instead of added
+    under: u32          // material of what faces down
+    fur: f32            // length of the coat here, 1 is the back's
+    lo: Vec3
+    hi: Vec3
+}
+
+priv struct Body { names: Vec<str>, bones: Vec<Bone>, parts: Vec<BodyPart> }
+
+const NO_MAT: u32 = 99
+
+priv fn ball(x: f32, y: f32, z: f32, r: f32, wide: f32, mat: u32, bone: str) -> Ball { Ball { p: v3(x, y, z), r, wide, mat, bone: bone.clone() } }
+
+priv fn body_bone(b: Body, name: str) -> u64 {
+    for i in 0..b.names.len() { if b.names[i] == name { return i } }
+    b.names.len()
+}
+
+/// Curve through four values at the uneven times of a centripetal Catmull-Rom spline.
+priv fn curve_at(p: [f32; 4], t: [f32; 4], x: f32) -> f32 {
+    let a = [0.0f32, 0.0, 0.0]
+    for i in 0..3 { a[i] = (p[i] * (t[i + 1] - x) + p[i + 1] * (x - t[i])) / (t[i + 1] - t[i]) }
+    let b0 = (a[0] * (t[2] - x) + a[1] * (x - t[0])) / (t[2] - t[0])
+    let b1 = (a[1] * (t[3] - x) + a[2] * (x - t[1])) / (t[3] - t[1])
+    (b0 * (t[2] - x) + b1 * (x - t[1])) / (t[2] - t[1])
+}
+
+/// Add a chain that hangs on bone `on`. No half thickness gets below `least`, so that a grid can hold it.
+priv fn body_part(mut b: Body, on: str, side: Vec3, blend: f32, under: u32, fur: f32, least: f32, balls: [Ball]) {
+    let links: Vec<Link> = []
+    let now = body_bone(b, on)
+    let n = balls.len()
+    let size: fn(Ball, f32) -> (f32, f32) = { q, low =>
+        let thin = std.f32.max(1.0, low / (q.r * std.f32.min(1.0, q.wide)))
+        // thickened one way only when it is flat
+        if q.wide < 1.0 { (std.f32.max(q.r, low), std.f32.max(q.r * q.wide, low) / std.f32.max(q.r, low)) } else { (q.r * thin, std.f32.max(1.0, q.wide / thin)) }
+    }
+    for i in 0..n {
+        let q = balls[i]
+        if q.bone != "" {
+            let old = body_bone(b, q.bone)
+            if old == b.names.len() {
+                b.names.push(q.bone.clone())
+                b.bones.push(Bone { parent: now.to_i32(), rest: q.p })
+            }
+            now = old
+        }
+        if i + 1 == n && n > 1 { break }
+        let e = balls[std.num.min(i + 1, n - 1)]
+        // the ends go on straight
+        let p0 = if i > 0 { balls[i - 1].p } else { v_sub(v_scale(q.p, 2.0), e.p) }
+        let p3 = if i + 2 < n { balls[i + 2].p } else { v_sub(v_scale(e.p, 2.0), q.p) }
+        let s0 = size(q, least)
+        let s1 = size(e, least)
+        let steps: u64 = if n < 3 { 1 } else { 5 }
+        let t: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        t[1] = std.f32.max(1e-4, v_len(v_sub(q.p, p0))).sqrt()
+        t[2] = t[1] + std.f32.max(1e-4, v_len(v_sub(e.p, q.p))).sqrt()
+        t[3] = t[2] + std.f32.max(1e-4, v_len(v_sub(p3, e.p))).sqrt()
+        let last = q.p
+        for k in 0..steps {
+            let u = (k + 1).to_f32() / steps.to_f32()
+            let x = t[1] + (t[2] - t[1]) * u
+            let next = if k + 1 == steps { e.p } else { v3(curve_at([p0.x, q.p.x, e.p.x, p3.x], t, x), curve_at([p0.y, q.p.y, e.p.y, p3.y], t, x), curve_at([p0.z, q.p.z, e.p.z, p3.z], t, x)) }
+            // sizes run smoothly from ball to ball and never past either
+            let f0 = sstep(0.0, 1.0, k.to_f32() / steps.to_f32())
+            let f1 = sstep(0.0, 1.0, u)
+            links.push(Link { a: last, b: next, ra: s0.0 + (s1.0 - s0.0) * f0, rb: s0.0 + (s1.0 - s0.0) * f1, wa: s0.1 + (s1.1 - s0.1) * f0, wb: s0.1 + (s1.1 - s0.1) * f1,
+                side: v_norm(side), bone: now.to_u32(), mat: if k * 2 < steps { q.mat } else { e.mat } })
+            last = next
+        }
+    }
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    for l in links { for e in 0..2 {
+        let p = if e == 0 { l.a } else { l.b }
+        let r = if e == 0 { l.ra * std.f32.max(1.0, l.wa) } else { l.rb * std.f32.max(1.0, l.wb) }
+        lo = v3(std.f32.min(lo.x, p.x - r), std.f32.min(lo.y, p.y - r), std.f32.min(lo.z, p.z - r))
+        hi = v3(std.f32.max(hi.x, p.x + r), std.f32.max(hi.y, p.y + r), std.f32.max(hi.z, p.z + r))
+    } }
+    b.parts.push(BodyPart { links, blend, cut: false, under, fur, lo, hi })
+}
+
+/// The same on both sides; bones get `_0` on the right (y below 0) and `_1` on the left.
+priv fn body_pair(mut b: Body, on: str, side: Vec3, blend: f32, under: u32, fur: f32, least: f32, balls: [Ball]) {
+    for s in 0..2 {
+        let sign: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let mine: Vec<Ball> = []
+        for q in balls { mine.push(Ball { p: v3(q.p.x, q.p.y * sign, q.p.z), r: q.r, wide: q.wide, mat: q.mat, bone: if q.bone == "" { "" } else { "${q.bone}_$s" } }) }
+        // a part of a pair may hang on a bone of its own side
+        let own = "${on}_$s"
+        body_part(mut b, if body_bone(b, own) < b.names.len() { own } else { on }, v3(side.x, side.y * sign, side.z), blend, under, fur, least, mine)
+    }
+}
+
+/// Distance to one piece, and how far along it the nearest ball is (0..1).
+@inline
+priv fn link_at(l: Link, p: Vec3) -> (f32, f32) {
+    let line = v_sub(l.b, l.a)
+    let h = std.f32.max(1e-6, v_len(line))
+    let axis = v_scale(line, 1.0 / h)
+    // the stretch is across the chain
+    let side = v_sub(l.side, v_scale(axis, v_dot(l.side, axis)))
+    let sl = v_len(side)
+    side = if sl > 1e-4 { v_scale(side, 1.0 / sl) } else { v3(0.0, 0.0, 0.0) }
+    let d = v_sub(p, l.a)
+    let z = v_dot(d, axis)
+    let s = v_dot(d, side)
+    let o2 = std.f32.max(0.0, v_dot(d, d) - z * z - s * s)
+    // rounded_cone: the nearest ball is not the one straight across when the radius changes
+    let w = l.wa + (l.wb - l.wa) * std.f32.clamp(z / h, 0.0, 1.0)
+    let across = (o2 + s * s / (w * w)).sqrt()
+    let q = std.f32.clamp((l.ra - l.rb) / h, -0.95, 0.95)
+    let t = std.f32.clamp((z - across * q / (1.0 - q * q).sqrt()) / h, 0.0, 1.0)
+    let r = l.ra + (l.rb - l.ra) * t
+    w = l.wa + (l.wb - l.wa) * t
+    let e = z - t * h
+    let thin = r * std.f32.min(1.0, w)
+    // ellipsoid: k0 (k0 - 1) / k1
+    let n2 = (o2 + e * e) / (r * r) + s * s / (r * r * w * w)
+    let m2 = (o2 + e * e) / (r * r * r * r) + s * s / (r * r * r * r * w * w * w * w)
+    let d1 = if m2 < 1e-6 { -thin } else { n2.sqrt() * (n2.sqrt() - 1.0) / m2.sqrt() }
+    let flat = sstep(1.3, 2.4, std.f32.max(w, 1.0 / w))
+    if flat == 0.0 { return (d1, t) }
+    // that formula fails at the rim of a flat one: those are boards with a round rim, whose distance is exact
+    let d2 = if w > 1.0 {
+        let q = std.f32.max(0.0, s.abs() - r * w + r)
+        (o2 + e * e + q * q).sqrt() - r
+    } else {
+        let q = std.f32.max(0.0, (o2 + e * e).sqrt() - r + r * w)
+        (q * q + s * s).sqrt() - r * w
+    }
+    (d1 + (d2 - d1) * flat, t)
+}
+
+priv fn part_at(b: BodyPart, p: Vec3) -> (f32, u64) {
+    let d: f32 = 1e9
+    let at: u64 = 0
+    for i in 0..b.links.len() {
+        let e = link_at(b.links[i], p).0
+        if e < d { d = e; at = i }
+    }
+    (d, at)
+}
+
+/// sdf's union and difference with a blend of `k`.
+@inline
+priv fn melt(d1: f32, d2: f32, k: f32, cut: bool) -> f32 {
+    if cut {
+        let h = std.f32.clamp(0.5 - 0.5 * (d2 + d1) / k, 0.0, 1.0)
+        return d1 + (-d2 - d1) * h + k * h * (1.0 - h)
+    }
+    let h = std.f32.clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0)
+    d2 + (d1 - d2) * h - k * h * (1.0 - h)
+}
+
+priv fn near_box(b: BodyPart, p: Vec3, room: f32) -> bool {
+    p.x > b.lo.x - room && p.y > b.lo.y - room && p.z > b.lo.z - room && p.x < b.hi.x + room && p.y < b.hi.y + room && p.z < b.hi.z + room
+}
+
+const BODY_BAND: f32 = 0.1          // distances are right this close to the skin
+
+/// Distance to the whole body, below 0 inside. It stands on z = 0: soles are flat.
+priv fn body_at(b: Body, p: Vec3) -> f32 {
+    let d = BODY_BAND
+    for q in b.parts { if near_box(q, p, BODY_BAND) { d = melt(d, part_at(q, p).0, q.blend, q.cut) } }
+    std.f32.max(d, -p.z)
+}
+
+/// The same on a grid.
+priv fn body_field(b: Body, step: f32) -> Field {
+    let lo = b.parts[0].lo
+    let hi = b.parts[0].hi
+    for q in b.parts {
+        lo = v3(std.f32.min(lo.x, q.lo.x), std.f32.min(lo.y, q.lo.y), 0.0)
+        hi = v3(std.f32.max(hi.x, q.hi.x), std.f32.max(hi.y, q.hi.y), std.f32.max(hi.z, q.hi.z))
+    }
+    let pad = 3.5 * step
+    lo = v_sub(lo, v3(pad, pad, pad))
+    let size = v_scale(v_sub(v_add(hi, v3(pad, pad, pad)), lo), 1.0 / step)
+    let f = Field { lo, step, nx: size.x.ceil().to_u64() + 1, ny: size.y.ceil().to_u64() + 1, nz: size.z.ceil().to_u64() + 1, d: [] }
+    f.d = Vec.filled(f.nx * f.ny * f.nz, BODY_BAND)
+    for q in b.parts {
+        let a = v_scale(v_sub(v_sub(q.lo, v3(BODY_BAND, BODY_BAND, BODY_BAND)), lo), 1.0 / step)
+        let e = v_scale(v_sub(v_add(q.hi, v3(BODY_BAND, BODY_BAND, BODY_BAND)), lo), 1.0 / step)
+        for z in std.f32.max(0.0, a.z.ceil()).to_u64()..std.num.min(f.nz, std.f32.max(0.0, e.z.ceil()).to_u64()) {
+            for y in std.f32.max(0.0, a.y.ceil()).to_u64()..std.num.min(f.ny, std.f32.max(0.0, e.y.ceil()).to_u64()) {
+                for x in std.f32.max(0.0, a.x.ceil()).to_u64()..std.num.min(f.nx, std.f32.max(0.0, e.x.ceil()).to_u64()) {
+                    let at = x + f.nx * (y + f.ny * z)
+                    f.d[at] = melt(f.d[at], part_at(q, field_node(f, x, y, z)).0, q.blend, q.cut)
+                }
+            }
+        }
+    }
+    for i in 0..f.d.len() { f.d[i] = std.f32.max(f.d[i], -(lo.z + (i / (f.nx * f.ny)).to_f32() * step)) }
+    f
+}
+
+/// Which part and which of its pieces the skin at `p` belongs to.
+priv fn body_owner(b: Body, p: Vec3) -> (u64, u64) {
+    let best: f32 = 1e9
+    let out: (u64, u64) = (0, 0)
+    for i in 0..b.parts.len() {
+        if b.parts[i].cut || !near_box(b.parts[i], p, BODY_BAND) { continue }
+        let (d, l) = part_at(b.parts[i], p)
+        // the later part wins where both touch: it was put on top
+        if d <= best + 1e-5 { best = d; out = (i, l) }
+    }
+    out
+}
+
+/// One of the six animals, sizes before `--scale`. `least` is the thinnest half thickness the grid can hold.
+/// +X forward, Z up. The bones have the names and the order that the clips of fauna.blood and fauna_motion.blood expect.
+priv fn animal_body(kind: str, size: AnimalSize, least: f32) -> Body {
+    let b = Body { names: [], bones: [], parts: [] }
+    let y = v3(0.0, 1.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let fore = v3(1.0, 0.0, 0.0)
+    let m = size.muzzle
+    b.names.push("spine")
+    if kind == "fox" {
+        let x = 0.36 * size.spine
+        let h = 0.14 + 0.25 * size.legs
+        b.bones.push(Bone { parent: -1, rest: v3(0.0, 0.0, h) })
+        body_part(mut b, "spine", y, 0.01, 3, 1.0, least, [ball(-0.9 * x, 0.0, h + 0.008, 0.066, 0.85, 0, "spine"), ball(-0.6 * x, 0.0, h + 0.008, 0.083, 0.84, 0, ""),
+            ball(-0.1 * x, 0.0, h, 0.083, 0.86, 0, ""), ball(0.4 * x, 0.0, h - 0.01, 0.099, 0.8, 0, ""), ball(0.8 * x, 0.0, h + 0.002, 0.088, 0.78, 0, "")])
+        let hx = x + 0.075
+        let hz = h + 0.165
+        body_part(mut b, "spine", y, 0.05, NO_MAT, 1.1, least, [ball(0.72 * x, 0.0, h + 0.035, 0.078, 0.85, 0, "neck"), ball(0.72 * x + 0.085, 0.0, h + 0.1, 0.064, 0.95, 0, ""), ball(hx - 0.01, 0.0, hz - 0.015, 0.056, 1.0, 0, "head")])
+        // the pale bib from throat to breast
+        body_part(mut b, "neck", y, 0.02, NO_MAT, 1.2, least, [ball(hx + 0.005, 0.0, hz - 0.055, 0.03, 1.1, 3, "neck"), ball(0.72 * x + 0.13, 0.0, h + 0.065, 0.034, 1.2, 3, ""), ball(0.72 * x + 0.125, 0.0, h + 0.005, 0.036, 1.1, 3, "spine"), ball(0.72 * x + 0.1, 0.0, h - 0.05, 0.03, 1.0, 3, "")])
+        body_part(mut b, "head", y, 0.02, 3, 0.35, least, [ball(hx, 0.0, hz, 0.056, 1.1, 0, ""), ball(hx + 0.045, 0.0, hz + 0.002, 0.048, 1.12, 0, ""), ball(hx + 0.082, 0.0, hz - 0.016, 0.031, 1.05, 0, ""),
+            ball(hx + 0.09 + 0.07 * m, 0.0, hz - 0.03, 0.018, 1.0, 0, "")])
+        body_part(mut b, "head", y, 0.012, 3, 0.35, least, [ball(hx + 0.03, 0.0, hz - 0.036, 0.03, 1.2, 3, ""), ball(hx + 0.08 + 0.05 * m, 0.0, hz - 0.044, 0.014, 1.15, 3, "")])
+        body_pair(mut b, "head", y, 0.025, 3, 0.9, least, [ball(hx + 0.002, 0.036, hz - 0.022, 0.033, 0.8, 3, ""), ball(hx - 0.02, 0.05, hz - 0.045, 0.014, 0.8, 3, "")])
+        body_part(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(hx + 0.096 + 0.07 * m, 0.0, hz - 0.023, 0.0115, 1.15, 2, "")])
+        body_pair(mut b, "head", y, 0.014, NO_MAT, 0.25, least, [ball(hx - 0.012, 0.033, hz + 0.04, 0.0135, 2.5, 0, "ear"), ball(hx - 0.016, 0.046, hz + 0.082, 0.011, 2.1, 2, ""), ball(hx - 0.018, 0.056, hz + 0.126, 0.007, 1.0, 2, "")])
+        for s in [-1.0f32, 1.0] {
+            body_part(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(hx + 0.013, 0.037 * s, hz + 0.05, 0.016, 1.3, 2, ""), ball(hx - 0.003, 0.05 * s, hz + 0.098, 0.009, 1.0, 2, "")])
+            b.parts[b.parts.len() - 1].cut = true
+        }
+        body_pair(mut b, "head", y, 0.004, NO_MAT, 0.0, least, [ball(hx + 0.068, 0.0385, hz + 0.013, 0.0115, 1.0, 2, "")])
+        body_pair(mut b, "spine", y, 0.04, NO_MAT, 0.55, least, [ball(0.8 * x, 0.04, h - 0.035, 0.058, 0.65, 0, "upper_0"), ball(0.66 * x, 0.054, h * 0.76, 0.045, 0.7, 0, ""), ball(0.55 * x, 0.06, h * 0.62, 0.029, 0.85, 0, "lower_0"),
+            ball(0.6 * x, 0.061, h * 0.36, 0.021, 0.9, 2, ""), ball(0.63 * x, 0.061, h * 0.17, 0.0175, 1.0, 2, "foot_0"), ball(0.64 * x, 0.061, 0.028, 0.019, 1.1, 2, ""), ball(0.64 * x + 0.036, 0.061, 0.016, 0.0195, 1.25, 2, "")])
+        body_pair(mut b, "spine", y, 0.045, NO_MAT, 0.55, least, [ball(-0.74 * x, 0.036, h - 0.01, 0.073, 0.6, 0, "upper_1"), ball(-0.66 * x, 0.052, h * 0.8, 0.06, 0.65, 0, ""), ball(-0.55 * x, 0.06, h * 0.62, 0.039, 0.8, 0, "lower_1"),
+            ball(-0.72 * x, 0.06, h * 0.45, 0.025, 0.85, 0, ""), ball(-0.88 * x, 0.058, h * 0.32, 0.0175, 0.95, 2, "foot_1"), ball(-0.84 * x, 0.058, h * 0.16, 0.016, 1.0, 2, ""), ball(-0.82 * x, 0.058, 0.026, 0.018, 1.1, 2, ""), ball(-0.82 * x + 0.036, 0.058, 0.016, 0.0195, 1.2, 2, "")])
+        let l = 0.4 * size.tail
+        body_part(mut b, "spine", y, 0.03, NO_MAT, 1.5, least, [ball(-0.95 * x, 0.0, h + 0.028, 0.03, 1.0, 0, "tail"), ball(-0.95 * x - 0.25 * l, 0.0, h - 0.0, 0.041, 1.0, 0, ""), ball(-0.95 * x - 0.55 * l, 0.0, h - 0.075, 0.053, 1.0, 0, "tail_tip"),
+            ball(-0.95 * x - 0.83 * l, 0.0, h - 0.13, 0.043, 1.0, 3, ""), ball(-0.95 * x - l, 0.0, h - 0.145, 0.016, 1.0, 3, "")])
+    } else if kind == "deer" {
+        let x = 0.36 * size.spine
+        let h = 0.14 + 0.48 * size.legs
+        b.bones.push(Bone { parent: -1, rest: v3(0.0, 0.0, h) })
+        body_part(mut b, "spine", y, 0.01, 3, 0.8, least, [ball(-0.88 * x, 0.0, h + 0.012, 0.088, 0.8, 0, "spine"), ball(-0.55 * x, 0.0, h + 0.008, 0.112, 0.78, 0, ""),
+            ball(-0.05 * x, 0.0, h - 0.008, 0.113, 0.82, 0, ""), ball(0.42 * x, 0.0, h - 0.012, 0.125, 0.74, 0, ""), ball(0.8 * x, 0.0, h + 0.004, 0.105, 0.68, 0, "")])
+        let hx = x + 0.145
+        let hz = h + 0.335
+        body_part(mut b, "spine", y, 0.06, NO_MAT, 0.8, least, [ball(0.76 * x, 0.0, h + 0.04, 0.095, 0.66, 0, "neck"), ball(0.76 * x + 0.1, 0.0, h + 0.145, 0.064, 0.74, 0, ""), ball(0.76 * x + 0.17, 0.0, h + 0.25, 0.049, 0.82, 0, ""), ball(hx - 0.01, 0.0, hz - 0.012, 0.045, 0.9, 0, "head")])
+        body_part(mut b, "head", y, 0.02, 3, 0.25, least, [ball(hx, 0.0, hz, 0.046, 0.92, 0, ""), ball(hx + 0.05, 0.0, hz - 0.004, 0.044, 0.9, 0, ""), ball(hx + 0.105, 0.0, hz - 0.03, 0.032, 0.85, 0, ""),
+            ball(hx + 0.12 + 0.05 * m, 0.0, hz - 0.052, 0.0245, 0.95, 0, "")])
+        body_part(mut b, "head", y, 0.012, 3, 0.25, least, [ball(hx + 0.03, 0.0, hz - 0.036, 0.027, 0.95, 3, ""), ball(hx + 0.11 + 0.04 * m, 0.0, hz - 0.066, 0.016, 1.1, 3, "")])
+        body_part(mut b, "head", y, 0.008, NO_MAT, 0.0, least, [ball(hx + 0.133 + 0.05 * m, 0.0, hz - 0.046, 0.017, 1.1, 2, "")])
+        body_pair(mut b, "head", up, 0.014, NO_MAT, 0.2, least, [ball(hx - 0.01, 0.03, hz + 0.026, 0.011, 1.5, 0, "ear"), ball(hx - 0.022, 0.07, hz + 0.045, 0.0105, 2.7, 0, ""), ball(hx - 0.04, 0.128, hz + 0.064, 0.006, 1.0, 1, "")])
+        for s in [-1.0f32, 1.0] {
+            body_part(mut b, "head", up, 0.006, NO_MAT, 0.0, least, [ball(hx + 0.001, 0.055 * s, hz + 0.041, 0.008, 1.5, 3, ""), ball(hx - 0.014, 0.1 * s, hz + 0.057, 0.008, 1.3, 3, "")])
+            b.parts[b.parts.len() - 1].cut = true
+        }
+        body_pair(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(hx + 0.01, 0.019, hz + 0.036, 0.0115, 1.0, 3, ""), ball(hx - 0.025, 0.055, hz + 0.12, 0.009, 1.0, 3, ""), ball(hx - 0.005, 0.1, hz + 0.21, 0.008, 1.0, 3, ""), ball(hx + 0.06, 0.1, hz + 0.27, 0.005, 1.0, 3, "")])
+        body_pair(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(hx - 0.019, 0.045, hz + 0.1, 0.008, 1.0, 3, ""), ball(hx + 0.035, 0.055, hz + 0.14, 0.007, 1.0, 3, ""), ball(hx + 0.065, 0.055, hz + 0.185, 0.005, 1.0, 3, "")])
+        body_pair(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(hx - 0.012, 0.092, hz + 0.19, 0.0075, 1.0, 3, ""), ball(hx - 0.04, 0.125, hz + 0.24, 0.007, 1.0, 3, ""), ball(hx - 0.045, 0.13, hz + 0.28, 0.005, 1.0, 3, "")])
+        body_pair(mut b, "head", y, 0.004, NO_MAT, 0.0, least, [ball(hx + 0.056, 0.034, hz + 0.012, 0.0105, 1.0, 2, "")])
+        body_pair(mut b, "spine", y, 0.045, NO_MAT, 0.35, least, [ball(0.8 * x, 0.042, h - 0.06, 0.075, 0.55, 0, "upper_0"), ball(0.64 * x, 0.056, h * 0.78, 0.054, 0.62, 0, ""), ball(0.5 * x, 0.062, h * 0.67, 0.034, 0.8, 0, "lower_0"),
+            ball(0.57 * x, 0.06, h * 0.45, 0.022, 0.85, 0, ""), ball(0.6 * x, 0.058, h * 0.34, 0.0185, 1.0, 0, ""), ball(0.62 * x, 0.056, h * 0.2, 0.0125, 1.0, 0, ""), ball(0.63 * x, 0.056, h * 0.085, 0.0145, 1.0, 1, "foot_0"), ball(0.63 * x + 0.02, 0.056, 0.014, 0.019, 1.0, 2, "")])
+        body_pair(mut b, "spine", y, 0.05, NO_MAT, 0.4, least, [ball(-0.72 * x, 0.04, h + 0.0, 0.1, 0.52, 0, "upper_1"), ball(-0.66 * x, 0.054, h * 0.84, 0.08, 0.55, 0, ""), ball(-0.54 * x, 0.06, h * 0.69, 0.05, 0.65, 0, "lower_1"),
+            ball(-0.72 * x, 0.058, h * 0.53, 0.028, 0.8, 0, ""), ball(-0.9 * x, 0.056, h * 0.39, 0.0185, 0.9, 0, "foot_1"), ball(-0.87 * x, 0.054, h * 0.22, 0.013, 1.0, 0, ""), ball(-0.84 * x, 0.054, h * 0.085, 0.0145, 1.0, 1, ""), ball(-0.84 * x + 0.02, 0.054, 0.014, 0.019, 1.0, 2, "")])
+        let l = 0.13 * size.tail
+        body_part(mut b, "spine", y, 0.02, 3, 1.4, least, [ball(-0.98 * x, 0.0, h + 0.062, 0.022, 1.1, 0, "tail"), ball(-0.98 * x - 0.42 * l, 0.0, h + 0.035, 0.022, 1.2, 0, "tail_tip"), ball(-0.98 * x - 0.6 * l, 0.0, h - 0.015, 0.009, 1.0, 3, "")])
+        // the pale patch under the tail
+        body_part(mut b, "spine", y, 0.02, NO_MAT, 0.8, least, [ball(-0.995 * x, 0.0, h - 0.005, 0.05, 1.05, 3, ""), ball(-0.95 * x, 0.0, h - 0.05, 0.035, 1.1, 3, "")])
+    } else if kind == "bird" {
+        let x = 0.2 * size.spine
+        let h = 0.14 + 0.13 * size.legs
+        b.bones.push(Bone { parent: -1, rest: v3(0.0, 0.0, h) })
+        body_part(mut b, "spine", y, 0.01, 3, 0.3, least, [ball(-1.05 * x, 0.0, h - 0.018, 0.028, 1.2, 0, "spine"), ball(-0.5 * x, 0.0, h - 0.008, 0.07, 1.0, 0, ""), ball(0.1 * x, 0.0, h, 0.088, 0.95, 0, ""), ball(0.55 * x, 0.0, h + 0.022, 0.08, 0.95, 0, "")])
+        let hx = 0.82 * x + 0.035
+        let hz = h + 0.125
+        body_part(mut b, "spine", y, 0.045, 3, 0.3, least, [ball(0.55 * x, 0.0, h + 0.045, 0.066, 0.95, 0, "neck"), ball(0.82 * x, 0.0, h + 0.09, 0.051, 0.95, 0, ""), ball(hx, 0.0, hz, 0.051, 0.95, 0, "head"), ball(hx + 0.02, 0.0, hz - 0.001, 0.045, 0.95, 0, "")])
+        body_part(mut b, "head", y, 0.008, NO_MAT, 0.0, least, [ball(hx + 0.048, 0.0, hz - 0.002, 0.0185, 1.0, 3, ""), ball(hx + 0.06 + 0.02 * m, 0.0, hz - 0.006, 0.012, 1.0, 3, ""), ball(hx + 0.064 + 0.045 * m, 0.0, hz - 0.015, 0.005, 1.0, 3, "")])
+        body_pair(mut b, "head", y, 0.003, NO_MAT, 0.0, least, [ball(hx + 0.029, 0.037, hz + 0.01, 0.0095, 1.0, 2, "")])
+        let wy: f32 = 0.05
+        // flat along the flight: a thick front edge and long feathers behind it
+        body_pair(mut b, "spine", fore, 0.02, NO_MAT, 0.0, least, [ball(0.3 * x, wy, h + 0.05, 0.02, 2.6, 0, "wing"), ball(0.3 * x + 0.008, wy + 0.17, h + 0.062, 0.0125, 4.4, 1, "elbow"), ball(0.3 * x + 0.022, wy + 0.34, h + 0.062, 0.0095, 4.6, 1, "wrist"),
+            ball(0.3 * x - 0.02, wy + 0.49, h + 0.056, 0.0075, 3.6, 1, ""), ball(0.3 * x - 0.085, wy + 0.62, h + 0.05, 0.0055, 1.6, 1, "")])
+        // the feathers themselves, each with a rounded end
+        for k in 0..7 {
+            let f = k.to_f32() / 6.0
+            let hand = k > 3
+            let out = wy + 0.07 + 0.43 * f
+            let long = 0.1 + 0.02 * f
+            body_pair(mut b, if hand { "wrist" } else if k > 1 { "elbow" } else { "wing" }, v3(0.35 * f, 1.0, 0.0), 0.005, NO_MAT, 0.0, least, [ball(0.3 * x - 0.02, out, h + 0.056, 0.0075, 5.2, 1, ""), ball(0.3 * x - 0.035 - long, out + 0.03 * f * f, h + 0.05, 0.0065, 5.4, 1, "")])
+        }
+        let l = 0.32 * size.tail
+        body_part(mut b, "spine", y, 0.015, NO_MAT, 0.0, least, [ball(-0.95 * x, 0.0, h - 0.012, 0.02, 1.5, 0, "tail"), ball(-0.95 * x - 0.45 * l, 0.0, h - 0.016, 0.009, 4.2, 1, "tail_tip"), ball(-0.95 * x - 0.85 * l, 0.0, h - 0.02, 0.007, 7.0, 1, "")])
+        body_pair(mut b, "spine", y, 0.02, NO_MAT, 0.0, least, [ball(-0.02, 0.04, h - 0.055, 0.038, 0.8, 3, "upper_0"), ball(-0.035, 0.047, h * 0.6, 0.016, 1.0, 3, ""), ball(-0.055, 0.054, h * 0.46, 0.0085, 1.0, 2, "lower_0"), ball(-0.02, 0.058, 0.02, 0.0085, 1.0, 2, "foot_0"), ball(0.05, 0.061, 0.0065, 0.0085, 1.0, 2, "")])
+        for w in [-1.0f32, 1.0] { body_pair(mut b, "foot_0", y, 0.004, NO_MAT, 0.0, least, [ball(-0.018, 0.058, 0.014, 0.0085, 1.0, 2, ""), ball(0.035, 0.063 + 0.029 * w, 0.0065, 0.008, 1.0, 2, "")]) }
+        body_pair(mut b, "foot_0", y, 0.004, NO_MAT, 0.0, least, [ball(-0.02, 0.058, 0.014, 0.0085, 1.0, 2, ""), ball(-0.06, 0.058, 0.0065, 0.0075, 1.0, 2, "")])
+    } else if kind == "fish" {
+        let x = 0.23 * size.spine
+        let h: f32 = 0.24
+        let l = 0.32 * size.tail
+        b.bones.push(Bone { parent: -1, rest: v3(0.0, 0.0, h) })
+        body_part(mut b, "spine", y, 0.01, 3, 0.0, least, [ball(0.72 * x, 0.0, h, 0.083, 0.62, 0, "spine"), ball(0.3 * x, 0.0, h + 0.002, 0.102, 0.58, 0, ""), ball(-0.24 * x, 0.0, h, 0.1, 0.54, 0, "back"), ball(-0.62 * x, 0.0, h, 0.08, 0.5, 0, "loin"),
+            ball(-x, 0.0, h, 0.055, 0.46, 0, "tail"), ball(-x - 0.25 * l, 0.0, h, 0.032, 0.5, 0, ""), ball(-x - 0.4 * l, 0.0, h, 0.03, 0.4, 0, "tail_tip")])
+        body_part(mut b, "spine", y, 0.03, 3, 0.0, least, [ball(0.55 * x, 0.0, h, 0.093, 0.6, 0, "neck"), ball(0.9 * x, 0.0, h - 0.002, 0.075, 0.68, 0, "head"), ball(1.18 * x, 0.0, h - 0.008, 0.048, 0.75, 0, ""), ball(1.2 * x + 0.03 * m, 0.0, h - 0.012, 0.024, 0.95, 0, "")])
+        body_pair(mut b, "head", y, 0.003, NO_MAT, 0.0, least, [ball(1.08 * x, 0.041, h + 0.018, 0.0125, 0.8, 2, "")])
+        for s in [1.0f32, -1.0] {
+            body_part(mut b, "tail_tip", y, 0.012, NO_MAT, 0.0, least, [ball(-x - 0.38 * l, 0.0, h + 0.006 * s, 0.028, 0.35, 0, ""), ball(-x - 0.62 * l, 0.0, h + 0.05 * s, 0.037, 0.2, 1, ""), ball(-x - 0.86 * l, 0.0, h + 0.1 * s, 0.027, 0.2, 1, ""), ball(-x - l, 0.0, h + 0.138 * s, 0.009, 0.5, 1, "")])
+        }
+        body_part(mut b, "spine", y, 0.014, NO_MAT, 0.0, least, [ball(0.32 * x, 0.0, h + 0.092, 0.02, 0.4, 1, ""), ball(0.02 * x, 0.0, h + 0.118, 0.04, 0.2, 1, "back"), ball(-0.5 * x, 0.0, h + 0.1, 0.034, 0.2, 1, "loin"), ball(-0.95 * x, 0.0, h + 0.072, 0.011, 0.5, 1, "")])
+        body_part(mut b, "loin", y, 0.014, NO_MAT, 0.0, least, [ball(-0.55 * x, 0.0, h - 0.07, 0.026, 0.3, 1, ""), ball(-0.88 * x, 0.0, h - 0.088, 0.022, 0.25, 1, ""), ball(-1.08 * x, 0.0, h - 0.085, 0.009, 0.5, 1, "")])
+        body_pair(mut b, "spine", fore, 0.012, NO_MAT, 0.0, least, [ball(0.56 * x, 0.045, h - 0.036, 0.012, 1.3, 0, "fin"), ball(0.36 * x, 0.085, h - 0.062, 0.0085, 3.2, 1, ""), ball(0.08 * x, 0.128, h - 0.085, 0.006, 2.2, 1, "")])
+        body_pair(mut b, "back", fore, 0.012, NO_MAT, 0.0, least, [ball(0.06 * x, 0.025, h - 0.085, 0.012, 1.3, 0, ""), ball(-0.1 * x, 0.045, h - 0.115, 0.0085, 2.6, 1, ""), ball(-0.28 * x, 0.06, h - 0.142, 0.006, 1.6, 1, "")])
+    } else if kind == "lizard" {
+        let x = 0.34 * size.spine
+        let h = 0.07 + 0.05 * size.legs
+        b.bones.push(Bone { parent: -1, rest: v3(0.0, 0.0, h) })
+        body_part(mut b, "spine", y, 0.01, 3, 0.0, least, [ball(-0.95 * x, 0.0, h, 0.042, 1.25, 0, "spine"), ball(-0.5 * x, 0.0, h, 0.054, 1.35, 0, ""), ball(0.1 * x, 0.0, h, 0.058, 1.38, 0, ""), ball(0.62 * x, 0.0, h + 0.004, 0.051, 1.28, 0, ""), ball(0.9 * x, 0.0, h + 0.012, 0.041, 1.15, 0, "")])
+        let hx = x + 0.075
+        body_part(mut b, "spine", y, 0.03, 3, 0.0, least, [ball(0.82 * x, 0.0, h + 0.012, 0.04, 1.15, 0, "neck"), ball(x + 0.025, 0.0, h + 0.026, 0.036, 1.15, 0, ""), ball(hx, 0.0, h + 0.036, 0.038, 1.35, 0, "head"), ball(hx + 0.05, 0.0, h + 0.034, 0.033, 1.25, 0, ""), ball(hx + 0.07 + 0.045 * m, 0.0, h + 0.026, 0.017, 1.3, 0, "")])
+        body_pair(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(hx + 0.04, 0.03, h + 0.054, 0.012, 1.0, 2, "")])
+        // a low crest along the back
+        body_part(mut b, "spine", y, 0.012, NO_MAT, 0.0, least, [ball(0.85 * x, 0.0, h + 0.05, 0.008, 1.0, 1, ""), ball(0.1 * x, 0.0, h + 0.058, 0.01, 1.0, 1, ""), ball(-0.9 * x, 0.0, h + 0.04, 0.008, 1.0, 1, "")])
+        for q in 0..2 {
+            let front = q == 0
+            let c: f32 = if front { 0.6 * x } else { -0.72 * x }
+            let way: f32 = if front { 1.0 } else { -1.0 }
+            body_pair(mut b, "spine", up, 0.022, NO_MAT, 0.0, least, [ball(c, 0.045, h - 0.004, 0.03, 0.9, 0, "upper_$q"), ball(c - 0.035 * way, 0.115, h + 0.022, 0.024, 1.0, 0, "lower_$q"), ball(c + 0.0 * way, 0.15, h * 0.5, 0.0165, 1.0, 0, ""), ball(c + 0.02, 0.168, 0.026, 0.0125, 1.0, 0, "foot_$q"), ball(c + 0.04, 0.18, 0.01, 0.012, 1.0, 2, "")])
+            for k in 0..4 {
+                let turn = -0.35 + 0.5 * k.to_f32()
+                let long: f32 = if k == 1 || k == 2 { 0.056 } else { 0.044 }
+                body_pair(mut b, "foot_$q", y, 0.004, NO_MAT, 0.0, least, [ball(c + 0.032, 0.176, 0.01, 0.0085, 1.0, 2, ""), ball(c + 0.032 + long * turn.cos(), 0.176 + long * turn.sin(), 0.006, 0.0065, 1.0, 2, "")])
+            }
+        }
+        let l = 0.62 * size.tail
+        body_part(mut b, "spine", y, 0.03, 3, 0.0, least, [ball(-0.92 * x, 0.0, h, 0.039, 1.15, 0, "tail"), ball(-0.92 * x - 0.25 * l, 0.0, h - 0.018, 0.028, 1.05, 0, ""), ball(-0.92 * x - 0.5 * l, 0.0, h * 0.45, 0.019, 1.0, 0, "tail_tip"), ball(-0.92 * x - 0.8 * l, 0.0, 0.016, 0.011, 1.0, 1, ""), ball(-0.92 * x - l, 0.0, 0.01, 0.005, 1.0, 1, "")])
+    } else {
+        let x = 0.23 * size.spine
+        let h = 0.1 + 0.035 * size.legs
+        b.bones.push(Bone { parent: -1, rest: v3(0.0, 0.0, h) })
+        // the belly, then the two wing cases that close over it
+        body_part(mut b, "spine", y, 0.01, 2, 0.0, least, [ball(-0.9 * x, 0.0, h - 0.01, 0.042, 1.6, 2, "spine"), ball(-0.2 * x, 0.0, h - 0.014, 0.056, 2.0, 2, ""), ball(0.6 * x, 0.0, h - 0.01, 0.05, 1.8, 2, "")])
+        body_part(mut b, "spine", y, 0.006, 2, 0.0, least, [ball(0.55 * x, 0.0, h + 0.008, 0.066, 1.72, 1, "neck"), ball(0.85 * x, 0.0, h + 0.002, 0.054, 1.6, 1, "")])
+        body_part(mut b, "neck", y, 0.006, 2, 0.0, least, [ball(1.08 * x, 0.0, h - 0.008, 0.036, 1.5, 2, "head"), ball(1.2 * x, 0.0, h - 0.012, 0.027, 1.4, 2, "")])
+        body_pair(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(1.24 * x, 0.022, h - 0.016, 0.011, 1.0, 2, ""), ball(1.28 * x + 0.03 * m, 0.032, h - 0.018, 0.009, 1.0, 2, ""), ball(1.28 * x + 0.055 * m, 0.03, h - 0.018, 0.005, 1.0, 2, "")])
+        body_pair(mut b, "head", y, 0.003, NO_MAT, 0.0, least, [ball(1.14 * x, 0.046, h + 0.004, 0.0125, 1.0, 1, "")])
+        body_pair(mut b, "spine", y, 0.003, 2, 0.0, least, [ball(0.28 * x, 0.056, h + 0.006, 0.066, 0.95, 0, "wing"), ball(-0.25 * x, 0.06, h + 0.008, 0.076, 0.98, 0, ""), ball(-0.75 * x, 0.046, h - 0.002, 0.058, 0.95, 0, ""), ball(-1.08 * x, 0.02, h - 0.016, 0.03, 1.0, 0, "")])
+        body_pair(mut b, "head", y, 0.006, NO_MAT, 0.0, least, [ball(1.2 * x, 0.038, h + 0.002, 0.0085, 1.0, 2, "antenna"), ball(1.24 * x + 0.03, 0.08, h + 0.03, 0.0075, 1.0, 2, ""), ball(1.24 * x + 0.08, 0.115, h + 0.032, 0.0075, 1.0, 2, ""), ball(1.24 * x + 0.12, 0.135, h + 0.02, 0.011, 1.0, 2, "")])
+        for q in 0..3 {
+            let c = x * (0.62 - 0.52 * q.to_f32())
+            let sweep: f32 = if q == 0 { 0.06 } else if q == 1 { -0.01 } else { -0.085 }
+            body_pair(mut b, "spine", y, 0.01, NO_MAT, 0.0, least, [ball(c, 0.05, h - 0.045, 0.021, 1.0, 2, "upper_$q"), ball(c + 0.5 * sweep, 0.115, h - 0.012, 0.0165, 1.0, 2, ""), ball(c + 0.8 * sweep, 0.17, h + 0.014, 0.0115, 1.0, 2, "lower_$q"), ball(c + 1.25 * sweep, 0.21, h * 0.4, 0.0095, 1.0, 2, ""),
+                ball(c + 1.5 * sweep, 0.232, 0.017, 0.008, 1.0, 2, "foot_$q"), ball(c + 1.9 * sweep + 0.012, 0.275, 0.006, 0.0075, 1.0, 2, "")])
+        }
+    }
+    b
+}

@@ -1,0 +1,202 @@
+namespace blood_render
+
+// One surface at every level of detail, and smooth passage from one level to another.
+//
+// Ported from hhoppe's Mesh-processing-library, github.com/hhoppe/Mesh-processing-library at d40bf85
+// (progs/MeshSimplify, libHh/PMesh.h, libHh/GMesh), MIT licence, Copyright (c) Microsoft Corporation. Kept: edges folded
+// cheapest first, each to one of its ends or its middle, the folds kept as one list of which any first part gives a level,
+// and shapes between two levels (geomorphs).
+// Changed: errors are sums of squared distances to planes, his -minqem choice, with the sums of simplify.blood; his default
+// fits points scattered on the surface. Left out: normals, colours and picture coordinates, levels that depend on the view,
+// his file formats. Where a picture must stay in place use `thinned` in simplify.blood, which gives one level at a time.
+
+@derive(Copy)
+priv struct Fold { from: u32, to: u32, place: Vec3, tris: u32 }
+
+pub struct Levels {
+    pos: Vec<Vec3>
+    tris: Vec<Tri>
+    folds: Vec<Fold>    // `from` goes into `to`, which moves to `place`; `tris` are left then
+    dies: Vec<u32>      // by triangle: the fold that takes it
+}
+
+/// Fold up a surface as far as it goes, and keep every step.
+pub fn levels_of(move t: Topo) -> Levels {
+    topo_pack(mut t)
+    let l = Levels { pos: t.pos.clone(), tris: topo_tris(t), folds: [], dies: Vec.filled(t.mat.len(), NO_HALF) }
+    if t.mat.len() == 0 { return l }
+    // about one unit large
+    let box = topo_bounds(t)
+    let size = std.f32.max(v_len(v_sub(box.1, box.0)), 1e-12)
+    for i in 0..t.pos.len() { t.pos[i] = v_scale(v_sub(t.pos[i], box.0), 1.0 / size) }
+
+    let q: Vec<Quadric> = [no_quadric() for _ in 0..t.pos.len()]
+    for h in 0..t.v.len() {
+        let c = h.to_u32()
+        let a = t.v[h].to_u64()
+        let b = topo_to(t, c).to_u64()
+        let far = t.pos[t.v[topo_prev(c).to_u64()].to_u64()]
+        q[a] = q_add(q[a], q_triangle(t.pos[a], t.pos[b], far, 1.0))
+        if t.opp[h] != NO_HALF && t.mat[(t.opp[h] / 3).to_u64()] == t.mat[h / 3] { continue }
+        // rims and lines between materials count for more than the skin
+        let rim = q_edge(t.pos[a], t.pos[b], far, 10.0)
+        q[a] = q_add(q[a], rim)
+        q[b] = q_add(q[b], rim)
+    }
+    let heap: std.BinaryHeap<std.Reverse<(u32, (u32, u32), (u32, u32))>> = std.BinaryHeap.new<std.Reverse<(u32, (u32, u32), (u32, u32))>>()
+    let turn: Vec<u32> = Vec.filled(t.pos.len(), 0)     // a price is stale when either end has changed since
+    let left = t.mat.len().to_u32()
+    let near: Vec<u32> = []
+    let ring: Vec<u32> = []
+    while true {
+        let before = l.folds.len()
+        for h in 0..t.v.len() {
+            if topo_gone(t, h / 3) { continue }
+            let b = topo_to(t, h.to_u32())
+            if t.opp[h] == NO_HALF || t.v[h] < b { heap.push(std.Reverse { value: (fold_price(t, q, t.v[h], b).0.to_bits(), (t.v[h], b), (turn[t.v[h].to_u64()], turn[b.to_u64()])) }) }
+        }
+        while heap.len() > 0 {
+            let .Some(top) = heap.pop() else { break }
+            let (_, (a, b), (ta, tb)) = top.value
+            if turn[a.to_u64()] != ta || turn[b.to_u64()] != tb { continue }
+            let h = topo_find(t, a, b)
+            if h == NO_HALF { h = topo_find(t, b, a); if h == NO_HALF { continue } }
+            let from = t.v[h.to_u64()]
+            let to = topo_to(t, h)
+            if !topo_may_fold(t, h, mut near) { continue }
+            let place = fold_price(t, q, from, to).1
+            if fold_turns(t, from, to, place, mut ring) || fold_turns(t, to, from, place, mut ring) { continue }
+            let k = l.folds.len().to_u32()
+            l.dies[(h / 3).to_u64()] = k
+            left -= 1
+            let o = t.opp[h.to_u64()]
+            if o != NO_HALF { l.dies[(o / 3).to_u64()] = k; left -= 1 }
+            topo_fold(mut t, h, mut ring)
+            t.pos[to.to_u64()] = place
+            q[to.to_u64()] = q_add(q[to.to_u64()], q[from.to_u64()])
+            turn[from.to_u64()] += 1
+            turn[to.to_u64()] += 1
+            l.folds.push(Fold { from, to, place: v_add(box.0, v_scale(place, size)), tris: left })
+            let _ = topo_near(t, to, mut near)
+            for x in near { heap.push(std.Reverse { value: (fold_price(t, q, to, x).0.to_bits(), (to, x), (turn[to.to_u64()], turn[x.to_u64()])) }) }
+        }
+        // an edge refused before may be free now
+        if l.folds.len() == before { break }
+    }
+    l
+}
+
+/// What folding the edge costs, and where its point goes: the best of both ends and the middle.
+priv fn fold_price(t: Topo, q: [Quadric], a: u32, b: u32) -> (f32, Vec3) {
+    let p = t.pos[a.to_u64()]
+    let r = t.pos[b.to_u64()]
+    let sum = q_add(q[a.to_u64()], q[b.to_u64()])
+    let best = (std.f32.INFINITY, p)
+    for x in [v_scale(v_add(p, r), 0.5), p, r] { let e = std.f32.max(0.0, q_at(sum, x)); if e < best.0 { best = (e, x) } }
+    // on flat ground short edges first
+    let d = v_sub(p, r)
+    (best.0 + 1e-7 * v_dot(d, d), best.1)
+}
+
+/// Would a triangle at `a` that outlives the fold turn by more than about 75 degrees, or go flat?
+priv fn fold_turns(t: Topo, a: u32, b: u32, place: Vec3, mut ring: Vec<u32>) -> bool {
+    let _ = topo_ring(t, a, mut ring)
+    for h in ring {
+        let x = topo_to(t, h)
+        let y = t.v[topo_prev(h).to_u64()]
+        if x == b || y == b { continue }
+        let p = t.pos[x.to_u64()]
+        let e = v_sub(t.pos[y.to_u64()], p)
+        let was = v_cross(e, v_sub(t.pos[a.to_u64()], p))
+        let now = v_cross(e, v_sub(place, p))
+        if v_dot(was, was) > 0.0 && v_dot(was, now) <= 0.25 * (v_dot(was, was) * v_dot(now, now)).sqrt() { return true }
+    }
+    false
+}
+
+/// How many folds bring the surface to `goal` triangles or fewer (or as few as it goes).
+pub fn level_for(l: Levels, goal: u64) -> u64 {
+    if l.tris.len() <= goal { return 0 }
+    for k in 0..l.folds.len() { if l.folds[k].tris.to_u64() <= goal { return k + 1 } }
+    l.folds.len()
+}
+
+/// The surface after the first `k` folds.
+pub fn level_at(l: Levels, k: u64) -> Topo { level_between(l, k, k, 0.0) }
+
+/// The triangles after `fine` folds on their way to the shape after `coarse` folds: 0 is the one, 1 looks like the other.
+pub fn level_between(l: Levels, fine: u64, coarse: u64, x: f32) -> Topo {
+    let pos = l.pos.clone()
+    for f in l.folds.view_of()[0..fine] { pos[f.to.to_u64()] = f.place }
+    let at = pos.clone()
+    for f in l.folds.view_of()[fine..coarse] { at[f.to.to_u64()] = f.place }
+    // where each point has gone, last fold first
+    let goes: fn(Levels, u64) -> Vec<u32> = { l, k =>
+        let to = [i.to_u32() for i in 0..l.pos.len()]
+        for i in 0..k { let f = l.folds[k - 1 - i]; to[f.from.to_u64()] = to[f.to.to_u64()] }
+        to
+    }
+    let now = goes(l, fine)
+    let then = goes(l, coarse)
+    for i in 0..pos.len() { pos[i] = v_mix(pos[i], at[then[i].to_u64()], x) }
+    let tris: Vec<Tri> = []
+    for i in 0..l.tris.len() {
+        if l.dies[i].to_u64() < fine { continue }
+        let f = l.tris[i]
+        tris.push(Tri { a: now[f.a.to_u64()], b: now[f.b.to_u64()], c: now[f.c.to_u64()], mat: f.mat })
+    }
+    let t = topo_of(pos, tris)
+    topo_pack(mut t)
+    t
+}
+
+// ---- Tests ----
+
+test "every level of a ring is whole and close, and levels run into one another" {
+    let b = topo_test_torus(1.0, 0.4, 64, 32)
+    let t = topo_of(b.0, b.1)
+    let was = t.clone()
+    let l = levels_of(t)
+    let last: f32 = 0.0
+    for goal in [3000u64, 1000, 400, 150, 60] {
+        let k = level_for(l, goal)
+        let u = level_at(l, k)
+        let c = topo_count(u)
+        assert topo_fault(u) == "" && c.borders == 0 && c.euler == 0 && c.parts == 1 && c.tris <= goal && c.tris + 2 >= goal
+        let far = topo_far(u, was)
+        assert far >= last * 0.5
+        last = far
+        if goal >= 1000 { assert far < 0.02 }
+        if goal == 400 { assert far < 0.05 }
+    }
+    let fine = level_for(l, 1000)
+    let coarse = level_for(l, 400)
+    let a = level_at(l, fine)
+    let z = level_at(l, coarse)
+    let start = level_between(l, fine, coarse, 0.0)
+    let end = level_between(l, fine, coarse, 1.0)
+    assert start.pos.len() == a.pos.len() && start.mat.len() == a.mat.len()
+    for i in 0..a.pos.len() { assert v_len(v_sub(a.pos[i], start.pos[i])) == 0.0 }
+    assert end.mat.len() == a.mat.len() && topo_far(end, z) < 1e-5 && (topo_volume(end) - topo_volume(z)).abs() < 1e-4
+}
+
+test "flat sides fold down to their corners, an open sheet keeps its outline, and materials their line" {
+    let b = topo_test_ell()
+    let l = levels_of(remesh_even(topo_of(b.0, b.1), 0.15, 40.0))
+    let u = level_at(l, level_for(l, 20))
+    assert topo_count(u).tris == 20 && topo_fault(u) == "" && (topo_volume(u) - 3.0).abs() < 1e-4
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    for y in 0..11 { for x in 0..11 { pos.push(v3(x.to_f32() * 0.1, y.to_f32() * 0.1, 0.0)) } }
+    for y in 0u32..10 { for x in 0u32..10 {
+        let i = y * 11 + x
+        let mat: u32 = if x < 4 { 0 } else { 1 }
+        tris.push(Tri { a: i, b: i + 1, c: i + 12, mat })
+        tris.push(Tri { a: i, b: i + 12, c: i + 11, mat })
+    } }
+    let s = levels_of(topo_of(pos, tris))
+    let w = level_at(s, level_for(s, 4))
+    let area: [f32; 2] = [0.0, 0.0]
+    for f in 0..w.mat.len() { area[w.mat[f].to_u64()] += v_len(topo_area2(w, f)) * 0.5 }
+    assert w.mat.len() == 4 && (area[0] - 0.4).abs() < 1e-4 && (area[1] - 0.6).abs() < 1e-4
+}

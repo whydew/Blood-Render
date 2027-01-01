@@ -1,0 +1,311 @@
+namespace place
+// MIT License
+//
+// Copyright(c) 2023 Jordan Peck (jordan.me2@gmail.com)
+// Copyright(c) 2023 Contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files(the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions :
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+// FastNoiseLite BasicGrid and Euclidean cellular F1, adapted to Place's
+// coordinate hash and analytic unit vectors instead of a lookup table.
+priv fn terrain_vector(x: i32, y: i32, seed: u32) -> V2 {
+    let theta = (hash_u(x,y,0,seed) >> 8).to_f32() * (TAU / 16777216.0)
+    v2(theta.cos(), theta.sin())
+}
+
+pub fn warp2(p: V2, strength: f32, seed: u32) -> V2 {
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let u = step(0.0,1.0,p.x-x.to_f32())
+    let v = step(0.0,1.0,p.y-y.to_f32())
+    let a = terrain_vector(x,y,seed)
+    let b = terrain_vector(x+1,y,seed)
+    let c = terrain_vector(x,y+1,seed)
+    let d = terrain_vector(x+1,y+1,seed)
+    v2(p.x+strength*mix(mix(a.x,b.x,u),mix(c.x,d.x,u),v),
+       p.y+strength*mix(mix(a.y,b.y,u),mix(c.y,d.y,u),v))
+}
+
+pub fn cellular2(p: V2, seed: u32) -> f32 {
+    let x = (p.x+0.5).floor().to_i32()
+    let y = (p.y+0.5).floor().to_i32()
+    let best: f32 = 9.0
+    for i in 0..3 { for j in 0..3 {
+        let a = x+i.to_i32()-1
+        let b = y+j.to_i32()-1
+        let v = terrain_vector(a,b,seed)
+        let dx = a.to_f32()-p.x+0.43701595*v.x
+        let dy = b.to_f32()-p.y+0.43701595*v.y
+        best = least(best,dx*dx+dy*dy)
+    } }
+    best.sqrt()
+}
+
+pub fn terrain_height(x: f32, y: f32, amplitude: f32, seed: u32) -> f32 {
+    if amplitude == 0.0 { return 0.0 }
+    let p = warp2(v2(x*0.16,y*0.16),0.28,seed)
+    let hill = fbm(v3(p.x,p.y,0.37),4,seed & 0x7fffffff)
+    let rock = cellular2(v2(p.x*3.0,p.y*3.0),seed)
+    amplitude*(hill*0.8+0.12*(rock-0.45))
+}
+// ISC License
+//
+// Copyright (c) 2019, Mapbox
+//
+// Permission to use, copy, modify, and/or distribute this software for any purpose
+// with or without fee is hereby granted, provided that the above copyright notice
+// and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+// REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+// FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+// INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+// OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+// TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+// THIS SOFTWARE.
+//
+// MARTINI, mapbox/martini index.js. Store triangles breadth first by grid
+// index, sharing error across both sides of every hypotenuse. Reverse order
+// visits both children before either parent. Propagate the sum of the local
+// error and worst descendant error as a conservative vertical bound.
+@derive(Copy)
+priv struct TerrainTri { a: u64, b: u64, c: u64 }
+
+priv fn terrain_mesh(h: [f32], samples: u64, tolerance: f32, stitch: bool) -> Vec<TerrainTri> {
+    let size = samples-1
+    let last = samples*samples-1
+    let nodes: Vec<TerrainTri> = [TerrainTri { a: 0, b: last, c: last-size }, TerrainTri { a: last, b: 0, c: size }]
+    let count = 2*size*size-2
+    for i in 0..count {
+        let t = nodes[i]
+        let m = (t.a+t.b)/2
+        nodes.push(TerrainTri { a:t.c, b:t.a, c:m })
+        nodes.push(TerrainTri { a:t.b, b:t.c, c:m })
+    }
+    let errors: Vec<f32> = Vec.filled(h.len(),0.0)
+    for k in 0..count {
+        let i = count-1-k
+        let t = nodes[i]
+        let m = (t.a+t.b)/2
+        let edge = m%samples == 0 || m%samples == size || m < samples || m >= last-size
+        // A fixed finest edge is independent of the neighbour's error limit.
+        if stitch && edge { errors[m] = 1e30; continue }
+        let local = ((h[t.a]+h[t.b])*0.5-h[m]).abs()
+        let below = if 2*i+2 < count { most(errors[(t.a+t.c)/2],errors[(t.b+t.c)/2]) } else { 0.0 }
+        errors[m] = most(errors[m],local+below)
+    }
+    let result: Vec<TerrainTri> = []
+    let stack: Vec<u64> = [0,1]
+    while stack.len() > 0 {
+        let i = stack.pop() ?? 0
+        let t = nodes[i]
+        if i < count && errors[(t.a+t.b)/2] > tolerance {
+            stack.push(2*i+2)
+            stack.push(2*i+3)
+        } else { result.push(t) }
+    }
+    result
+}
+
+/// How the land rises. `hills` is the ground every earlier scene stands on; the others come from noise.blood.
+pub struct Land {
+    pub shape: str = "hills"        // hills, ridges, folds or terraces
+    pub feature: f32 = 6.25         // metres across the largest lumps
+    pub drops: u64 = 0              // droplets of rain that erode it, erosion.blood
+    pub stream: f32 = 0.0           // square metres of catchment that make a stream, 0: none
+}
+/// Height of the land before any water touched it.
+pub fn land_height(l: Land, x: f32, y: f32, amplitude: f32, seed: u32) -> f32 {
+    if amplitude == 0.0 { return 0.0 }
+    if l.shape == "hills" { let k = 6.25/l.feature; return terrain_height(x*k,y*k,amplitude,seed) }
+    let p = warp2(v2(x/l.feature,y/l.feature),0.28,seed)
+    amplitude*(match l.shape {
+        "ridges" => 0.5*fractal2(p,Fold.Ridged,6,0.6,seed)+0.35*simplex2(v2(p.x*0.37,p.y*0.37),seed+91).x,
+        "folds" => 0.5*fractal2(p,Fold.PingPong,4,0.5,seed),
+        _ => terrace(0.6*fractal2(p,Fold.Plain,5,0.3,seed),5.0,0.35)+0.03*simplex2(v2(p.x*9.0,p.y*9.0),seed+17).x,
+    })
+}
+
+/// A finished tile, its water, if it has streams, and what erosion moved.
+pub struct Tile { pub ground: Piece, pub water: Option<Piece>, pub book: Ledger, pub sum: f64, pub cut: f64 }
+
+/// Metres, world coordinates, 257 samples along each edge. Adjacent
+/// equal-size tiles with a shared seed and amplitude meet at any tolerance.
+pub fn terrain_tile(x: f32,y: f32,width: f32,amplitude: f32,tolerance: f32,seed: u32) -> Piece {
+    let t = land_tile(Land {},x,y,width,amplitude,tolerance,seed)
+    t.ground
+}
+/// The same with a shape, rain and streams. The two outer rows never move, so eroded tiles still meet.
+/// Streams do not cross from tile to tile: each one sinks into the ground short of the border.
+pub fn land_tile(l: Land,x: f32,y: f32,width: f32,amplitude: f32,tolerance: f32,seed: u32) -> Tile {
+    let p = new_piece("terrain")
+    let t = Tile { ground: new_piece("terrain"), water: .None, book: Ledger { dug: 0.0, laid: 0.0, lost: 0.0 }, sum: 0.0, cut: 0.0 }
+    if !(width > 0.0 && tolerance >= 0.0 && tolerance < 1e30) { return t }
+    let mat = p.stuff(Stuff { name:"ground", color:v3(1.0,1.0,1.0), rough:0.92 })
+    let spacing = width/256.0
+    let heights: Vec<f32> = []
+    for j in 0..257 { for i in 0..257 {
+        heights.push(land_height(l,x+num(i)*spacing,y+num(j)*spacing,amplitude,seed))
+    } }
+    for h in heights { t.sum += h.to_f64() }
+    let worked = amplitude != 0.0 && (l.drops > 0 || l.stream > 0.0)
+    if worked { t.book = erode(mut heights,257,spacing,amplitude,l.drops,seed) }
+    let level: Vec<f32> = []
+    if worked && l.stream > 0.0 {
+        let s = cut_rivers(mut heights,257,spacing,rivers_of(heights,257,spacing),l.stream)
+        t.cut = s.dug
+        t.water = .Some(water_sheet(heights,s,257,x,y,spacing,seed))
+        level = s.level.clone()
+    }
+    let ids: Vec<u32> = Vec.filled(heights.len(),NONE)
+    let moss = rgb(93.0,115.0,52.0)
+    let stone = rgb(160.0,135.0,101.0)
+    let silt = rgb(112.0,98.0,74.0)
+    for q in terrain_mesh(heights,257,tolerance,amplitude != 0.0) {
+        for k in [q.a,q.b,q.c] {
+            if ids[k] != NONE { continue }
+            let i = k%257
+            let j = k/257
+            let u = x+num(i)*spacing
+            let v = y+num(j)*spacing
+            let id = p.solid.point(v3(u,v,heights[k]),v2(u,v))
+            ids[k] = id
+            let inside = i > 0 && j > 0 && i < 256 && j < 256
+            let dx = if worked && inside { heights[k-1]-heights[k+1] } else { land_height(l,u-spacing,v,amplitude,seed)-land_height(l,u+spacing,v,amplitude,seed) }
+            let dy = if worked && inside { heights[k-257]-heights[k+257] } else { land_height(l,u,v-spacing,amplitude,seed)-land_height(l,u,v+spacing,amplitude,seed) }
+            let n = norm(v3(dx,dy,2.0*spacing))
+            p.solid.nrm[id.to_u64()] = n
+            let grain = cellular2(v2(u*1.7,v*1.7),seed)
+            let tint = mix3(moss,stone,sat(3.0*(1.0-n.z)+grain*0.42))
+            // banks are bare and silty a hand above the water
+            if level.len() > 0 && level[k] > DRY { tint = mix3(tint,silt,erosion_ease(257,k)*step(0.4*spacing+0.1,0.05,heights[k]-level[k])) }
+            p.solid.tint[id.to_u64()] = tint
+        }
+        p.solid.face(ids[q.a],ids[q.b],ids[q.c],mat)
+    }
+    t.ground = p
+    t
+}
+
+/// terrain out.pm x y width amplitude tolerance seed [shape= feature= drops= stream= water=]
+pub fn terrain_cli(a: [str]) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let usage = "terrain out.pm x y width amplitude tolerance seed [shape=hills|ridges|folds|terraces] [feature=metres] [drops=count] [stream=square metres water=out.pm]"
+    if a.len() < 8 || !a[1].ends_with(".pm") { fail Err { msg: usage } }
+    let x = outdoor_number(a[2])?
+    let y = outdoor_number(a[3])?
+    let width = outdoor_number(a[4])?
+    let amp = outdoor_number(a[5])?
+    let tol = outdoor_number(a[6])?
+    if !(x.abs() < 1e6 && y.abs() < 1e6 && width > 0.0 && width < 1e6 && amp >= 0.0 && amp < 1e6 && tol >= 0.0) { fail Err { msg: "expected finite metre coordinates, positive width and nonnegative amplitude and tolerance" } }
+    let seed = outdoor_seed(a[7])?
+    let l = Land {}
+    let water = ""
+    for w in a[8..] {
+        if w.starts_with("shape=") {
+            l.shape = w[6..].clone()
+            if l.shape != "hills" && l.shape != "ridges" && l.shape != "folds" && l.shape != "terraces" { fail Err { msg: usage } }
+        } else if w.starts_with("feature=") { l.feature = outdoor_number(w[8..])? }
+        else if w.starts_with("drops=") { l.drops = std.num.parse_u64(w[6..]) catch { _ => fail Err { msg: usage } } }
+        else if w.starts_with("stream=") { l.stream = outdoor_number(w[7..])? }
+        else if w.starts_with("water=") && w.ends_with(".pm") { water = w[6..].clone() }
+        else { fail Err { msg: usage } }
+    }
+    if !(l.feature > 0.0 && l.feature < 1e6 && l.stream >= 0.0 && l.drops <= 2000000) { fail Err { msg: "expected a positive feature, a stream of 0 or more and at most 2000000 drops" } }
+    if (l.stream > 0.0) != (water != "") { fail Err { msg: "stream= and water=out.pm go together: the ground is one piece, its water another" } }
+    let t = land_tile(l,x,y,width,amp,tol,seed)
+    t.ground.name = stem_of(a[1])
+    save_piece(a[1],t.ground)?
+    let said = ""
+    let cube = (width/256.0).to_f64()*(width/256.0).to_f64()
+    if l.drops > 0 {
+        said = "dug ${tenth((t.book.dug*cube).to_f32())} m3, laid down ${tenth((t.book.laid*cube).to_f32())}, washed over the edge ${tenth((t.book.lost*cube).to_f32())}. Borders are untouched, so tiles still meet\n"
+    }
+    if t.water is .Some(w) {
+        if w.solid.tri.len() == 0 { fail Err { msg: "no stream gathers ${l.stream} m2 here: lower stream=" } }
+        let q = w.clone()
+        q.name = stem_of(water)
+        save_piece(water,q)?
+        said.push("streams cut ${tenth((t.cut*cube).to_f32())} m3. They end short of the border and do not go on in the next tile\n")
+    }
+    said
+}
+/// What is no number, no seed, stops a command.
+fn outdoor_number(s: str) -> f32 fails { Err } { (std.num.parse_f64(s.trim()) catch { _ => fail Err { msg: "not a number: $s" } }).to_f32() }
+fn outdoor_seed(s: str) -> u32 fails { Err } {
+    let n = std.num.parse_u64(s) ?? 4294967296
+    if n > 4294967295 { fail Err { msg: "expected a 32-bit unsigned seed" } }
+    n.to_u32()
+}
+
+test "MARTINI preserves ridge errors and upward winding" {
+    let h: Vec<f32> = Vec.filled(17*17,0.0)
+    assert terrain_mesh(h,17,0.0,false).len() == 2
+    let flat = terrain_tile(0.0,0.0,8.0,0.0,0.01,37)
+    assert flat.solid.tri.len() == 2
+    for i in 0..h.len() {
+        let x = num(i%17)-8.0
+        h[i] = 1.0/(1.0+x*x)+num(i/17)*0.01
+    }
+    let full = terrain_mesh(h,17,0.0,false)
+    let reduced = terrain_mesh(h,17,0.13,false)
+    assert reduced.len() < full.len() && reduced.len() > 2
+    let area: f32 = 0.0
+    for t in reduced {
+        let ax = num(t.a%17)
+        let ay = num(t.a/17)
+        let bx = num(t.b%17)-ax
+        let by = num(t.b/17)-ay
+        let cx = num(t.c%17)-ax
+        let cy = num(t.c/17)-ay
+        let d = bx*cy-by*cx
+        assert d > 0.0
+        area += d*0.5
+        for k in 0..h.len() {
+            let x = num(k%17)-ax
+            let y = num(k/17)-ay
+            let b = (x*cy-y*cx)/d
+            let c = (bx*y-by*x)/d
+            if b >= 0.0 && c >= 0.0 && b+c <= 1.0 {
+                assert (h[k]-h[t.a]*(1.0-b-c)-h[t.b]*b-h[t.c]*c).abs() <= 0.13001
+            }
+        }
+    }
+    assert area == 256.0
+}
+
+test "neighbour terrain tiles share the whole seam at unlike detail levels" {
+    let a = terrain_tile(-8.0,0.0,8.0,0.8,0.005,37)
+    let b = terrain_tile(0.0,0.0,8.0,0.8,0.25,37)
+    let edge: Vec<u64> = Vec.filled(257,0)
+    let count: u64 = 0
+    for i in 0..a.solid.pos.len() {
+        let v = a.solid.pos[i]
+        if v.x == 0.0 { edge[(v.y*32.0).to_u64()] = i+1 }
+    }
+    for i in 0..b.solid.pos.len() {
+        let v = b.solid.pos[i]
+        if v.x != 0.0 { continue }
+        let j = edge[(v.y*32.0).to_u64()]
+        assert j > 0
+        assert v.z == a.solid.pos[j-1].z
+        assert length(sub(a.solid.nrm[j-1],b.solid.nrm[i])) == 0.0
+        assert length(sub(a.solid.tint[j-1],b.solid.tint[i])) == 0.0
+        count += 1
+    }
+    assert count == 257
+}

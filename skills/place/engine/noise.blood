@@ -1,0 +1,132 @@
+namespace place
+
+// Noise nodes from Auburn/FastNoise2 b83459c (MIT, Copyright (c) 2020 Jordan Peck): Simplex, FractalFBm, FractalRidged,
+// PingPong and Terrace, each with weighted octaves as there.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
+// (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do
+// so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or
+// substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+// SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
+// OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// Changed: scalar, Place's own coordinate hash (so values differ from upstream's), octave sums divided by their weights so that
+// every fractal stays within -1..1, and a slope for simplex noise. The node graph, SIMD and 3D and 4D forms are left out.
+
+/// One corner of a simplex cell: its share of the noise, and of the slope.
+priv fn noise_corner(dx: f32, dy: f32, x: i32, y: i32, seed: u32) -> Vec3 {
+    let f = 0.5 - dx * dx - dy * dy
+    if f <= 0.0 { return v3(0.0, 0.0, 0.0) }
+    // eight directions between the axes and the diagonals
+    let h = hash_u(x, y, 11, seed) >> 9
+    let long: f32 = if (h & 1) == 0 { 2.41421356 } else { -2.41421356 }
+    let short: f32 = if (h & 2) == 0 { 1.0 } else { -1.0 }
+    let gx = if (h & 4) == 0 { long } else { short }
+    let gy = if (h & 4) == 0 { short } else { long }
+    let g = gx * dx + gy * dy
+    let f3 = f * f * f
+    v3(f3 * f * g, f3 * (f * gx - 8.0 * dx * g), f3 * (f * gy - 8.0 * dy * g))
+}
+/// Simplex noise and its slope: x is the value, -1..1, y and z how it changes along x and y.
+pub fn simplex2(p: V2, seed: u32) -> Vec3 {
+    let skew = (p.x + p.y) * 0.36602540
+    let bx = (p.x + skew).floor()
+    let by = (p.y + skew).floor()
+    let back = (bx + by) * 0.21132487
+    let x0 = p.x - bx + back
+    let y0 = p.y - by + back
+    let right = x0 >= y0
+    let i = bx.to_i32()
+    let j = by.to_i32()
+    let a = noise_corner(x0, y0, i, j, seed)
+    let b = noise_corner(x0 - (if right { 1.0 } else { 0.0 }) + 0.21132487, y0 - (if right { 0.0 } else { 1.0 }) + 0.21132487, if right { i + 1 } else { i }, if right { j } else { j + 1 }, seed)
+    let c = noise_corner(x0 - 0.57735027, y0 - 0.57735027, i + 1, j + 1, seed)
+    scale(add(a, add(b, c)), 1.0 / 0.02612081)
+}
+
+/// How octaves add up: plain, folded into sharp ridges, or folded over and over into terraces of round folds.
+@derive(Copy)
+pub enum Fold { Plain, Ridged, PingPong }
+
+/// Octaves of simplex noise, each twice as fine and half as strong, -1..1.
+/// `calm` 0..1 takes detail away from low ground (from high ground in ridges the other way round), as weathering does.
+pub fn fractal2(p: V2, fold: Fold, octaves: u64, calm: f32, seed: u32) -> f32 {
+    let sum: f32 = 0.0
+    let whole: f32 = 0.0
+    let amp: f32 = 1.0
+    let weight: f32 = 1.0
+    let q = p
+    for k in 0..octaves {
+        let n = simplex2(q, seed + k.to_u32()).x
+        let v = match fold {
+            Fold.Plain => n,
+            Fold.Ridged => 1.0 - 2.0 * n.abs(),
+            Fold.PingPong => {
+                let t = (n + 1.0) * 2.0
+                t -= (t * 0.5).floor() * 2.0
+                2.0 * (if t < 1.0 { t } else { 2.0 - t }) - 1.0
+            }
+        }
+        sum += v * amp * weight
+        whole += amp
+        weight *= mix(1.0, (v + 1.0) * 0.5, calm)
+        amp *= 0.5
+        q = v2(q.x * 2.0 + 17.3, q.y * 2.0 + 5.1)
+    }
+    sum / whole
+}
+
+/// Steps of 1/`steps`, flat between slopes. `soft` 0: cliffs, 1: barely stepped.
+pub fn terrace(x: f32, steps: f32, soft: f32) -> f32 {
+    let s = x * steps
+    let flat = s.round()
+    let off = flat - s
+    let rise = if soft > 0.0 { least((0.5 - off.abs()) * (1.0 + 1.0 / soft), 0.5) } else { 0.5 }
+    (flat + (if off < 0.0 { 0.5 - rise } else { rise - 0.5 })) / steps
+}
+
+test "simplex noise fills its range without leaving it and knows its slope" {
+    let hi: f32 = -9.0
+    let lo: f32 = 9.0
+    let sum: f32 = 0.0
+    for i in 0..40000 {
+        let p = v2(num(i % 200) * 0.137 - 9.0, num(i / 200) * 0.0931 - 6.0)
+        let n = simplex2(p, 5)
+        hi = most(hi, n.x)
+        lo = least(lo, n.x)
+        sum += n.x
+        if i % 37 == 0 {
+            let e: f32 = 0.002
+            let sx = (simplex2(v2(p.x + e, p.y), 5).x - simplex2(v2(p.x - e, p.y), 5).x) / (2.0 * e)
+            let sy = (simplex2(v2(p.x, p.y + e), 5).x - simplex2(v2(p.x, p.y - e), 5).x) / (2.0 * e)
+            assert (sx - n.y).abs() < 0.02 && (sy - n.z).abs() < 0.02
+        }
+    }
+    assert hi <= 1.0001 && hi > 0.85 && lo >= -1.0001 && lo < -0.85 && (sum / 40000.0).abs() < 0.03
+    assert simplex2(v2(0.3, 0.7), 5).x != simplex2(v2(0.3, 0.7), 6).x
+}
+test "fractals stay in range, ridges are sharp on top and terraces flat" {
+    let high: [f32; 3] = [-9.0; 3]
+    let low: [f32; 3] = [9.0; 3]
+    for i in 0..10000 {
+        let p = v2(num(i % 100) * 0.071, num(i / 100) * 0.083)
+        let f: [f32; 3] = [fractal2(p, Fold.Plain, 5, 0.0, 3), fractal2(p, Fold.Ridged, 5, 0.6, 3), fractal2(p, Fold.PingPong, 4, 0.0, 3)]
+        for k in 0..3 { high[k] = most(high[k], f[k]); low[k] = least(low[k], f[k]) }
+    }
+    for k in 0..3 { assert high[k] <= 1.0001 && low[k] >= -1.0001 && high[k] - low[k] > 0.9 }
+    // with one octave a ridge runs where the noise crosses zero
+    for i in 0..2000 {
+        let p = v2(num(i) * 0.013, 0.4)
+        assert (fractal2(p, Fold.Ridged, 1, 0.0, 3) - (1.0 - 2.0 * simplex2(p, 3).x.abs())).abs() < 0.00001
+    }
+    // a soft terrace passes through the middle of every step and is flat at each level
+    assert terrace(0.25, 4.0, 0.3) == 0.25 && (terrace(0.27, 4.0, 0.3) - 0.25).abs() < 0.00001
+    let last: f32 = -2.0
+    for i in 0..400 {
+        let t = terrace(num(i) * 0.005 - 1.0, 4.0, 0.3)
+        assert t >= last - 0.00001 && (t - (num(i) * 0.005 - 1.0)).abs() <= 0.1251
+        last = t
+    }
+}

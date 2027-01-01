@@ -1,0 +1,16 @@
+# Run from skills/place. See blood_render/SCENES.md for the generators.
+view garden w=900 pw=900 ph=600 f=845 at=3.55,-5.15,1.55 right=.936329,.351123,0 up=-.0622,.1659,.98418 ahead=-.34557,.92152,-.1772 sun=.27,1,.94 sunlight=6 skylight=.54 turbidity=3 bounces=4 contrast=1.12
+piece example/out/floor.pm
+piece example/out/facade.pm
+piece example/out/cabinet.pm at=1.5,-.5,0
+piece example/out/bench.pm at=2.57,-.6,0
+piece example/out/smooth.pm at=2.3,-1.48,0 turn=0,0,-24
+piece example/out/side.pm at=0,-3,0 turn=0,0,90
+piece example/out/side.pm at=4.12,-3,0 turn=0,0,90
+piece example/out/field.pm at=0,0,-.2
+piece example/out/oak.pm at=4.3,3.4,-.38
+piece example/out/oak_far.pm at=-1,4,-.38 turn=0,0,52
+piece example/out/oak_far.pm at=5,6,-.38 turn=0,0,120
+piece example/out/hill.pm at=0,8,-2.1 turn=8,0,0
+view orchard w=900 pw=900 ph=600 f=740 at=7.5,-4.8,1.5 right=.857493,.514496,0 up=.045,-.075,.99617 ahead=-.51253,.8542,.08746 sun=.7,-.85,.55 sunlight=4 skylight=.38 turbidity=3 bounces=3 contrast=1.08
+piece example/out/base.pm at=0,0,-2

@@ -1,0 +1,80 @@
+namespace place
+
+// The sky numbers come from an independent Monte Carlo run of the same medium: delta tracking, every order of scattering,
+// 180000 paths a value, known to about 1%. The transmittances come from 4000-step integrals in double precision.
+
+test "sunlight through the air matches closed form and fine integration" {
+    // straight up, every layer has a closed integral: 8 km, 1.2 km and 15 km of full density
+    let t = air_through(AIR_GROUND, 1.0, 1.0)
+    let exact = exp3(v3(0.005802 * 8.0 + 0.00444 * 1.2 + 0.00065 * 15.0, 0.013558 * 8.0 + 0.00444 * 1.2 + 0.001881 * 15.0, 0.0331 * 8.0 + 0.00444 * 1.2 + 0.000085 * 15.0))
+    assert length(sub(t, exact)) < 0.0005
+    let slopes: [f64; 3] = [0.1736, 0.0349, 0.01]
+    let want: [Vec3; 3] = [v3(0.71288, 0.45929, 0.22154), v3(0.33081, 0.08528, 0.00616), v3(0.17612, 0.02411, 0.00037)]
+    let day = make_air_day(v3(1.0, 0.0, 0.3), 1.0, 1.0, 1.0)?
+    let a = make_air(day, 1.0)
+    for i in 0..3 {
+        assert length(sub(air_through(AIR_GROUND, slopes[i], 1.0), want[i])) < 0.002
+        assert length(sub(air_sun(a, AIR_GROUND + 0.001, slopes[i]), want[i])) < 0.006
+    }
+    assert length(air_sun(a, AIR_GROUND + 0.001, -0.05)) == 0.0
+}
+
+test "sky radiance with all orders of scattering matches an independent path tracer" {
+    let c20 = deg(20.0).cos()
+    let s20 = deg(20.0).sin()
+    let looks: [Vec3; 3] = [v3(0.0, 0.0, 1.0), v3(0.0, c20, s20), v3(-c20, 0.0, s20)]
+    let want: [[Vec3; 3]; 2] = [
+        [v3(0.00395, 0.00873, 0.02064), v3(0.00927, 0.01959, 0.04319), v3(0.01188, 0.02496, 0.05285)],
+        [v3(0.00230, 0.00366, 0.00724), v3(0.00643, 0.00993, 0.01617), v3(0.01106, 0.01579, 0.02365)],
+    ]
+    for k in 0..2 {
+        let e = deg(if k == 0 { 30.0 } else { 5.0 })
+        let day = make_air_day(v3(e.cos(), 0.0, e.sin()), 1.0, 1.0, 1.0)?
+        let a = make_air(day, 1.0)
+        for i in 0..3 {
+            let got = air_light(a, day, looks[i], 0.0)
+            let w = want[k][i]
+            assert (got.x / w.x - 1.0).abs() < 0.08 && (got.y / w.y - 1.0).abs() < 0.08 && (got.z / w.z - 1.0).abs() < 0.08
+        }
+        // the sun's side is brighter than the side away from it, and the ground below is not black
+        assert lum(air_light(a, day, norm(v3(1.0, 0.0, 0.3)), 0.0)) > lum(air_light(a, day, norm(v3(-1.0, 0.0, 0.3)), 0.0))
+        assert lum(air_light(a, day, norm(v3(0.3, 0.2, -0.5)), 0.0)) > 0.0005
+    }
+}
+
+test "haze joins the sky: far things fade into the horizon and near ones keep their colour" {
+    let day = make_air_day(v3(0.6, 0.0, 0.3), 4.0, 1.0, 2.0)?
+    let a = make_air(day, 2.0)
+    let o = v3(0.0, 0.0, 2.0)
+    let d = v3(0.0, 1.0, 0.0)
+    let near = air_between(a, o, d, 20.0)
+    assert length(near.0) == 0.0 && near.1.x == 1.0
+    let mid = air_between(a, o, d, 10000.0)
+    // ten kilometres at the ground: the closed form
+    assert (mid.1.x - exp3(v3(0.10242, 0.0, 0.0)).x).abs() < 0.01
+    assert mid.1.x > mid.1.z && mid.0.z > mid.0.x
+    // a ray that runs out of the air picks up what the sky table holds
+    let up = norm(v3(0.0, 1.0, 0.2))
+    let r = air_reach(a.eye, up.z.to_f64()).0
+    let q = air_walk(a, a.eye, up.z.to_f64(), a.sun.z.to_f64(), dot(up, a.sun).to_f64(), r, 200, false)
+    let all = scale(add(q.all, scale(q.haze, air_forward(dot(up, a.sun)))), a.power)
+    assert length(sub(all, air_light(a, day, up, 0.0))) < 0.02 * length(all)
+    let thick = make_air(make_air_day(v3(0.6, 0.0, 0.3), 4.0, 10.0, 2.0)?, 2.0)
+    assert air_between(thick, o, d, 3000.0).1.y < air_between(a, o, d, 3000.0).1.y
+}
+
+test "a low sun turns red and a view asks for its own sky" {
+    let high = make_air_day(v3(0.0, 0.2, 1.0), 4.0, 1.0, 1.0)?.beam
+    let low = make_air_day(v3(0.0, 1.0, 0.03), 4.0, 1.0, 1.0)?.beam
+    assert low.x / low.z > 20.0 && high.x / high.z < 1.3 && low.x < high.x * 0.5
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt","view a sun=1,0,1\nview b sun=1,0,1 air=2 sunlight=5\npiece x.pm\n")?
+        let sc = read_scene("a.txt")?
+        assert sc.views[0].day.air < 0.0 && !make_air(sc.views[0].day, 1.0).on
+        assert sc.views[1].day.air == 2.0 && sc.views[1].day.above == 5.0 && sc.views[1].day.beam.x < 5.0
+        std.sys.write_text("b.txt","view b sun=1,0,1 air=2 turbidity=5\n")?
+        let refused = false
+        try { let _ = read_scene("b.txt")? } catch { _ => { refused = true } }
+        assert refused
+    }
+}

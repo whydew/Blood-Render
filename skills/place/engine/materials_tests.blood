@@ -1,0 +1,192 @@
+namespace place
+
+test "spectral: a spectrum gives its colour back, wavelengths add up to white, and glass bends as BK7 does" {
+    let t = hue_table()
+    for i in 0..125 {
+        let c = v3(0.04 + 0.23 * num(i % 5), 0.04 + 0.23 * num(i / 5 % 5), 0.04 + 0.23 * num(i / 25))
+        let q = hue_rgb(t, hue_fit(t, c))
+        assert (q.x - c.x).abs() < 0.005 && (q.y - c.y).abs() < 0.005 && (q.z - c.z).abs() < 0.005
+    }
+    let sum = v3(0.0, 0.0, 0.0)
+    for i in 0..20000 {
+        let q = hue_pick(t, (num(i) + 0.5) / 20000.0)
+        assert q.0 >= 357.5 && q.0 <= 832.5
+        sum = add(sum, scale(q.1, 1.0 / 20000.0))
+    }
+    assert (sum.x - 1.0).abs() < 2e-3 && (sum.y - 1.0).abs() < 2e-3 && (sum.z - 1.0).abs() < 2e-3
+    // Schott's own numbers for BK7 at the F and C lines
+    assert (hue_bend(1.5168, 64.17, 486.1) - 1.52238).abs() < 2e-4 && (hue_bend(1.5168, 64.17, 656.3) - 1.51432).abs() < 2e-4
+    assert (hue_bend(1.5168, 64.17, 587.6) - 1.5168).abs() < 1e-6
+}
+
+priv fn mt_ball(o: Open, edge: bool) -> Film needs { std.sys.Fs, std.tasks.Tasks } fails { Err, std.sys.IoError } {
+    let p = new_piece("ball")
+    let m = p.stuff(Stuff { name: "g", rough: 0.0, open: .Some(o) })
+    p.solid = ball(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 96, m)
+    let w = new_world()
+    w.place(p, Put {}, Map.new(), mut Map.new())?
+    w.sky = if edge { v3(0.0, 0.0, 0.0) } else { v3(1.0, 1.0, 1.0) }
+    // half the room is a lamp
+    if edge { w.lamps.push(Lamp { at: v3(900.0, 20.0, 0.0), u: v3(900.0, 0.0, 0.0), v: v3(0.0, 0.0, 900.0), power: v3(1.0, 1.0, 1.0), seen: true, shine: true }) }
+    w.ready()
+    let c = Lens { at: v3(0.0, -10.0, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 200.0, cx: 20.0, cy: 2.0, w: 40.0, h: 4.0, open: 0.0, focus: 1.0 }
+    shoot(w, c, 40, [0.0, 0.0, 1.0, 1.0], 4096, 4, 100.0, 0.0)
+}
+
+test "spectral: glass that spreads colours keeps white white, keeps its tint, and shows fringes only where light has an edge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let white = mt_ball(Open { clear: 1.0, abbe: 10.0 }, false)?
+        let plain = mt_ball(Open { clear: 1.0 }, false)?
+        // At the silhouette the finite bounce limit loses grazing paths in both renders.
+        for y in 0..4 { for x in 2..38 {
+            let at = y * 40 + x
+            let delta = sub(white.light[at], plain.light[at])
+            assert delta.x.abs() < 0.03 && delta.y.abs() < 0.03 && delta.z.abs() < 0.03
+        } }
+        // straight through two metres, and the same tint without a depth
+        for deep in [2.0f32, 0.0] {
+
+            let f = mt_ball(Open { clear: 1.0, abbe: 30.0, clear_color: v3(0.3, 0.8, 0.6), clear_depth: deep }, false)?
+            let c = v3(0.0, 0.0, 0.0)
+            for y in 0..4 { for x in 18..22 { c = add(c, scale(f.light[y * 40 + x], 1.0 / 16.0)) } }
+            // Near normal incidence, successive internal reflections form a geometric series.
+            let tint = v3(0.3, 0.8, 0.6)
+            let step = if deep > 0.0 { tint } else { v3(1.0, 1.0, 1.0) }
+            let expected = v3(
+                0.04 + 0.9216 * tint.x / (1.0 - 0.04 * step.x),
+                0.04 + 0.9216 * tint.y / (1.0 - 0.04 * step.y),
+                0.04 + 0.9216 * tint.z / (1.0 - 0.04 * step.z)
+            )
+            let delta = sub(c, expected)
+            assert delta.x.abs() < 0.025 && delta.y.abs() < 0.025 && delta.z.abs() < 0.025
+        }
+        for abbe in [0.0f32, 10.0] {
+            let most_off: f32 = 0.0
+            for q in mt_ball(Open { clear: 1.0, abbe }, true)?.light { most_off = most(most_off, (q.x - q.z).abs()) }
+            assert if abbe == 0.0 { most_off == 0.0 } else { most_off > 0.05 }
+        }
+    }
+}
+
+test "spectral: the Abbe number is kept in a file, and a stuff without one is written as before" {
+    let o = Open { clear: 1.0, ior: 1.6 }
+    assert open_line(o).split(";").len() == 10 && !open_json(.Some(o)).contains("abbe")
+    o.abbe = 30.0
+    assert open_of(open_line(o)) is .Some(q) && q.abbe == 30.0 && q.ior == 1.6 && q.dull == 0.0
+}
+
+test "pattern: every kind repeats without a seam and its slope is the slope of its height" {
+    for kind in [Weft.Noise, Weft.Cells, Weft.Cracks, Weft.Weave] { for n in [2i32, 7, 8] {
+        if n == 7 && (kind is Weft.Noise || kind is Weft.Weave) { continue }
+        let bad: u64 = 0
+        let low: f32 = 9.0
+        let high: f32 = -9.0
+        for i in 0..1500 {
+            let p = v2((hash_u(i.to_i32(), 1, 2, 9) >> 8).to_f32() / 16777216.0, (hash_u(i.to_i32(), 2, 2, 9) >> 8).to_f32() / 16777216.0)
+            let b = pattern_at(kind, p, n, 5)
+            low = least(low, b.h)
+            high = most(high, b.h)
+            for d in [v2(1.0, 0.0), v2(0.0, 1.0), v2(-1.0, 2.0)] { assert (pattern_at(kind, v2(p.x + d.x, p.y + d.y), n, 5).h - b.h).abs() < 2e-3 }
+            let e: f32 = 1e-3 / n.to_f32()
+            let dx = (pattern_at(kind, v2(p.x + e, p.y), n, 5).h - pattern_at(kind, v2(p.x - e, p.y), n, 5).h) / (2.0 * e)
+            let dy = (pattern_at(kind, v2(p.x, p.y + e), n, 5).h - pattern_at(kind, v2(p.x, p.y - e), n, 5).h) / (2.0 * e)
+            if (dx - b.dx).abs() > 0.03 * n.to_f32() || (dy - b.dy).abs() > 0.03 * n.to_f32() { bad += 1 }
+        }
+        // a step across a ridge or the border of a cell has no slope
+        assert bad < 30
+        assert low >= -0.01 && high <= 1.01 && high - low > 0.4
+    } }
+}
+
+test "pattern: the normal map leans as the heights between its pixels do, and counts that cannot repeat are refused" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        pattern_cli(["pattern", "weave", "w", "count=4", "tile=0.1", "height=0.002", "size=128", "seed=3"])?
+        let n = read_picture("w_NormalGL.png")?
+        assert n.w == 128 && read_picture("w_Color.png")?.h == 128 && read_picture("w_Roughness.png")?.w == 128
+        let bad: u64 = 0
+        for y in 0..128 { for x in 0..128 {
+            // v goes up, rows go down
+            let p = v2((num(x) + 0.5) / 128.0, 1.0 - (num(y) + 0.5) / 128.0)
+            let e: f32 = 0.5 / 128.0
+            let dx = (pattern_at(Weft.Weave, v2(p.x + e, p.y), 4, 3).h - pattern_at(Weft.Weave, v2(p.x - e, p.y), 4, 3).h) * 128.0 * 0.02
+            let dy = (pattern_at(Weft.Weave, v2(p.x, p.y + e), 4, 3).h - pattern_at(Weft.Weave, v2(p.x, p.y - e), 4, 3).h) * 128.0 * 0.02
+            let want = norm(v3(-dx, -dy, 1.0))
+            let at = (y * 128 + x) * 3
+            if (n.data[at].to_f32() / 127.5 - 1.0 - want.x).abs() > 0.02 || (n.data[at + 1].to_f32() / 127.5 - 1.0 - want.y).abs() > 0.02 { bad += 1 }
+        } }
+        assert bad < 1200
+        for no in ["count=5", "size=100000", "tile=0", "colour=1,1,1"] { let r = pattern_cli(["pattern", "weave", "w", no.clone()]) catch { Err { .. } => "", _ => ? }; assert r == "" }
+    }
+}
+
+/// Lumps that do not repeat, so that the sample's own border shows when it is tiled.
+priv fn mt_lumps(w: u64, h: u64) -> Image {
+    let m = Image { w, h, data: [] }
+    for y in 0..h { for x in 0..w {
+        let t = 0.5 + 0.25 * (num(x) * 0.31 + num(y) * 0.05).sin() + 0.25 * (num(y) * 0.27 - num(x) * 0.04).sin()
+        let c = (t * 200.0).to_u8()
+        m.data.push(c)
+        m.data.push(c / 2)
+        m.data.push(x.to_u8())
+    } }
+    m
+}
+/// The mean step between neighbours: inside, and round the border.
+priv fn mt_steps(m: Image) -> (f32, f32) {
+    let sum: [f32; 2] = [0.0; 2]
+    let many: [f32; 2] = [0.0; 2]
+    for y in 0..m.h { for x in 0..m.w { for down in 0..2 {
+        let x2 = (x + 1 - down) % m.w
+        let y2 = (y + down) % m.h
+        let k = if x2 < x || y2 < y { 1u64 } else { 0 }
+        sum[k] += (m.data[(y * m.w + x) * 3].to_f32() - m.data[(y2 * m.w + x2) * 3].to_f32()).abs()
+        many[k] += 1.0
+    } } }
+    (sum[0] / many[0], sum[1] / many[1])
+}
+
+test "grow: odd sizes and large ones repeat without a seam out of pixels of the sample, all maps alike, and the same each time" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for c in [(48u64, 40u64, 61u64, 75u64), (64, 64, 97, 33), (256, 256, 288, 256)] {
+            let m = mt_lumps(c.0, c.1)
+            let own = mt_steps(m)
+            let s = Seedling { w: m.w, h: m.h, ch: 3, data: m.data.clone() }
+            let src = grow(s, c.2, c.3, 4)
+            assert src.len() == c.2 * c.3
+            for q in src { assert q.to_u64() < c.0 * c.1 }
+            let g = mt_steps(grow_pick(m, s, src, c.2, c.3))
+            // the border is as quiet as the rest, where the sample's own border jumps
+            assert own.1 > own.0 * 3.0 && g.1 < g.0 * 1.5 && g.1 < own.1 * 0.6
+            if c.0 == 48 {
+                let same = grow(s, c.2, c.3, 4)
+                let other = grow(s, c.2, c.3, 5)
+                let differ: u64 = 0
+                for i in 0..src.len() { assert src[i] == same[i]; if src[i] != other[i] { differ += 1 } }
+                assert differ > src.len() / 2
+            }
+        }
+        let p = new_piece("panel")
+        let k = p.stuff(Stuff { name: "oak floor", picture: "a.png", bump: "b.png", tile: v2(0.4, 0.5) })
+        p.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, k), Put {})
+        save_piece("in.pm", p)?
+        write_png("a.png", mt_lumps(64, 64))?
+        // the other map half as wide: it must follow the first
+        let half = Image { w: 32, h: 64, data: [] }
+        let big = mt_lumps(64, 64)
+        for y in 0..64 { for x in 0..32 { for i in 0..3 { half.data.push(big.data[(y * 64 + x * 2) * 3 + i]) } } }
+        write_png("b.png", half)?
+        grow_cli(["grow", "in.pm", "oak floor", "out.pm", "size=96,80"])?
+        let o = load_piece("out.pm")?.stuffs[k.to_u64()].clone()
+        assert (o.tile.x - 0.6).abs() < 1e-5 && (o.tile.y - 0.625).abs() < 1e-5
+        let a = read_picture(o.picture)?
+        let b = read_picture(o.bump)?
+        assert a.w == 96 && a.h == 80 && b.w == 96
+        for i in 0..(96 * 80) { assert a.data[i * 3 + 2] / 2 == b.data[i * 3 + 2] / 2 }
+        for option in ["size=0", "size=16.5", "size=4097,16"] {
+            let invalid = grow_cli(["grow", "in.pm", "oak floor", "out.pm", option.clone()]) catch { Err { msg } => msg, _ => ? }
+            assert invalid.contains("whole dimensions")
+        }
+        let no = grow_cli(["grow", "in.pm", "wall", "out.pm"]) catch { Err { .. } => "", _ => ? }
+        assert no == ""
+    }
+}
