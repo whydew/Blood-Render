@@ -310,7 +310,8 @@ pub fn mesh_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
         for i in 0..goals.len() {
             let k = level_for(l, goals[i])
             let u = level_at(l, k)
-            std.sys.Stdio.write_out("${stem}_${goals[i]}.obj: ${mesh_says(u)}\n")?
+            let short = if u.mat.len() > goals[i] { ", as few as it goes" } else { "" }
+            std.sys.Stdio.write_out("${stem}_${goals[i]}.obj: ${mesh_says(u)}$short\n")?
             write_poly("${stem}_${goals[i]}.obj", topo_poly(u, m.names))?
             if blend > 1.0 || i + 1 == goals.len() { continue }
             write_poly("${stem}_${goals[i]}_to_${goals[i + 1]}.obj", topo_poly(level_between(l, k, level_for(l, goals[i + 1]), blend), m.names))?
