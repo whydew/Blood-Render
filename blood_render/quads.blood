@@ -1,0 +1,1281 @@
+namespace blood_render
+
+// A mesh of quads on any surface.
+//
+// Ported from Instant Meshes, github.com/wjakob/instant-meshes at 7b31608 (src/field.cpp, hierarchy.cpp, extract.cpp),
+// BSD-3-Clause, Copyright (c) 2015 Wenzel Jakob, Daniele Panozzo, Marco Tarini, and Olga Sorkine-Hornung; and QuadriFlow,
+// github.com/hjwdzh/QuadriFlow at 810b7a0 (src/parametrizer-int.cpp, parametrizer-flip.cpp, parametrizer-mesh.cpp,
+// optimizer.cpp, subdivide.cpp), BSD-3-Clause, Copyright (c) 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan
+// Shewchuk and Leonidas Guibas. Parts on their own with a shared target size: AutoRemesher,
+// github.com/huxingyi/autoremesher at 1068b15 (src/AutoRemesher/autoremesher.cpp, meshseparator.cpp), MIT licence,
+// Copyright (c) 2026 Dust3D Project. The BSD licence text stands at the end of this file.
+//
+// How it works. Every point of an even triangle mesh gets a small square grid in its tangent plane: its direction from
+// `smooth_directions` (flow.blood), its place from Instant Meshes' smoothing over coarser and coarser copies of the mesh.
+// The whole number of grid steps along every edge is then read off. Round some triangles the steps do not add up, and
+// Instant Meshes leaves an odd face there. QuadriFlow's idea is to change a few numbers until all triangles add up; then
+// folding every edge of 0 steps leaves triangles that pair into quads.
+// Changed: QuadriFlow pushes the excess through a flow network with outside solvers; here each excess takes the cheapest
+// way to one that cancels it. Edges fold on the half-edge mesh, which refuses what would tear or pinch the surface, so the
+// result has the holes and handles of the input. Small parts get smaller quads instead of vanishing. Left out: sizes that
+// follow curvature, triangle meshes from a six-way field, minimum cost flow, the satisfiability solver.
+
+/// The grids at all points, and the steps between them.
+priv struct Lattice {
+    t: Topo
+    n: Vec<Vec3>
+    q: Vec<Vec3>            // the grid's first direction; the second is n x q
+    o: Vec<Vec3>            // the grid point nearest to each point
+    edge: f32
+    hold: Vec<u8>           // LINE_*: on a line `q` runs along it and `o` stays on it
+    line: Vec<bool>         // per half-edge: part of a border or sharp line
+    r: Vec<u8>              // per half-edge: quarter turns from the grid at its start to the one at its end
+    real: Vec<(f32, f32)>   // per half-edge: from grid point to grid point, in steps of the grid at its start
+    d: Vec<(i32, i32)>      // the same in whole steps
+    lock: Vec<u8>           // per half-edge: 1 or 2 when the steps across a line must stay 0
+    base: Vec<u8>           // per triangle: the corner whose grid its steps are added up in
+}
+
+@inline
+priv fn quarter(v: (i32, i32), k: u8) -> (i32, i32) {
+    let m = k & 3
+    if m == 0 { v } else if m == 1 { (-v.1, v.0) } else if m == 2 { (-v.0, -v.1) } else { (v.1, -v.0) }
+}
+
+@inline
+priv fn quarter_real(v: (f32, f32), k: u8) -> (f32, f32) {
+    let m = k & 3
+    if m == 0 { v } else if m == 1 { (-v.1, v.0) } else if m == 2 { (-v.0, -v.1) } else { (v.1, -v.0) }
+}
+
+// ---- Grids ----
+
+/// Instant Meshes' place half way between two points that lies in both tangent planes.
+priv fn grid_middle(p0: Vec3, n0: Vec3, p1: Vec3, n1: Vec3) -> Vec3 {
+    let d = v_sub(p1, p0)
+    let c = v_dot(n0, n1)
+    let k = 1.0 / (1.0 - c * c + 1e-4)
+    // n0.p1 - n0.p0 and n1.p0 - n1.p1, from the difference so that the distance to the origin does no harm
+    let a = v_dot(n0, d)
+    let b = -v_dot(n1, d)
+    let l0 = 2.0 * (a - c * b) * k
+    let l1 = 2.0 * (b - c * a) * k
+    v_sub(v_add(p0, v_scale(d, 0.5)), v_scale(v_add(v_scale(n0, l0), v_scale(n1, l1)), 0.25))
+}
+
+/// The same direction as `q1`, turned by quarters until it fits one of `q0`; both come back.
+priv fn cross_match(q0: Vec3, n0: Vec3, q1: Vec3, n1: Vec3) -> (Vec3, Vec3) {
+    let a = [q0, v_cross(n0, q0)]
+    let b = [q1, v_cross(n1, q1)]
+    let best: f32 = -1.0
+    let pick = (0u64, 0u64)
+    for i in 0..2 { for j in 0..2 { let s = v_dot(a[i], b[j]).abs(); if s > best { best = s; pick = (i, j) } } }
+    (a[pick.0], v_scale(b[pick.1], if v_dot(a[pick.0], b[pick.1]) < 0.0 { -1.0 } else { 1.0 }))
+}
+
+/// One copy of the surface as points that know their neighbours.
+priv struct Level {
+    p: Vec<Vec3>, n: Vec<Vec3>, q: Vec<Vec3>, o: Vec<Vec3>, area: Vec<f32>
+    hold: Vec<u8>, at: Vec<Vec3>, along: Vec<Vec3>      // where a held point lies, and along which line
+    first: Vec<u32>, to: Vec<u32>, w: Vec<f32>
+    up: Vec<u32>            // the point of the next, coarser level each point went into
+}
+
+/// Join pairs of neighbours that face the same way, best first.
+priv fn level_halved(mut l: Level) -> Level {
+    let n = l.p.len()
+    let pairs: Vec<(u32, u32, u32)> = []
+    for i in 0..n { for k in l.first[i]..l.first[i + 1] {
+        let j = l.to[k.to_u64()].to_u64()
+        if j < i { continue }
+        let fit = v_dot(l.n[i], l.n[j]) * std.f32.max(l.area[i] / l.area[j], l.area[j] / l.area[i])
+        let bits = fit.to_bits()
+        pairs.push((if fit >= 0.0 { 0x7fffffff - bits } else { bits }, i.to_u32(), j.to_u32()))
+    } }
+    pairs.sort_by_key({ p => p })
+    l.up = Vec.filled(n, NO_HALF)
+    let c = Level { p: [], n: [], q: [], o: [], area: [], hold: [], at: [], along: [], first: [0], to: [], w: [], up: [] }
+    let kids: Vec<(u32, u32)> = []
+    for p in pairs {
+        let i = p.1.to_u64()
+        let j = p.2.to_u64()
+        if l.up[i] != NO_HALF || l.up[j] != NO_HALF { continue }
+        l.up[i] = kids.len().to_u32()
+        l.up[j] = kids.len().to_u32()
+        kids.push((p.1, p.2))
+        let a = l.area[i]
+        let b = l.area[j]
+        let m = v_norm(v_add(v_scale(l.n[i], a), v_scale(l.n[j], b)))
+        let strong = if l.hold[j] > l.hold[i] { j } else { i }
+        let q = if l.hold[strong] != LINE_FREE { l.q[strong] } else {
+            let x = cross_match(l.q[i], l.n[i], l.q[j], l.n[j])
+            v_add(v_scale(x.0, a), v_scale(x.1, b))
+        }
+        c.p.push(v_scale(v_add(v_scale(l.p[i], a), v_scale(l.p[j], b)), 1.0 / (a + b)))
+        c.n.push(m)
+        c.q.push(v_norm(v_sub(q, v_scale(m, v_dot(m, q)))))
+        c.area.push(a + b)
+        c.hold.push(l.hold[strong])
+        c.at.push(l.at[strong])
+        c.along.push(l.along[strong])
+    }
+    for i in 0..n {
+        if l.up[i] != NO_HALF { continue }
+        l.up[i] = kids.len().to_u32()
+        kids.push((i.to_u32(), NO_HALF))
+        c.p.push(l.p[i]); c.n.push(l.n[i]); c.q.push(l.q[i]); c.area.push(l.area[i])
+        c.hold.push(l.hold[i]); c.at.push(l.at[i]); c.along.push(l.along[i])
+    }
+    c.o = c.p.clone()
+    let near: Vec<(u32, f32)> = []
+    for i in 0..kids.len() {
+        near.clear()
+        for kid in [kids[i].0, kids[i].1] {
+            if kid == NO_HALF { continue }
+            for k in l.first[kid.to_u64()]..l.first[kid.to_u64() + 1] {
+                let j = l.up[l.to[k.to_u64()].to_u64()]
+                if j.to_u64() == i { continue }
+                let hit = false
+                for x in 0..near.len() { if near[x].0 == j { near[x] = (j, near[x].1 + l.w[k.to_u64()]); hit = true } }
+                if !hit { near.push((j, l.w[k.to_u64()])) }
+            }
+        }
+        for x in near { c.to.push(x.0); c.w.push(x.1) }
+        c.first.push(c.to.len().to_u32())
+    }
+    c
+}
+
+/// Move every grid to the mean of its neighbours' grids, each shifted by whole steps to where it fits best.
+priv fn level_smooth(mut l: Level, edge: f32) {
+    let inv = 1.0 / edge
+    for i in 0..l.p.len() {
+        let ni = l.n[i]
+        let pi = l.p[i]
+        let qi = l.q[i]
+        let ti = v_cross(ni, qi)
+        let sum = l.o[i]
+        let all: f32 = 0.0
+        for k in l.first[i]..l.first[i + 1] {
+            let j = l.to[k.to_u64()].to_u64()
+            let nj = l.n[j]
+            let m = cross_match(qi, ni, l.q[j], nj)
+            let qj = m.1
+            let q0 = m.0
+            let t0 = v_cross(ni, q0)
+            let tj = v_cross(nj, qj)
+            let mid = grid_middle(pi, ni, l.p[j], nj)
+            let a = v_sub(mid, sum)
+            let b = v_sub(mid, l.o[j])
+            let a0 = v_add(sum, v_add(v_scale(q0, (v_dot(a, q0) * inv).floor() * edge), v_scale(t0, (v_dot(a, t0) * inv).floor() * edge)))
+            let b0 = v_add(l.o[j], v_add(v_scale(qj, (v_dot(b, qj) * inv).floor() * edge), v_scale(tj, (v_dot(b, tj) * inv).floor() * edge)))
+            let best: f32 = std.f32.INFINITY
+            let pick = (a0, b0)
+            for x in 0..4u32 {
+                let u = v_add(a0, v_add(v_scale(q0, (x & 1).to_f32() * edge), v_scale(t0, (x >> 1).to_f32() * edge)))
+                for y in 0..4u32 {
+                    let v = v_add(b0, v_add(v_scale(qj, (y & 1).to_f32() * edge), v_scale(tj, (y >> 1).to_f32() * edge)))
+                    let e = v_sub(u, v)
+                    let cost = v_dot(e, e)
+                    if cost < best { best = cost; pick = (u, v) }
+                }
+            }
+            let w = l.w[k.to_u64()]
+            sum = v_scale(v_add(v_scale(pick.0, all), v_scale(pick.1, w)), 1.0 / (all + w))
+            all += w
+            sum = v_sub(sum, v_scale(ni, v_dot(ni, v_sub(sum, pi))))
+        }
+        if l.hold[i] == LINE_FIXED { l.o[i] = l.at[i]; continue }
+        if l.hold[i] == LINE_ON { sum = v_add(l.at[i], v_scale(l.along[i], v_dot(v_sub(sum, l.at[i]), l.along[i]))) }
+        let e = v_sub(pi, sum)
+        l.o[i] = v_add(sum, v_add(v_scale(qi, (v_dot(e, qi) * inv).round() * edge), if l.hold[i] == LINE_ON { v3(0.0, 0.0, 0.0) } else { v_scale(ti, (v_dot(e, ti) * inv).round() * edge) }))
+    }
+}
+
+priv fn lattice_of(t: Topo, e: Even, edge: f32) -> Lattice {
+    let n = t.pos.len()
+    let g = tangents_of(t)
+    // directions: along lines, else along or across the strongest bend, else smooth
+    let want: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    let hold: Vec<bool> = Vec.filled(n, false)
+    let bend = bend_ways(t, g)
+    let reach = edge.to_f64() * 4.0
+    let line: Vec<bool> = [t.opp[h] == NO_HALF || e.sharp[h] for h in 0..t.v.len()]
+    for i in 0..n {
+        let b = bend[i]
+        let k = (b.0 * b.0 + b.1 * b.1) * reach * reach
+        let a = b.1.atan2(b.0) * 2.0
+        want[i] = (a.cos() * k / (1.0 + k), a.sin() * k / (1.0 + k))
+        if e.hold[i] != LINE_FREE { want[i] = (0.0, 0.0) }
+    }
+    let ways: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    for h in 0..t.v.len() {
+        if !line[h] { continue }
+        let b = topo_to(t, h.to_u32()).to_u64()
+        for x in [(t.v[h].to_u64(), g.ang[h]), (b, g.turn[h] + g.ang[h] - PI64)] {
+            if e.hold[x.0] != LINE_ON { continue }
+            ways[x.0] = (ways[x.0].0 + (x.1 * 2.0).cos(), ways[x.0].1 + (x.1 * 2.0).sin())
+            hold[x.0] = true
+        }
+    }
+    for i in 0..n { if hold[i] { let x = ways[i].1.atan2(ways[i].0) * 2.0; want[i] = (x.cos(), x.sin()) } }
+    let a = [x * 0.25 for x in smooth_directions(t, g, 4, want, hold, reach)]
+    // the field cannot tell the four directions apart: on a line the first runs along it
+    for i in 0..n { if hold[i] { a[i] = ways[i].1.atan2(ways[i].0) * 0.5 } }
+    let l = Lattice { n: g.n.clone(), q: [way_of(g, i, a[i]) for i in 0..n], o: t.pos.clone(), edge, hold: e.hold.clone(), line, r: Vec.filled(t.v.len(), 0), real: Vec.filled(t.v.len(), (0.0, 0.0)), d: Vec.filled(t.v.len(), (0, 0)), lock: Vec.filled(t.v.len(), 0), base: Vec.filled(t.mat.len(), 0), t: t.clone() }
+    for h in 0..t.v.len() {
+        let i = t.v[h].to_u64()
+        let j = topo_to(t, h.to_u32()).to_u64()
+        let k = ((a[i] + g.turn[h] - a[j]) / (PI64 * 0.5)).round().to_i64()
+        l.r[h] = (((k % 4) + 4) % 4).to_u8()
+    }
+    for h in 0..t.v.len() { let o = t.opp[h]; if o != NO_HALF && o.to_u64() > h { l.r[o.to_u64()] = (4 - l.r[h]) & 3 } }
+    lattice_places(mut l)
+    l
+}
+
+/// Places of the grids: smoothed on the coarsest copy of the surface first, then finer and finer.
+priv fn lattice_places(mut l: Lattice) {
+    let n = l.t.pos.len()
+    let mass = cotan_weights(l.t).mass
+    let first = Level { p: l.t.pos.clone(), n: l.n.clone(), q: l.q.clone(), o: l.t.pos.clone(), area: [std.f32.max(m.to_f32(), 1e-30) for m in mass], hold: l.hold.clone(), at: l.t.pos.clone(), along: l.q.clone(), first: [0], to: [], w: [], up: [] }
+    let near: Vec<u32> = []
+    for i in 0..n {
+        let _ = topo_near(l.t, i.to_u32(), mut near)
+        for j in near { first.to.push(j); first.w.push(1.0) }
+        first.first.push(first.to.len().to_u32())
+    }
+    let all: Vec<Level> = [first]
+    while true {
+        let c = level_halved(mut all[all.len() - 1])
+        if c.p.len() == all[all.len() - 1].p.len() { break }
+        all.push(c)
+    }
+    let k = all.len()
+    while k > 0 {
+        k -= 1
+        if k + 1 < all.len() {
+            for i in 0..all[k].p.len() {
+                let o = all[k + 1].o[all[k].up[i].to_u64()]
+                all[k].o[i] = v_sub(o, v_scale(all[k].n[i], v_dot(all[k].n[i], v_sub(o, all[k].p[i]))))
+            }
+        }
+        for _ in 0..6 { level_smooth(mut all[k], l.edge) }
+    }
+    l.o = all[0].o.clone()
+}
+
+/// The way from the grid point of `h`'s start to that of its end, in steps of the first grid.
+priv fn lattice_real(l: Lattice, h: u32) -> (f32, f32) {
+    let i = l.t.v[h.to_u64()].to_u64()
+    let j = topo_to(l.t, h).to_u64()
+    let m = grid_middle(l.t.pos[i], l.n[i], l.t.pos[j], l.n[j])
+    let a = v_sub(m, l.o[i])
+    let b = v_sub(m, l.o[j])
+    let k = 1.0 / l.edge
+    let x = (v_dot(a, l.q[i]) * k, v_dot(a, v_cross(l.n[i], l.q[i])) * k)
+    let y = quarter_real((v_dot(b, l.q[j]) * k, v_dot(b, v_cross(l.n[j], l.q[j])) * k), 4 - l.r[h.to_u64()])
+    (x.0 - y.0, x.1 - y.1)
+}
+
+priv fn lattice_measure(mut l: Lattice, fresh: bool) {
+    for i in 0..l.t.v.len() {
+        let o = l.t.opp[i]
+        if l.t.v[i] == NO_HALF || (o != NO_HALF && o.to_u64() < i) { continue }
+        let real = lattice_real(l, i.to_u32())
+        if fresh && l.line[i] { l.lock[i] = if real.0.abs() > real.1.abs() { 2 } else { 1 } }
+        if l.lock[i] == 1 { real = (0.0, real.1) } else if l.lock[i] == 2 { real = (real.0, 0.0) }
+        l.real[i] = real
+        if fresh { l.d[i] = (real.0.round().to_i32(), real.1.round().to_i32()) }
+        if o == NO_HALF { continue }
+        let back = quarter_real(real, l.r[i] + 2)
+        l.real[o.to_u64()] = back
+        if fresh {
+            l.d[o.to_u64()] = quarter(l.d[i], l.r[i] + 2)
+            l.lock[o.to_u64()] = if l.lock[i] == 0 || l.r[i] & 1 == 0 { l.lock[i] } else { 3 - l.lock[i] }
+        }
+    }
+}
+
+// ---- Steps that add up ----
+
+/// Quarter turns from the grid of the triangle's base corner to the one at the start of `h`.
+priv fn lattice_lean(l: Lattice, h: u32) -> u8 {
+    let f = h / 3
+    let a = f * 3 + l.base[f.to_u64()].to_u32()
+    if h == a { 0 } else if h == topo_next(a) { l.r[a.to_u64()] } else { (l.r[a.to_u64()] + l.r[topo_next(a).to_u64()]) & 3 }
+}
+
+/// What the steps round a triangle add up to, in the grid of its base corner. (0, 0) is right.
+priv fn lattice_excess(l: Lattice, f: u64) -> (i32, i32) {
+    let sum = (0i32, 0i32)
+    for k in 0..3 {
+        let h = f * 3 + k
+        let v = quarter(l.d[h], 4 - lattice_lean(l, h.to_u32()))
+        sum = (sum.0 + v.0, sum.1 + v.1)
+    }
+    sum
+}
+
+/// Twice the signed area of a triangle in grid steps.
+priv fn lattice_area(l: Lattice, f: u64) -> i32 {
+    let a = f.to_u32() * 3 + l.base[f].to_u32()
+    let b = topo_next(a)
+    let x = l.d[a.to_u64()]
+    let y = quarter(l.d[b.to_u64()], 4 - l.r[a.to_u64()])
+    x.0 * y.1 - x.1 * y.0
+}
+
+priv fn lattice_add(mut l: Lattice, h: u32, v: (i32, i32)) {
+    let i = h.to_u64()
+    l.d[i] = (l.d[i].0 + v.0, l.d[i].1 + v.1)
+    let o = l.t.opp[i]
+    if o != NO_HALF { l.d[o.to_u64()] = quarter(l.d[i], l.r[i] + 2) }
+}
+
+/// What changing the steps of `h` by `v` costs.
+priv fn lattice_price(l: Lattice, h: u32, v: (i32, i32)) -> f32 {
+    let i = h.to_u64()
+    let x = l.d[i].0.to_f32() - l.real[i].0
+    let y = l.d[i].1.to_f32() - l.real[i].1
+    let p = x + v.0.to_f32()
+    let q = y + v.1.to_f32()
+    let held = (l.lock[i] == 1 && v.0 != 0) || (l.lock[i] == 2 && v.1 != 0)
+    std.f32.max(p * p + q * q - x * x - y * y, 0.0) + 0.02 + (if held { 1000.0 } else { 0.0 })
+}
+
+/// Let the base corner of a singular triangle take what it can of the excess by moving to another grid point: a step there
+/// comes back turned, so the sum changes. `free` tells for which triangles this is allowed.
+priv fn lattice_absorb(mut l: Lattice, f: u64, free: Vec<bool>) {
+    let e = lattice_excess(l, f)
+    if !free[f] || (e.0 == 0 && e.1 == 0) { return }
+    let turn = (l.r[f * 3] + l.r[f * 3 + 1] + l.r[f * 3 + 2]) & 3
+    let ring: Vec<u32> = []
+    let open = topo_ring(l.t, l.t.v[f * 3 + l.base[f].to_u64()], mut ring)
+    let best = (e.0.abs() + e.1.abs()).to_f32() * 1000.0
+    let pick = (0i32, 0i32)
+    for x in -3..4i32 {
+        for y in -3..4i32 {
+            let back = quarter((x, y), 4 - turn)
+            let cost = ((e.0 + back.0 - x).abs() + (e.1 + back.1 - y).abs()).to_f32() * 1000.0
+            if cost > best { continue }
+            for h in ring {
+                let i = h.to_u64()
+                let a = l.d[i].0.to_f32() - x.to_f32() - l.real[i].0
+                let b = l.d[i].1.to_f32() - y.to_f32() - l.real[i].1
+                cost += a * a + b * b
+            }
+            if cost < best { best = cost; pick = (x, y) }
+        }
+    }
+    if pick.0 != 0 || pick.1 != 0 { lattice_shift(mut l, ring, open, pick) }
+}
+
+/// Move every excess through neighbouring triangles to one that cancels it, or out over a border, the cheapest way.
+priv fn lattice_settle(mut l: Lattice) {
+    let nf = l.t.mat.len()
+    let cost: Vec<f32> = Vec.filled(nf * 4, 0.0)
+    let mark: Vec<u32> = Vec.filled(nf * 4, 0)
+    let came: Vec<u32> = Vec.filled(nf * 4, NO_HALF)
+    let round: u32 = 0
+    let left: u64 = 0
+    // a singular triangle has its singular point on a free corner no other one uses
+    let free: Vec<bool> = Vec.filled(nf, false)
+    let used: Vec<bool> = [h != LINE_FREE for h in l.hold]
+    for f in 0..nf {
+        if (l.r[f * 3] + l.r[f * 3 + 1] + l.r[f * 3 + 2]) & 3 == 0 { continue }
+        for k in 0..3u8 {
+            let p = l.t.v[f * 3 + k.to_u64()].to_u64()
+            if !used[p] { used[p] = true; l.base[f] = k; free[f] = true; break }
+        }
+    }
+    // near pairs first, so that a far one does not take a partner from its neighbour
+    for limit in [1.0f32, 2.0, 4.0, 8.0, 16.0, 64.0, 1e9] {
+        left = 0
+        for f in 0..nf {
+            for _ in 0..8 {
+                lattice_absorb(mut l, f, free)
+                let e = lattice_excess(l, f)
+                if e.0 == 0 && e.1 == 0 { break }
+                let k: u8 = if e.0 > 0 { 0 } else if e.0 < 0 { 2 } else if e.1 > 0 { 1 } else { 3 }
+                let u = quarter((1, 0), k)
+                let own = (e.0 - u.0, e.1 - u.1)
+                round += 1
+                let heap: std.BinaryHeap<std.Reverse<(u32, u32)>> = std.BinaryHeap.new<std.Reverse<(u32, u32)>>()
+                let start = f.to_u32() * 4 + k.to_u32()
+                mark[start.to_u64()] = round
+                cost[start.to_u64()] = 0.0
+                came[start.to_u64()] = NO_HALF
+                heap.push(std.Reverse { value: (0, start) })
+                let end = NO_HALF           // the triangle and direction that take it
+                let out = NO_HALF           // or the border it leaves by
+                while heap.len() > 0 {
+                    let .Some(top) = heap.pop() else { break }
+                    let c = std.f32.from_bits(top.value.0)
+                    let at = top.value.1
+                    if c > cost[at.to_u64()] { continue }
+                    let g = (at / 4).to_u64()
+                    let dir = (at % 4).to_u8()
+                    let v = quarter((1, 0), dir)
+                    if at != start {
+                        let x = if g == f { own } else { lattice_excess(l, g) }
+                        let odd = free[g] && (l.r[g * 3] + l.r[g * 3 + 1] + l.r[g * 3 + 2]) & 1 == 1
+                        if x.0 * v.0 + x.1 * v.1 < 0 || (g != f && odd && (x.0 != 0 || x.1 != 0)) { end = at; break }
+                    }
+                    for s in 0..3u32 {
+                        let h = g.to_u32() * 3 + s
+                        if h == came[at.to_u64()] { continue }
+                        let lean = lattice_lean(l, h)
+                        let change = quarter(v, lean + 2)
+                        let price = c + lattice_price(l, h, change)
+                        if price > limit { continue }
+                        let o = l.t.opp[h.to_u64()]
+                        if o == NO_HALF { end = at; out = h; break }
+                        let to = (o / 3) * 4 + ((dir + l.r[h.to_u64()] + lean + 4 - lattice_lean(l, o)) & 3).to_u32()
+                        if mark[to.to_u64()] == round && cost[to.to_u64()] <= price { continue }
+                        mark[to.to_u64()] = round
+                        cost[to.to_u64()] = price
+                        came[to.to_u64()] = o
+                        heap.push(std.Reverse { value: (price.to_bits(), to) })
+                    }
+                    if out != NO_HALF { break }
+                }
+                if end == NO_HALF { left += 1; break }
+                if out != NO_HALF { lattice_add(mut l, out, quarter(quarter((1, 0), (end % 4).to_u8()), lattice_lean(l, out) + 2)) }
+                // walk back to the start
+                let at = end
+                while at != start {
+                    let o = came[at.to_u64()]
+                    let h = l.t.opp[o.to_u64()]
+                    let dir = (((at % 4).to_u8() + lattice_lean(l, o)) + 8 - l.r[h.to_u64()] - lattice_lean(l, h)) & 3
+                    lattice_add(mut l, h, quarter(quarter((1, 0), dir), lattice_lean(l, h) + 2))
+                    at = (h / 3) * 4 + dir.to_u32()
+                }
+                if out == NO_HALF { lattice_absorb(mut l, (end / 4).to_u64(), free) }
+            }
+        }
+        if left == 0 { break }
+    }
+}
+
+/// Points that must keep their grid point: corners, and the base corner of a singular triangle, whose steps add up in the
+/// grid of that corner only.
+priv fn lattice_stuck(l: Lattice) -> Vec<bool> {
+    let stuck: Vec<bool> = [h == LINE_FIXED for h in l.hold]
+    for f in 0..l.t.mat.len() {
+        let a = f * 3
+        if (l.r[a] + l.r[a + 1] + l.r[a + 2]) & 3 != 0 { stuck[l.t.v[a + l.base[f].to_u64()].to_u64()] = true }
+    }
+    stuck
+}
+
+/// Give the point whose edges are `ring` the grid point `u` steps on. Triangles keep adding up.
+priv fn lattice_shift(mut l: Lattice, ring: [u32], open: bool, u: (i32, i32)) {
+    for h in ring { lattice_add(mut l, h, (-u.0, -u.1)) }
+    if open { let h = topo_prev(ring[ring.len() - 1]); lattice_add(mut l, h, quarter(u, 4 - l.r[h.to_u64()])) }
+}
+
+/// Once the grids fit together, give every point the grid point nearest to it again.
+priv fn lattice_round(mut l: Lattice) {
+    let stuck = lattice_stuck(l)
+    let ring: Vec<u32> = []
+    for i in 0..l.t.pos.len() {
+        if stuck[i] { continue }
+        let open = topo_ring(l.t, i.to_u32(), mut ring)
+        if ring.len() == 0 { continue }
+        let e = v_scale(v_sub(l.t.pos[i], l.o[i]), 1.0 / l.edge)
+        let t = v_cross(l.n[i], l.q[i])
+        let u = (v_dot(e, l.q[i]).round().to_i32(), if l.hold[i] == LINE_ON { 0i32 } else { v_dot(e, t).round().to_i32() })
+        if u.0 == 0 && u.1 == 0 { continue }
+        l.o[i] = v_add(l.o[i], v_scale(v_add(v_scale(l.q[i], u.0.to_f32()), v_scale(t, u.1.to_f32())), l.edge))
+        lattice_shift(mut l, ring, open, u)
+    }
+}
+
+/// Move single points by a step where that turns folded-over triangles back or brings the steps nearer to what was
+/// measured. Triangles keep adding up.
+priv fn lattice_unfold(mut l: Lattice) {
+    let n = l.t.pos.len()
+    let stuck = lattice_stuck(l)
+    let ring: Vec<u32> = []
+    let score: fn(Lattice, [u32], bool) -> f32 = { l, ring, open =>
+        let sum: f32 = 0.0
+        for h in ring {
+            let i = h.to_u64()
+            let x = l.d[i].0.to_f32() - l.real[i].0
+            let y = l.d[i].1.to_f32() - l.real[i].1
+            sum += x * x + y * y
+            if lattice_area(l, i / 3) < 0 { sum += 4.0 }
+        }
+        if open {
+            let i = topo_prev(ring[ring.len() - 1]).to_u64()
+            let x = l.d[i].0.to_f32() - l.real[i].0
+            let y = l.d[i].1.to_f32() - l.real[i].1
+            sum += x * x + y * y
+        }
+        sum
+    }
+    for _ in 0..20 {
+        let any = false
+        for i in 0..n {
+            if stuck[i] { continue }
+            let open = topo_ring(l.t, i.to_u32(), mut ring)
+            if ring.len() == 0 { continue }
+            let was = score(l, ring, open)
+            if was < 0.5 { continue }
+            let best = was - 1e-3
+            let pick = (0i32, 0i32)
+            for k in 0..4u8 {
+                if l.hold[i] == LINE_ON && k & 1 == 1 { continue }
+                let u = quarter((1, 0), k)
+                lattice_shift(mut l, ring, open, u)
+                let now = score(l, ring, open)
+                if now < best { best = now; pick = u }
+                lattice_shift(mut l, ring, open, (-u.0, -u.1))
+            }
+            if pick.0 != 0 || pick.1 != 0 { lattice_shift(mut l, ring, open, pick); any = true }
+        }
+        if !any { break }
+    }
+}
+
+/// How stiff the fit is at every point: most at singular points. With equal weights all the error of a singular point
+/// that is off by some steps piles up in the triangles next to it, and they fold over.
+priv fn lattice_stiff(l: Lattice) -> Vec<f64> {
+    let reach: f32 = 10.0                                     // in quads
+    let far: Vec<f32> = Vec.filled(l.t.pos.len(), reach)
+    let heap: std.BinaryHeap<std.Reverse<(u32, u32)>> = std.BinaryHeap.new<std.Reverse<(u32, u32)>>()
+    for f in 0..l.t.mat.len() {
+        if (l.r[f * 3] + l.r[f * 3 + 1] + l.r[f * 3 + 2]) & 3 == 0 { continue }
+        let p = l.t.v[f * 3 + l.base[f].to_u64()]
+        far[p.to_u64()] = 0.0
+        heap.push(std.Reverse { value: (0, p) })
+    }
+    let near: Vec<u32> = []
+    while heap.len() > 0 {
+        let .Some(top) = heap.pop() else { break }
+        let i = top.value.1.to_u64()
+        if far[i].to_bits() != top.value.0 { continue }
+        let _ = topo_near(l.t, top.value.1, mut near)
+        for j in near {
+            let x = far[i] + v_len(v_sub(l.t.pos[i], l.t.pos[j.to_u64()])) / l.edge
+            if x < far[j.to_u64()] { far[j.to_u64()] = x; heap.push(std.Reverse { value: (x.to_bits(), j) }) }
+        }
+    }
+    [(1.0 / (0.25 + x * x)).to_f64() * 10.0 for x in far]
+}
+
+/// Shift all grids so that the real steps come as near as they can to the whole ones.
+priv fn lattice_fit(mut l: Lattice, stiff: [f64]) {
+    let n = l.t.pos.len()
+    let weight: Vec<f64> = []
+    let pairs: Vec<u32> = []
+    let scale: Vec<f64> = Vec.filled(n * 2, 1e-5)
+    let rhs: Vec<f64> = Vec.filled(n * 2, 0.0)
+    let free: Vec<bool> = Vec.filled(n * 2, true)
+    for i in 0..n {
+        if l.hold[i] == LINE_FIXED || l.t.out[i] == NO_HALF { free[i * 2] = false }
+        if l.hold[i] != LINE_FREE || l.t.out[i] == NO_HALF { free[i * 2 + 1] = false }
+    }
+    for h in 0..l.t.v.len() {
+        let o = l.t.opp[h]
+        if l.t.v[h] == NO_HALF || (o != NO_HALF && o.to_u64() < h) { continue }
+        pairs.push(h.to_u32())
+        let i = l.t.v[h].to_u64() * 2
+        let j = topo_to(l.t, h.to_u32()).to_u64() * 2
+        // turned(shift of j) - shift of i = whole steps - real steps
+        let w = std.f64.min(stiff[i / 2], stiff[j / 2])
+        weight.push(w)
+        let e = ((l.d[h].0.to_f32() - l.real[h].0) * w.to_f32(), (l.d[h].1.to_f32() - l.real[h].1) * w.to_f32())
+        let b = quarter_real(e, l.r[h])
+        rhs[i] -= e.0.to_f64()
+        rhs[i + 1] -= e.1.to_f64()
+        rhs[j] += b.0.to_f64()
+        rhs[j + 1] += b.1.to_f64()
+        for k in [i, i + 1, j, j + 1] { scale[k] += w }
+    }
+    let x: Vec<f64> = Vec.filled(n * 2, 0.0)
+    let _ = solve_even(rhs, scale, free, mut x, 2000, 1e-5, { p, mut out =>
+        for i in 0..out.len() { out[i] = 1e-5 * p[i] }
+        for e in 0..pairs.len() {
+            let h = pairs[e]
+            let i = l.t.v[h.to_u64()].to_u64() * 2
+            let j = topo_to(l.t, h).to_u64() * 2
+            let k = (4 - l.r[h.to_u64()]) & 3
+            let c: f64 = if k == 0 { 1.0 } else if k == 2 { -1.0 } else { 0.0 }
+            let s: f64 = if k == 1 { 1.0 } else if k == 3 { -1.0 } else { 0.0 }
+            let a = (c * p[j] - s * p[j + 1] - p[i]) * weight[e]
+            let b = (s * p[j] + c * p[j + 1] - p[i + 1]) * weight[e]
+            out[i] -= a
+            out[i + 1] -= b
+            out[j] += c * a + s * b
+            out[j + 1] += c * b - s * a
+        }
+    })
+    for i in 0..n {
+        let t = v_cross(l.n[i], l.q[i])
+        l.o[i] = v_add(l.o[i], v_add(v_scale(l.q[i], x[i * 2].to_f32() * l.edge), v_scale(t, x[i * 2 + 1].to_f32() * l.edge)))
+    }
+}
+
+/// Cut edges of more than one step across or along until none is left, the longest first: in any other order the cuts can
+/// go round in circles.
+priv fn lattice_cut(mut l: Lattice) {
+    let size_of: fn(Lattice, u64) -> u32 = { l, i => let d = l.d[i]; if d.0.abs() <= 1 && d.1.abs() <= 1 { 0 } else { (d.0 * d.0 + d.1 * d.1).to_u32() } }
+    let heap: std.BinaryHeap<(u32, u32)> = std.BinaryHeap.new<(u32, u32)>()
+    for i in 0..l.t.v.len() { let s = size_of(l, i); if s > 0 { heap.push((s, i.to_u32())) } }
+    while heap.len() > 0 {
+        let .Some(top) = heap.pop() else { break }
+        let i = top.1.to_u64()
+        if size_of(l, i) != top.0 { continue }
+        let d = l.d[i]
+        let h = i.to_u32()
+        let a = l.t.v[i].to_u64()
+        let b = topo_to(l.t, h).to_u64()
+        let half = (d.0 / 2 + (d.0 % 2), d.1 / 2)
+        let rest = (d.0 - half.0, d.1 - half.1)
+        let o = l.t.opp[i]
+        let size = l.t.v.len().to_u32()
+        // the new point takes the grid of a; `o` runs from b to a, so its far half starts there
+        let _ = topo_split(mut l.t, h, v_scale(v_add(l.t.pos[a], l.t.pos[b]), 0.5))
+        l.n.push(l.n[a])
+        l.q.push(l.q[a])
+        l.o.push(v_scale(v_add(l.o[a], l.o[b]), 0.5))
+        l.hold.push(if l.line[i] { LINE_ON } else { LINE_FREE })
+        while l.r.len() < l.t.v.len() { l.r.push(0); l.real.push((0.0, 0.0)); l.d.push((0, 0)); l.lock.push(0); l.line.push(false) }
+        while l.base.len() < l.t.mat.len() { l.base.push(0) }
+        let turn = l.r[i]
+        lattice_halve(mut l, h, size, 0, turn, half, rest)
+        // seen from the other side: back from b to the new point, then on to a
+        if o != NO_HALF { lattice_halve(mut l, o, size + 3, (4 - turn) & 3, 0, quarter(rest, turn + 2), (-half.0, -half.1)) }
+        for k in [i, topo_next(h).to_u64()] { let s = size_of(l, k); if s > 0 { heap.push((s, k.to_u32())) } }
+        for k in size.to_u64()..l.t.v.len() { let s = size_of(l, k); if s > 0 { heap.push((s, k.to_u32())) } }
+        if o != NO_HALF { let k = topo_next(o).to_u64(); let s = size_of(l, k); if s > 0 { heap.push((s, k.to_u32())) } }
+    }
+}
+
+/// The steps in the two triangles that came from one: (a, m, c) at `h` and (m, b, c) at `new`. `to_m` and `on` are the
+/// quarter turns along a to m and m to b, `one` and `two` the steps.
+priv fn lattice_halve(mut l: Lattice, h: u32, new: u32, to_m: u8, on: u8, one: (i32, i32), two: (i32, i32)) {
+    let f = (h / 3).to_u64()
+    let g = (new / 3).to_u64()
+    let base = l.base[f].to_u32() + f.to_u32() * 3
+    let n = topo_next(h).to_u64()
+    let p = topo_prev(h).to_u64()
+    let line = l.line[h.to_u64()]
+    let lock = l.lock[h.to_u64()]
+    // b to c moves to the new triangle
+    l.r[new.to_u64() + 1] = l.r[n]
+    l.d[new.to_u64() + 1] = l.d[n]
+    l.lock[new.to_u64() + 1] = l.lock[n]
+    l.line[new.to_u64() + 1] = l.line[n]
+    l.real[new.to_u64() + 1] = l.real[n]
+    l.line[new.to_u64()] = line
+    l.lock[new.to_u64()] = if to_m & 1 == 0 || lock == 0 { lock } else { 3 - lock }
+    let round = l.r[p]                                          // from c to a
+    if base == h { round = (8 - to_m - on - l.r[n]) & 3 }       // the other way round, past b
+    let back = quarter(one, 4 - round)
+    l.r[h.to_u64()] = to_m
+    l.d[h.to_u64()] = one
+    l.r[new.to_u64()] = on
+    l.d[new.to_u64()] = two
+    let d = (l.d[p].0 + back.0, l.d[p].1 + back.1)              // from c to m
+    let r = (round + to_m) & 3
+    l.d[new.to_u64() + 2] = d
+    l.r[new.to_u64() + 2] = r
+    l.d[n] = quarter(d, r + 2)
+    l.r[n] = (4 - r) & 3
+    l.lock[n] = 0
+    l.line[n] = false
+    // which corner the steps add up at: a stays a in the first triangle; b and c are in the second
+    l.base[g] = if base == topo_next(h) { 1 } else if base == topo_prev(h) { 2 } else { 0 }
+    l.base[f] = if base == h { (h % 3).to_u8() } else { (topo_prev(h) % 3).to_u8() }
+}
+
+// ---- From steps to quads ----
+
+/// The triangles that are left when every edge of no steps is folded. `kind` is 0 for those that could not be, 1 along the
+/// grid, 2 across a square.
+priv struct Folded { t: Topo, kind: Vec<u8>, line: Vec<bool>, hold: Vec<u8>, sum: Vec<Vec3>, all: Vec<f32> }
+
+priv fn lattice_folded(l: Lattice) -> Folded {
+    let w = Folded { t: l.t.clone(), kind: [if d.0 == 0 && d.1 == 0 { 0u8 } else if d.0 == 0 || d.1 == 0 { 1 } else { 2 } for d in l.d], line: l.line.clone(), hold: l.hold.clone(), sum: l.o.clone(), all: [] }
+    for i in 0..l.o.len() {
+        let e = v_scale(v_sub(l.o[i], l.t.pos[i]), 1.0 / l.edge)
+        let k = std.f32.max((-9.0 * v_dot(e, e)).exp(), 1e-4)
+        w.all.push(k)
+        w.sum[i] = v_scale(if l.hold[i] == LINE_FREE { l.o[i] } else { l.t.pos[i] }, k)
+    }
+    let near: Vec<u32> = []
+    while true {
+        let any = false
+        let stuck: Vec<u32> = []
+        for i in 0..w.t.v.len() {
+            if w.t.v[i] == NO_HALF || w.kind[i] != 0 { continue }
+            let h = i.to_u32()
+            if folded_try(mut w, h, mut near) { any = true; continue }
+            if w.t.opp[i] != NO_HALF && folded_try(mut w, w.t.opp[i], mut near) { any = true; continue }
+            stuck.push(h)
+        }
+        if any { continue }
+        // a bit that is folded over itself hangs on by three edges: cut it off there
+        for h in stuck { if w.t.v[h.to_u64()] != NO_HALF && folded_trim(mut w, h, mut near) { any = true } }
+        if !any { break }
+    }
+    w
+}
+
+/// Fold the start of `h` onto its end.
+priv fn folded_try(mut w: Folded, h: u32, mut near: Vec<u32>) -> bool {
+    let a = w.t.v[h.to_u64()].to_u64()
+    let b = topo_to(w.t, h).to_u64()
+    // points on lines move along their own line only, and its corners not at all
+    if w.hold[a] == LINE_FIXED || (w.hold[a] == LINE_ON && !(w.line[h.to_u64()] && w.hold[b] != LINE_FREE)) {
+        // a border edge has no other side to fold from: its end comes to its start instead, under the name of the end
+        if w.t.opp[h.to_u64()] != NO_HALF || w.hold[b] != LINE_ON || !topo_may_fold(w.t, h, mut near) { return false }
+        w.hold[b] = w.hold[a]
+        w.sum[b] = w.sum[a]
+        w.all[b] = w.all[a]
+        w.hold[a] = LINE_FREE
+    }
+    if !topo_may_fold(w.t, h, mut near) { return false }
+    for e in [h, w.t.opp[h.to_u64()]] {
+        if e == NO_HALF { continue }
+        let x = w.t.opp[topo_next(e).to_u64()]
+        let y = w.t.opp[topo_prev(e).to_u64()]
+        let kind = std.num.max(w.kind[topo_next(e).to_u64()], w.kind[topo_prev(e).to_u64()])
+        let line = w.line[topo_next(e).to_u64()] || w.line[topo_prev(e).to_u64()]
+        for k in [x, y] { if k != NO_HALF { w.kind[k.to_u64()] = kind; w.line[k.to_u64()] = line } }
+    }
+    topo_fold(mut w.t, h, mut near)
+    if w.hold[a] == w.hold[b] {
+        w.sum[b] = v_add(w.sum[b], w.sum[a])
+        w.all[b] += w.all[a]
+    }
+    true
+}
+
+/// `h` cannot fold because its ends have a third neighbour in common without a triangle between. Where one side of that
+/// ring of three edges is a small patch without corners or lines, put one triangle in its place.
+priv fn folded_trim(mut w: Folded, h: u32, mut near: Vec<u32>) -> bool {
+    let a = w.t.v[h.to_u64()]
+    let b = topo_to(w.t, h)
+    let _ = topo_near(w.t, a, mut near)
+    for x in near.clone() {
+        if x == b || !topo_joined(w.t, x, b) { continue }
+        for turn in 0..2 {
+            // the ring as the patch sees it, counter-clockwise
+            let c = if turn == 0 { [a, b, x] } else { [b, a, x] }
+            let ring = [topo_find(w.t, c[0], c[1]), topo_find(w.t, c[1], c[2]), topo_find(w.t, c[2], c[0])]
+            if ring[0] == NO_HALF || ring[1] == NO_HALF || ring[2] == NO_HALF { continue }
+            if ring[1] == topo_next(ring[0]) && ring[2] == topo_prev(ring[0]) { continue }
+            let out = [w.t.opp[ring[0].to_u64()], w.t.opp[ring[1].to_u64()], w.t.opp[ring[2].to_u64()]]
+            if out[0] == NO_HALF || out[1] == NO_HALF || out[2] == NO_HALF { continue }
+            let patch: Vec<u32> = [ring[0] / 3]
+            let inside: Vec<u32> = []
+            let at: u64 = 0
+            let good = true
+            while at < patch.len() && good {
+                for s in 0..3u32 {
+                    let e = patch[at] * 3 + s
+                    let p = w.t.v[e.to_u64()]
+                    if p != a && p != b && p != x && !inside.contains(p) { inside.push(p); if w.hold[p.to_u64()] != LINE_FREE { good = false } }
+                    if e == ring[0] || e == ring[1] || e == ring[2] { continue }
+                    let o = w.t.opp[e.to_u64()]
+                    if o == NO_HALF { good = false; break }
+                    if !patch.contains(o / 3) { patch.push(o / 3) }
+                }
+                at += 1
+                if patch.len() > 300 { good = false }
+            }
+            // a disc, which has one triangle more than twice its inner points, and all three edges bound it
+            if !good || patch.len() != inside.len() * 2 + 1 || !patch.contains(ring[1] / 3) || !patch.contains(ring[2] / 3) { continue }
+            let mat = w.t.mat[patch[0].to_u64()]
+            for f in patch { for s in 0..3u64 { w.t.v[f.to_u64() * 3 + s] = NO_HALF; w.t.opp[f.to_u64() * 3 + s] = NO_HALF } }
+            for p in inside { w.t.out[p.to_u64()] = NO_HALF }
+            for k in 0..3 { w.t.opp[out[k].to_u64()] = NO_HALF; w.t.out[w.t.v[out[k].to_u64()].to_u64()] = out[k] }
+            topo_patch(mut w.t, [(c[0], c[1], c[2])], mat, out)
+            for k in 0..3 { w.kind.push(w.kind[out[k].to_u64()]); w.line.push(w.line[out[k].to_u64()]) }
+            return true
+        }
+    }
+    false
+}
+
+/// Quads, and triangles with NO_HALF for a fourth corner, on points that may be held.
+priv struct Quads {
+    pos: Vec<Vec3>
+    hold: Vec<u8>
+    face: Vec<[u32; 4]>
+    mat: Vec<u32>
+    line: Map<u64, bool>    // edges on lines, by `edge_key`
+}
+
+priv fn folded_quads(w: Folded) -> Quads {
+    let m = Quads { pos: [], hold: w.hold.clone(), face: [], mat: [], line: Map.new<u64, bool>() }
+    for i in 0..w.sum.len() { m.pos.push(v_scale(w.sum[i], 1.0 / w.all[i])) }
+    for h in 0..w.t.v.len() { if w.t.v[h] != NO_HALF && (w.line[h] || w.t.opp[h] == NO_HALF) { m.line.insert(edge_key(w.t.v[h], topo_to(w.t, h.to_u32())), true) } }
+    // across squares first, then whatever pairs best
+    let done: Vec<bool> = Vec.filled(w.t.mat.len(), false)
+    let pairs: Vec<(u32, u32)> = []
+    for i in 0..w.t.v.len() {
+        let o = w.t.opp[i]
+        if w.t.v[i] == NO_HALF || o == NO_HALF || o.to_u64() < i || w.line[i] || w.t.mat[i / 3] != w.t.mat[(o / 3).to_u64()] { continue }
+        let c = [w.t.v[i], w.t.v[topo_prev(o).to_u64()], topo_to(w.t, i.to_u32()), w.t.v[topo_prev(i.to_u32()).to_u64()]]
+        let bad: f32 = 0.0
+        for k in 0..4 {
+            let p = m.pos[c[k].to_u64()]
+            bad = std.f32.max(bad, v_dot(flow_unit(v_sub(m.pos[c[(k + 1) % 4].to_u64()], p)), flow_unit(v_sub(m.pos[c[(k + 3) % 4].to_u64()], p))).abs())
+        }
+        pairs.push(((bad + (if w.kind[i] == 2 { 0.0 } else { 2.0 })).to_bits(), i.to_u32()))
+    }
+    pairs.sort_by_key({ p => p })
+    for p in pairs {
+        let h = p.1
+        let o = w.t.opp[h.to_u64()]
+        if done[(h / 3).to_u64()] || done[(o / 3).to_u64()] { continue }
+        done[(h / 3).to_u64()] = true
+        done[(o / 3).to_u64()] = true
+        m.face.push([w.t.v[h.to_u64()], w.t.v[topo_prev(o).to_u64()], topo_to(w.t, h), w.t.v[topo_prev(h).to_u64()]])
+        m.mat.push(w.t.mat[(h / 3).to_u64()])
+    }
+    for f in 0..w.t.mat.len() {
+        if done[f] || topo_gone(w.t, f) { continue }
+        m.face.push([w.t.v[f * 3], w.t.v[f * 3 + 1], w.t.v[f * 3 + 2], NO_HALF])
+        m.mat.push(w.t.mat[f])
+    }
+    m
+}
+
+/// Who is next to whom: the corner that starts each edge, and the edges at each point.
+priv struct QuadNear { at: Map<(u32, u32), u32>, near: Vec<Vec<u32>>, open: Vec<bool> }
+
+priv fn quads_near(m: Quads) -> QuadNear {
+    let k = QuadNear { at: Map.new<(u32, u32), u32>(), near: [[] for _ in 0..m.pos.len()], open: Vec.filled(m.pos.len(), false) }
+    for f in 0..m.face.len() {
+        let n = if m.face[f][3] == NO_HALF { 3u64 } else { 4 }
+        for c in 0..n { k.at.insert((m.face[f][c], m.face[f][(c + 1) % n]), (f * 4 + c).to_u32()) }
+    }
+    for f in 0..m.face.len() {
+        let n = if m.face[f][3] == NO_HALF { 3u64 } else { 4 }
+        for c in 0..n {
+            let a = m.face[f][c]
+            let b = m.face[f][(c + 1) % n]
+            k.near[a.to_u64()].push(b)
+            if k.at.get_view((b, a)) is .None { k.near[b.to_u64()].push(a); k.open[a.to_u64()] = true; k.open[b.to_u64()] = true }
+        }
+    }
+    k
+}
+
+/// Take away points where the quads are irregular, as long as any one change helps: points with two neighbours go, quads
+/// fold across a corner, an edge between two quads turns. Lines and borders stay.
+priv fn quads_simplify(mut m: Quads) {
+    for _ in 0..40 {
+        let k = quads_near(m)
+        // what a point adds: how far it is from four neighbours, squared
+        let odd: fn(QuadNear, u32, i64) -> i64 = { k, p, more => if k.open[p.to_u64()] { 0 } else { let v = k.near[p.to_u64()].len().to_i64() + more - 4; v * v } }
+        let gains: Vec<(i64, u32, u32)> = []       // best first: the gain, what to do, where
+        for f in 0..m.face.len() {
+            let q = m.face[f]
+            if q[3] == NO_HALF { continue }
+            for c in 0..4 {
+                let p = q[c]
+                if m.hold[p.to_u64()] == LINE_FREE && !k.open[p.to_u64()] && k.near[p.to_u64()].len() == 2 { gains.push((-100, 0, (f * 4 + c).to_u32())) }
+            }
+            for c in 0..2 {
+                let a = q[c]
+                let b = q[c + 1]
+                let e = q[c + 2]
+                let d = q[(c + 3) % 4]
+                // the two ends become one: neither may be held
+                if m.hold[a.to_u64()] != LINE_FREE || m.hold[e.to_u64()] != LINE_FREE || k.open[a.to_u64()] || k.open[e.to_u64()] { continue }
+                let now = k.near[a.to_u64()].len().to_i64() + k.near[e.to_u64()].len().to_i64() - 6
+                let gain = odd(k, a, 0) + odd(k, e, 0) + odd(k, b, 0) + odd(k, d, 0) - now * now - odd(k, b, -1) - odd(k, d, -1)
+                if gain >= 2 && now >= -1 { gains.push((-gain, 1, (f * 4 + c).to_u32())) }
+            }
+            for c in 0..4 {
+                let a = q[c]
+                let b = q[(c + 1) % 4]
+                let hit = k.at.lookup((b, a))
+                let .Some(o) = hit else { continue }
+                if o.to_u64() / 4 < f || m.face[o.to_u64() / 4][3] == NO_HALF || m.line.get_view(edge_key(a, b)) is .Some(_) { continue }
+                let g = m.face[o.to_u64() / 4]
+                let s = o.to_u64() % 4
+                let x1 = q[(c + 2) % 4]
+                let x2 = q[(c + 3) % 4]
+                let y1 = g[(s + 2) % 4]
+                let y2 = g[(s + 3) % 4]
+                let lost = odd(k, a, 0) + odd(k, b, 0) - odd(k, a, -1) - odd(k, b, -1)
+                for w in [(x1, y1, 2u32), (x2, y2, 3u32)] {
+                    let gain = lost + odd(k, w.0, 0) + odd(k, w.1, 0) - odd(k, w.0, 1) - odd(k, w.1, 1)
+                    if gain >= 1 { gains.push((-gain, w.2, (f * 4 + c).to_u32())) }
+                }
+            }
+        }
+        if gains.len() == 0 { break }
+        gains.sort_by_key({ g => g })
+        let busy: Vec<bool> = Vec.filled(m.pos.len(), false)
+        let gone: Vec<bool> = Vec.filled(m.face.len(), false)
+        let any = false
+        for g in gains {
+            let f = (g.2 / 4).to_u64()
+            let c = (g.2 % 4).to_u64()
+            let q = m.face[f]
+            if g.1 == 0 {
+                // (p, a, x, b) and (p, b, y, a) become (a, x, b, y)
+                let a = q[(c + 1) % 4]
+                let x = q[(c + 2) % 4]
+                let b = q[(c + 3) % 4]
+                let hit = k.at.lookup((q[c], b))
+                let .Some(o) = hit else { continue }
+                let other = m.face[o.to_u64() / 4]
+                if other[3] == NO_HALF { continue }
+                let y = other[(o.to_u64() + 2) % 4]
+                if x == y || quads_busy(mut busy, k, [q[c], a, x, b, y]) { continue }
+                m.face[f] = [a, x, b, y]
+                gone[o.to_u64() / 4] = true
+            } else if g.1 == 1 {
+                let a = q[c]
+                let e = q[c + 2]
+                let twice: u64 = 0
+                for p in k.near[a.to_u64()] { if p == e || k.near[e.to_u64()].contains(p) { twice += 1 } }
+                if twice != 2 || quads_busy(mut busy, k, [a, q[c + 1], e, q[(c + 3) % 4]]) { continue }
+                gone[f] = true
+                // every quad at `e` has an edge that leaves it
+                for p in k.near[e.to_u64()] {
+                    let hit = k.at.lookup((e, p))
+                    let .Some(o) = hit else { continue }
+                    let n = o.to_u64() / 4
+                    if n != f { m.face[n][o.to_u64() % 4] = a }
+                }
+                m.pos[a.to_u64()] = v_scale(v_add(m.pos[a.to_u64()], m.pos[e.to_u64()]), 0.5)
+            } else {
+                let a = q[c]
+                let b = q[(c + 1) % 4]
+                let hit = k.at.lookup((b, a))
+                let .Some(o) = hit else { continue }
+                let h = m.face[o.to_u64() / 4]
+                let s = o.to_u64() % 4
+                let x1 = q[(c + 2) % 4]
+                let x2 = q[(c + 3) % 4]
+                let y1 = h[(s + 2) % 4]
+                let y2 = h[(s + 3) % 4]
+                let u = if g.1 == 2 { (x1, y1) } else { (x2, y2) }
+                if u.0 == u.1 || k.near[u.0.to_u64()].contains(u.1) || quads_busy(mut busy, k, [a, b, x1, x2, y1, y2]) { continue }
+                if g.1 == 2 { m.face[f] = [b, x1, y1, y2]; m.face[o.to_u64() / 4] = [x1, x2, a, y1] }
+                else { m.face[f] = [b, x1, x2, y2]; m.face[o.to_u64() / 4] = [x2, a, y1, y2] }
+            }
+            any = true
+        }
+        let face: Vec<[u32; 4]> = []
+        let mat: Vec<u32> = []
+        for f in 0..m.face.len() { if !gone[f] { face.push(m.face[f]); mat.push(m.mat[f]) } }
+        m.face = face
+        m.mat = mat
+        if !any { break }
+    }
+}
+
+/// Have any of these points, or those next to them, been touched in this round? If not, they are now.
+priv fn quads_busy(mut busy: Vec<bool>, k: QuadNear, p: [u32]) -> bool {
+    for i in p { if busy[i.to_u64()] { return true } }
+    for i in p { busy[i.to_u64()] = true; for j in k.near[i.to_u64()] { busy[j.to_u64()] = true } }
+    false
+}
+
+/// Even out the quads on the surface they came from.
+priv fn quads_relax(mut m: Quads, e: Even, rounds: u64) {
+    let .Some(was) = e.was else { return }
+    let k = quads_near(m)
+    for round in 0..rounds {
+        let nrm: Vec<Vec3> = Vec.filled(m.pos.len(), v3(0.0, 0.0, 0.0))
+        // towards the middles of the faces, the larger the more: plain averages would slide off ears and paws
+        let pull: Vec<Vec3> = Vec.filled(m.pos.len(), v3(0.0, 0.0, 0.0))
+        let much: Vec<f32> = Vec.filled(m.pos.len(), 0.0)
+        for q in m.face {
+            let four = q[3] != NO_HALF
+            let d = if four { q[3] } else { q[2] }
+            let n = v_cross(v_sub(m.pos[q[2].to_u64()], m.pos[q[0].to_u64()]), v_sub(m.pos[d.to_u64()], m.pos[q[1].to_u64()]))
+            let sum = v_add(v_add(m.pos[q[0].to_u64()], m.pos[q[1].to_u64()]), m.pos[q[2].to_u64()])
+            let mid = if four { v_scale(v_add(sum, m.pos[d.to_u64()]), 0.25) } else { v_scale(sum, 1.0 / 3.0) }
+            // as it lies on the surface, so that a flat end of a paw pulls its rim down
+            let spot = nearest_facing(was.near, mid, v_len(n).sqrt(), flow_unit(n), 0.2)
+            if spot is .Some(x) { mid = x.p }
+            let w = v_len(n)
+            for p in q {
+                if p == NO_HALF { continue }
+                nrm[p.to_u64()] = v_add(nrm[p.to_u64()], flow_unit(n))
+                pull[p.to_u64()] = v_add(pull[p.to_u64()], v_scale(mid, w))
+                much[p.to_u64()] += w
+            }
+        }
+        let to = m.pos.clone()
+        for i in 0..m.pos.len() {
+            let near = k.near[i].view_of()
+            if near.len() == 0 || m.hold[i] == LINE_FIXED { continue }
+            let p = m.pos[i]
+            let sum = v3(0.0, 0.0, 0.0)
+            let n: f32 = 0.0
+            for j in near {
+                if m.hold[i] == LINE_ON && m.line.get_view(edge_key(i.to_u32(), j)) is .None { continue }
+                sum = v_add(sum, m.pos[j.to_u64()])
+                n += 1.0
+            }
+            if n == 0.0 { continue }
+            if m.hold[i] != LINE_ON && much[i] > 0.0 { sum = pull[i]; n = much[i] }
+            let q = v_add(p, v_scale(v_sub(v_scale(sum, 1.0 / n), p), if round + 1 == rounds { 0.0 } else { 0.6 }))
+            if m.hold[i] == LINE_ON {
+                if was.lines is .Some(l) { let s = nearest_spot(l, q, was.reach); if s is .Some(x) { to[i] = x.p } }
+                continue
+            }
+            let s = nearest_facing(was.near, q, was.reach * 0.05, flow_unit(nrm[i]), 0.2) ?? (nearest_spot(was.near, q, was.reach) ?? { continue })
+            to[i] = s.p
+        }
+        m.pos = to
+    }
+}
+
+/// Sharp edges without the creases of an uneven surface, which quads cannot follow: lines shorter than `least` that end
+/// in the open, then whole groups shorter than twice that. Borders and edges between materials always stay.
+priv fn sharp_long(t: Topo, turn: f32, least: f32) -> Vec<bool> {
+    let sharp = sharp_halves(t, turn)
+    let ring: Vec<u32> = []
+    let firm: Vec<bool> = Vec.filled(t.pos.len(), false)        // on a border or between materials
+    for h in 0..t.v.len() {
+        if t.v[h] == NO_HALF { continue }
+        let o = t.opp[h]
+        if o == NO_HALF || t.mat[h / 3] != t.mat[(o / 3).to_u64()] { firm[t.v[h].to_u64()] = true; firm[topo_to(t, h.to_u32()).to_u64()] = true }
+    }
+    let size: fn(Topo, u32) -> f32 = { t, h => v_len(v_sub(t.pos[t.v[h.to_u64()].to_u64()], t.pos[topo_to(t, h).to_u64()])) }
+    let any = true
+    while any {
+        any = false
+        for i in 0..t.pos.len() {
+            if firm[i] { continue }
+            let line: Vec<u32> = []
+            let sum: f32 = 0.0
+            let at = i.to_u32()
+            let from = NO_HALF                                  // the edge we came by, seen from `at`
+            while sum < least {
+                if firm[at.to_u64()] { break }
+                let _ = topo_ring(t, at, mut ring)
+                let on: Vec<u32> = [h for h in ring if sharp[h.to_u64()] && h != from]
+                if on.len() != 1 { break }
+                line.push(on[0])
+                sum += size(t, on[0])
+                from = t.opp[on[0].to_u64()]
+                at = topo_to(t, on[0])
+            }
+            // the start must be a loose end: one sharp edge only
+            if line.len() == 0 || sum >= least { continue }
+            for h in line { sharp[h.to_u64()] = false; sharp[t.opp[h.to_u64()].to_u64()] = false }
+            any = true
+        }
+    }
+    let of: Vec<bool> = Vec.filled(t.pos.len(), false)
+    for i in 0..t.pos.len() {
+        if of[i] { continue }
+        of[i] = true
+        let sum: f32 = 0.0
+        let keep = false
+        let group: Vec<u32> = []
+        let todo: Vec<u32> = [i.to_u32()]
+        let next: u64 = 0
+        while next < todo.len() {
+            let p = todo[next]
+            next += 1
+            if firm[p.to_u64()] { keep = true }
+            let _ = topo_ring(t, p, mut ring)
+            for h in ring {
+                if !sharp[h.to_u64()] { continue }
+                group.push(h)
+                sum += size(t, h) * 0.5
+                let b = topo_to(t, h)
+                if !of[b.to_u64()] { of[b.to_u64()] = true; todo.push(b) }
+            }
+        }
+        if !keep && sum < least * 2.0 { for h in group { sharp[h.to_u64()] = false } }
+    }
+    sharp
+}
+
+/// Cover a surface with about `faces` quads of one size. Borders, edges that turn by more than `turn` degrees and edges
+/// between materials stay, with quads along them. Every part is done on its own; one too small for the common size gets
+/// smaller quads, so that none is lost. A few triangles may be left.
+pub fn quads_of(t: Topo, faces: u64, turn: f32) -> PolyMesh {
+    let out = empty_poly()
+    let area: f32 = 0.0
+    for f in 0..t.mat.len() { if !topo_gone(t, f) { area += v_len(topo_area2(t, f)) * 0.5 } }
+    let edge = (area / std.num.max(faces, 1).to_f32()).sqrt()
+    let parts = topo_parts(t)
+    let tris: Vec<Vec<Tri>> = [[] for _ in 0..parts.1]
+    for f in 0..t.mat.len() { if !topo_gone(t, f) { tris[parts.0[f].to_u64()].push(Tri { a: t.v[f * 3], b: t.v[f * 3 + 1], c: t.v[f * 3 + 2], mat: t.mat[f] }) } }
+    for list in tris {
+        let part = topo_of(t.pos, list)
+        topo_pack(mut part)
+        let m = quads_part(part, edge, turn)
+        // only the points in use
+        let name: Vec<u32> = Vec.filled(m.pos.len(), NO_HALF)
+        for f in 0..m.face.len() {
+            for p in m.face[f] {
+                if p == NO_HALF { continue }
+                if name[p.to_u64()] == NO_HALF { name[p.to_u64()] = out.pos.len().to_u32(); out.pos.push(m.pos[p.to_u64()]) }
+                out.v.push(name[p.to_u64()])
+            }
+            out.first.push(out.v.len().to_u32())
+            out.mat.push(m.mat[f])
+        }
+    }
+    out
+}
+
+/// No part gets fewer quads than this: a box with two along every side.
+const PART_LEAST: f32 = 24.0
+
+priv fn quads_part(part: Topo, common: f32, turn: f32) -> Quads {
+    let area: f32 = 0.0
+    for f in 0..part.mat.len() { area += v_len(topo_area2(part, f)) * 0.5 }
+    let edge = std.f32.min(common, (area / PART_LEAST).sqrt())
+    let t = remesh_even(part.clone(), edge * 0.4, turn)
+    let marks = sharp_long(t, turn, edge * 4.0)
+    let e = even_marked(t, edge * 0.4, marks)
+    let l = lattice_of(e.t, e, edge)
+    lattice_measure(mut l, true)
+    lattice_settle(mut l)
+    let stiff = lattice_stiff(l)
+    for _ in 0..2 {
+        lattice_unfold(mut l)
+        lattice_fit(mut l, stiff)
+        lattice_round(mut l)
+        lattice_measure(mut l, false)
+    }
+    lattice_unfold(mut l)
+    lattice_cut(mut l)
+    let m = folded_quads(lattice_folded(l))
+    quads_relax(mut m, e, 10)
+    quads_simplify(mut m)
+    quads_relax(mut m, e, 30)
+    m
+}
+
+/// How good a mesh of quads is.
+@derive(Copy)
+pub struct QuadScore {
+    pub quads: u64
+    pub others: u64
+    pub odd: u64            // points inside the surface without four edges
+    pub far: f32            // the furthest any corner or middle of a face is from the surface it came from
+}
+
+pub fn quads_score(m: PolyMesh, was: Topo) -> QuadScore {
+    let s = QuadScore { quads: 0, others: 0, odd: 0, far: 0.0 }
+    let edges: Map<(u32, u32), bool> = Map.new<(u32, u32), bool>()
+    let n: Vec<u32> = Vec.filled(m.pos.len(), 0)
+    let places = m.pos.clone()
+    for f in 0..m.mat.len() {
+        let a = m.first[f].to_u64()
+        let k = m.first[f + 1].to_u64() - a
+        if k == 4 { s.quads += 1 } else { s.others += 1 }
+        let mid = v3(0.0, 0.0, 0.0)
+        for c in 0..k { edges.insert((m.v[a + c], m.v[a + (c + 1) % k]), true); n[m.v[a + c].to_u64()] += 1; mid = v_add(mid, v_scale(m.pos[m.v[a + c].to_u64()], 1.0 / k.to_f32())) }
+        places.push(mid)
+    }
+    for f in 0..m.mat.len() {
+        let a = m.first[f].to_u64()
+        let k = m.first[f + 1].to_u64() - a
+        for c in 0..k { if edges.get_view((m.v[a + (c + 1) % k], m.v[a + c])) is .None { n[m.v[a + c].to_u64()] = 4; n[m.v[a + (c + 1) % k].to_u64()] = 4 } }
+    }
+    for x in n { if x != 4 { s.odd += 1 } }
+    let near = flow_near(was)
+    for p in places { let hit = nearest_spot(near, p, 1e9); if hit is .Some(q) { s.far = std.f32.max(s.far, q.far) } }
+    s
+}
+
+// ---- Tests ----
+
+/// Quads for `t`: checked for tears, pinches and faces that overlap, and for the holes and handles of `t`.
+priv fn quads_test(t: Topo, faces: u64, turn: f32) -> (QuadScore, PolyMesh) {
+    let m = quads_of(t, faces, turn)
+    let u = poly_topo(m)
+    assert topo_fault(u) == ""
+    let a = topo_count(t)
+    let b = topo_count(u)
+    assert a.euler == b.euler && a.borders == b.borders && a.parts == b.parts
+    let s = quads_score(m, t)
+    (s, m)
+}
+
+test "quads on a ball, a ring and a block: nothing but quads, few singular points" {
+    let ball = quads_test(even_test_ball(2.0, -2.0, 0.1), 1500, 50.0).0
+    assert ball.others == 0 && ball.odd <= 24 && ball.far < 0.012 && ball.quads > 1350 && ball.quads < 1650
+    let b = topo_test_torus(1.0, 0.35, 80, 32)
+    let ring = quads_test(topo_of(b.0, b.1), 1500, 50.0).0
+    assert ring.others == 0 && ring.odd <= 4 && ring.far < 0.015
+    let e = topo_test_ell()
+    let ell = quads_test(topo_of(e.0, e.1), 800, 50.0).0
+    // eight corners by three, and the two ends of the inner edge
+    assert ell.others == 0 && ell.odd <= 16 && ell.far < 1e-4
+}
+
+test "quads on a fused animal" {
+    let a = animal_build("fox", animal_size(0), make_image(1, 1, 255, 128, 128))
+    let b = mesh_bounds(a.mesh)
+    let step = (b.1.x - b.0.x) / 100.0
+    let t = field_surface(mesh_field(a.mesh.pos, a.mesh.tris, step, step * 2.0), 0.0)
+    let s = quads_test(t, 1500, 180.0).0
+    assert s.others * 200 < s.quads && s.odd < 110 && s.far < (b.1.x - b.0.x) * 0.02
+}
+
+test "quads on a sheet, a thin plate, coarse blocks and a crowd with a tiny part" {
+    let b = topo_test_sheet(7)
+    for i in 0..b.1.len() { if (i / 2) % 7 < 3 { b.1[i] = Tri { mat: 3, ..b.1[i] } } }
+    let sheet = quads_test(topo_of(b.0, b.1), 300, 50.0)
+    assert sheet.0.others == 0 && sheet.0.far < 1e-5
+    // the line between the materials stays where it is
+    let area: f32 = 0.0
+    for f in 0..sheet.1.mat.len() {
+        if sheet.1.mat[f] != 3 { continue }
+        let at = sheet.1.first[f].to_u64()
+        let p = [sheet.1.pos[sheet.1.v[at + k].to_u64()] for k in 0..4]
+        area += v_len(v_cross(v_sub(p[2], p[0]), v_sub(p[3], p[1]))) * 0.5
+    }
+    assert (area - 3.0 / 7.0).abs() < 1e-3
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    topo_test_box(mut pos, mut tris, v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.01))
+    let _ = quads_test(topo_of(pos, tris), 400, 50.0)
+    let e = topo_test_ell()
+    topo_test_box(mut e.0, mut e.1, v3(5.0, 0.0, 0.0), v3(5.02, 0.02, 0.02))
+    let crowd = quads_test(topo_of(e.0, e.1), 500, 50.0).0
+    assert crowd.others * 50 < crowd.quads
+    for n in [1u64, 30] { let _ = quads_test(topo_of(e.0, e.1), n, 50.0) }
+}
+
+// ---- Licence of Instant Meshes and QuadriFlow, whose copyright holders are named at the top ----
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the copyright holder nor the names of its contributors
+//    may be used to endorse or promote products derived from this software
+//    without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+// WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

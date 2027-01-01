@@ -1,0 +1,385 @@
+namespace place
+
+// Roofs over any simple plan with courtyards: hipped, gabled, gambrel and mansard from the straight skeleton, pyramid and
+// dome round a middle, saltbox, barrel and lean-to across the long side, flat with a parapet.
+// Ported from StrandedKitty/streets-gl 2412c8e (src/lib/tile-processing/tile3d/builders/roofs/*.ts), MIT,
+// Copyright (c) 2020-2023 StrandedKitty.
+// Changed: every roof is one closed body with a soffit and a fascia and may hang over its walls. A hip becomes a gable by
+// sliding its top along the ridge, so both slopes stay flat and keep their pitch. Eaves do not rise when the plan is crooked.
+
+/// `high`: metres from eaves to ridge, or 0 to go by `pitch` in degrees. `over`: how far it hangs over. `rim`: the fascia.
+/// `along`: which way a ridge that crosses the plan runs, or a lean-to drains, in degrees from +x. None: by the plan's long side.
+pub struct RoofWish {
+    pub kind: str = "hipped"
+    pub high: f32 = 0.0
+    pub pitch: f32 = 35.0
+    pub over: f32 = 0.0
+    pub rim: f32 = 0.12
+    pub along: Option<f32> = .None
+}
+pub const ROOF_KINDS: str = "hipped gabled mansard gambrel pyramidal dome round saltbox skillion flat"
+
+/// What the roof is before it has a thickness: `p` seen from above with a height, each triangle against the clock.
+struct RoofSheet { p: Vec<D3>, tri: Vec<[u32; 3]> }
+
+/// Cut where the height passes `at`, so that a crease can lie there.
+priv fn RoofSheet.crease(mut s: RoofSheet, at: f64) {
+    let made: Map<(u32, u32), u32> = Map.new()
+    let old = std.mem.take(mut s.tri)
+    for t in old {
+        let low: Vec<u32> = []
+        let high: Vec<u32> = []
+        for k in 0..3 {
+            let a = t[k]
+            let b = t[(k + 1) % 3]
+            let u = s.p[a.to_u64()].z - at
+            let v = s.p[b.to_u64()].z - at
+            if u <= 1e-7 { low.push(a) }
+            if u >= -1e-7 { high.push(a) }
+            if (u < -1e-7 && v > 1e-7) || (u > 1e-7 && v < -1e-7) {
+                let key = sol_key(a, b)
+                let id = made.get_cloned(key) ?? 0xFFFFFFFF
+                if id == 0xFFFFFFFF {
+                    let p = s.p[key.0.to_u64()]
+                    let q = s.p[key.1.to_u64()]
+                    let f = (at - p.z) / (q.z - p.z)
+                    id = s.p.len().to_u32()
+                    s.p.push(d3(p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, at))
+                    made.insert(key, id)
+                }
+                low.push(id)
+                high.push(id)
+            }
+        }
+        let flat = low.len() == 3 && high.len() == 3
+        for side in [low, high] { for k in 2..std.num.max(side.len(), 2) { if !flat || s.tri.len() == 0 || s.tri[s.tri.len() - 1] != [side[0], side[k - 1], side[k]] { s.tri.push([side[0], side[k - 1], side[k]]) } } }
+    }
+}
+/// The closed body: this sheet on top, a level soffit at `base`, upright sides between. Sides taller than `rim` are gables.
+priv fn RoofSheet.body(s: RoofSheet, base: f64, rim: f64, cover: u32, gable: u32) -> Solid {
+    let out = new_solid()
+    let edges: Map<(u32, u32), bool> = Map.new()
+    for t in s.tri { for k in 0..3 { edges.insert((t[k], t[(k + 1) % 3]), true) } }
+    for t in s.tri {
+        let a = s.p[t[0].to_u64()]
+        let n = d3_cross(d3_sub(s.p[t[1].to_u64()], a), d3_sub(s.p[t[2].to_u64()], a))
+        // pictures lie level along the slope: u on the contour, v uphill
+        let l = (n.x * n.x + n.y * n.y).sqrt()
+        let flat = l < 1e-6 * d3_len(n)
+        let ux = if flat { 1.0 } else { -n.y / l }
+        let uy = if flat { 0.0 } else { n.x / l }
+        let steep = d3_len(n) / std.f64.max(n.z, 1e-12)
+        let id: [u32; 3] = [0, 0, 0]
+        for k in 0..3 { let p = s.p[t[k].to_u64()]; id[k] = out.point(v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()), v2((p.x * ux + p.y * uy).to_f32(), ((p.y * ux - p.x * uy) * steep).to_f32())) }
+        out.face(id[0], id[1], id[2], cover)
+        for k in 0..3 { let p = s.p[t[k].to_u64()]; id[k] = out.point(v3(p.x.to_f32(), p.y.to_f32(), base.to_f32()), v2(p.x.to_f32(), p.y.to_f32())) }
+        out.face(id[0], id[2], id[1], cover)
+        for k in 0..3 {
+            let u = t[k]
+            let v = t[(k + 1) % 3]
+            if edges.contains((v, u)) { continue }
+            let p = s.p[u.to_u64()]
+            let q = s.p[v.to_u64()]
+            let w = ((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)).sqrt().to_f32()
+            let mat = if p.z - base > rim + 0.01 || q.z - base > rim + 0.01 { gable } else { cover }
+            let at = out.point(v3(p.x.to_f32(), p.y.to_f32(), base.to_f32()), v2(0.0, base.to_f32()))
+            out.point(v3(q.x.to_f32(), q.y.to_f32(), base.to_f32()), v2(w, base.to_f32()))
+            out.point(v3(q.x.to_f32(), q.y.to_f32(), q.z.to_f32()), v2(w, q.z.to_f32()))
+            out.point(v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()), v2(0.0, p.z.to_f32()))
+            out.quad(at, at + 1, at + 2, at + 3, mat)
+        }
+    }
+    out
+}
+
+/// Turns hips into gables where two slopes meet in a ridge behind them. Returns which eaves became gables.
+priv fn roof_gables(mut s: Skeleton) -> Vec<bool> {
+    let uses: Vec<u64> = Vec.filled(s.nodes.len(), 0)
+    for f in s.faces { for k in f { uses[k.to_u64()] += 1 } }
+    let out: Vec<bool> = Vec.filled(s.faces.len(), false)
+    for i in 0..s.faces.len() {
+        if s.faces[i].len() != 3 { continue }
+        let a = s.faces[i][0]
+        let b = s.faces[i][1]
+        let top = s.faces[i][2]
+        let back = s.faces.len()
+        let next = s.faces.len()
+        for j in 0..s.faces.len() { if s.faces[j].len() == 0 { continue }; if s.faces[j][1] == a { back = j }; if s.faces[j][0] == b { next = j } }
+        if back == s.faces.len() || next == s.faces.len() || uses[top.to_u64()] != 3 || s.faces[back].len() < 4 || s.faces[next].len() < 4 { continue }
+        // the other end of the ridge: the corner both slopes have before or after the top
+        let other: Option<u32> = .None
+        for k in s.faces[back] { if k != top && k != a && k != b { for m in s.faces[next] { if m == k && other is .None { other = .Some(k) } } } }
+        let .Some(o) = other else { continue }
+        let p = s.nodes[a.to_u64()]
+        let q = s.nodes[b.to_u64()]
+        let t = s.nodes[top.to_u64()]
+        let r = s.nodes[o.to_u64()]
+        let dx = t.x - r.x
+        let dy = t.y - r.y
+        let ex = q.x - p.x
+        let ey = q.y - p.y
+        let d = dx * ey - dy * ex
+        if d.abs() < 1e-9 { continue }
+        let f = ((p.x - r.x) * ey - (p.y - r.y) * ex) / d
+        let x = r.x + dx * f
+        let y = r.y + dy * f
+        let on = ((x - p.x) * ex + (y - p.y) * ey) / (ex * ex + ey * ey)
+        if f < 1.0 || on < 0.02 || on > 0.98 { continue }
+        s.nodes[top.to_u64()] = SkelNode { x, y, t: r.t + (t.t - r.t) * f }
+        s.faces[i].clear()
+        out[i] = true
+    }
+    out
+}
+priv fn roof_sheet(s: Skeleton) -> RoofSheet fails { Err } {
+    let out = RoofSheet { p: [], tri: [] }
+    for n in s.nodes { out.p.push(d3(n.x, n.y, n.t)) }
+    for f in s.faces {
+        if f.len() == 0 { continue }
+        let flat: Vec<SolV2> = []
+        for k in f { let n = s.nodes[k.to_u64()]; flat.push(SolV2 { x: n.x, y: n.y }) }
+        let .Some(t) = plan_fill([flat]) else { fail Err { msg: "a slope of this roof cannot be filled" } }
+        for q in t { out.tri.push([f[q[0].to_u64()], f[q[1].to_u64()], f[q[2].to_u64()]]) }
+    }
+    out
+}
+
+/// The smallest box round the outer ring: its middle, the way its long side runs, half its length and half its width.
+pub fn plan_box(rings: [Vec<V2>]) -> (V2, V2, f32, f32) {
+    let best = (v2(0.0, 0.0), v2(1.0, 0.0), 0.0f32, 0.0f32)
+    let small: f32 = 1e30
+    let r = rings[0]
+    for i in 0..r.len() {
+        let l = v2_far(r[i], r[(i + 1) % r.len()])
+        let b = plan_box_along(rings, v2((r[(i + 1) % r.len()].x - r[i].x) / l, (r[(i + 1) % r.len()].y - r[i].y) / l))
+        if b.2 * b.3 < small * 0.9999 { small = b.2 * b.3; best = b }
+    }
+    if best.2 < best.3 { (best.0, v2(-best.1.y, best.1.x), best.3, best.2) } else { best }
+}
+priv fn plan_box_along(rings: [Vec<V2>], d: V2) -> (V2, V2, f32, f32) {
+    let lo = v2(1e30, 1e30)
+    let hi = v2(-1e30, -1e30)
+    for p in rings[0] {
+        let u = p.x * d.x + p.y * d.y
+        let v = p.y * d.x - p.x * d.y
+        lo = v2(least(lo.x, u), least(lo.y, v))
+        hi = v2(most(hi.x, u), most(hi.y, v))
+    }
+    let m = v2((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5)
+    (v2(m.x * d.x - m.y * d.y, m.x * d.y + m.y * d.x), d, (hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5)
+}
+
+/// A roof whose eaves lie at z = 0 over the edges of `rings`. Stuffs: the cover with its soffit and fascia, and the gables.
+pub fn plan_roof(rings: [Vec<V2>], w: RoofWish, cover: u32, gable: u32) -> Solid fails { Err } {
+    let plan = plan_tidy(rings)?
+    if !(w.rim > 0.0 && w.over >= 0.0 && w.high >= 0.0 && w.pitch > 0.0 && w.pitch < 80.0) { fail Err { msg: "a roof wants rim above 0, over and high at least 0 and a pitch between 0 and 80 degrees" } }
+    let rim = w.rim.to_f64()
+    if w.kind == "flat" { return roof_flat(plan, if w.high > 0.0 { w.high } else { 0.4 }, w.rim, cover, gable)? }
+    let tan = deg(w.pitch).tan().to_f64()
+    if w.kind == "hipped" || w.kind == "gabled" || w.kind == "mansard" || w.kind == "gambrel" {
+        let s = skeleton_of(plan)?
+        let top: f64 = 0.0
+        for n in s.nodes { top = std.f64.max(top, n.t) }
+        let by = plan_all(plan, w.over)
+        if w.kind == "gabled" || w.kind == "gambrel" {
+            // a gable stays over its wall
+            let open = roof_gables(mut s)
+            let any = false
+            let i: u64 = 0
+            for k in 0..by.len() { for j in 0..by[k].len() { if open[i] { by[k][j] = 0.0; any = true }; i += 1 } }
+            if !any && plan.len() == 1 && plan[0].len() == 4 { return roof_across(plan, w, cover, gable)? }
+        }
+        let over = w.over.to_f64()
+        if over > 0.0 {
+            if plan_grown(plan, by) is .Some(wide) { s = skeleton_of(wide)? } else { over = 0.0; s = skeleton_of(plan)? }
+            if w.kind == "gabled" || w.kind == "gambrel" { let _ = roof_gables(mut s) }
+        }
+        let sheet = roof_sheet(s)?
+        let slope = if w.high > 0.0 { w.high.to_f64() / top } else { tan }
+        let bent = w.kind == "mansard" || w.kind == "gambrel"
+        if bent {
+            for i in 0..sheet.p.len() { top = std.f64.max(top, sheet.p[i].z) }
+            sheet.crease(top * 0.3)
+            over = 0.0
+        }
+        let high = slope * top
+        for i in 0..sheet.p.len() {
+            let p = sheet.p[i]
+            let t = p.z / top
+            p.z = if !bent { slope * (p.z - over) } else { high * (if t < 0.3 { t * 2.0 } else { t + (1.0 - t) / 0.7 * 0.3 }) }
+            sheet.p[i] = p
+        }
+        let out = sheet.body(-over * slope - rim, rim, cover, gable)
+        out.smooth(1.0)
+        return out
+    }
+    if w.kind == "pyramidal" || w.kind == "dome" { return roof_round(plan, w, cover, gable)? }
+    if w.kind == "round" || w.kind == "saltbox" || w.kind == "skillion" { return roof_across(plan, w, cover, gable)? }
+    fail Err { msg: "no roof called ${w.kind}: $ROOF_KINDS" }
+}
+
+/// One outline carried straight across the plan: barrel, saltbox, lean-to, or a gable on a square.
+priv fn roof_across(plan: [Vec<V2>], w: RoofWish, cover: u32, gable: u32) -> Solid fails { Err } {
+    let wide = plan.to_vec()
+    if w.over > 0.0 { if plan_grown(plan, plan_all(plan, w.over)) is .Some(g) { wide = move g } }
+    let lean = w.kind == "skillion"
+    let box = plan_box(wide)
+    if w.along is .Some(a) { let b = deg(a) + (if lean { PI * 0.5 } else { 0.0 }); box = plan_box_along(wide, v2(b.cos(), b.sin())) }
+    let side = v2(-box.1.y, box.1.x)
+    let line: Vec<(f64, f64)> = match w.kind { "skillion" => [(0.0, 0.0), (1.0, 1.0)], "saltbox" => [(0.0, 0.0), (0.33, 1.0), (1.0, 0.2)], _ => [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)] }
+    if w.kind == "round" { line.clear(); for i in 0..=18 { let a = std.f64.PI * num(i).to_f64() / 18.0; line.push(((1.0 - a.cos()) * 0.5, a.sin())) } }
+    let all: Vec<Vec<SolV2>> = []
+    let s = RoofSheet { p: [], tri: [] }
+    for r in wide { let q: Vec<SolV2> = []; for p in r {
+        q.push(sol_v2(p))
+        s.p.push(d3(p.x.to_f64(), p.y.to_f64(), (((p.x - box.0.x) * side.x + (p.y - box.0.y) * side.y) / (2.0 * box.3) + 0.5).to_f64()))
+    }; all.push(q) }
+    let .Some(t) = plan_fill(all) else { fail Err { msg: "this plan cannot be filled" } }
+    s.tri = move t
+    for i in 1..(line.len() - 1) { s.crease(line[i].0) }
+    let high = if w.high > 0.0 { w.high } else { 2.0 * box.3 * deg(w.pitch).tan() * (if lean { 1.0 } else { 0.5 }) }
+    for i in 0..s.p.len() {
+        let p = s.p[i]
+        let u = std.f64.max(0.0, std.f64.min(1.0, p.z))
+        let k: u64 = 1
+        while k + 1 < line.len() && u > line[k].0 { k += 1 }
+        p.z = high.to_f64() * (line[k - 1].1 + (line[k].1 - line[k - 1].1) * (u - line[k - 1].0) / (line[k].0 - line[k - 1].0))
+        s.p[i] = p
+    }
+    let out = s.body(-w.rim.to_f64(), w.rim.to_f64(), cover, gable)
+    out.smooth(if w.kind == "round" { 25.0 } else { 1.0 })
+    out
+}
+/// Slopes or a dome from the outline to a point over the middle.
+priv fn roof_round(plan: [Vec<V2>], w: RoofWish, cover: u32, gable: u32) -> Solid fails { Err } {
+    let ring = plan[0].clone()
+    if w.over > 0.0 { if plan_grown(plan, plan_all(plan, w.over)) is .Some(g) { ring = g[0].clone() } }
+    let m = v2(0.0, 0.0)
+    let all: f32 = 0.0
+    let n = ring.len()
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let c = (a.x - ring[0].x) * (b.y - ring[0].y) - (b.x - ring[0].x) * (a.y - ring[0].y)
+        all += c
+        m = v2(m.x + c * (a.x + b.x + ring[0].x) / 3.0, m.y + c * (a.y + b.y + ring[0].y) / 3.0)
+    }
+    m = v2(m.x / all, m.y / all)
+    let near: f32 = 1e30
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let d = ((b.x - a.x) * (m.y - a.y) - (b.y - a.y) * (m.x - a.x)) / v2_far(a, b)
+        near = least(near, d)
+    }
+    if plan.len() > 1 || near < 0.05 { fail Err { msg: "${w.kind} wants a plan without courts that can all be seen from its middle" } }
+    let high = (if w.high > 0.0 { w.high } else if w.kind == "dome" { near } else { near * deg(w.pitch).tan() }).to_f64()
+    let s = RoofSheet { p: [], tri: [] }
+    let steps: u64 = if w.kind == "dome" { 9 } else { 1 }
+    for k in 0..steps {
+        let a = deg(90.0 * num(k) / num(steps))
+        let r = if steps == 1 { 1.0 } else { a.cos() }
+        for p in ring { s.p.push(d3((m.x + (p.x - m.x) * r).to_f64(), (m.y + (p.y - m.y) * r).to_f64(), if k == 0 { 0.0 } else { high * a.sin().to_f64() })) }
+        if k > 0 { for i in 0..n {
+            let a = ((k - 1) * n + i).to_u32()
+            let b = ((k - 1) * n + (i + 1) % n).to_u32()
+            s.tri.push([a, b, b + n.to_u32()])
+            s.tri.push([a, b + n.to_u32(), a + n.to_u32()])
+        } }
+    }
+    let tip = s.p.len().to_u32()
+    s.p.push(d3(m.x.to_f64(), m.y.to_f64(), high))
+    for i in 0..n { s.tri.push([tip - n.to_u32() + i.to_u32(), tip - n.to_u32() + ((i + 1) % n).to_u32(), tip]) }
+    let out = s.body(-w.rim.to_f64(), w.rim.to_f64(), cover, gable)
+    out.smooth(if steps == 1 { 1.0 } else { 30.0 })
+    out
+}
+/// A slab with a wall round it, as high as `high` above the slab's underside.
+priv fn roof_flat(plan: [Vec<V2>], high: f32, rim: f32, cover: u32, gable: u32) -> Solid fails { Err } {
+    let s = new_solid()
+    let floor = plan.to_vec()
+    if plan_grown(plan, plan_all(plan, -0.24)) is .Some(g) {
+        for k in 0..plan.len() { let n = plan[k].len(); for i in 0..n {
+            let j = (i + 1) % n
+            let q: [V2; 4] = [plan[k][i], plan[k][j], g[k][j], g[k][i]]
+            let w = v2_far(q[0], q[1])
+            // outside, top, inside, below
+            let rows: [(u64, u64, f32, f32); 4] = [(0, 1, 0.0, high), (0, 1, high, high), (2, 3, 0.0, high), (3, 2, 0.0, 0.0)]
+            for e in 0..4 {
+                let r = rows[e]
+                let level = r.2 == r.3
+                let a = q[r.0]
+                let b = q[r.1]
+                let c = if level { q[if e == 1 { 2 } else { 1 }] } else { b }
+                let d = if level { q[if e == 1 { 3 } else { 0 }] } else { a }
+                let at = s.point(v3(a.x, a.y, r.2), v2(0.0, r.2))
+                s.point(v3(b.x, b.y, r.2), v2(w, r.2))
+                s.point(v3(c.x, c.y, r.3), v2(w, r.3 + (if level { 0.24 } else { 0.0 })))
+                s.point(v3(d.x, d.y, r.3), v2(0.0, r.3 + (if level { 0.24 } else { 0.0 })))
+                s.quad(at, at + 1, at + 2, at + 3, gable)
+            }
+        } }
+        floor = move g
+    }
+    s.join(plan_slab(floor, 0.0, rim, cover)?, Put {})
+    s.smooth(1.0)
+    s
+}
+/// A plan as a level plate from `low` to `high`.
+pub fn plan_slab(rings: [Vec<V2>], low: f32, high: f32, mat: u32) -> Solid fails { Err } {
+    let all: Vec<Vec<SolV2>> = []
+    let s = new_solid()
+    for r in rings { let q: Vec<SolV2> = []; for p in r { q.push(sol_v2(p)) }; all.push(q) }
+    let .Some(t) = plan_fill(all) else { fail Err { msg: "this plan cannot be filled" } }
+    for z in [low, high] { for r in rings { for p in r { s.point(v3(p.x, p.y, z), p) } } }
+    let n = (s.pos.len() / 2).to_u32()
+    for q in t { s.face(q[0], q[2], q[1], mat); s.face(q[0] + n, q[1] + n, q[2] + n, mat) }
+    for r in rings { for i in 0..r.len() {
+        let a = r[i]
+        let b = r[(i + 1) % r.len()]
+        let w = v2_far(a, b)
+        let k = s.point(v3(a.x, a.y, low), v2(0.0, low))
+        s.point(v3(b.x, b.y, low), v2(w, low))
+        s.point(v3(b.x, b.y, high), v2(w, high))
+        s.point(v3(a.x, a.y, high), v2(0.0, high))
+        s.quad(k, k + 1, k + 2, k + 3, mat)
+    } }
+    s.smooth(1.0)
+    s
+}
+
+/// Rings from words: x,y x,y x,y hole x,y x,y x,y ...
+pub fn plan_words(words: [str]) -> Vec<Vec<V2>> fails { Err } {
+    let out: Vec<Vec<V2>> = [[]]
+    for w in words {
+        if w == "hole" { out.push([]); continue }
+        let p = picks(w, 2)?
+        out[out.len() - 1].push(v2(p[0], p[1]))
+    }
+    out
+}
+/// `key=value` among the words, as a number.
+fn wish_f(a: [str], key: str, or_else: f32) -> f32 fails { Err } { let s = has(a, key); if s == "" { or_else } else { pick_number(s)? } }
+fn wish_u(a: [str], key: str, or_else: u64) -> u64 fails { Err } { let s = has(a, key); if s == "" { or_else } else { std.num.parse_u64(s) catch { _ => fail Err { msg: "$key wants a whole number, not $s" } } } }
+/// Words that are not `key=value`. Refuses a key that is not in `known`.
+fn wish_plain(a: [str], known: str) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    for w in a {
+        if !w.contains("=") { out.push(w.clone()); continue }
+        if !known.split(" ").contains(w.split("=")[0]) { fail Err { msg: "no such option: $w. There are $known" } }
+    }
+    out
+}
+
+/// place roof kind out.pm x,y x,y x,y ... [hole x,y ...] [high=] [pitch=] [over=] [rim=] [along=]
+pub fn roof_cli(a: [str]) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let w = wish_plain(a[1..], "high pitch over rim along")?
+    if w.len() < 5 || !w[1].ends_with(".pm") { fail Err { msg: "roof kind out.pm x,y x,y x,y ... [hole x,y x,y x,y ...] [high=] [pitch=35] [over=0] [rim=0.12] [along=degrees]" } }
+    let p = new_piece(stem_of(w[1]))
+    let cover = p.stuff(Stuff { name: "roof_tiles", color: rgb(150.0, 78.0, 58.0), rough: 0.75 })
+    let gable = p.stuff(Stuff { name: "render", color: rgb(226.0, 216.0, 196.0), rough: 0.85 })
+    p.solid = plan_roof(plan_words(w[2..])?, RoofWish { kind: w[0].clone(), high: wish_f(a, "high", 0.0)?, pitch: wish_f(a, "pitch", 35.0)?, over: wish_f(a, "over", 0.0)?, rim: wish_f(a, "rim", 0.12)?, along: if has(a, "along") == "" { .None } else { .Some(wish_f(a, "along", 0.0)?) } }, cover, gable)?
+    save_piece(w[1], p)?
+    "${p.solid.tri.len()} faces, ridge ${tenth(solid_top(p.solid) * 100.0)} cm above the eaves"
+}
+fn solid_top(s: Solid) -> f32 { let z: f32 = -1e30; for p in s.pos { z = most(z, p.z) }; z }

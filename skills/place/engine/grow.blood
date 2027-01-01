@@ -1,0 +1,251 @@
+namespace place
+
+// Grow a larger picture from a sample, pixel by pixel, that repeats without a seam. Colour, normal and roughness grow together.
+//
+// Ported from EmbarkStudios/texture-synthesis at 22825ec (MIT or Apache-2.0 licence, Copyright (c) 2019 Embark Studios), lib/src/ms.rs: pixels
+// are settled in random order; each looks at its nearest settled neighbours, and takes the sample's pixel whose surroundings fit them best,
+// out of the places its neighbours' pixels come from and a few random ones. The first ones are settled again and again, on a less and less
+// softened sample. Same numbers as there: 50 neighbours, 50 random places, half the pixels again in 5 rounds, the same cost.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to
+// the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial portions
+// of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+// WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+// BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// Changed: samples of 256 pixels and more are laid out at half the size first and then settled once more at full size; always tiling, and every neighbour counts round the border, not only those within 5% of it; batches of pixels look at the state
+// before the batch, so the result does not depend on the cores; a spiral over the grid instead of R*-trees; surroundings of random places lie
+// the way they should (there they are mirrored); all maps of a material are compared, not colour alone. Left out: guides, several samples,
+// filling holes, style transfer.
+
+const GROW_NEAR: u64 = 50
+const GROW_LUCK: u64 = 50
+const GROW_ROUNDS: u64 = 5
+
+/// A sample: `ch` bytes a pixel.
+pub struct Seedling { pub w: u64, pub h: u64, pub ch: u64, pub data: Vec<u8> }
+
+priv fn grow_soft(s: Seedling, wide: f32) -> Vec<u8> {
+    let r = (wide * 2.5).ceil().to_i64()
+    let k: Vec<f32> = []
+    let all: f32 = 0.0
+    for i in 0..(2 * r + 1) { let x = (i - r).to_f32() / wide; let q = (-0.5 * x * x).exp(); k.push(q); all += q }
+    let from = s.data.clone()
+    for side in 0..2 {
+        let to: Vec<u8> = Vec.with_capacity(from.len())
+        for y in 0..s.h { for x in 0..s.w { for c in 0..s.ch {
+            let sum: f32 = 0.0
+            for i in 0..k.len() {
+                let d = i.to_i64() - r
+                let at = if side == 0 { y * s.w + std.num.clamp(x.to_i64() + d, 0, s.w.to_i64() - 1).to_u64() } else { std.num.clamp(y.to_i64() + d, 0, s.h.to_i64() - 1).to_u64() * s.w + x }
+                sum += k[i] * from[at * s.ch + c].to_f32()
+            }
+            to.push((sum / all + 0.5).to_u8())
+        } } }
+        from = to
+    }
+    from
+}
+
+/// Every way from a pixel to another on a wrapped grid, the nearest first.
+priv fn grow_spiral(w: u64, h: u64) -> Vec<[i32; 2]> {
+    let far = (w / 2 + 1) * (w / 2 + 1) + (h / 2 + 1) * (h / 2 + 1) + 2
+    let start: Vec<u32> = Vec.filled(far, 0)
+    let all: Vec<[i32; 2]> = []
+    for y in 0..h { for x in 0..w {
+        let d: [i32; 2] = [x.to_i32() - (w / 2).to_i32(), y.to_i32() - (h / 2).to_i32()]
+        all.push(d)
+        start[(d[0] * d[0] + d[1] * d[1]).to_u64() + 1] += 1
+    } }
+    for i in 1..far { start[i] += start[i - 1] }
+    let out: Vec<[i32; 2]> = Vec.filled(all.len(), [0i32, 0i32])
+    for d in all { let q = (d[0] * d[0] + d[1] * d[1]).to_u64(); out[start[q].to_u64()] = d; start[q] += 1 }
+    out
+}
+
+@overflow(wrap)
+priv fn grow_luck(at: u32, k: u32, seed: u32) -> u32 { hash_u(at.to_i32(), k.to_i32(), 23, seed) }
+
+/// The place in the sample that fits pixel `me` best now.
+priv fn grow_one(s: Seedling, look: [u8], cost: [f32], spiral: [[i32; 2]], src: [u32], w: u64, h: u64, me: u32, seed: u32) -> u32 {
+    let x = (me.to_u64() % w).to_i32()
+    let y = (me.to_u64() / w).to_i32()
+    let way: [[i32; 2]; 50] = [[0i32, 0i32]; 50]
+    let of: [u32; 50] = [0; 50]
+    let n: u64 = 0
+    let sum: f32 = 0.0
+    for i in 1..spiral.len() {
+        let d = spiral[i]
+        let a = x + d[0]
+        let b = y + d[1]
+        if a < 0 { a += w.to_i32() } else if a >= w.to_i32() { a -= w.to_i32() }
+        if b < 0 { b += h.to_i32() } else if b >= h.to_i32() { b -= h.to_i32() }
+        let q = src[b.to_u64() * w + a.to_u64()]
+        if q == NO { continue }
+        way[n] = d
+        of[n] = q
+        sum += (d[0] * d[0] + d[1] * d[1]).to_f32()
+        n += 1
+        if n == GROW_NEAR { break }
+    }
+    let count = (s.w * s.h).to_u32()
+    if n == 0 { return grow_luck(me, 0, seed) % count }
+    let weight: [f32; 50] = [0.0; 50]
+    for i in 0..n { weight[i] = (-(way[i][0] * way[i][0] + way[i][1] * way[i][1]).to_f32() * num(n) / sum).exp() }
+    let best = NO
+    let low: f32 = 1e30
+    let tried: [u32; 50] = [NO; 50]
+    let sw = s.w.to_i32()
+    let sh = s.h.to_i32()
+    for c in 0..(n + GROW_LUCK) {
+        let at = NO
+        if c < n {
+            let cx = (of[c] % s.w.to_u32()).to_i32() - way[c][0]
+            let cy = (of[c] / s.w.to_u32()).to_i32() - way[c][1]
+            if cx < 0 || cy < 0 || cx >= sw || cy >= sh { continue }
+            at = (cy * sw + cx).to_u32()
+            // neighbours that came from one patch all name the same place
+            let again = false
+            for k in 0..c { if tried[k] == at { again = true; break } }
+            if again { continue }
+            tried[c] = at
+        } else { at = grow_luck(me, c.to_u32() + 1, seed) % count }
+        let cx = (at % s.w.to_u32()).to_i32()
+        let cy = (at / s.w.to_u32()).to_i32()
+        let score: f32 = 0.0
+        for i in 0..n {
+            let a = cx + way[i][0]
+            let b = cy + way[i][1]
+            let from = of[i].to_u64() * s.ch
+            let one: f32 = 0.0
+            if a < 0 || b < 0 || a >= sw || b >= sh { one = 0.6931472 * num(s.ch) } else {
+                let to = (b * sw + a).to_u64() * s.ch
+                for k in 0..s.ch { one += cost[(look[from + k].to_i32() - look[to + k].to_i32()).abs().to_u64()] }
+            }
+            score += one * weight[i]
+            if score >= low { break }
+        }
+        if score < low { low = score; best = at }
+    }
+    best
+}
+
+/// A sample of half the size.
+priv fn grow_half(s: Seedling) -> Seedling {
+    let o = Seedling { w: s.w / 2, h: s.h / 2, ch: s.ch, data: Vec.with_capacity(s.w * s.h * s.ch / 4) }
+    for y in 0..o.h { for x in 0..o.w { for c in 0..s.ch {
+        let k = (y * 2 * s.w + x * 2) * s.ch + c
+        o.data.push(((s.data[k].to_u32() + s.data[k + s.ch].to_u32() + s.data[k + s.w * s.ch].to_u32() + s.data[k + s.w * s.ch + s.ch].to_u32() + 2) / 4).to_u8())
+    } } }
+    o
+}
+
+/// For each pixel of a tiling picture `w` x `h`, which pixel of the sample it takes.
+pub fn grow(s: Seedling, w: u64, h: u64, seed: u32) -> Vec<u32> needs { std.tasks.Tasks } {
+    // large samples are laid out at half the size first: 50 neighbours see little of a wide pattern
+    let small = std.num.min(std.num.min(s.w, s.h), std.num.min(w, h)) >= 256 && (w | h) % 2 == 0
+    let total = w * h
+    let order: Vec<u32> = Vec.with_capacity(total)
+    for i in 0..total { order.push(i.to_u32()) }
+    for i in 0..total { let j = i + grow_luck(i.to_u32(), 7, seed).to_u64() % (total - i); let t = order[i]; order[i] = order[j]; order[j] = t }
+    let cost: Vec<f32> = []
+    for i in 0..256 { let x = num(i) / 255.0; cost.push((1.0 + x * x).ln()) }
+    let spiral = grow_spiral(w, h)
+    let src: Vec<u32> = Vec.filled(total, NO)
+    let have: u64 = 0
+    if small {
+        let low = grow_half(s)
+        let from = grow(low, w / 2, h / 2, seed)
+        for y in 0..h { for x in 0..w {
+            let q = from[y / 2 * (w / 2) + x / 2].to_u64()
+            src[y * w + x] = ((q / low.w * 2 + y % 2) * s.w + q % low.w * 2 + x % 2).to_u32()
+        } }
+        have = total
+    }
+    for round in (if small { GROW_ROUNDS } else { 0 })..(GROW_ROUNDS + 1) {
+        // 16, 8, 4 and 2 pixels soft, then as it is, twice
+        let look = if round + 1 < GROW_ROUNDS { grow_soft(s, num(std.num.max(16 >> round, 1)) * 0.5) } else { s.data.clone() }
+        let goal = std.num.max(total >> (GROW_ROUNDS - round), 1)
+        let dice = seed + 1000 * (round.to_u32() + 1)
+        for part in 0..2 {
+            let i: u64 = if part == 0 { 0 } else { have }
+            let end = if part == 0 { have } else { goal }
+            while i < end {
+                let known = if part == 0 { have } else { i }
+                let j = std.num.min(i + std.num.max(known / 8, 1), end)
+                let parts: Vec<(u64, u64)> = []
+                while i < j { let k = std.num.min(i + 64, j); parts.push((i, k)); i = k }
+                let from = parts[0].0
+                let got = std.tasks.par_map_dynamic(parts, 1, { q =>
+                    let out: Vec<u32> = []
+                    for k in q.0..q.1 { out.push(grow_one(s, look, cost, spiral, src, w, h, order[k], dice)) }
+                    out
+                })
+                let k = from
+                for g in got { for q in g { src[order[k].to_u64()] = q; k += 1 } }
+            }
+        }
+        have = goal
+    }
+    src
+}
+
+priv fn grow_pick(i: Image, s: Seedling, src: [u32], w: u64, h: u64) -> Image {
+    let out = Image { w, h, data: Vec.with_capacity(w * h * 3) }
+    for q in src {
+        let x = (q.to_u64() % s.w) * i.w / s.w
+        let y = (q.to_u64() / s.w) * i.h / s.h
+        for c in 0..3 { out.data.push(i.data[(y * i.w + x) * 3 + c]) }
+    }
+    out
+}
+
+/// `grow in.pm material out.pm [size=w,h (default: twice the source dimensions)] [seed=1]`: larger pictures for a stuff, and the tile to go with them.
+pub fn grow_cli(a: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Err, std.sys.IoError } {
+    if a.len() < 4 || !a[3].ends_with(".pm") { fail Err { msg: "grow in.pm material out.pm [size=w,h (default: twice the source dimensions)] [seed=1]" } }
+    let p = load_piece(a[1])?
+    let k: u64 = 0
+    while k < p.stuffs.len() && p.stuffs[k].name != a[2] { k += 1 }
+    if k == p.stuffs.len() { fail Err { msg: "no such material: ${a[2]}" } }
+    let st = p.stuffs[k].clone()
+    let w: f32 = -1.0
+    let h: f32 = 0.0
+    let seed: f32 = 1.0
+    for arg in a[4..] {
+        let q = arg.split("=")
+        if q.len() != 2 { fail Err { msg: "expected key=value: $arg" } }
+        if q[0] == "size" {
+            if q[1].contains(",") { let c = picks(q[1], 2)?; w = c[0]; h = c[1] } else { w = pick_number(q[1])?; h = w }
+            if w < 16.0 || w > 4096.0 || h < 16.0 || h > 4096.0 || w != w.floor() || h != h.floor() {
+                fail Err { msg: "size requires whole dimensions from 16 to 4096 pixels" }
+            }
+        } else if q[0] == "seed" { seed = pick_number(q[1])? } else { fail Err { msg: "unknown grow option: $arg" } }
+    }
+    if seed < 0.0 || seed > 1e6 || seed != seed.floor() { fail Err { msg: "seed is a whole number, 0..1000000" } }
+    let maps: Vec<Image> = []
+    let paths = [st.picture.clone(), st.bump.clone(), st.rough_picture.clone(), st.metal_picture.clone()]
+    for path in paths { maps.push(if path == "" { make_image(0, 0, 0, 0, 0) } else { read_picture(path)? }) }
+    let s = Seedling { w: 0, h: 0, ch: 0, data: [] }
+    for m in maps { if m.w * m.h > s.w * s.h { s.w = m.w; s.h = m.h } }
+    if s.w < 8 || s.h < 8 { fail Err { msg: "${a[2]} has no pictures to grow: give it some with pbr" } }
+    if w == -1.0 { w = num(s.w * 2); h = num(s.h * 2) }
+    if w > 4096.0 || h > 4096.0 { fail Err { msg: "default size exceeds 4096 pixels per side: give an explicit size" } }
+    // normals count by the way they lean
+    for i in 0..4 { if maps[i].w > 0 { s.ch += [3u64, 2, 1, 1][i] } }
+    for y in 0..s.h { for x in 0..s.w { for i in 0..4 { let m = maps[i]; if m.w > 0 {
+        for c in 0..[3u64, 2, 1, 1][i] { s.data.push(m.data[((y * m.h / s.h) * m.w + x * m.w / s.w) * 3 + c]) }
+    } } } }
+    let src = grow(s, w.to_u64(), h.to_u64(), seed.to_u32())
+    let out = "${a[3][0..(a[3].len() - 3)]}_${a[2].replace(" ", "_").replace("/", "_")}"
+    for i in 0..4 { if maps[i].w > 0 {
+        let path = "${out}_${["Color", "NormalGL", "Roughness", "Metalness"][i]}.png"
+        write_png(path, grow_pick(maps[i], s, src, w.to_u64(), h.to_u64()))?
+        match i { 0 => { p.stuffs[k].picture = path }, 1 => { p.stuffs[k].bump = path }, 2 => { p.stuffs[k].rough_picture = path }, _ => { p.stuffs[k].metal_picture = path } }
+    } }
+    p.stuffs[k].tile = v2(st.tile.x * w / num(s.w), st.tile.y * h / num(s.h))
+    save_piece(a[3], p)?
+    "wrote ${a[3]} material ${a[2]}: $w x $h pixels from ${s.w} x ${s.h}, tile=${p.stuffs[k].tile.x},${p.stuffs[k].tile.y}"
+}

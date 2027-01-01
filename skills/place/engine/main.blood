@@ -2,17 +2,42 @@ namespace place.tool
 
 const HELP: str = """
     place tree out.pm height seed [near|far]
-    place terrain out.pm x y width amplitude tolerance seed
+    place terrain out.pm x y width amplitude tolerance seed [shape=hills|ridges|folds|terraces] [feature=6.25] [drops=60000] [stream=800 water=river.pm]
+          feature: metres across the largest lumps. drops: rain that erodes. stream: square metres that feed a stream, its water is a second piece. Streams end at the tile's border
+    place water pond|sea out.pm x y width seed [pond: height=0.02] [sea: wind=8,0 fetch=100 depth=200 chop=0.9] [time=0]     level z=0. A sea patch repeats
+    place grass out.pm x y width seed [height=0.35] [blades=150] [wind=5,0] [time=0] [ground=land.pm] [water=river.pm] [far]
+          blades a square metre, wind in m/s and degrees. Stands on the ground piece, not on steep slopes or under water
+    place plant birch|pine|willow|shrub|fern|reeds out.pm height seed [near|far]
     place exr input.film output.exr    or add exr=path.exr to shot or mix
     daylight on a view: sun=x,y,z turbidity=3 sunlight=4 skylight=0.45
+          or a physical sky with sunsets and distance haze: sun=x,y,z air=1 sunlight=4     air: 1 a clear day, up to 100 hazier
     place kit panel|facade|roof|elbow|courtyard|stairs|cabinet|bench out.pm width,depth,height [x,z,width,height ... | wing]    panel openings or roof wing, metres
-    place boolean difference|union|intersection a.pm b.pm out.pm    closed convex inputs
-    place collision in.pm folder [tolerance|hulls]    boxes or one convex hull per connected component
+    place kit window|door|railing|balcony|stoop|turnstairs out.pm width,depth,height [columns,rows | opening degrees | glass]
+    place kit wovenfacade out.pm width,depth,height columns,rows seed
+    place roof hipped|gabled|mansard|gambrel|pyramidal|dome|round|saltbox|skillion|flat out.pm x,y x,y x,y ... [hole x,y ...] [high= pitch= over= rim= along=]
+    place pattern like|tiles|grow input.txt out.txt w,h seed [n=3] [turns=1] [edge=1]
+    place floor folder rooms seed
+    place street extract.osm out.pm
+    place kit paving|stonewall out.pm width,depth,height stones joint seed [x,y x,y x,y ...]    Voronoi stones in mortar, over another outline if given
+    place boolean difference|union|intersection a.pm b.pm out.pm    closed inputs, concave, hollow or in several parts. Keeps uv, tint and stuffs
+    place deform in.pm out.pm [axis=x|y|z] [from= to=] [taper=] [bulge=] [twist=] [bend=]    taper: size at the top, bulge: share, twist and bend: degrees
+    place fracture in.pm out.pm|folder count seed [at=x,y,z] [inside=r,g,b] [spread=metres]    closed chunks, finer round at
+    place part bolt out.pm M8 length [plain] | nut out.pm M8 | gear out.pm teeth module thickness [hole]    millimetres
+    place collision in.pm folder [tolerance|hulls]    boxes for square-cut solids, convex parts for others at a tolerance above 0, or one hull per body
+    place settle in.txt out.txt [seconds=5] [friction=0.6] [fixed=1,2] [hinge=1,2:x,y,z:dx,dy,dz]
     place solve width,height x1 x2 y1 y2 reference metres    segments are x,y,x,y toward +X or +Y, reference from origin toward +X
     place pbr in.pm material out.pm <folder|color.jpg|material.mtlx> [tile=width,height] [metal=0..1] [rough=0..1]
+          for a .mtlx also [size=2048] and the inputs of its graph, as in overlay1_density=0.5 base_color_tint=1,.8,.6 uv_rotation=90; a wrong name lists them. What varies is baked beside out.pm
+    place pattern noise|cells|cracks|weave out [count=8] [tile=0.2] [height=0.002] [color=r,g,b] [color2=r,g,b] [rough=0.5] [rough2=0.8] [seed=1] [size=1024]
+          colour, normal and roughness maps that repeat, for pbr. tile and height in metres, count along each side
+    place grow in.pm material out.pm [size=n or w,h] [seed=1]    larger pictures that repeat, grown from the material's own; its tile grows along
+    place surface in.pm material out.pm key=value ...    color=r,g,b rough= metal= spec= coat= coat_rough= fuzz= as light 0..1, and the OpenPBR surface:
+          edge=r,g,b (metal's tint at its edge) coat_color=r,g,b coat_ior= fuzz_color=r,g,b fuzz_rough= dull= (clay)
+          clear=1 ior=1.5 clear_color=r,g,b clear_depth=<metres> (solid glass or water, closed meshes only)
+          abbe=30 (glass spreads colours: crown 60, flint 30, 0 not at all)
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
-    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q]     one piece in studio light, no scene
+    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q] [curve=film|neutral]     one piece in studio light, no scene
     place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1]
           part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
           lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
@@ -72,18 +97,13 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
             p.name = place.stem_of(a[1])
             place.save_piece(a[1],p)?
         }
-        "terrain" => {
-            if a.len() != 8 || !a[1].ends_with(".pm") { fail place.Err { msg: "terrain out.pm x y width amplitude tolerance seed" } }
-            let x = number(a[2])?
-            let y = number(a[3])?
-            let width = number(a[4])?
-            let amp = number(a[5])?
-            let tol = number(a[6])?
-            if !(x.abs() < 1e6 && y.abs() < 1e6 && width > 0.0 && width < 1e6 && amp >= 0.0 && amp < 1e6 && tol >= 0.0) { fail place.Err { msg: "expected finite metre coordinates, positive width and nonnegative amplitude and tolerance" } }
-            let p = place.terrain_tile(x,y,width,amp,tol,seed_of(a[7])?)
-            p.name = place.stem_of(a[1])
-            place.save_piece(a[1],p)?
-        }
+        "terrain" => { let s = place.terrain_cli(a)?; if s != "" { say(s.trim())? } }
+        "water" => { let s = place.water_cli(a)?; if s != "" { say(s.trim())? } }
+        "grass" => { say(place.meadow_cli(a)?)? }
+        "plant" => { say(place.flora_cli(a)?)? }
+        "roof" => { say(place.roof_cli(a)?)? }
+        "floor" => { say(place.building_floor_cli(a)?)? }
+        "street" => { say(place.street_cli(a)?)? }
         "kit" => {
             if a.len() < 4 || !a[2].ends_with(".pm") { fail place.Err { msg: "kit kind out.pm width,depth,height [x,z,width,height ...]" } }
             let p = place.kit_piece(a[1], a[3], a[4..])?
@@ -104,8 +124,9 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
             let p = place.load_piece(a[1])?
             let hulls = a.len() == 4 && a[3] == "hulls"
             let tol = if a.len() == 4 && !hulls { number(a[3])? } else { 0.0 }
-            let result = if hulls { place.convex_hulls(p.solid) } else { place.collision_boxes(p.solid, tol) }
-            let .Some(parts) = result else { fail place.Err { msg: if hulls { "cannot enclose a flat or degenerate component" } else { "expected closed axis-aligned geometry with at most 4096 grid cells" } } }
+            let result = if hulls { place.fracture_hulls(p.solid) } else { place.collision_boxes(p.solid, tol) }
+            if !hulls && result is .None && tol > 0.0 { result = place.collision_convex(p.solid, tol) }
+            let .Some(parts) = result else { fail place.Err { msg: if hulls { "cannot enclose a flat or degenerate component" } else { "expected closed geometry, cut square or with a tolerance above 0 (try 0.01), and not too fine for that tolerance" } } }
             std.sys.Fs.make_dir_all(a[2])?
             for i in 0..parts.len() {
                 let h = place.new_piece("UCX_${place.stem_of(a[1])}_$i")
@@ -115,8 +136,15 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
             }
             say("${parts.len()} hulls")?
         }
+        "deform" => { place.deform_cli(a)? }
+        "fracture" => { place.fracture_cli(a)? }
+        "part" => { place.part_cli(a)? }
+        "settle" => { place.settle_cli(a)? }
         "solve" => { say(place.solve_view(a)?)?; return }
         "pbr" => { place.pbr_cli(a)? }
+        "pattern" => { say(place.pattern_cli(a)?)? }
+        "grow" => { say(place.grow_cli(a)?)? }
+        "surface" => { place.surface_cli(a)? }
         "stage" => {
             if a.len() < 5 || !a[1].ends_with(".obj") || !a[2].ends_with(".pm") || (a[4] != "ground" && a[4] != "keep") {
                 fail place.Err { msg: "stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]" }
@@ -216,7 +244,7 @@ fn look(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { p
         world.lamps = [place.Lamp { at: place.add(mid, place.scale(to, r * 5.0)), u: place.scale(u, -big), v: place.scale(v, big), power: place.v3(14.0, 13.5, 13.0), seen: false, shine: true }]
         let f = place.shoot(world, lens, w, [0.0, 0.0, 1.0, 1.0], looks, 4, 4.0, 0.0)
         place.clean(mut f, 0.8)
-        all.push(place.develop(f, place.Tone {}))
+        all.push(place.develop(f, place.Tone { neutral: place.neutral_of(opt(a, "curve", ""), false)? }))
     }
     let out = all[0].clone()
     for i in 1..all.len() { out = place.beside(out, all[i]) }

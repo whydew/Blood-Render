@@ -9,6 +9,8 @@ pub struct Daylight {
     norm_xyY: Vec3 = v3(0.0, 0.0, 0.0)
     pub haze: f32 = 3.0
     pub zenith: f32 = 0.0
+    pub air: f32 = -1.0        // 0 and up: the physical atmosphere (atmosphere.blood), with this much dust
+    pub above: f32 = 0.0        // its sunlight before the air takes its share
 }
 
 priv fn perez(z: f32, gamma: f32, cc: f32, a: f32, b: f32, c: f32, d: f32, e: f32) -> f32 {

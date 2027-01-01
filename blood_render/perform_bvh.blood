@@ -206,3 +206,49 @@ priv fn capture_clip(raw: str, rig: Rig, scale: f32) -> Clip fails { Err } {
     for i in 0..frames { clip.root[i] = v_add(clip.root[i], v3(rig.bones[0].rest.x, rig.bones[0].rest.y, -low)) }
     clip
 }
+
+// Two frames of hips and legs, rotation channels in `order`, the thighs' the other way round, positions in `place`.
+priv fn capture_sample(order: str, place: str) -> str {
+    let spin = ""
+    let back = ""
+    let move_by = ""
+    for i in 0..3 {
+        spin.push(" ${order[i..(i + 1)]}rotation")
+        back = " ${order[i..(i + 1)]}rotation$back"
+        move_by.push(" ${place[i..(i + 1)]}position")
+    }
+    let s = "HIERARCHY\nROOT Hips\n{\nOFFSET 0 0 0\nCHANNELS 6$move_by$spin\n"
+    for side in [("Left", "9"), ("Right", "-9")] {
+        s.push("JOINT ${side.0}UpLeg\n{\nOFFSET ${side.1} -2 0\nCHANNELS 3$back\nJOINT ${side.0}Leg\n{\nOFFSET 0 -45 0\nCHANNELS 3$spin\nJOINT ${side.0}Foot\n{\nOFFSET 0 -45 0\nCHANNELS 3$spin\nEnd Site\n{\nOFFSET 0 -6 14\n}\n}\n}\n}\n")
+    }
+    let none = ""
+    for _ in 0..15 { none.push(" 0") }
+    "$s}\nMOTION\nFrames: 2\nFrame Time: 0.1\n0 0 0 0 0 0 0 0 0$none\n10 20 30 25 -40 70 15 35 -50$none\n"
+}
+
+// Values from UPC-ViRVIG/pymotion at 483abfe (MIT, Copyright (c) 2026 Jose Luis Ponton), io/bvh.py: what its loader makes
+// of the same text. Hips, then hips and left thigh together, as w, x, y, z in the file's own axes.
+test "capture: every order of rotation and position channels reads as pymotion reads it" {
+    let rig = perform_rig()?
+    for g in [
+        ("XYZ", "XYZ", [0.793965f32, -0.02492, -0.390183, 0.46557], [0.6301f32, -0.560949, -0.351799, 0.405645]),
+        ("XZY", "ZXY", [0.709045, 0.358129, 0.586849, -0.156868], [0.808132, 0.2421, 0.4448, 0.300771]),
+        ("YXZ", "YZX", [0.709045, -0.156868, 0.358129, 0.586849], [0.808132, 0.300771, 0.2421, 0.4448]),
+        ("YZX", "XZY", [0.793965, 0.46557, -0.02492, -0.390183], [0.6301, 0.405645, -0.560949, -0.351799]),
+        ("ZXY", "YXZ", [0.793965, -0.390183, 0.46557, -0.02492], [0.6301, -0.351799, 0.405645, -0.560949]),
+        ("ZYX", "ZYX", [0.709045, 0.586849, -0.156868, 0.358129], [0.808132, 0.4448, 0.300771, 0.2421]),
+    ] {
+        let clip = capture_clip(capture_sample(g.0, g.1), rig, 0.01)?
+        for b in [(BONE_PELVIS, g.2), (BONE_THIGH_L, g.3)] {
+            let did = q_mul(world_turn(rig, clip.turns[1], b.0), q_back(world_turn(rig, clip.turns[0], b.0)))
+            let want = Quat { w: b.1[0], x: -b.1[1], y: b.1[3], z: b.1[2] }
+            assert v_len(turn_log(q_mul(did, q_back(want)))) < 0.0005
+        }
+        let d = v_sub(clip.root[1], clip.root[0])
+        for i in 0..3 {
+            let n = 0.1 * (i + 1).to_f32()
+            let axis = g.1[i..(i + 1)]
+            assert ((if axis == "X" { -d.x } else if axis == "Y" { d.z } else { d.y }) - n).abs() < 0.0001
+        }
+    }
+}

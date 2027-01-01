@@ -1,0 +1,56 @@
+namespace place
+
+// Every box of 2^a by 2^b fields that hold one look each: all must be taken.
+priv fn even_strata(from: u32, log: u32, one: u32, two: u32, group: u32, seed: u32) -> bool {
+    let n: u32 = 1 << log
+    for a in 0..(log + 1) {
+        let wide: u32 = 1 << a
+        let high: u32 = 1 << (log - a)
+        let seen: Vec<bool> = Vec.filled(n.to_u64(), false)
+        for i in 0..n {
+            let x = (even_read(even_group(from + i, group, seed), one) * wide.to_f32()).to_u32()
+            let y = (even_read(even_group(from + i, group, seed), two) * high.to_f32()).to_u32()
+            let k = (y * wide + x).to_u64()
+            if seen[k] { return false }
+            seen[k] = true
+        }
+    }
+    true
+}
+
+test "even looks take every field of every shape once, from the start and further on" {
+    for seed in [1u32, 77, 90210] { for group in [0u32, 5] { for log in [1u32, 4, 7, 10] { for block in [0u32, 1, 3] {
+        assert even_strata(block << log, log, 0, 1, group, seed)
+        assert even_strata(block << log, log, 2, 3, group, seed)
+    } } } }
+}
+
+test "four even numbers take every one of 4 x 4 x 4 x 4 fields, and groups do not follow each other" {
+    let seen: Vec<bool> = Vec.filled(256, false)
+    for i in 0..256u32 {
+        let k: u64 = 0
+        for d in 0..4u32 { k = k * 4 + (even_read(even_group(i + 512, 3, 9), d) * 4.0).to_u64() }
+        assert !seen[k]
+        seen[k] = true
+    }
+    let sum: f32 = 0.0
+    for i in 0..1024u32 { sum += (even_read(even_group(i, 1, 9), 0) - 0.5) * (even_read(even_group(i, 2, 9), 0) - 0.5) * 12.0 }
+    assert (sum / 1024.0).abs() < 0.1
+}
+
+test "even looks find an integral far sooner than plain chance" {
+    // the mean of a smooth bump over the square, 64 looks, 200 pixels
+    let even: f32 = 0.0
+    let plain: f32 = 0.0
+    for p in 0..200u32 {
+        let a: f32 = 0.0
+        let b: f32 = 0.0
+        for i in 0..64u32 {
+            a += 4.0 * even_read(even_group(i, 0, p), 0) * even_read(even_group(i, 0, p), 1) / 64.0
+            b += 4.0 * chance((i * 2).to_u64(), p) * chance((i * 2 + 1).to_u64(), p) / 64.0
+        }
+        even += (a - 1.0) * (a - 1.0)
+        plain += (b - 1.0) * (b - 1.0)
+    }
+    assert even * 50.0 < plain
+}

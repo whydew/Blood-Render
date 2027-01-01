@@ -1,0 +1,332 @@
+namespace place
+
+// Water surfaces: streams over the ground, ponds and open sea.
+//
+// GarrettGunnell/Water 1673a12 (MIT, Copyright (c) 2023 Garrett Gunnell): ponds as a sum of peaked sines whose crests push the
+// next, finer wave aside (vertexFBM in Water.shader).
+// gasgiant/FFT-Ocean ac3ea95 (MIT, Copyright (c) 2020 Ivan Pensionerov): the sea as a JONSWAP spectrum with the TMA depth term and
+// a Hasselmann spread, its amplitudes in time, two real fields in each transform, sideways displacement and foam where it folds.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
+// (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do
+// so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or
+// substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+// SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
+// OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// Changed: waves run at the speed of real water (g k), a pond's height is in metres about its level, the spectrum is scaled so that
+// the sea has the height JONSWAP measured (upstream's waves stand 2.8 times as high), one patch instead of three cascades, and
+// foam follows from the one moment drawn, without a history. Water is an opaque dark mirror here: nothing shows through it.
+
+fn water_stuff() -> Stuff { Stuff { name: "water", color: rgb(28.0, 50.0, 48.0), rough: 0.06, spec: 0.25 } }
+
+/// Ripples of a pond about its level, metres. `longest` is the longest wave, `finest` the shortest one worth drawing.
+pub fn pond_height(x: f32, y: f32, height: f32, longest: f32, finest: f32, time: f32, seed: u32) -> f32 {
+    let px = x
+    let py = y
+    let sum: f32 = 0.0
+    let whole: f32 = 0.0
+    let amp: f32 = 1.0
+    let long = longest
+    for i in 0..32 {
+        if long < finest { break }
+        // each wave has a side of its own, within a quarter turn of the wind along +X
+        let turn = (chance(i, seed) * 2.0 - 1.0) * 1.35
+        let dx = turn.cos()
+        let dy = turn.sin()
+        let k = TAU / long
+        let at = (px * dx + py * dy) * k - (9.81 * k).sqrt() * time + chance(i + 64, seed) * TAU
+        // exp(sin - 1) has peaks and wide troughs; its mean is 0.4658
+        let wave = amp * (at.sin() - 1.0).exp()
+        sum += wave - amp * 0.46576
+        whole += amp
+        let push = wave * at.cos() * 0.25 / k
+        px += dx * push
+        py += dy * push
+        amp *= 0.82
+        long *= 0.82
+    }
+    if whole > 0.0 { height * sum / whole } else { 0.0 }
+}
+
+/// A square of pond. Lay it into a hollow: the ground hides its rim.
+pub fn pond_piece(x: f32, y: f32, width: f32, height: f32, time: f32, seed: u32) -> Piece {
+    let p = new_piece("pond")
+    let mat = p.stuff(water_stuff())
+    let n: u64 = 257
+    let d = width / num(n - 1)
+    let longest = clamp(width * 0.12, 0.4, 3.0)
+    for j in 0..n { for i in 0..n {
+        let u = x + num(i) * d
+        let v = y + num(j) * d
+        let id = p.solid.point(v3(u, v, pond_height(u, v, height, longest, 4.0 * d, time, seed)), v2(u, v))
+        p.solid.nrm[id.to_u64()] = norm(v3(pond_height(u - 0.5 * d, v, height, longest, 4.0 * d, time, seed) - pond_height(u + 0.5 * d, v, height, longest, 4.0 * d, time, seed), pond_height(u, v - 0.5 * d, height, longest, 4.0 * d, time, seed) - pond_height(u, v + 0.5 * d, height, longest, 4.0 * d, time, seed), d))
+    } }
+    water_quads(mut p.solid, n, mat)
+    p
+}
+priv fn water_quads(mut s: Solid, n: u64, mat: u32) {
+    for j in 0..(n - 1) { for i in 0..(n - 1) {
+        let a = (j * n + i).to_u32()
+        let b = a + n.to_u32()
+        s.quad(a, a + 1, b + 1, b, mat)
+    } }
+}
+
+/// Ripples on running water, for a grid of `cell` drawn four times as fine.
+priv fn brook_height(x: f32, y: f32, cell: f32, seed: u32) -> f32 { pond_height(x, y, 0.02 * least(cell, 1.0), 4.0 * cell, cell, 0.0, seed) }
+
+/// The surface of streams and pools over `n` x `n` heights. Where the bed ends it dips under the bank.
+pub fn water_sheet(h: [f32], s: Streams, n: u64, x: f32, y: f32, cell: f32, seed: u32) -> Piece {
+    let p = new_piece("water")
+    let mat = p.stuff(water_stuff())
+    let level: Vec<f32> = s.level.clone()
+    for i in 0..n * n {
+        if s.wet[i] { continue }
+        // an outer point takes its neighbours' level where it has none, and never stands above its own ground
+        if level[i] <= DRY {
+            let sum: f32 = 0.0
+            let c: f32 = 0.0
+            for k in 0..8 { let q = river_near(n, i, k); if q != i && s.wet[q] && s.level[q] > DRY { sum += s.level[q]; c += 1.0 } }
+            if c == 0.0 { continue }
+            level[i] = sum / c
+        }
+        level[i] = least(level[i], h[i] - 0.04 * cell)
+    }
+    let fine: u64 = 4
+    let ids: Map<u64, u32> = Map.new()
+    let span = (n - 1) * fine + 1
+    let d = cell / num(fine)
+    for j in 0..(n - 1) { for i in 0..(n - 1) {
+        let k = j * n + i
+        if !(s.wet[k] || s.wet[k + 1] || s.wet[k + n] || s.wet[k + n + 1]) { continue }
+        if level[k] <= DRY || level[k + 1] <= DRY || level[k + n] <= DRY || level[k + n + 1] <= DRY { continue }
+        // wholly under the ground: nobody sees it
+        if level[k] < h[k] && level[k + 1] < h[k + 1] && level[k + n] < h[k + n] && level[k + n + 1] < h[k + n + 1] { continue }
+        for b in 0..fine { for a in 0..fine {
+            let c: [u32; 4] = [0; 4]
+            for m in 0..4 {
+                let u = a + (if m == 1 || m == 2 { 1 } else { 0 })
+                let v = b + m / 2
+                let key = (j * fine + v) * span + i * fine + u
+                if ids.lookup(key) is .Some(id) { c[m] = id; continue }
+                let fu = num(u) / num(fine)
+                let fv = num(v) / num(fine)
+                let flat = mix(mix(level[k], level[k + 1], fu), mix(level[k + n], level[k + n + 1], fu), fv)
+                let wx = x + (num(i) + fu) * cell
+                let wy = y + (num(j) + fv) * cell
+                let id = p.solid.point(v3(wx, wy, flat + brook_height(wx, wy, cell, seed)), v2(wx, wy))
+                let sx = (level[k + 1] - level[k]) * (1.0 - fv) + (level[k + n + 1] - level[k + n]) * fv
+                let sy = (level[k + n] - level[k]) * (1.0 - fu) + (level[k + n + 1] - level[k + 1]) * fu
+                p.solid.nrm[id.to_u64()] = norm(v3(-sx / cell - (brook_height(wx + d, wy, cell, seed) - brook_height(wx - d, wy, cell, seed)) / (2.0 * d), -sy / cell - (brook_height(wx, wy + d, cell, seed) - brook_height(wx, wy - d, cell, seed)) / (2.0 * d), 1.0))
+                ids.insert(key, id)
+                c[m] = id
+            }
+            p.solid.quad(c[0], c[1], c[2], c[3], mat)
+        } }
+    } }
+    p
+}
+
+// ---------- the open sea
+
+pub struct Sea {
+    pub wind: f32 = 8.0         // metres a second
+    pub toward: f32 = 0.0       // degrees from +X
+    pub fetch: f32 = 100.0      // kilometres of open water the wind has crossed
+    pub depth: f32 = 200.0
+    pub chop: f32 = 0.9         // how far crests are drawn together, 0 to 1
+    pub time: f32 = 0.0
+}
+const SEA_G: f32 = 9.81
+
+/// JONSWAP with the TMA term for shallow water: how much wave energy stands at angular speed `w`.
+priv fn sea_energy(s: Sea, w: f32) -> f32 {
+    let f = s.fetch * 1000.0
+    let alpha = 0.076 * powf(SEA_G * f / (s.wind * s.wind), -0.22)
+    let peak = 22.0 * powf(s.wind * f / (SEA_G * SEA_G), -0.33)
+    let sigma: f32 = if w <= peak { 0.07 } else { 0.09 }
+    let r = (-(w - peak) * (w - peak) / (2.0 * sigma * sigma * peak * peak)).exp()
+    let q = peak / w
+    let wh = w * (s.depth / SEA_G).sqrt()
+    let shallow = if wh <= 1.0 { 0.5 * wh * wh } else if wh < 2.0 { 1.0 - 0.5 * (2.0 - wh) * (2.0 - wh) } else { 1.0 }
+    shallow * alpha * SEA_G * SEA_G / powf(w, 5.0) * (-1.25 * q * q * q * q).exp() * powf(3.3, r)
+}
+/// How the energy at `w` spreads over directions, `a` from the wind. Adds up to 1 round the circle.
+priv fn sea_spread(s: Sea, w: f32, a: f32) -> f32 {
+    let peak = 22.0 * powf(s.wind * s.fetch * 1000.0 / (SEA_G * SEA_G), -0.33)
+    let p = if w > peak { 9.77 * powf(w / peak, -2.5) } else { 6.97 * powf(w / peak, 5.0) }
+    let p2 = p * p
+    let whole = if p < 5.0 { -0.000564 * p2 * p2 + 0.00776 * p2 * p - 0.044 * p2 + 0.192 * p + 0.163 } else { -4.8e-8 * p2 * p2 + 1.07e-5 * p2 * p - 9.53e-4 * p2 + 0.059 * p + 0.393 }
+    whole * powf((a * 0.5).cos().abs(), 2.0 * p)
+}
+priv fn sea_speed(s: Sea, k: f32) -> f32 { (SEA_G * k * std.f32.tanh(least(k * s.depth, 20.0))).sqrt() }
+
+/// A sum of turning arrows over `n` places, n a power of two, in place: x[j] = sum of X[k] e^(2 pi i j k / n). `hop` apart from `at` on.
+priv fn sea_fft(mut re: Vec<f32>, mut im: Vec<f32>, n: u64, at: u64, hop: u64) {
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        while j >= bit && bit > 0 { j -= bit; bit /= 2 }
+        j += bit
+        if i < j {
+            let a = at + i * hop
+            let b = at + j * hop
+            let t = re[a]; re[a] = re[b]; re[b] = t
+            let u = im[a]; im[a] = im[b]; im[b] = u
+        }
+    }
+    let len: u64 = 2
+    while len <= n {
+        for k in 0..len / 2 {
+            let turn = TAU * num(k) / num(len)
+            let c = turn.cos()
+            let s = turn.sin()
+            let i = k
+            while i < n {
+                let a = at + i * hop
+                let b = a + len / 2 * hop
+                let x = re[b] * c - im[b] * s
+                let y = re[b] * s + im[b] * c
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] += x
+                im[a] += y
+                i += len
+            }
+        }
+        len *= 2
+    }
+}
+/// Both ways over a square.
+priv fn sea_fft2(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    for i in 0..n { sea_fft(mut re, mut im, n, i * n, 1) }
+    for i in 0..n { sea_fft(mut re, mut im, n, i, n) }
+}
+
+/// The waves' amplitudes at s.time, one for every wave vector (i, j), those past n/2 running the other way.
+priv fn sea_waves(s: Sea, n: u64, width: f32, seed: u32) -> (Vec<f32>, Vec<f32>) {
+    let dk = TAU / width
+    let first: Vec<V2> = Vec.filled(n * n, v2(0.0, 0.0))
+    for j in 0..n { for i in 0..n {
+        // the row at half the sampling rate has no partner to cancel with
+        if (i == 0 && j == 0) || i == n / 2 || j == n / 2 { continue }
+        let kx = sea_wave(i, n) * dk
+        let ky = sea_wave(j, n) * dk
+        let k = (kx * kx + ky * ky).sqrt()
+        let w = sea_speed(s, k)
+        let th = std.f32.tanh(least(k * s.depth, 20.0))
+        let slow = SEA_G * (th + k * s.depth * (1.0 - th * th)) / (2.0 * w)
+        let much = sea_energy(s, w) * sea_spread(s, w, atan2f(ky, kx) - deg(s.toward)) * slow / k * dk * dk
+        let id = j * n + i
+        // two normal numbers, Box and Muller
+        let r = (-2.0 * std.f32.ln(chance(id * 2, seed) + 1e-7)).sqrt()
+        let a = chance(id * 2 + 1, seed) * TAU
+        let size = (much * 0.25).sqrt()
+        first[id] = v2(r * a.cos() * size, r * a.sin() * size)
+    } }
+    let re: Vec<f32> = Vec.filled(n * n, 0.0)
+    let im: Vec<f32> = Vec.filled(n * n, 0.0)
+    for j in 0..n { for i in 0..n {
+        let id = j * n + i
+        let a = first[id]
+        let b = first[((n - j) % n) * n + (n - i) % n]
+        let kx = sea_wave(i, n) * dk
+        let ky = sea_wave(j, n) * dk
+        let t = sea_speed(s, (kx * kx + ky * ky).sqrt()) * s.time
+        let c = t.cos()
+        let q = -t.sin()
+        re[id] = a.x * c - a.y * q + b.x * c - b.y * q
+        im[id] = a.x * q + a.y * c - b.x * q - b.y * c
+    } }
+    (re, im)
+}
+@inline
+priv fn sea_wave(i: u64, n: u64) -> f32 { if i <= n / 2 { num(i) } else { num(i) - num(n) } }
+
+/// Two real fields in one transform: each wave times `f` of its vector and times i to the `fi`, the second field likewise.
+priv fn sea_pair(re: [f32], im: [f32], n: u64, width: f32, f: (f32, f32, f32) -> f32, fi: bool, g: (f32, f32, f32) -> f32, gi: bool) -> (Vec<f32>, Vec<f32>) {
+    let dk = TAU / width
+    let a: Vec<f32> = Vec.with_capacity(n * n)
+    let b: Vec<f32> = Vec.with_capacity(n * n)
+    for j in 0..n { for i in 0..n {
+        let id = j * n + i
+        let kx = sea_wave(i, n) * dk
+        let ky = sea_wave(j, n) * dk
+        let k = most((kx * kx + ky * ky).sqrt(), 1e-9)
+        let p = f(kx, ky, k)
+        let q = g(kx, ky, k)
+        let x = if fi { v2(-im[id] * p, re[id] * p) } else { v2(re[id] * p, im[id] * p) }
+        let y = if gi { v2(-im[id] * q, re[id] * q) } else { v2(re[id] * q, im[id] * q) }
+        a.push(x.x - y.y)
+        b.push(x.y + y.x)
+    } }
+    sea_fft2(mut a, mut b, n)
+    (a, b)
+}
+
+/// A square of open water, `n` waves' samples a side, n a power of two. It repeats: copies side by side meet.
+pub fn sea_piece(s: Sea, x: f32, y: f32, width: f32, n: u64, seed: u32) -> Piece {
+    let p = new_piece("sea")
+    let mat = p.stuff(water_stuff())
+    let w = sea_waves(s, n, width, seed)
+    let c = s.chop
+    let up = sea_pair(w.0, w.1, n, width, { _x: f32, _y: f32, _k: f32 => 1.0 }, false, { kx: f32, ky: f32, k: f32 => -kx * ky / k }, false)
+    let side = sea_pair(w.0, w.1, n, width, { kx: f32, _y: f32, k: f32 => kx / k }, true, { _x: f32, ky: f32, k: f32 => ky / k }, true)
+    let slope = sea_pair(w.0, w.1, n, width, { kx: f32, _y: f32, _k: f32 => kx }, true, { _x: f32, ky: f32, _k: f32 => ky }, true)
+    let pull = sea_pair(w.0, w.1, n, width, { kx: f32, _y: f32, k: f32 => -kx * kx / k }, false, { _x: f32, ky: f32, k: f32 => -ky * ky / k }, false)
+    let d = width / num(n)
+    for j in 0..(n + 1) { for i in 0..(n + 1) {
+        let k = (j % n) * n + i % n
+        let u = x + num(i) * d
+        let v = y + num(j) * d
+        let id = p.solid.point(v3(u + c * side.0[k], v + c * side.1[k], up.0[k]), v2(u, v)).to_u64()
+        let a = v3(1.0 + c * pull.0[k], c * up.1[k], slope.0[k])
+        let b = v3(c * up.1[k], 1.0 + c * pull.1[k], slope.1[k])
+        let m = cross(a, b)
+        // where the surface is squeezed together, or folds over itself, it breaks
+        p.solid.nrm[id] = norm(v3(m.x, m.y, most(m.z, 0.05)))
+        let foam = step(0.45, 0.1, m.z)
+        let white = v3(0.75, 0.77, 0.77)
+        let dark = p.stuffs[0].color
+        p.solid.tint[id] = mix3(v3(1.0, 1.0, 1.0), v3(white.x / dark.x, white.y / dark.y, white.z / dark.z), foam)
+    } }
+    water_quads(mut p.solid, n + 1, mat)
+    p
+}
+
+/// water pond|sea out.pm x y width seed [...]
+pub fn water_cli(a: [str]) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let usage = "water pond out.pm x y width seed [height=0.02] [time=0]\nwater sea out.pm x y width seed [wind=m/s,degrees] [fetch=km] [depth=m] [chop=0..1] [time=s]"
+    if a.len() < 7 || (a[1] != "pond" && a[1] != "sea") || !a[2].ends_with(".pm") { fail Err { msg: usage } }
+    let x = outdoor_number(a[3])?
+    let y = outdoor_number(a[4])?
+    let width = outdoor_number(a[5])?
+    let seed = outdoor_seed(a[6])?
+    let s = Sea {}
+    let height: f32 = 0.02
+    let sea = a[1] == "sea"
+    for w in a[7..] {
+        let q = w.split("=")
+        if q.len() != 2 { fail Err { msg: usage } }
+        if q[0] == "time" { s.time = outdoor_number(q[1])? }
+        else if q[0] == "height" && !sea { height = outdoor_number(q[1])? }
+        else if q[0] == "wind" && sea {
+            let v = q[1].split(",")
+            s.wind = outdoor_number(v[0])?
+            if v.len() > 1 { s.toward = outdoor_number(v[1])? }
+        }
+        else if q[0] == "fetch" && sea { s.fetch = outdoor_number(q[1])? }
+        else if q[0] == "depth" && sea { s.depth = outdoor_number(q[1])? }
+        else if q[0] == "chop" && sea { s.chop = outdoor_number(q[1])? }
+        else { fail Err { msg: usage } }
+    }
+    if !(x.abs() < 1e6 && y.abs() < 1e6 && width > 0.0 && width <= 10000.0 && height >= 0.0 && height <= 1.0 && s.time.abs() < 1e5) { fail Err { msg: "expected a width up to 10000 m, a height of 0 to 1 m and a time in seconds" } }
+    if !(s.wind >= 0.5 && s.wind <= 60.0 && s.fetch >= 0.1 && s.fetch <= 5000.0 && s.depth >= 0.1 && s.chop >= 0.0 && s.chop <= 1.0) { fail Err { msg: "expected wind 0.5..60 m/s, fetch 0.1..5000 km, depth from 0.1 m and chop 0..1" } }
+    let p = if sea { sea_piece(s, x, y, width, 256, seed) } else { pond_piece(x, y, width, height, s.time, seed) }
+    p.name = stem_of(a[2])
+    save_piece(a[2], p)?
+    if sea { "the patch repeats every $width m: place copies side by side\n" } else { "" }
+}

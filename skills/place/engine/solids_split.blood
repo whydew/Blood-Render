@@ -1,0 +1,344 @@
+namespace place
+
+// What solids.blood cuts with: points in double precision, a box tree, a pool that welds points, and a
+// triangulation of one face that keeps given lines.
+// Ported from gkjohnson/three-bvh-csg 7d33b18 (src/core/CDTTriangleSplitter.js). MIT, Copyright (c) 2022 Garrett Johnson.
+// Changed: points have one number across both solids, so neighbouring faces share every cut exactly, and the
+// triangulation is an incremental one with edge flips in place of cdt2d.
+
+@derive(Copy)
+struct D3 { x: f64, y: f64, z: f64 }
+@inline
+fn d3(x: f64, y: f64, z: f64) -> D3 { D3 { x, y, z } }
+@inline
+fn d3_of(a: Vec3) -> D3 { d3(a.x.to_f64(), a.y.to_f64(), a.z.to_f64()) }
+@inline
+fn d3_add(a: D3, b: D3) -> D3 { d3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline
+fn d3_sub(a: D3, b: D3) -> D3 { d3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline
+fn d3_by(a: D3, s: f64) -> D3 { d3(a.x * s, a.y * s, a.z * s) }
+@inline
+fn d3_dot(a: D3, b: D3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+fn d3_cross(a: D3, b: D3) -> D3 { d3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+@inline
+fn d3_len(a: D3) -> f64 { d3_dot(a, a).sqrt() }
+@inline
+fn d3_norm(a: D3) -> D3 { let l = d3_len(a); if l > 0.0 { d3_by(a, 1.0 / l) } else { a } }
+@inline
+fn d3_low(a: D3, b: D3) -> D3 { d3(if a.x < b.x { a.x } else { b.x }, if a.y < b.y { a.y } else { b.y }, if a.z < b.z { a.z } else { b.z }) }
+@inline
+fn d3_high(a: D3, b: D3) -> D3 { d3(if a.x > b.x { a.x } else { b.x }, if a.y > b.y { a.y } else { b.y }, if a.z > b.z { a.z } else { b.z }) }
+@inline
+fn d3_vec(a: D3) -> Vec3 { v3(a.x.to_f32(), a.y.to_f32(), a.z.to_f32()) }
+/// The same pair whichever way round.
+@inline
+fn sol_key(a: u32, b: u32) -> (u32, u32) { if a < b { (a, b) } else { (b, a) } }
+
+// ---------- a tree of boxes
+
+struct SolTree { lo: Vec<D3>, hi: Vec<D3>, kid: Vec<u32>, many: Vec<u32>, ids: Vec<u32> }
+
+/// `lo` and `hi`: the corners of each box, already grown by what counts as touching.
+fn sol_tree(lo: [D3], hi: [D3]) -> SolTree {
+    let t = SolTree { lo: [], hi: [], kid: [], many: [], ids: [] }
+    for i in 0..lo.len() { t.ids.push(i.to_u32()) }
+    if lo.len() == 0 { return t }
+    let todo: Vec<(u64, u64, u64)> = [(0u64, 0u64, lo.len())]
+    t.lo.push(lo[0]); t.hi.push(hi[0]); t.kid.push(0); t.many.push(0)
+    while todo.len() > 0 {
+        let (at, from, to) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let a = lo[t.ids[from].to_u64()]
+        let b = hi[t.ids[from].to_u64()]
+        for i in from..to { let k = t.ids[i].to_u64(); a = d3_low(a, lo[k]); b = d3_high(b, hi[k]) }
+        t.lo[at] = a
+        t.hi[at] = b
+        if to - from <= 4 { t.kid[at] = from.to_u32(); t.many[at] = (to - from).to_u32(); continue }
+        let e = d3_sub(b, a)
+        let axis: u64 = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 }
+        let half = d3_add(a, b)
+        let i = from
+        for j in from..to {
+            let k = t.ids[j].to_u64()
+            let s = d3_add(lo[k], hi[k])
+            let left = if axis == 0 { s.x < half.x } else if axis == 1 { s.y < half.y } else { s.z < half.z }
+            if left { let w = t.ids[i]; t.ids[i] = t.ids[j]; t.ids[j] = w; i += 1 }
+        }
+        if i == from || i == to { i = (from + to) / 2 }
+        let kid = t.lo.len()
+        for _ in 0..2 { t.lo.push(a); t.hi.push(b); t.kid.push(0); t.many.push(0) }
+        t.kid[at] = kid.to_u32()
+        todo.push((kid, from, i))
+        todo.push((kid + 1, i, to))
+    }
+    t
+}
+/// Every box that meets this one.
+fn SolTree.near(t: SolTree, lo: D3, hi: D3, mut found: Vec<u32>) {
+    found.clear()
+    if t.lo.len() == 0 { return }
+    let todo: Vec<u32> = [0u32]
+    while todo.len() > 0 {
+        let at = todo[todo.len() - 1].to_u64()
+        todo.truncate(todo.len() - 1)
+        let a = t.lo[at]
+        let b = t.hi[at]
+        if a.x > hi.x || a.y > hi.y || a.z > hi.z || b.x < lo.x || b.y < lo.y || b.z < lo.z { continue }
+        let n = t.many[at].to_u64()
+        let k = t.kid[at]
+        if n == 0 { todo.push(k); todo.push(k + 1); continue }
+        for i in 0..n { found.push(t.ids[k.to_u64() + i]) }
+    }
+}
+/// Every box within `gap` of the line from `a` to `b`, and some a little further.
+fn SolTree.beside(t: SolTree, a: D3, b: D3, gap: f64, mut found: Vec<u32>) {
+    found.clear()
+    if t.lo.len() == 0 { return }
+    let d = d3_sub(b, a)
+    let todo: Vec<u32> = [0u32]
+    while todo.len() > 0 {
+        let at = todo[todo.len() - 1].to_u64()
+        todo.truncate(todo.len() - 1)
+        let lo = t.lo[at]
+        let hi = t.hi[at]
+        let from: f64 = 0.0
+        let to: f64 = 1.0
+        for k in 0..3 {
+            let (o, v, l, h) = if k == 0 { (a.x, d.x, lo.x, hi.x) } else if k == 1 { (a.y, d.y, lo.y, hi.y) } else { (a.z, d.z, lo.z, hi.z) }
+            if v.abs() < 1e-30 { if o < l - gap || o > h + gap { to = -1.0 }; continue }
+            let p = (l - gap - o) / v
+            let q = (h + gap - o) / v
+            from = std.f64.max(from, std.f64.min(p, q))
+            to = std.f64.min(to, std.f64.max(p, q))
+        }
+        if from > to { continue }
+        let n = t.many[at].to_u64()
+        let k = t.kid[at]
+        if n == 0 { todo.push(k); todo.push(k + 1); continue }
+        for i in 0..n { found.push(t.ids[k.to_u64() + i]) }
+    }
+}
+
+// ---------- points, welded
+
+/// No two points of a pool are within `eps` of each other.
+struct SolPool { at: Vec<D3>, eps: f64, head: Map<(i64, i64, i64), u32>, next: Vec<u32> }
+fn sol_pool(eps: f64) -> SolPool { SolPool { at: [], eps, head: Map.new(), next: [] } }
+/// The number of the point at `p`, a new one if none is there yet.
+fn SolPool.add(mut w: SolPool, p: D3) -> u32 {
+    let c = w.eps * 4.0
+    let lo = d3((((p.x - w.eps) / c).floor()), (((p.y - w.eps) / c).floor()), (((p.z - w.eps) / c).floor()))
+    let hi = d3((((p.x + w.eps) / c).floor()), (((p.y + w.eps) / c).floor()), (((p.z + w.eps) / c).floor()))
+    let best: u32 = 0xFFFFFFFF
+    let far = w.eps
+    for i in lo.x.to_i64()..(hi.x.to_i64() + 1) { for j in lo.y.to_i64()..(hi.y.to_i64() + 1) { for k in lo.z.to_i64()..(hi.z.to_i64() + 1) {
+        let q = w.head.get_cloned((i, j, k)) ?? 0xFFFFFFFF
+        while q != 0xFFFFFFFF {
+            let d = d3_len(d3_sub(w.at[q.to_u64()], p))
+            if d < far || (d == far && q < best) { far = d; best = q }
+            q = w.next[q.to_u64()]
+        }
+    } } }
+    if best != 0xFFFFFFFF { return best }
+    let id = w.at.len().to_u32()
+    let key = ((p.x / c).floor().to_i64(), (p.y / c).floor().to_i64(), (p.z / c).floor().to_i64())
+    w.next.push(w.head.get_cloned(key) ?? 0xFFFFFFFF)
+    w.head.insert(key, id)
+    w.at.push(p)
+    id
+}
+
+// ---------- one face with lines in it
+
+struct SolNet { p: Vec<SolV2>, tri: Vec<[u32; 3]>, edge: Map<(u32, u32), u32> }
+@derive(Copy)
+struct SolV2 { x: f64, y: f64 }
+
+@inline
+fn sol_turn(a: SolV2, b: SolV2, c: SolV2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+fn sol_in_circle(a: SolV2, b: SolV2, c: SolV2, p: SolV2) -> f64 {
+    let ax = a.x - p.x
+    let ay = a.y - p.y
+    let bx = b.x - p.x
+    let by = b.y - p.y
+    let cx = c.x - p.x
+    let cy = c.y - p.y
+    (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay)
+}
+fn SolNet.set(mut n: SolNet, i: u32, t: [u32; 3]) {
+    n.tri[i.to_u64()] = t
+    for k in 0..3 { n.edge.insert((t[k], t[(k + 1) % 3]), i) }
+}
+fn SolNet.more(mut n: SolNet, t: [u32; 3]) { let i = n.tri.len().to_u32(); n.tri.push(t); n.set(i, t) }
+/// The corner of the triangle left of a > b that is neither.
+fn SolNet.third(n: SolNet, a: u32, b: u32) -> u32 {
+    let .Some(i) = n.edge.get_cloned((a, b)) else { return 0xFFFFFFFF }
+    let t = n.tri[i.to_u64()]
+    for k in t { if k != a && k != b { return k } }
+    0xFFFFFFFF
+}
+/// Swap the line a-b for the other diagonal of the four corners round it. False where that is not possible.
+fn SolNet.flip(mut n: SolNet, a: u32, b: u32) -> bool {
+    let c = n.third(a, b)
+    let d = n.third(b, a)
+    if c == 0xFFFFFFFF || d == 0xFFFFFFFF { return false }
+    let pa = n.p[a.to_u64()]
+    let pb = n.p[b.to_u64()]
+    let pc = n.p[c.to_u64()]
+    let pd = n.p[d.to_u64()]
+    let least = 1e-15 * ((pc.x - pd.x) * (pc.x - pd.x) + (pc.y - pd.y) * (pc.y - pd.y))
+    if sol_turn(pa, pd, pc) <= least || sol_turn(pd, pb, pc) <= least { return false }
+    let i = n.edge.get_cloned((a, b)) ?? 0
+    let j = n.edge.get_cloned((b, a)) ?? 0
+    let _ = n.edge.remove((a, b))
+    let _ = n.edge.remove((b, a))
+    n.set(i, [a, d, c])
+    n.set(j, [d, b, c])
+    true
+}
+fn SolNet.put(mut n: SolNet, v: u32) {
+    let p = n.p[v.to_u64()]
+    // the triangle it lies deepest in, and its nearest side there
+    let at: u64 = 0
+    let side: u64 = 0
+    let deep: f64 = -1e300
+    for i in 0..n.tri.len() {
+        let t = n.tri[i]
+        let low: f64 = 1e300
+        let s: u64 = 0
+        for k in 0..3 {
+            let a = n.p[t[k].to_u64()]
+            let b = n.p[t[(k + 1) % 3].to_u64()]
+            let d = sol_turn(a, b, p) / ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+            if d < low { low = d; s = k }
+        }
+        if low > deep { deep = low; at = i; side = s }
+    }
+    let t = n.tri[at]
+    let a = t[side]
+    let b = t[(side + 1) % 3]
+    let c = t[(side + 2) % 3]
+    let todo: Vec<(u32, u32)> = [(b, c), (c, a)]
+    let d = n.third(b, a)
+    if deep < 1e-10 && d != 0xFFFFFFFF {
+        let j = n.edge.get_cloned((b, a)) ?? 0
+        let _ = n.edge.remove((a, b))
+        let _ = n.edge.remove((b, a))
+        n.set(at.to_u32(), [a, v, c])
+        n.more([v, b, c])
+        n.set(j, [b, v, d])
+        n.more([v, a, d])
+        todo.push((a, d))
+        todo.push((d, b))
+    } else {
+        n.set(at.to_u32(), [a, b, v])
+        n.more([b, c, v])
+        n.more([c, a, v])
+        todo.push((a, b))
+    }
+    let left: u64 = 2000
+    while todo.len() > 0 && left > 0 {
+        left -= 1
+        let (x, y) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let o = n.third(y, x)
+        if o == 0xFFFFFFFF || n.third(x, y) != v { continue }
+        if sol_in_circle(n.p[x.to_u64()], n.p[y.to_u64()], p, n.p[o.to_u64()]) > 0.0 && n.flip(x, y) { todo.push((x, o)); todo.push((o, y)) }
+    }
+}
+fn sol_crosses(a: SolV2, b: SolV2, c: SolV2, d: SolV2) -> bool {
+    let p = sol_turn(a, b, c)
+    let q = sol_turn(a, b, d)
+    let r = sol_turn(c, d, a)
+    let s = sol_turn(c, d, b)
+    ((p > 0.0 && q < 0.0) || (p < 0.0 && q > 0.0)) && ((r > 0.0 && s < 0.0) || (r < 0.0 && s > 0.0))
+}
+
+enum SolFilled { Done(Vec<[u32; 3]>), Cross { a: u32, b: u32, c: u32, d: u32 }, Stuck }
+
+/// Fill the loop `rim` (against the clock in `flat`) with triangles whose sides include every line of `lines`.
+/// Numbers are places in `flat`. Cross: two of the given lines cut each other.
+fn sol_fill_face(flat: [SolV2], rim: [u32], lines: [(u32, u32)]) -> SolFilled {
+    let n = SolNet { p: [], tri: [], edge: Map.new() }
+    let lo = flat[0]
+    let hi = flat[0]
+    for q in flat { lo = SolV2 { x: std.f64.min(lo.x, q.x), y: std.f64.min(lo.y, q.y) }; hi = SolV2 { x: std.f64.max(hi.x, q.x), y: std.f64.max(hi.y, q.y) } }
+    let size = std.f64.max(hi.x - lo.x, hi.y - lo.y)
+    if !(size > 0.0) { return .Stuck }
+    // to -1..1, so that one set of small numbers serves every size
+    let mx = (lo.x + hi.x) * 0.5
+    let my = (lo.y + hi.y) * 0.5
+    n.p = [SolV2 { x: -60.0, y: -40.0 }, SolV2 { x: 61.0, y: -41.0 }, SolV2 { x: 1.0, y: 70.0 }]
+    for q in flat { n.p.push(SolV2 { x: (q.x - mx) / size, y: (q.y - my) / size }) }
+    n.more([0, 1, 2])
+    for i in 0..flat.len() { n.put(i.to_u32() + 3) }
+    let kept: Map<(u32, u32), bool> = Map.new()
+    let want: Vec<(u32, u32)> = []
+    for i in 0..rim.len() { want.push((rim[i] + 3, rim[(i + 1) % rim.len()] + 3)) }
+    for l in lines { want.push((l.0 + 3, l.1 + 3)) }
+    for l in want {
+        let (a, b) = l
+        if a == b || kept.contains(sol_key(a, b)) { continue }
+        if !n.edge.contains((a, b)) {
+            let pa = n.p[a.to_u64()]
+            let pb = n.p[b.to_u64()]
+            let over: Vec<(u32, u32)> = []
+            for t in n.tri { for k in 0..3 {
+                let c = t[k]
+                let d = t[(k + 1) % 3]
+                if c < d && c != a && c != b && d != a && d != b && sol_crosses(pa, pb, n.p[c.to_u64()], n.p[d.to_u64()]) { over.push((c, d)) }
+            } }
+            for o in over { if kept.contains(o) { return .Cross { a: a - 3, b: b - 3, c: o.0 - 3, d: o.1 - 3 } } }
+            let at: u64 = 0
+            let idle: u64 = 0
+            while at < over.len() {
+                let (c, d) = over[at]
+                at += 1
+                let e = n.third(c, d)
+                let f = n.third(d, c)
+                if !n.flip(c, d) { over.push((c, d)); idle += 1; if idle > over.len() - at + 1 { return .Stuck }; continue }
+                idle = 0
+                if e != a && e != b && f != a && f != b && sol_crosses(pa, pb, n.p[e.to_u64()], n.p[f.to_u64()]) { over.push(sol_key(e, f)) }
+                if over.len() > 200000 { return .Stuck }
+            }
+            if !n.edge.contains((a, b)) { return .Stuck }
+        }
+        kept.insert(sol_key(a, b), true)
+    }
+    // what the lines upset, made even again
+    for _ in 0..20 {
+        let changed = false
+        for i in 0..n.tri.len() { for k in 0..3 {
+            let t = n.tri[i]
+            let a = t[k]
+            let b = t[(k + 1) % 3]
+            let c = t[(k + 2) % 3]
+            if kept.contains(sol_key(a, b)) { continue }
+            let d = n.third(b, a)
+            if d == 0xFFFFFFFF { continue }
+            if sol_in_circle(n.p[a.to_u64()], n.p[b.to_u64()], n.p[c.to_u64()], n.p[d.to_u64()]) > 1e-12 && n.flip(a, b) { changed = true }
+        } }
+        if !changed { break }
+    }
+    // everything reached from outside without crossing the rim goes
+    let rims: Map<(u32, u32), bool> = Map.new()
+    for i in 0..rim.len() { rims.insert(sol_key(rim[i] + 3, rim[(i + 1) % rim.len()] + 3), true) }
+    let gone: Vec<bool> = Vec.filled(n.tri.len(), false)
+    let todo: Vec<u32> = []
+    for i in 0..n.tri.len() { let t = n.tri[i]; if t[0] < 3 || t[1] < 3 || t[2] < 3 { gone[i] = true; todo.push(i.to_u32()) } }
+    while todo.len() > 0 {
+        let t = n.tri[todo[todo.len() - 1].to_u64()]
+        todo.truncate(todo.len() - 1)
+        for k in 0..3 {
+            let a = t[k]
+            let b = t[(k + 1) % 3]
+            if rims.contains(sol_key(a, b)) { continue }
+            if n.edge.get_cloned((b, a)) is .Some(o) { if !gone[o.to_u64()] { gone[o.to_u64()] = true; todo.push(o) } }
+        }
+    }
+    let out: Vec<[u32; 3]> = []
+    for i in 0..n.tri.len() { if !gone[i] { let t = n.tri[i]; out.push([t[0] - 3, t[1] - 3, t[2] - 3]) } }
+    .Done(move out)
+}

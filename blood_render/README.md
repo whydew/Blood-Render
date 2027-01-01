@@ -329,13 +329,63 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | File | Purpose |
 |---|---|
 | `main.blood` | The commands |
+| `act.blood` | Add gestures, gaze, speech and IK targets to glTF clips |
+| `chain.blood` | Joint limits and chain bending |
+| `clipsheet.blood` | Pose strips with bones and contact marks |
+| `ik.blood` | Whole-body inverse kinematics |
+| `keys.blood` | Reduce animation keys within a motion tolerance |
+| `life.blood` | Blinks, glances and idle gestures |
+| `lips.blood` | Speech cues from WAV audio |
+| `reel.blood` | Read and sample exported animation tracks |
+| `track.blood` | Pose and face controls from landmarks |
+| `mesh_tool.blood` | OBJ mesh commands and options |
+| `flow.blood` | Heat distance, parallel transport and coat guides for `mesh distance` and `mesh comb` |
+| `quads.blood` | Remesh to a target face count or edge length with `mesh quads` |
+| `skills/place/engine/materialx.blood` | Bake supported Matter Library graphs with `pbr` |
+| `skills/place/engine/grow.blood` | Extend a material sample with matching seams across its maps |
+| `skills/place/engine/pattern.blood` | Tileable noise, cells, cracks and weave |
+| `skills/place/engine/spectral.blood` | Wavelength-dependent transmission for dispersive glass |
+| `skills/place/engine/skeleton.blood` | Straight skeletons of floor plans with courtyards |
+| `skills/place/engine/roofs.blood` | Roof profiles and eaves |
+| `skills/place/engine/collapse.blood` | Overlapping patterns and constrained tile layouts |
+| `skills/place/engine/rewrite.blood` | Seeded grid rewrites for `pattern grow` |
+| `skills/place/engine/fittings.blood` | Windows, doors, railings, stairs and facades |
+| `skills/place/engine/floor_plan.blood` | Furnished rooms with a clear passage |
+| `skills/place/engine/street.blood` | Buildings from closed ways in local OSM XML |
+| `topo.blood` | Mesh adjacency and boundaries |
+| `remesh.blood` | Even out triangles, smooth and fill holes |
+| `field.blood` | Signed distance grids and surface fusion |
+| `poisson.blood` | Reconstruct surfaces from oriented points |
+| `subdivide.blood` | Catmull-Clark subdivision with creases |
+| `levels.blood` | Progressive mesh detail levels |
+| `delaunay.blood` | Triangulate points and outlines with holes |
+| `even.blood` | Stratified rendering samples |
+| `panels.blood` | Rectangular studio lights |
+| `studio_quick.blood` | Skin blur and noise masks for small previews |
+| `skills/place/engine/atmosphere.blood` | Sky, sunlight and aerial haze |
+| `skills/place/engine/erosion.blood` | Terrain erosion and stream paths |
+| `skills/place/engine/noise.blood` | Terrain noise and fractals |
+| `skills/place/engine/flora.blood` | Branching plants |
+| `skills/place/engine/meadow.blood` | Grass and wind |
+| `skills/place/engine/water.blood` | Pond and ocean waves |
+| `skills/place/engine/deform.blood` | Bend, twist, taper and bulge |
+| `skills/place/engine/fasteners.blood` | Metric hardware and gears |
+| `skills/place/engine/fracture.blood` | Closed fragments with coloured interiors |
+| `skills/place/engine/solids_split.blood` | Boolean cuts on concave solids |
+| `skills/place/engine/voronoi.blood` | Stone paving and walls |
+| `skills/place/engine/openpbr.blood` | Coat, fuzz, metal and glass |
+| `skills/place/engine/even.blood` | Sampling for the Place path tracer |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
+| `body.blood`, `organic.blood` | Joint-linked shapes and smooth animal surfaces for `fauna --surface` |
+| `heat.blood` | Diffuse skin weights from visible bones and anchor soles |
+| `coat.blood`, `hair_file.blood` | Combed strands, shell layers, animated hair snapshots and .hair exchange |
+| `draft.blood`, `drape.blood` | Draft and fit a tee or skirt with `person --wear` |
+| `skills/place/engine/settle.blood`, `skills/place/engine/settle_cli.blood` | Settle scene pieces with hull contacts, friction and hinges |
 | `fauna_motion.blood` | Gaits, turns, flight, swimming, crawling and springy tails and ears |
 | `perform_bvh.blood` | BVH motion capture onto the 17-bone person |
 | `perform.blood` | Foot planting on flat ground, ramps and steps, and transitions between captures |
 | `speech.blood` | Rhubarb mouth cues as face shape weights |
 | Place `pbr.blood` | Poly Haven, ambientCG and Matter Library materials |
-| `organic.blood` | Surface Nets fox body and two-bone fitting from edited Walk poses |
 | Place `daylight.blood` | Preetham sky and sun disk sampling |
 | Place `terrain.blood`, `grove.blood` | Warped cellular terrain, adaptive triangulation and seeded trees |
 | Place `hull.blood`, `exr.blood` | Per-component collision hulls and linear OpenEXR output |

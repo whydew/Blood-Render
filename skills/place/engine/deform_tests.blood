@@ -1,0 +1,53 @@
+namespace place
+
+test "deform a bent bar is an arc of the right length, closed, and keeps its volume" {
+    let bar = block(v3(-0.1, -0.2, 0.0), v3(0.1, 0.2, 2.0), 0.0, 2, 0)
+    let b = solid_deform(bar, Deform { lo: 0.0, hi: 2.0, bend: 90.0 })?
+    assert solid_closed(b)
+    // Pappus: a middle line of 2 m keeps the volume, a little less for the straight pieces
+    assert (solid_volume(b) - 0.16).abs() < 0.16 * 0.002
+    let r: f32 = 2.0 / deg(90.0)
+    let top: f32 = 0.0
+    for p in b.pos {
+        let q = ((p.x - r) * (p.x - r) + p.z * p.z).sqrt()
+        assert (q - r).abs() < 0.1001
+        top = most(top, p.x)
+    }
+    // the end stands at a quarter turn: its face is the plane x = r
+    assert (top - r).abs() < 1e-4
+    assert solid_deform(bar, Deform { lo: 0.9, hi: 1.0, bend: 170.0 })?.tri.len() > 0 catch { Err { .. } => true }
+    let sharp = solid_deform(bar, Deform { lo: 0.9, hi: 1.0, bend: 90.0 }) catch { Err { .. } => new_solid() }
+    assert sharp.tri.len() == 0
+}
+
+test "deform straight ends go on straight past the bend" {
+    let d = Deform { lo: 1.0, hi: 2.0, bend: 90.0 }
+    let r: f32 = 1.0 / deg(90.0)
+    let p = d.of(v3(0.0, 0.0, 3.0))
+    assert length(sub(p, v3(r + 1.0, 0.0, 1.0 + r))) < 1e-5
+    let q = d.of(v3(0.3, 0.1, 0.25))
+    assert length(sub(q, v3(0.3, 0.1, 0.25))) < 1e-5
+}
+
+test "deform twist, taper and bulge" {
+    let bar = block(v3(-0.1, -0.1, 0.0), v3(0.1, 0.1, 1.0), 0.0, 2, 0)
+    let t = solid_deform(bar, Deform { lo: 0.0, hi: 1.0, twist: 360.0 })?
+    assert solid_closed(t)
+    // flat faces between cuts are 1 percent off
+    assert solid_volume(t) < 0.041 && solid_volume(t) > 0.039
+    assert length(sub(Deform { lo: 0.0, hi: 1.0, twist: 90.0 }.of(v3(1.0, 0.0, 1.0)), v3(0.0, 1.0, 1.0))) < 1e-5
+    let c = solid_deform(bar, Deform { lo: 0.0, hi: 1.0, taper: 0.5 })?
+    // a frustum: h / 3 (a + b + root ab)
+    assert solid_closed(c) && (solid_volume(c) - (0.04 + 0.01 + 0.02) / 3.0).abs() < 1e-5
+    let g = solid_deform(bar, Deform { lo: 0.0, hi: 1.0, bulge: 0.5 })?
+    let wide: f32 = 0.0
+    for p in g.pos { wide = most(wide, p.x) }
+    assert solid_closed(g) && (wide - 0.15).abs() < 1e-5
+}
+
+test "deform slicing a rounded bench part keeps it closed with its uv" {
+    let s = block(v3(0.0, 0.0, 0.0), v3(0.5, 0.3, 1.0), 0.05, 2, 0)
+    let c = solid_sliced(s, [0.0, 0.25, 0.5, 0.95, 1.0])
+    assert solid_closed(c) && (solid_volume(c) - solid_volume(s)).abs() < 1e-5
+    for i in 0..c.pos.len() { if c.nrm[i].x > 0.99 { assert v2_far(c.uv[i], v2(c.pos[i].y, c.pos[i].z)) < 0.05 } }
+}

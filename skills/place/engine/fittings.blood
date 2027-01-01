@@ -1,0 +1,242 @@
+namespace place
+
+// What goes into and onto a wall: windows of many panes, panelled doors that stand open, railings, balconies, steps.
+// Ported from ranjian0/building_tools 0216534 (btools/building/window/*.py, door/*.py, fill/*.py, railing/*.py,
+// balcony/balcony.py, stairs/stairs.py), MIT, Copyright (c) 2019 Ian Karanja.
+// Changed: each part is its own closed body instead of a cut into a face of the wall, and none touches the wall's own faces.
+// Stairs also turn back at a landing. Left out: arched heads, double doors, round posts.
+// X runs along the wall, the wall's outer face is y = 0 and its inside is at y > 0, z = 0 is the part's foot.
+
+@derive(Copy)
+pub struct FitMats { pub frame: u32 = 0, pub glass: u32 = 1, pub leaf: u32 = 2, pub metal: u32 = 3, pub stone: u32 = 4 }
+
+/// A window that fills an opening of `w` by `h` in a wall `deep` thick, with `cols` by `rows` panes.
+pub fn window_fit(w: f32, h: f32, deep: f32, cols: u64, rows: u64, m: FitMats) -> Solid {
+    let s = new_solid()
+    let edge = least(0.06, least(w, h) * 0.12)
+    let bar: f32 = 0.035
+    let sill: f32 = 0.03
+    let thick = least(0.07, deep * 0.4)
+    let y = deep * 0.4
+    let holes: Vec<Opening> = []
+    let pw = (w - 2.0 * edge - num(cols - 1) * bar) / num(cols)
+    let ph = (h - sill - 2.0 * edge - num(rows - 1) * bar) / num(rows)
+    for j in 0..rows { for i in 0..cols { holes.push(Opening { x: edge + num(i) * (pw + bar), z: edge + num(j) * (ph + bar), w: pw, h: ph }) } }
+    s.join(panel(w, h - sill, thick, holes, m.frame), Put { at: v3(0.0, y, sill) })
+    for o in holes { s.join(block(v3(o.x, y + thick * 0.4, sill + o.z), v3(o.x + o.w, y + thick * 0.4 + 0.006, sill + o.z + o.h), 0.0, 1, m.glass), Put {}) }
+    s.join(block(v3(0.0, -0.05, 0.0), v3(w, y + thick, sill), 0.004, 0, m.stone), Put {})
+    s
+}
+
+/// A door in its frame. The leaf hangs on the left seen from outside and opens inwards by `open` degrees. `lights`: glass in its upper panels.
+pub fn door_fit(w: f32, h: f32, deep: f32, open: f32, lights: bool, m: FitMats) -> Solid {
+    let s = new_solid()
+    let edge: f32 = 0.05
+    // over a tall door there is a light
+    let top = if h > 2.35 { 2.1 } else { h - edge }
+    let holes: Vec<Opening> = [Opening { x: edge, z: 0.0, w: w - 2.0 * edge, h: top }]
+    if h > 2.35 { holes.push(Opening { x: edge, z: top + edge, w: w - 2.0 * edge, h: h - top - 2.0 * edge }) }
+    s.join(panel(w, h, deep, holes, m.frame), Put {})
+    if h > 2.35 { s.join(block(v3(edge, deep * 0.5, top + edge), v3(w - edge, deep * 0.5 + 0.006, h - edge), 0.0, 1, m.glass), Put {}) }
+    let leaf = new_solid()
+    let lw = w - 2.0 * edge - 0.008
+    let lh = top - 0.012
+    let t: f32 = 0.042
+    let rim = least(0.11, lw * 0.16)
+    let fields: Vec<Opening> = []
+    let low = lh * 0.4
+    for c in 0..2 { let pw = (lw - 3.0 * rim) * 0.5; let x = rim + num(c) * (pw + rim); fields.push(Opening { x, z: rim * 1.6, w: pw, h: low - rim * 1.6 }); fields.push(Opening { x, z: low + rim, w: pw, h: lh - low - 2.0 * rim }) }
+    leaf.join(panel(lw, lh, t, fields, m.leaf), Put {})
+    for i in 0..fields.len() { let o = fields[i]; let glass = lights && i % 2 == 1; let q = if glass { 0.018 } else { 0.011 }; leaf.join(block(v3(o.x, q, o.z), v3(o.x + o.w, t - q, o.z + o.h), 0.0, 2, if glass { m.glass } else { m.leaf }), Put {}) }
+    for side in [-1.0f32, 1.0] {
+        let y = if side < 0.0 { 0.0 } else { t }
+        let x = lw - rim * 0.5
+        leaf.join(rod([v3(x, y, 1.02), v3(x, y + side * 0.045, 1.02)], 10, true, m.metal, { _ => 0.009 }), Put {})
+        leaf.join(rod([v3(x + 0.012, y + side * 0.045, 1.02), v3(x - 0.11, y + side * 0.045, 1.02)], 10, true, m.metal, { _ => 0.009 }), Put {})
+    }
+    // hung at the inner face, so that it can swing
+    s.join(leaf, Put { at: v3(edge + 0.004, deep - t, 0.008), turn: v3(0.0, 0.0, open) })
+    s
+}
+
+/// A bar with upright ends and sides from `a` to `b`, which are the middles of its underside.
+fn slant(a: Vec3, b: Vec3, wide: f32, tall: f32, mat: u32) -> Solid {
+    let s = new_solid()
+    let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+    let side = v3((b.y - a.y) / l * wide * 0.5, (a.x - b.x) / l * wide * 0.5, 0.0)
+    let up = v3(0.0, 0.0, tall)
+    let c: [Vec3; 8] = [add(a, side), add(b, side), add(add(b, side), up), add(add(a, side), up), sub(a, side), sub(b, side), add(sub(b, side), up), add(sub(a, side), up)]
+    let q: [[u64; 4]; 6] = [[0, 1, 2, 3], [5, 4, 7, 6], [4, 0, 3, 7], [1, 5, 6, 2], [3, 2, 6, 7], [4, 5, 1, 0]]
+    for f in q {
+        let u = length(sub(c[f[1]], c[f[0]]))
+        let v = length(sub(c[f[3]], c[f[0]]))
+        let k = s.point(c[f[0]], v2(0.0, 0.0))
+        s.point(c[f[1]], v2(0.0, u))
+        s.point(c[f[2]], v2(v, u))
+        s.point(c[f[3]], v2(v, 0.0))
+        s.quad(k, k + 1, k + 2, k + 3, mat)
+    }
+    s.smooth(1.0)
+    s
+}
+
+/// Posts, a handrail and upright bars along `path`, which may climb. `glass`: panes instead of bars.
+pub fn railing(path: [Vec3], high: f32, glass: bool, m: FitMats) -> Solid {
+    let s = new_solid()
+    let post: f32 = 0.045
+    let rail: f32 = 0.04
+    for i in 0..path.len() { s.join(block(v3(-post * 0.5, -post * 0.5, 0.0), v3(post * 0.5, post * 0.5, high + 0.03), 0.004, 2, m.metal), Put { at: path[i] }) }
+    for i in 1..path.len() {
+        let a = path[i - 1]
+        let b = path[i]
+        let flat = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        if flat < post * 2.0 { continue }
+        let at = fit_mix(a, b, post * 0.5 / flat)
+        let to = fit_mix(a, b, 1.0 - post * 0.5 / flat)
+        let foot: f32 = 0.08
+        s.join(slant(add(at, v3(0.0, 0.0, high - rail)), add(to, v3(0.0, 0.0, high - rail)), 0.06, rail, m.metal), Put {})
+        s.join(slant(add(at, v3(0.0, 0.0, foot)), add(to, v3(0.0, 0.0, foot)), 0.03, 0.03, m.metal), Put {})
+        let tall = high - rail - foot - 0.03
+        if glass { s.join(slant(add(at, v3(0.0, 0.0, foot + 0.03)), add(to, v3(0.0, 0.0, foot + 0.03)), 0.01, tall, m.glass), Put {}); continue }
+        // no gap a ball of 11 cm goes through
+        let n = ((flat - post) / 0.115).ceil().to_u64()
+        for k in 1..std.num.max(n, 1) {
+            let t = num(k) / num(n)
+            let d: f32 = 0.007 / (flat - post)
+            s.join(slant(add(fit_mix(at, to, t - d), v3(0.0, 0.0, foot + 0.03)), add(fit_mix(at, to, t + d), v3(0.0, 0.0, foot + 0.03)), 0.014, tall, m.metal), Put {})
+        }
+    }
+    s
+}
+priv fn fit_mix(a: Vec3, b: Vec3, t: f32) -> Vec3 { add(a, scale(sub(b, a), t)) }
+
+/// A slab `out` deep in front of the wall (y from -out to 0) with its top at z = 0, and a railing round its three free sides.
+pub fn balcony_fit(w: f32, out: f32, glass: bool, m: FitMats) -> Solid {
+    let s = new_solid()
+    s.join(block(v3(0.0, -out, -0.16), v3(w, 0.0, 0.0), 0.006, 0, m.stone), Put {})
+    let q: f32 = 0.05
+    let path: Vec<Vec3> = [v3(q, -q * 0.6, 0.0), v3(q, q - out, 0.0)]
+    let n = std.num.max((w / 1.4).ceil().to_u64(), 1)
+    for i in 1..=n { path.push(v3(q + (w - 2.0 * q) * num(i) / num(n), q - out, 0.0)) }
+    path.push(v3(w - q, -q * 0.6, 0.0))
+    s.join(railing(path, 1.0, glass, m), Put {})
+    s
+}
+
+/// Outside steps up to a door: a landing `deep` in front of the wall with its top at `high`, steps down from it, rails from three steps on.
+pub fn stoop(w: f32, deep: f32, high: f32, m: FitMats) -> Solid {
+    let s = new_solid()
+    let n = std.num.max((high / 0.18).ceil().to_u64(), 1)
+    let rise = high / num(n)
+    let run: f32 = 0.29
+    // the landing is the last step
+    let p: Vec<V2> = [v2(0.0, 0.0), v2(deep + num(n - 1) * run, 0.0)]
+    for i in 0..(n - 1) { let x = deep + num(n - 1 - i) * run; p.push(v2(x, num(i + 1) * rise)); p.push(v2(x - run, num(i + 1) * rise)) }
+    p.push(v2(deep, high))
+    p.push(v2(0.0, high))
+    let sides: Vec<bool> = Vec.filled(p.len(), true)
+    let b = new_solid()
+    arch_extrude(mut b, p, sides, w, m.stone)
+    b.smooth(30.0)
+    // x of the outline runs away from the wall
+    s.join(b, Put { turn: v3(0.0, 0.0, -90.0) })
+    if n > 2 { for x in [0.05f32, w - 0.05] { s.join(railing([v3(x, -0.04, high), v3(x, 0.05 - deep, high), v3(x, 0.15 - deep - num(n - 1) * run, rise)], 0.95, false, m), Put {}) } }
+    s
+}
+
+/// Stairs that turn back at a landing: up along +y on the left, back on the right. `w` and `d` the well, `high` floor to floor.
+pub fn turning_stairs(w: f32, d: f32, high: f32, m: FitMats) -> Solid fails { Err } {
+    let n = std.num.max(((high / 0.185).ceil().to_u64() + 1) / 2, 2)
+    let rise = high / num(n * 2)
+    let gap: f32 = 0.12
+    let fw = (w - gap) * 0.5
+    let deep = fw
+    let run = (d - deep) / num(n - 1)
+    if fw < 0.6 || run < 0.2 { fail Err { msg: "these stairs want a well of at least 1.32 m by ${tenth((fw + 0.2 * num(n - 1)) * 100.0)} cm" } }
+    let s = new_solid()
+    let waist: f32 = 0.14
+    for k in 0..2 {
+        // both flights rise along +x of their outline, the second is turned round
+        let p: Vec<V2> = []
+        let end = num(n - 1) * run
+        p.push(v2(if k == 0 { waist * run / rise } else { 0.0 }, if k == 0 { 0.0 } else { rise - waist * 1.2 }))
+        if k == 1 { p[0] = v2(0.0, -waist) }
+        p.push(v2(end, num(n - 1) * rise - waist))
+        for i in 0..(n - 1) { let x = num(n - 1 - i); p.push(v2(x * run, x * rise)); p.push(v2((x - 1.0) * run, x * rise)) }
+        if k == 0 { p.push(v2(0.0, 0.0)) }
+        let sides: Vec<bool> = Vec.filled(p.len(), true)
+        let b = new_solid()
+        arch_extrude(mut b, p, sides, fw, m.stone)
+        b.smooth(30.0)
+        s.join(b, if k == 0 { Put { at: v3(fw, 0.0, 0.0), turn: v3(0.0, 0.0, 90.0) } } else { Put { at: v3(w - fw, d - deep, num(n) * rise), turn: v3(0.0, 0.0, -90.0) } })
+    }
+    let half = num(n) * rise
+    s.join(block(v3(0.0, d - deep, half - 0.16), v3(w, d, half), 0.0, 0, m.stone), Put {})
+    let x0 = fw - 0.03
+    let x1 = w - fw + 0.03
+    s.join(railing([v3(x0, run * 0.5, rise), v3(x0, d - deep - run * 0.5, num(n - 1) * rise), v3(x0, d - deep + 0.03, half)], 0.95, false, m), Put {})
+    s.join(railing([v3(x1, d - deep + 0.03, half), v3(x1, d - deep - run * 0.5, half + rise), v3(x1, run * 0.5, high - rise)], 0.95, false, m), Put {})
+    s
+}
+
+pub const FITTINGS: str = "window door railing balcony stoop turnstairs"
+priv fn fitting_piece(kind: str) -> Piece {
+    let p = new_piece(kind)
+    p.stuff(Stuff { name: "paint", color: rgb(238.0, 236.0, 228.0), rough: 0.4 })
+    p.stuff(Stuff { name: "glass", color: rgb(224.0, 240.0, 244.0), glass: 1.0, rough: 0.02 })
+    p.stuff(Stuff { name: "door", color: rgb(58.0, 86.0, 84.0), rough: 0.35 })
+    p.stuff(Stuff { name: "metal", color: rgb(52.0, 54.0, 56.0), rough: 0.4, metal: 0.6 })
+    p.stuff(Stuff { name: "stone", color: rgb(188.0, 182.0, 170.0), rough: 0.8 })
+    p
+}
+
+/// kit window|door|railing|balcony|stoop|turnstairs
+pub fn fitting_kit(kind: str, d: [f32], extra: [str]) -> Piece fails { Err } {
+    let p = fitting_piece(kind)
+    let m = FitMats {}
+    let glass = extra.len() == 1 && extra[0] == "glass"
+    if extra.len() > 1 || (extra.len() == 1 && (kind == "stoop" || kind == "turnstairs" || ((kind == "railing" || kind == "balcony") && !glass))) { fail Err { msg: "$kind does not take ${std.text.join(extra.to_vec(), " ")}" } }
+    p.solid = match kind {
+        "window" => {
+            let n: Vec<f32> = if extra.len() == 1 { picks(extra[0], 2)? } else { [most(1.0, (d[0] / 0.6).round()), most(1.0, (d[2] / 0.7).round())] }
+            if !(n[0] >= 1.0 && n[1] >= 1.0 && n[0] <= 40.0 && n[1] <= 40.0) || d[0] / n[0] < 0.1 || d[2] / n[1] < 0.1 { fail Err { msg: "expected columns,rows with panes of at least 10 cm" } }
+            window_fit(d[0], d[2], d[1], n[0].to_u64(), n[1].to_u64(), m)
+        }
+        "door" => {
+            if d[0] < 0.5 || d[2] < 1.6 || d[1] < 0.05 { fail Err { msg: "a door is at least 0.5 wide, 0.05 deep and 1.6 high" } }
+            let a = if extra.len() == 1 { pick_number(extra[0])? } else { 0.0 }
+            if !(a >= 0.0 && a <= 110.0) { fail Err { msg: "a door opens by 0 to 110 degrees" } }
+            door_fit(d[0], d[2], d[1], a, false, m)
+        }
+        "railing" => { let n = std.num.max((d[0] / 1.5).ceil().to_u64(), 1); let q: Vec<Vec3> = []; for i in 0..=n { q.push(v3(d[0] * num(i) / num(n), 0.0, 0.0)) }; railing(q, d[2], glass, m) }
+        "balcony" => balcony_fit(d[0], d[1], glass, m)
+        "stoop" => stoop(d[0], d[1], d[2], m)
+        _ => turning_stairs(d[0], d[1], d[2], m)?
+    }
+    p
+}
+
+// A two-tile facade with masonry between openings and a fixed blank border.
+priv fn patterned_facade(d: [f32], extra: [str]) -> Piece fails { Err } {
+    if extra.len() != 2 { fail Err { msg: "kit wovenfacade out.pm width,depth,height columns,rows seed" } }
+    let size = picks(extra[0], 2)?
+    for n in size { if n < 3.0 || n > 40.0 || n != n.floor() { fail Err { msg: "expected whole columns and rows from 3 to 40" } } }
+    let nx = size[0].to_u64()
+    let ny = size[1].to_u64()
+    let dx = d[0] / size[0]
+    let dz = d[2] / size[1]
+    if dx < 0.6 || dz < 0.6 || d[1] < 0.08 { fail Err { msg: "facade cells need 0.6 m width and height and 0.08 m depth" } }
+    let book = tile_book("tile B 1 t t t t\ntile W 4 t t t t\nborder * = B\nrun W 2\ncount W 1 1600")?
+    let grid = book.fill(nx, ny, building_seed(extra[1])?)?
+    let p = fitting_piece("wovenfacade")
+    let wall = p.stuff(Stuff { name: "render", color: rgb(206.0, 185.0, 156.0), rough: 0.85 })
+    let holes: Vec<Opening> = []
+    for y in 0..ny { for x in 0..nx {
+        if grid.cells[y * nx + x] == 0 { continue }
+        let a = Opening { x: (num(x) + 0.14) * dx, z: (num(y) + 0.16) * dz, w: dx * 0.72, h: dz * 0.68 }
+        holes.push(a)
+        p.solid.join(window_fit(a.w - 0.008, a.h - 0.008, d[1], 2, 1, FitMats {}), Put { at: v3(a.x + 0.004, 0.0, a.z + 0.004) })
+    } }
+    p.solid.join(panel(d[0], d[2], d[1], holes, wall), Put {})
+    p
+}

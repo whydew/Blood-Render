@@ -1,6 +1,23 @@
 # Repos worth porting to Blood
 
-The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports. [REPOS.md](REPOS.md) ranks 100 more that are not covered here.
+The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports. [REPOS.md](REPOS.md) records the original ranking of 100 candidates. The [integration log](../maintenance/2026-12-31/ports71/STATUS.md) tracks the 71 selected for Blood.
+
+## Ranked ports
+
+Each package links to its upstream revisions, command examples, tests and remaining limits.
+
+| Package | Where to start |
+|---|---|
+| [Animals](../maintenance/2026-12-31/ports71/animals.md) | Add `--surface 64` to `fauna` for a fused body. Use `--coat-style shells` for fur layers in glTF. |
+| [Clothing and physics](../maintenance/2026-12-31/ports71/cloth.md) | Use `person --wear tee --wear skirt` to fit garments and Place's `settle` to drop props. |
+| [Buildings](../maintenance/2026-12-31/ports71/buildings.md) | Use `floor` for furnished rooms, `roof` for a footprint or `street` for closed building ways in a local OSM extract. |
+| [Surface flow](../maintenance/2026-12-31/ports71/flow.md) | Run `mesh quads` on a fused body, `mesh distance` for bands along its surface or `mesh comb` for coat guides. |
+| [Materials](../maintenance/2026-12-31/ports71/materials.md) | Bake a Matter Library graph with `pbr`, extend its maps with `grow` or make a tile with `pattern`. |
+| [Meshes](../maintenance/2026-12-31/ports71/meshes.md) | Use `mesh fill` for holes or `mesh fuse` for overlapping shells. Remove fur before fusing. |
+| [Props](../maintenance/2026-12-31/ports71/props.md) | Cut a concave solid with `boolean`, then bend it with `deform` or split it with `fracture`. |
+| [Outdoors](../maintenance/2026-12-31/ports71/outdoors.md) | Build terrain first so grass and plants can follow its height and avoid streams. |
+| [Animation](../maintenance/2026-12-31/ports71/animation.md) | Use `act` on a rigged glTF and inspect the result with `clip-sheet`. Speech needs face shapes. |
+| [Rendering](../maintenance/2026-12-31/ports71/rendering.md) | Set the finish with Place's `surface` and compare it under the same lighting with `look`. |
 
 ## PBR material libraries
 

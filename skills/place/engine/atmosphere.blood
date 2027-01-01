@@ -1,0 +1,256 @@
+namespace place
+
+// One physical atmosphere from two sources, both read at the commits named here.
+//
+// sebh/UnrealEngineSkyAtmosphere 183ead5 (MIT, Copyright (c) 2020 Epic Games, Inc.): the Earth constants, the multiple
+// scattering table with its geometric series, the sky table for one eye height and the energy-keeping step integral.
+//
+// ebruneton/precomputed_atmospheric_scattering 34f14e7 (BSD-3-Clause): the transmittance table's layout, rays described by
+// radius and cosine, the soft edge of the Earth's shadow over the sun's disk, and Mie light kept apart from its phase function.
+// Copyright (c) 2017 Eric Bruneton. All rights reserved.
+// Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following
+// conditions are met: 1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+// following disclaimer. 2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and
+// the following disclaimer in the documentation and/or other materials provided with the distribution. 3. Neither the name of the
+// copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without
+// specific prior written permission.
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
+// BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
+// SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+// OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Changed: on the CPU, table values sit on the nodes, the sky table never blends across the horizon, a grey ground of 0.1,
+// and distance haze is integrated for each look of the lens. Kilometres inside, metres outside. No clouds, no second sun.
+
+const AIR_GROUND: f64 = 6360.0
+const AIR_TOP: f64 = 6460.0
+const AIR_ALBEDO: f32 = 0.1
+const AIR_TW: u64 = 256
+const AIR_TH: u64 = 64
+const AIR_MS: u64 = 32
+const AIR_SW: u64 = 192
+const AIR_SH: u64 = 108
+
+/// The tables of one view's air. `on` is false for the Preetham sky.
+pub struct Air {
+    pub on: bool = false
+    pub dust: f32 = 1.0         // times the clear-day aerosols
+    sun: Vec3 = v3(0.0, 0.0, 1.0)
+    power: f32 = 0.0            // sunlight above the air
+    eye: f64 = 6360.001         // the lens, from the Earth's middle
+    clear: Vec<Vec3> = []       // what is left of sunlight, by height and slope
+    many: Vec<Vec3> = []        // light scattered twice and more, for a sun of 1
+    sky: Vec<Vec3> = []
+    haze: Vec<Vec3> = []        // Mie light without its phase function
+}
+
+@derive(Copy)
+priv struct AirMix { ray: Vec3, mie: f32, ext: Vec3 }
+
+/// What a kilometre of air does, `h` kilometres up.
+priv fn air_mix(h: f32, dust: f32) -> AirMix {
+    let a = (-most(h, 0.0) / 8.0).exp()
+    let b = (-most(h, 0.0) / 1.2).exp() * dust
+    let o = sat(if h < 25.0 { h / 15.0 - 2.0 / 3.0 } else { 8.0 / 3.0 - h / 15.0 })
+    let ray = v3(0.005802 * a, 0.013558 * a, 0.0331 * a)
+    AirMix { ray, mie: 0.003996 * b, ext: v3(ray.x + 0.00444 * b + 0.00065 * o, ray.y + 0.00444 * b + 0.001881 * o, ray.z + 0.00444 * b + 0.000085 * o) }
+}
+priv fn air_root(x: f64) -> f64 { if x > 0.0 { x.sqrt() } else { 0.0 } }
+/// How far a ray runs, and whether the Earth stops it.
+priv fn air_reach(r: f64, mu: f64) -> (f64, bool) {
+    let low = r * r * (mu * mu - 1.0) + AIR_GROUND * AIR_GROUND
+    if mu < 0.0 && low >= 0.0 { return (-r * mu - air_root(low), true) }
+    (-r * mu + air_root(r * r * (mu * mu - 1.0) + AIR_TOP * AIR_TOP), false)
+}
+priv fn exp3(v: Vec3) -> Vec3 { v3((-v.x).exp(), (-v.y).exp(), (-v.z).exp()) }
+
+/// What is left of light that crosses the air from radius `r` toward a slope `mu` and out. Short steps near the eye.
+priv fn air_through(r: f64, mu: f64, dust: f32) -> Vec3 {
+    let n: u64 = 128
+    let far = air_reach(r, mu).0
+    let sum = v3(0.0, 0.0, 0.0)
+    for i in 0..n {
+        let u = (i.to_f64() + 0.5) / n.to_f64()
+        let t = if mu >= 0.0 { far * u * u } else { far * u }
+        let dt = if mu >= 0.0 { 2.0 * u * far / n.to_f64() } else { far / n.to_f64() }
+        let h = (r * r + 2.0 * r * mu * t + t * t).sqrt() - AIR_GROUND
+        sum = add(sum, scale(air_mix(h.to_f32(), dust).ext, dt.to_f32()))
+    }
+    exp3(sum)
+}
+
+priv fn air_table(t: [Vec3], w: u64, h: u64, x: f32, y: f32) -> Vec3 {
+    let a = clamp(x, 0.0, num(w - 1))
+    let b = clamp(y, 0.0, num(h - 1))
+    let i = std.num.min(a.to_u64(), w - 2)
+    let j = std.num.min(b.to_u64(), h - 2)
+    let k = j * w + i
+    mix3(mix3(t[k], t[k + 1], a - num(i)), mix3(t[k + w], t[k + w + 1], a - num(i)), b - num(j))
+}
+
+/// Sunlight left at radius `r` where the sun stands at slope `mu`. The Earth's edge covers the disk bit by bit.
+priv fn air_sun(a: Air, r: f64, mu: f64) -> Vec3 {
+    let hh = (AIR_TOP * AIR_TOP - AIR_GROUND * AIR_GROUND).sqrt()
+    let rho = air_root(r * r - AIR_GROUND * AIR_GROUND)
+    let sine = AIR_GROUND / r
+    let edge = -air_root(1.0 - sine * sine)
+    let seen = step(-0.00465 * sine.to_f32(), 0.00465 * sine.to_f32(), (mu - edge).to_f32())
+    if seen <= 0.0 { return v3(0.0, 0.0, 0.0) }
+    let m = if mu < edge { edge } else { mu }
+    let d = -r * m + air_root(r * r * (m * m - 1.0) + AIR_TOP * AIR_TOP)
+    let least_d = AIR_TOP - r
+    let x = (d - least_d) / (rho + hh - least_d)
+    scale(air_table(a.clear, AIR_TW, AIR_TH, x.to_f32() * num(AIR_TW - 1), (rho / hh).to_f32() * num(AIR_TH - 1)), seen)
+}
+
+@derive(Copy)
+priv struct AirLook { all: Vec3, haze: Vec3, one: Vec3, left: Vec3 }
+
+/// Light a ray picks up over `far` km for a sun of 1. `turn` is the cosine between ray and sun.
+/// `plain`: light goes every way alike, and the lit ground counts, as the multiple scattering table wants it.
+priv fn air_walk(a: Air, r: f64, mu: f64, sun: f64, turn: f64, far: f64, steps: u64, plain: bool) -> AirLook {
+    let all = v3(0.0, 0.0, 0.0)
+    let haze = all
+    let one = all
+    let left = v3(1.0, 1.0, 1.0)
+    let even: f32 = 1.0 / (4.0 * PI)
+    let ray_phase = if plain { even } else { 3.0 / (16.0 * PI) * (1.0 + turn.to_f32() * turn.to_f32()) }
+    for i in 0..steps {
+        let u0 = i.to_f64() / steps.to_f64()
+        let u1 = (i + 1).to_f64() / steps.to_f64()
+        let t0 = if plain { far * u0 } else { far * u0 * u0 }
+        let t1 = if plain { far * u1 } else { far * u1 * u1 }
+        let t = (t0 + t1) * 0.5
+        let p = (r * r + 2.0 * r * mu * t + t * t).sqrt()
+        let m = air_mix((p - AIR_GROUND).to_f32(), a.dust)
+        let s = (r * sun + t * turn) / p
+        let lit = air_sun(a, p, s)
+        let soft = scale(m.ray, 1.0)
+        let scat = add(m.ray, v3(m.mie, m.mie, m.mie))
+        let pass = exp3(scale(m.ext, (t1 - t0).to_f32()))
+        let keep = v3((1.0 - pass.x) / m.ext.x, (1.0 - pass.y) / m.ext.y, (1.0 - pass.z) / m.ext.z)
+        let w = times(left, keep)
+        if plain {
+            all = add(all, times(w, times(lit, scale(scat, even))))
+            one = add(one, times(w, scat))
+        } else {
+            let h = sat(((p - AIR_GROUND) / (AIR_TOP - AIR_GROUND)).to_f32())
+            let many = air_table(a.many, AIR_MS, AIR_MS, (s.to_f32() * 0.5 + 0.5) * num(AIR_MS - 1), h.sqrt() * num(AIR_MS - 1))
+            all = add(all, times(w, add(times(lit, scale(soft, ray_phase)), times(many, scat))))
+            haze = add(haze, times(w, scale(lit, m.mie)))
+        }
+        left = times(left, pass)
+    }
+    AirLook { all, haze, one, left }
+}
+/// Sunlight the ground gives back at the end of a ray that meets it.
+priv fn air_floor(a: Air, r: f64, sun: f64, turn: f64, far: f64) -> Vec3 {
+    let s = (r * sun + far * turn) / AIR_GROUND
+    scale(air_sun(a, AIR_GROUND, s), AIR_ALBEDO / PI * most(0.0, s.to_f32()))
+}
+/// Cornette-Shanks, g = 0.8: aerosols throw light forward.
+priv fn air_forward(c: f32) -> f32 {
+    3.0 / (8.0 * PI) * 0.36 / 2.64 * (1.0 + c * c) / powf(1.64 - 1.6 * c, 1.5)
+}
+
+/// A sun and the air it shines through. `power` is its light above the air, `dust` times a clear day's aerosols.
+fn make_air_day(direction: Vec3, power: f32, dust: f32, eye: f32) -> Daylight fails { Err } {
+    if !(direction.z > 0.0 && length(direction) > 1e-6 && length(direction) < 1e9 && power >= 0.0 && dust >= 0.0 && dust <= 100.0) {
+        fail Err { msg: "air wants a sun=x,y,z above the horizon, sunlight of 0 or more and air=0..100" }
+    }
+    let s = norm(direction)
+    let through = air_through(air_eye(eye), s.z.to_f64(), dust)
+    Daylight { sun: s, beam: scale(through, power), air: dust, above: power }
+}
+priv fn air_eye(z: f32) -> f64 { AIR_GROUND + clamp(z, 1.0, 60000.0).to_f64() * 0.001 }
+
+/// The tables for a day made by make_air_day, seen from `eye` metres up.
+fn make_air(day: Daylight, eye: f32) -> Air {
+    let a = Air { on: day.air >= 0.0, dust: day.air, sun: day.sun, power: day.above, eye: air_eye(eye) }
+    if !a.on { return a }
+    let hh = (AIR_TOP * AIR_TOP - AIR_GROUND * AIR_GROUND).sqrt()
+    for j in 0..AIR_TH { for i in 0..AIR_TW {
+        let rho = hh * j.to_f64() / (AIR_TH - 1).to_f64()
+        let r = (rho * rho + AIR_GROUND * AIR_GROUND).sqrt()
+        let low = AIR_TOP - r
+        let d = low + i.to_f64() / (AIR_TW - 1).to_f64() * (rho + hh - low)
+        let mu = if d <= 0.0 { 1.0 } else { std.num.clamp((hh * hh - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0) }
+        // the lowest ray of a row only touches the ground
+        let edge = -air_root(1.0 - AIR_GROUND * AIR_GROUND / (r * r)) + 1e-9
+        a.clear.push(air_through(r, if mu < edge { edge } else { mu }, a.dust))
+    } }
+    let many: Vec<Vec3> = []
+    for j in 0..AIR_MS { for i in 0..AIR_MS {
+        let sun = (num(i) / num(AIR_MS - 1) * 2.0 - 1.0).to_f64()
+        let up = j.to_f64() / (AIR_MS - 1).to_f64()
+        let r = AIR_GROUND + 0.001 + up * up * (AIR_TOP - AIR_GROUND - 0.002)
+        let light = v3(0.0, 0.0, 0.0)
+        let again = light
+        for k in 0..64 {
+            let mu = 1.0 - 2.0 * (num(k % 8) + 0.5) / 8.0
+            let turn = (num(k / 8) + 0.5) / 8.0 * TAU
+            let c = mu * sun.to_f32() + (most(0.0, 1.0 - mu * mu) * most(0.0, 1.0 - sun.to_f32() * sun.to_f32())).sqrt() * turn.cos()
+            let far = air_reach(r, mu.to_f64())
+            let q = air_walk(a, r, mu.to_f64(), sun, c.to_f64(), far.0, 24, true)
+            light = add(light, q.all)
+            if far.1 { light = add(light, times(q.left, air_floor(a, r, sun, c.to_f64(), far.0))) }
+            again = add(again, q.one)
+        }
+        light = scale(light, 1.0 / 64.0)
+        again = scale(again, 1.0 / 64.0)
+        many.push(v3(light.x / (1.0 - again.x), light.y / (1.0 - again.y), light.z / (1.0 - again.z)))
+    } }
+    a.many = many
+    let sky: Vec<Vec3> = []
+    let haze: Vec<Vec3> = []
+    let high = a.sun.z.to_f64()
+    for j in 0..AIR_SH { for i in 0..AIR_SW {
+        let mu = air_slope(a.eye, j)
+        let x = num(i) / num(AIR_SW - 1)
+        let c = mu * high + air_root((1.0 - mu * mu) * (1.0 - high * high)) * (1.0 - 2.0 * x * x).to_f64()
+        let far = air_reach(a.eye, mu)
+        let q = air_walk(a, a.eye, mu, high, c, far.0, 40, false)
+        sky.push(if far.1 { add(q.all, times(q.left, air_floor(a, a.eye, high, c, far.0))) } else { q.all })
+        haze.push(q.haze)
+    } }
+    a.sky = sky
+    a.haze = haze
+    a
+}
+/// The horizon's angle from straight up. Rows crowd toward it from both sides.
+priv fn air_horizon(r: f64) -> f32 { PI - std.f32.asin((AIR_GROUND / r).to_f32()) }
+priv fn air_slope(r: f64, row: u64) -> f64 {
+    let half = AIR_SH / 2
+    let edge = air_horizon(r)
+    let q = 1.0 - num(if row < half { row } else { AIR_SH - 1 - row }) / num(half - 1)
+    let angle = if row < half { edge * (1.0 - q * q) - 1e-5 } else { edge + (PI - edge) * q * q + 1e-5 }
+    clamp(most(angle, 0.0).cos(), -1.0, 1.0).to_f64()
+}
+
+/// The sky in direction `d`, or the far ground below the horizon. `disk`: how much of the sun itself counts.
+fn air_light(a: Air, day: Daylight, d: Vec3, disk: f32) -> Vec3 {
+    let c = dot(d, a.sun)
+    let flat = ((1.0 - sat(d.z * d.z)) * (1.0 - sat(a.sun.z * a.sun.z))).sqrt()
+    let side = if flat > 1e-6 { clamp((d.x * a.sun.x + d.y * a.sun.y) / flat, -1.0, 1.0) } else { 1.0 }
+    let angle = std.f32.acos(clamp(d.z, -1.0, 1.0))
+    let edge = air_horizon(a.eye)
+    let half = AIR_SH / 2
+    let q = if angle <= edge { (1.0 - angle / edge).sqrt() } else { sat((angle - edge) / (PI - edge)).sqrt() }
+    let y = clamp((1.0 - q) * num(half - 1), 0.0, num(half - 1) - 0.0001)
+    if angle > edge { y = least(num(AIR_SH) - 1.0 - y, num(AIR_SH) - 1.0) }
+    let x = ((1.0 - side) * 0.5).sqrt() * num(AIR_SW - 1)
+    let light = add(air_table(a.sky, AIR_SW, AIR_SH, x, y), scale(air_table(a.haze, AIR_SW, AIR_SH, x, y), air_forward(c)))
+    light = scale(light, a.power)
+    if c >= 1.0 - DISK_HEIGHT && angle <= edge { add(light, scale(day.beam, disk / DISK_AREA)) } else { light }
+}
+
+/// The air between the lens and something `far` metres off: light it adds, and what it leaves of the light behind.
+fn air_between(a: Air, o: Vec3, d: Vec3, far: f32) -> (Vec3, Vec3) {
+    // under a thousandth nothing shows
+    if far * (0.0331 + 0.00444 * a.dust) < 1.0 { return (v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)) }
+    let c = dot(d, a.sun)
+    let q = air_walk(a, air_eye(o.z), d.z.to_f64(), a.sun.z.to_f64(), c.to_f64(), far.to_f64() * 0.001, 6, false)
+    (scale(add(q.all, scale(q.haze, air_forward(c))), a.power), q.left)
+}
