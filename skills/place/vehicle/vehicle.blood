@@ -584,6 +584,9 @@ fn body(c: Car, m: Mats, fine: f32) -> place.Solid {
     face_front(c, l, m, mut s)
     face_rear(c, l, m, mut s)
 
+    // backs for the lamps, or they shine into the cabin
+    copy(mut s, [m.lamp, m.glow, m.red, m.red_glow], 0.004, m.lining, { _ => true })
+
     // an intake behind the door
     let sc = c.g("scoop")
     if sc > 0.25 {
@@ -795,7 +798,7 @@ fn fittings(c: Car, l: Lines, m: Mats, s: place.Solid, mut e: place.Solid, mut w
     let bulk = place.most(c.g("door_end_u") + 0.25, place.least(wb - 0.10, c.g("glass_end_u") - 0.15))
     whole.join(place.block(xyz(mid - bulk - 0.03, -cab, low), xyz(mid - bulk, cab, l.belt.of(bulk) - 0.02), 0.0, 1, m.lining), none)
     whole.join(place.block(xyz(mid - l.tail + 0.25, -cab + 0.04, l.belt.of(bulk) - 0.04), xyz(mid - bulk, cab - 0.04, l.belt.of(bulk) - 0.02), 0.0, 1, m.lining), none)
-    whole.join(place.block(xyz(mid - cu - 0.42, -cab - 0.02, cz - 0.28), xyz(mid - cu - 0.06, cab + 0.02, cz - 0.03), 0.03, 1, m.lining), none)
+    whole.join(place.block(xyz(mid - cu - 0.42, 0.03 - cab, cz - 0.28), xyz(mid - cu - 0.06, cab - 0.03, cz - 0.03), 0.03, 1, m.lining), none)
     let back_u = place.least(c.g("door_end_u") + 0.02, wb - 0.75)
     let sit = low + (roof - low) * 0.24
     let rest = place.least(roof - 0.16 - sit, 0.78)
