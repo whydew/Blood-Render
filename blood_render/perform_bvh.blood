@@ -1,0 +1,208 @@
+namespace blood_render
+
+// Motion capture onto Blood's 17 bones. Adapted from JLPM22/MotionMatching
+// (BVHImporter.cs) and vrm-c/UniVRM (Vrm10Retarget.cs), MIT.
+// BVH is Y-up. Turns are carried over in world space, so joints Blood does not
+// have (clavicles, extra spine joints) still move the bones below them.
+priv struct Capture {
+    words: Vec<str>
+    at: u64
+}
+
+priv fn capture_next(mut c: Capture) -> str fails { Err } {
+    if c.at >= c.words.len() { fail Err { msg: "truncated BVH" } }
+    c.at += 1
+    c.words[c.at - 1].clone()
+}
+
+priv fn capture_need(mut c: Capture, word: str) fails { Err } {
+    let got = capture_next(mut c)?
+    if got != word { fail Err { msg: "BVH expected $word, got $got" } }
+}
+
+priv fn capture_number(mut c: Capture) -> f32 fails { Err } {
+    let s = capture_next(mut c)?
+    let n = parse_f32_or(s, 1e20)
+    if n.abs() > 1e9 { fail Err { msg: "invalid BVH number $s" } }
+    n
+}
+
+priv fn capture_bone(name: str) -> u64 {
+    let n = name.lower().replace("mixamorig:", "").replace("mixamorig_", "")
+    for i in 0..NUM_BONES { if n == bone_name(i) { return i } }
+    for p in [("hips", BONE_PELVIS), ("spine", 1), ("chest", 2), ("spine1", 2), ("spine2", 2), ("neck", 3), ("head", 4)] {
+        if n == p.0 { return p.1 }
+    }
+    let bare = n.replace("_", "")
+    for side in ["left", "right"] {
+        let add: u64 = if side == "left" { 0 } else { 3 }
+        for p in [("upperarm", BONE_UPPERARM_L), ("arm", 5), ("forearm", 6), ("lowerarm", 6), ("hand", 7),
+                  ("thigh", 11), ("upleg", 11), ("upperleg", 11), ("calf", 12), ("leg", 12), ("lowerleg", 12), ("foot", 13)] {
+            if bare == "$side${p.0}" { return p.1 + add }
+        }
+    }
+    NUM_BONES
+}
+
+priv struct Track {
+    parent: u64
+    bone: u64
+    offset: Vec3
+    channels: Vec<str>
+}
+
+// Blood people face +Y with their left at -X. Captures usually face +Z with their left at +X.
+priv fn capture_axes(p: Vec3, turned: bool) -> Vec3 { if turned { v3(-p.x, p.z, p.y) } else { v3(p.x, -p.z, p.y) } }
+
+// The joint whose place gives a limb bone its direction. Others keep their own rest direction.
+priv fn capture_tip(b: u64) -> u64 {
+    if b == BONE_UPPERARM_L || b == BONE_LOWERARM_L || b == BONE_UPPERARM_R || b == BONE_LOWERARM_R || b == BONE_THIGH_L || b == BONE_CALF_L || b == BONE_THIGH_R || b == BONE_CALF_R { b + 1 } else { NUM_BONES }
+}
+
+// Smallest turn from direction a to direction b, also for opposite ones.
+priv fn capture_align(a: Vec3, b: Vec3) -> Quat {
+    let u = v_norm(a)
+    let v = v_norm(b)
+    let d = v_dot(u, v)
+    if d < -0.9999 {
+        let n = v_norm(v_cross(u, if u.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }))
+        return Quat { x: n.x, y: n.y, z: n.z, w: 0.0 }
+    }
+    let n = v_cross(u, v)
+    q_unit(Quat { x: n.x, y: n.y, z: n.z, w: 1.0 + d })
+}
+
+/// Read a BVH onto `rig`. `scale` is metres per BVH unit, 0 fits the leg lengths. The clip starts over the origin
+/// and its lowest foot stands at rest height.
+priv fn capture_clip(raw: str, rig: Rig, scale: f32) -> Clip fails { Err } {
+    if rig.bones.len() != NUM_BONES { fail Err { msg: "captures need the 17-bone person" } }
+    let c = Capture { words: [], at: 0 }
+    for word in strip_bom(raw).replace("\r", " ").replace("\n", " ").replace("\t", " ").replace("{", " { ").replace("}", " } ").split(" ") {
+        if word.len() > 0 { c.words.push(word.clone()) }
+    }
+    capture_need(mut c, "HIERARCHY")?
+    capture_need(mut c, "ROOT")?
+    let tracks: Vec<Track> = []
+    let stack: Vec<u64> = []
+    let axes = ["Xposition", "Yposition", "Zposition", "Xrotation", "Yrotation", "Zrotation"]
+    let width: u64 = 0
+    while true {
+        let name = capture_next(mut c)?
+        capture_need(mut c, "{")?
+        capture_need(mut c, "OFFSET")?
+        let x = capture_number(mut c)?
+        let y = capture_number(mut c)?
+        let z = capture_number(mut c)?
+        capture_need(mut c, "CHANNELS")?
+        let count = parse_u64_or(capture_next(mut c)?, 99)
+        if count > 6 { fail Err { msg: "invalid BVH channel count" } }
+        let channels: Vec<str> = []
+        for i in 0..count {
+            let ch = capture_next(mut c)?
+            let valid = false
+            for k in 0..6 { if axes[k] == ch { valid = true } }
+            for old in channels { if old == ch { valid = false } }
+            if !valid { fail Err { msg: "unsupported or duplicate BVH channel $ch on $name" } }
+            channels.push(ch)
+        }
+        width += count
+        let parent: u64 = if stack.len() == 0 { 0 } else { stack[stack.len() - 1] }
+        let bone = if tracks.len() == 0 { BONE_PELVIS } else { capture_bone(name) }
+        stack.push(tracks.len())
+        tracks.push(Track { parent, bone, offset: v3(x, y, z), channels })
+        while stack.len() > 0 {
+            let tag = capture_next(mut c)?
+            if tag == "JOINT" { break }
+            if tag == "End" {
+                capture_need(mut c, "Site")?
+                capture_need(mut c, "{")?
+                capture_need(mut c, "OFFSET")?
+                for i in 0..3 { let _ = capture_number(mut c)? }
+                capture_need(mut c, "}")?
+            } else if tag == "}" {
+                let _ = stack.pop() catch { _ => fail Err { msg: "invalid BVH nesting" } }
+            } else { fail Err { msg: "unexpected BVH tag $tag" } }
+        }
+        if stack.len() == 0 { break }
+    }
+    capture_need(mut c, "MOTION")?
+    capture_need(mut c, "Frames:")?
+    let frames = parse_u64_or(capture_next(mut c)?, 0)
+    capture_need(mut c, "Frame")?
+    capture_need(mut c, "Time:")?
+    let dt = capture_number(mut c)?
+    if frames < 2 || frames > 1000000 || width == 0 || dt <= 0.0 || c.words.len() - c.at != width * frames {
+        fail Err { msg: "BVH needs at least two complete frames and a positive time step" }
+    }
+
+    // where every joint is at rest, and which joint drives each bone
+    let zero = v3(0.0, 0.0, 0.0)
+    let drives: Vec<u64> = Vec.filled(NUM_BONES, tracks.len())
+    for j in 0..tracks.len() { if tracks[j].bone < NUM_BONES { drives[tracks[j].bone] = j } }
+    for b in [BONE_THIGH_L, BONE_CALF_L, BONE_FOOT_L, BONE_THIGH_R, BONE_CALF_R, BONE_FOOT_R] {
+        if drives[b] == tracks.len() { fail Err { msg: "BVH has no joint for ${bone_name(b)}" } }
+    }
+    let place: Vec<Vec3> = []
+    for j in 0..tracks.len() { place.push(if j == 0 { zero } else { v_add(place[tracks[j].parent], tracks[j].offset) }) }
+    let turned = place[drives[BONE_THIGH_L]].x > place[drives[BONE_THIGH_R]].x
+    for j in 0..place.len() { place[j] = capture_axes(place[j], turned) }
+    let identity = q_none()
+    let lean: Vec<Quat> = Vec.filled(NUM_BONES, identity)
+    let long: f32 = 0.0
+    let mine: f32 = 0.0
+    for b in 0..NUM_BONES {
+        let tip = capture_tip(b)
+        if tip == NUM_BONES || drives[b] == tracks.len() || drives[tip] == tracks.len() { continue }
+        let there = v_sub(place[drives[tip]], place[drives[b]])
+        let here = v_sub(rig.bones[tip].rest, rig.bones[b].rest)
+        if v_len(there) < 0.000001 { fail Err { msg: "BVH ${bone_name(b)} has no length" } }
+        lean[b] = capture_align(here, there)
+        if b >= BONE_THIGH_L { long += v_len(there); mine += v_len(here) }
+    }
+    // a hand goes on in the line of its forearm
+    lean[BONE_HAND_L] = lean[BONE_LOWERARM_L]
+    lean[BONE_HAND_R] = lean[BONE_LOWERARM_R]
+    let ratio = if scale > 0.0 { scale } else { mine / long }
+
+    let clip = Clip { name: "Capture", seconds: dt * (frames - 1).to_f32(), root: [], turns: [], first: .None, looped: false }
+    let start = zero
+    let low: f32 = 1e9
+    for frame in 0..frames {
+        let world: Vec<Quat> = []
+        let pos = tracks[0].offset
+        for j in 0..tracks.len() {
+            let q = if j == 0 { identity } else { world[tracks[j].parent] }
+            for ch in tracks[j].channels {
+                let n = capture_number(mut c)?
+                if ch.ends_with("position") {
+                    if j > 0 { continue }           // bone lengths stay Blood's
+                    if ch == "Xposition" { pos.x = n } else if ch == "Yposition" { pos.y = n } else { pos.z = n }
+                    continue
+                }
+                let a = n * 0.01745329252
+                let axis = if ch == "Xrotation" { v3(a, 0.0, 0.0) } else if ch == "Yrotation" { v3(0.0, a, 0.0) } else { v3(0.0, 0.0, a) }
+                q = q_mul(q, euler_quat(capture_axes(axis, turned)))
+            }
+            world.push(q_unit(q))
+        }
+        let held: Vec<Quat> = []
+        let turns: Vec<Quat> = []
+        for b in 0..NUM_BONES {
+            let up = rig.bones[b].parent
+            let over = if up < 0 { identity } else { held[up.to_u64()] }
+            let q = if drives[b] == tracks.len() { over } else { q_mul(world[drives[b]], lean[b]) }
+            turns.push(q_unit(q_mul(q_back(over), q)))
+            held.push(q)
+        }
+        let at = v_scale(capture_axes(pos, turned), ratio)
+        if frame == 0 { start = v3(at.x, at.y, 0.0) }
+        let hip = v_sub(at, start)
+        for b in [BONE_FOOT_L, BONE_FOOT_R] {
+            low = std.f32.min(low, walk_point(rig, turns, b.to_u32(), rig.bones[b].rest).z - rig.bones[0].rest.z + hip.z - rig.bones[b].rest.z)
+        }
+        clip.root.push(hip)
+        clip.turns.push(turns)
+    }
+    for i in 0..frames { clip.root[i] = v_add(clip.root[i], v3(rig.bones[0].rest.x, rig.bones[0].rest.y, -low)) }
+    clip
+}

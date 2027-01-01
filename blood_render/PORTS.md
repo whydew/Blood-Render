@@ -19,29 +19,28 @@ p.stuffs[0] = place.Stuff {
 
 [Cabinet comparison](../assets/pr/t3/find-renderer-repos-additions/walnut.jpg) shows the original tinted, coated finish on the left and the mapped finish on the right. This replaces the whole wood material while keeping the brass. Use the OpenGL normal and separate roughness image. The packed ARM image puts occlusion in red, which [Place](../skills/place/engine/shape.blood) reads as roughness.
 
-**Character and prop presets.** [Matter Library](https://github.com/Imrsv-tools/Matter-Library) publishes CC0 materials and textures with Apache-2.0 tooling. The [humanoid folder](https://github.com/Imrsv-tools/Matter-Library/tree/d17bc3d0259dfe444f66b2188ec2d262e12766ac/MatterLibrary/materials/character/humanoid) includes eye and skin definitions. These are MaterialX/OpenPBR graphs. Blood would need a converter or baked maps to use them.
+**Importer.** `place.exe pbr` does this for a saved piece. It reads a Poly Haven or ambientCG set by file name and the `open_pbr_surface` of a [Matter Library](https://github.com/Imrsv-tools/Matter-Library) MaterialX file (CC0 materials). Commands are in [SCENES.md](SCENES.md#photographed-and-materialx-materials).
 
-## Animation shortlist after the organic fox
-
-**First fix the last frame.** [GLTF export](gltf.blood#L245) writes sample zero again at the end of every clip, including root translation. That works for the [in-place Walk](fauna.blood#L394). A travelling clip would return to its start in the last interval. Preserve the final sample for one-shot actions and the accumulated displacement for moving loops. Test an in-place loop, a one-metre stride and a sit that stays seated. Sample immediately before and at the end with [motion](fox_motion.blood#L14).
-
-### First ports
-
-| Source and scope | What to try in Blood | How to tell it worked |
+| Source | In `skills/place/engine/pbr.blood` | Left out |
 |---|---|---|
-| [threejs-procedural-animals, quadruped](https://github.com/majidmanzarpour/threejs-procedural-animals/blob/main/src/core/motion/quadruped.js) ([MIT](https://github.com/majidmanzarpour/threejs-procedural-animals/blob/main/LICENSE)) | Keep the current pole solver. Blend leg phases and stance durations with speed, pin planted paws in world space and sample terrain along each swing. Start with fox and deer Walk to Trot. | Track all four paws during a turn and a speed change. Report worst planted drift and toe penetration in metres, including the loop boundary. |
-| [ALS-Refactored foot trace](https://github.com/Sixze/ALS-Refactored/blob/main/Source/ALS/Private/Nodes/AlsRigUnit_FootOffsetTrace.cpp) and [rotation](https://github.com/Sixze/ALS-Refactored/blob/main/Source/ALS/Private/Nodes/AlsRigUnit_ApplyFootOffsetRotation.cpp) ([MIT code](https://github.com/Sixze/ALS-Refactored/blob/main/LICENSE.md)) | Trace below heel and toe, filter walkable hits and damp the sole toward the support normal. Share the ground query with paws. Start with explicit ramp and stair fixtures because Place and Blood Render are separate packages. | Walk up and down a step. Check heel and toe, release contact in swing and reject vertical faces. |
-| [Motion-Matching controller](https://github.com/orangeduck/Motion-Matching/blob/main/controller.cpp) ([MIT code](https://github.com/orangeduck/Motion-Matching/blob/main/LICENSE)) | Take contact locking and pose inertialization first. Carry the pose and velocity difference through a transition. Defer [database search](https://github.com/orangeduck/Motion-Matching/blob/main/database.h) until there are enough turns, starts and stops to search. | Interrupt Walk midway through stance. Plot root speed and joint angular velocity around the switch and compare foot drift against a plain crossfade. |
-| [UniVRM retargeting](https://github.com/vrm-c/UniVRM/blob/master/Packages/VRM10/Runtime/ControlRig/Vrm10Retarget.cs) and [spring joints](https://github.com/vrm-c/UniVRM/blob/master/Packages/UniGLTF/Runtime/SpringBoneJobs/UpdateFastSpringBoneJob.cs) ([MIT](https://github.com/vrm-c/UniVRM/blob/master/LICENSE.txt)) | Map humanoid rest-relative rotations and scale hip displacement by hip height. Separately, reuse damped joint tips, length constraints and collider projection for ears, tails and antennae. | Transfer one walk between two differently proportioned human rigs. On a turning fox, compare tail length and settling at 30 and 60 fps. |
+| Poly Haven and ambientCG folders | Colour, OpenGL normal and roughness of one resolution, with tile size | Displacement, occlusion, metalness maps, DirectX normals |
+| Matter Library `.mtlx` | Colour or colour map, tint, normal, roughness, metalness, IOR, coat, fuzz, transmission weight, metres per tile | Grime, dust and scratch layers, subsurface and other node graphs |
 
-### Species and performance tools
+## Character and animal animation, 2026-12-31
 
-- **Flight and swimming.** The same animal project has separate [bird](https://github.com/majidmanzarpour/threejs-procedural-animals/blob/main/src/core/motion/bird.js) and [swimmer](https://github.com/majidmanzarpour/threejs-procedural-animals/blob/main/src/core/motion/swimmer.js) controllers. [Blood currently gives each wing one pivot](fauna.blood#L205). Add elbow and wrist sections before trying folded takeoff, glide and landing. A swimming wave needs several weighted spine joints. Check that steering preserves body length.
-- **Crawling.** [animal-proc-anim](https://github.com/argonautcode/animal-proc-anim/blob/main/Lizard.pde) ([MIT](https://github.com/argonautcode/animal-proc-anim/blob/main/LICENSE)) is a compact 2D reference for separated foot targets and FABRIK. Adapt the step trigger to a 3D ground plane. For a beetle, use alternating tripods rather than the eight-leg phasing in [spider.js](https://github.com/majidmanzarpour/threejs-procedural-animals/blob/main/src/core/motion/spider.js).
-- **Human motion input.** [JLPM22 BVHImporter](https://github.com/JLPM22/MotionMatching/blob/main/com.jlpm.motionmatching/Runtime/BVH/BVHImporter.cs) ([MIT code](https://github.com/JLPM22/MotionMatching/blob/main/LICENSE)) reads joint offsets, channel order and scale. Test a tiny authored BVH with two rotation orders and a known root distance before taking on captured clips.
-- **Speech.** Use [Rhubarb](https://github.com/DanielSWolf/rhubarb-lip-sync/blob/main/README.adoc) ([MIT tool](https://github.com/DanielSWolf/rhubarb-lip-sync/blob/main/LICENSE.md)) externally and read JSON mouthCues. Map them to [facial shapes](expression.blood#L565) and blend across cue boundaries. [Export](gltf.blood#L267) currently sequences one-hot shapes. [Motion sampling](fox_motion.blood#L14) rejects weight channels. Add continuous weight tracks on both sides before judging a speaking face.
+Commands are in [SCENES.md](SCENES.md#captured-people) and the checks in the [verification log](../maintenance/2026-12-31/performance/STATUS.md). All upstream code is MIT. These are offline versions that write keyed clips.
 
-Keep the first pass independent of trained networks and third-party motion data. [AI4AnimationPy's quadruped demo](https://github.com/facebookresearch/ai4animationpy/blob/main/Demos/Locomotion/Quadruped/Program.py) is a useful comparison for gait selection, with [noncommercial terms](https://github.com/facebookresearch/ai4animationpy/blob/main/LICENSE) and a specific wolf rig.
+| Source | Blood implementation | Left out |
+|---|---|---|
+| [threejs-procedural-animals](https://github.com/majidmanzarpour/threejs-procedural-animals) | `fauna_motion.blood`: walk, trot, gallop, turns and a walk-to-trot change with planted paws, flight and glide with elbow and wrist, a swimming wave through a jointed spine | Arbitrary terrain under paws (even slopes up to 5 percent only), takeoff and landing |
+| [animal-proc-anim](https://github.com/argonautcode/animal-proc-anim) | `fauna_motion.blood`: lizard crawl, and an alternating tripod for the beetle | FABRIK chains, two-bone legs need none |
+| [ALS-Refactored](https://github.com/Sixze/ALS-Refactored) | `perform.blood`: heel and toe trace, sole turned to the slope, step edges refused, hips lowered to reach | Live traces against a Place scene. Ground is flat, a ramp or steps |
+| [Motion-Matching](https://github.com/orangeduck/Motion-Matching) | `perform.blood`: contact locks, inertialized transitions and a feature search for the frame to enter the next capture | The per-frame database controller |
+| [UniVRM](https://github.com/vrm-c/UniVRM) | `perform_bvh.blood`: rest-relative retargeting scaled by leg length. `fauna_motion.blood`: damped tips with fixed length and a collider for tails, ears and antennae | Springs on people, whose rig has no hair bones |
+| [JLPM22 MotionMatching](https://github.com/JLPM22/MotionMatching) | `perform_bvh.blood`: BVH reading with any channel order, Blood, Mixamo and CMU joint names | Fingers and toes, which the 17-bone rig lacks |
+| [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) | `speech.blood`: its JSON mouth cues become weights on the exported face shapes, blended over cue boundaries | Running Rhubarb, which stays a separate tool |
+
+Clips now keep their last pose or carry the travelled distance instead of snapping back to the first frame. `motion` samples shape weights as well as bones.
 
 ## Daylight, terrain, organic meshes and export
 

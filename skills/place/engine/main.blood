@@ -9,6 +9,7 @@ const HELP: str = """
     place boolean difference|union|intersection a.pm b.pm out.pm    closed convex inputs
     place collision in.pm folder [tolerance|hulls]    boxes or one convex hull per connected component
     place solve width,height x1 x2 y1 y2 reference metres    segments are x,y,x,y toward +X or +Y, reference from origin toward +X
+    place pbr in.pm material out.pm <folder|color.jpg|material.mtlx> [tile=width,height] [metal=0..1] [rough=0..1]
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
     place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q]     one piece in studio light, no scene
@@ -115,6 +116,7 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
             say("${parts.len()} hulls")?
         }
         "solve" => { say(place.solve_view(a)?)?; return }
+        "pbr" => { place.pbr_cli(a)? }
         "stage" => {
             if a.len() < 5 || !a[1].ends_with(".obj") || !a[2].ends_with(".pm") || (a[4] != "ground" && a[4] != "keep") {
                 fail place.Err { msg: "stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]" }

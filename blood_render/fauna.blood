@@ -182,7 +182,13 @@ priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
     let root = animal_joint(mut a, "spine", -1, center)
     let fused = kind == "fox" && size.surface > 0
     if !fused {
+        let torso = a.mesh.pos.len()
         oval(mut a, root, center, x, if fish { 0.085 } else { 0.13 }, if low || bug { 0.088 } else { 0.145 }, 0)
+        if fish {
+            let back = animal_joint(mut a, "back", 0, v3(-0.24*x,0.0,h))
+            let loin = animal_joint(mut a, "loin", back.to_i32(), v3(-0.52*x,0.0,h))
+            fauna_weights(mut a,torso,root,back,loin,center,v3(-0.8*x,0.0,0.0))
+        }
         animal_coat(mut a, size.coat, mask, size.cards, 0, x, [])
     }
     let n = v3(x * 0.68, 0.0, h + 0.025)
@@ -209,7 +215,14 @@ priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
             let pivot = v3(0.045, sign * 0.075, h + 0.04)
             let id = animal_joint(mut a, if fish { "fin_$side" } else { "wing_$side" }, 0, pivot)
             let width: f32 = if bird { 0.34 } else { 0.085 }
+            let first = a.mesh.pos.len()
             oval(mut a, id, v3(-0.035, sign * (width + 0.052), h + 0.04), 0.154, width, 0.028, 1)
+            if bird {
+                let span = v3(0.0,sign*0.65,0.0)
+                let elbow = animal_joint(mut a, "elbow_$side", id.to_i32(), v_add(pivot,v_scale(span,0.33)))
+                let wrist = animal_joint(mut a, "wrist_$side", elbow.to_i32(), v_add(pivot,v_scale(span,0.66)))
+                fauna_weights(mut a,first,id,elbow,wrist,pivot,span)
+            }
         }
     }
     if !fish { animal_legs(mut a, if bug { 3 } else if bird { 1 } else { 2 }, x * 0.65, h, if low || bug { 0.25 } else { 0.092 }, bird || bug, fused) }
@@ -224,7 +237,7 @@ priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
         let length = size.tail * (if low { 0.54 } else if deer { 0.13 } else { 0.32 })
         let q = v_add(p, v3(-length * 0.55, 0.0, if mammal { -0.074 } else { 0.0 }))
         let tip = v_add(q, v3(-length * 0.45, 0.0, if bird { 0.08 } else { 0.0 }))
-        let tail = animal_joint(mut a, "tail", 0, p)
+        let tail = animal_joint(mut a, "tail", if fish { 2 } else { 0 }, p)
         let end = animal_joint(mut a, "tail_tip", tail.to_i32(), q)
         limb(mut a, tail, p, q, 0.07, 0.05, 0)
         oval(mut a, tail, q, 0.051, 0.051, 0.051, 0)
@@ -291,18 +304,26 @@ priv fn animal_size(n: u64) -> AnimalSize {
 }
 
 pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
-    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface 24..96 (fox)] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
+    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface 24..96 (fox)] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
     let kind = args[1]
     if kind != "fox" && kind != "deer" && kind != "bird" && kind != "fish" && kind != "lizard" && kind != "beetle" { fail Err { msg: "unknown animal $kind" } }
     let size = animal_size(if kind == "fox" || kind == "deer" { 1200 } else { 0 })
     let mask = Image { w: 0, h: 0, data: [] }
     let observations: Vec<(u64,Mesh)> = []
     let preview: u64 = 32
+    let motion = ""
+    let grade: f32 = 0.0
     let i: u64 = 3
     while i < args.len() {
         let key = args[i]
         let value = args[i + 1]
         i += 2
+        if key == "--motion-frame" { motion = value.clone(); continue }
+        if key == "--grade" {
+            grade = parse_f32_or(value,1.0)
+            if kind == "bird" || kind == "fish" || !(grade >= -0.05 && grade <= 0.05) { fail Err { msg: "--grade needs -0.05..0.05 on a land animal" } }
+            continue
+        }
         if key == "--coat-map" { mask = read_png(value)?; continue }
         if key == "--walk-frame" || key == "--walk-fit" {
             let pair = value.split("=")
@@ -343,9 +364,25 @@ pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     let path = "${args[2]}/$kind"
     let clips: Vec<Clip> = [fauna_idle(a.rig)]
     if kind == "fox" || kind == "deer" { clips.push(fauna_walk(a.rig)) }
+    fauna_moves(mut clips,a.rig,kind,grade)
     if observations.len() > 0 {
         if size.surface == 0 { fail Err { msg: "walk fitting needs --surface" } }
         fit_walk(mut a,clips[1],observations)?
+    }
+    if motion != "" {
+        let parts = motion.split("=")
+        let found = false
+        if parts.len() == 2 {
+            let frame = parse_u64_or(parts[1],999)
+            for c in clips {
+                if c.name == parts[0] && frame < c.turns.len() {
+                    let posed = walk_frame(a,c,frame)
+                    fauna_obj("$path-${c.name}-$frame.obj",posed,mats)?
+                    found = true
+                }
+            }
+        }
+        if !found { fail Err { msg: "unknown clip or frame, expected --motion-frame ClipName=N (zero-based)" } }
     }
     if preview < 32 {
         let posed = walk_frame(a,clips[1],preview)
@@ -373,7 +410,7 @@ test "fauna layouts keep skin weights and grounded feet" {
         if kind != "fish" { assert lo.z.abs() < 0.0001 }
         assert hi.z > lo.z
         assert a.rig.held.len() == a.mesh.pos.len()
-        for held in a.rig.held { assert held.b[0].to_u64() < a.rig.bones.len() && held.w[0] == 1.0 }
+        for held in a.rig.held { assert held.b[0].to_u64() < a.rig.bones.len() && held.b[1].to_u64() < a.rig.bones.len() && (held.w[0]+held.w[1]-1.0).abs() < 0.00001 }
         for j in 0..a.rig.bones.len() { assert a.rig.bones[j].parent < j.to_i32() }
         let clip = fauna_idle(a.rig)
         assert clip.turns[0].len() == a.rig.bones.len()
@@ -473,7 +510,7 @@ priv fn walk_frame(a: Animal, clip: Clip, frame: u64) -> Mesh {
     for i in 0..mesh.pos.len() {
         let h = a.rig.held[i]
         let p = a.mesh.pos[i]
-        mesh.pos[i] = v_mix(walk_point(a.rig,clip.turns[frame],h.b[0],p),walk_point(a.rig,clip.turns[frame],h.b[1],p),h.w[1])
+        mesh.pos[i] = v_add(v_sub(clip.root[frame],a.rig.bones[0].rest),v_mix(walk_point(a.rig,clip.turns[frame],h.b[0],p),walk_point(a.rig,clip.turns[frame],h.b[1],p),h.w[1]))
     }
     mesh
 }

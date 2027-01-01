@@ -26,12 +26,31 @@ The example uses eight instances, including two copies of one side wall. The man
 
 ## Animals
 
-`fauna fox|deer|bird|fish|lizard|beetle DIR` writes a rigged glTF with an external binary buffer and a static OBJ to an existing directory. Each preset has a species-specific joint layout and Idle. Fox and deer include an in-place Walk driven by two-bone IK. The bodies are articulated primitives with rigid weights. They do not solve terrain contact or simulate fur.
+`fauna fox|deer|bird|fish|lizard|beetle DIR` writes a rigged glTF with an external binary buffer and a static OBJ to an existing directory. Each preset has a species-specific joint layout and Idle. Fox and deer include an in-place Walk driven by two-bone IK. The bodies are articulated primitives with rigid weights. Wings and the fish body bend smoothly over several joints.
 
+- Land mammals also get WalkTravel, Trot, Gallop, TurnLeft, TurnRight and Accelerate. The lizard has Crawl, the beetle Tripod, the bird Flight and Glide and the fish Swim. These move the root, so loop them with their travel added.
+- --grade from -0.05 to 0.05 tilts the ground for the travelling gaits. --motion-frame Gallop=8 also writes that frame as an OBJ.
 - Set --scale, --spine, --muzzle, --tail and --legs from 0.5 to 2. Features apply where the animal has those parts.
 - Set --coat from 0 to 20000 candidate torso roots. Fox and deer default to 1200, other species to zero. One in five candidates is a longer guard hair. Use --coat-style strands for tapered tubes or cards for clumped, opaque strips. Both are attached to the spine.
 - --coat-map RGB.png uses red for density, green for length (128 is normal), blue for comb rotation (128 is neutral, a full turn across the range). U starts at +X toward +Y, with +Z at the top.
 - `motion file.gltf Clip seconds out.obj [--scale N]` samples one skin with TRS nodes, up to four influences, dense external binary data and LINEAR or STEP keys. For Khronos Fox use --scale 0.01. The input stays intact.
+
+## Captured people
+
+`export` (any person project) and `carry` (fitted people) take a BVH motion capture and add it to the glTF as the clip `Capture`.
+
+```bash
+"$br" export example/out/human.json --out example/out/act --bvh walk.bvh
+"$br" export example/out/human.json --out example/out/act --bvh walk.bvh,sit.bvh --ground steps:0.15,0.45,4
+"$br" motion example/out/act/human.gltf Capture 1.2 example/out/pose.obj
+"$br" carry fit --who maya --out export --faces faces.bin --cues line.json --bvh walk.bvh
+```
+
+- Files separated by commas go on into one another. Each next one starts at the best matching moment in its first half, and pose and speed blend over.
+- --ground is flat, ramp:GRADE (rise per metre) or steps:RISE,RUN[,COUNT] in metres, along +Y from where the person starts. The first step begins one run ahead. Planted feet hold still and swinging feet clear the edges.
+- Any unit and a T-pose or A-pose at rest will do. Legs must be named as in Blood, Mixamo or CMU files. Clips are written at 30 frames a second. A floor that creeps up or down in the capture is levelled, which also flattens leaps longer than half a second.
+- --cues takes the JSON of `rhubarb -f json line.wav` and adds the clip `Speech`. It needs --faces with a `jawOpen` shape. Play both clips together in the engine.
+- A skirt follows the legs in `Capture`. Only `walk` has the hung cloth shapes.
 
 ## Building tools
 
@@ -57,6 +76,21 @@ Run these with Place. Kit sizes are width, depth and height in metres. Stairs cl
 ```bash
 ./place.exe solve 1000,600 500,400,600,380 500,200,600,220 500,400,400,380 500,200,400,220 500,400,600,380 1
 ```
+
+## Photographed and MaterialX materials
+
+`place.exe pbr` swaps one material of a piece for a downloaded set and leaves the others alone. `info` lists the names.
+
+```bash
+./place.exe pbr example/out/cabinet.pm walnut example/out/oak.pm textures/oak_diff_1k.jpg tile=1,1
+./place.exe pbr example/out/cabinet.pm walnut example/out/wood.pm textures/Wood001_1K-JPG
+./place.exe pbr example/out/bench.pm velvet example/out/leather.pm Matter-Library/MatterLibrary/materials/synthetic/textile/Leather_Brown_Clean_Base_s001_v01.mtlx tile=0.08,0.08
+```
+
+- Give a folder with one set, or the colour file when it holds several. Matching OpenGL normal and roughness files are found by name.
+- tile is the width and height of one repeat in metres. Matter Library sizes are small (0.01 to 0.1), so large furniture usually wants its own.
+- Matter Library keeps its textures in Git LFS. Run `git lfs pull` first, otherwise they cannot be read.
+- The piece stores the paths it was given. Keep the textures in place.
 
 ## Regression checks
 

@@ -1,5 +1,9 @@
 # Status
 
+## 2026-12-31 materials and animation
+
+Added [PBR import](SCENES.md#photographed-and-materialx-materials), [captured people](SCENES.md#captured-people), speech and animal gaits. All 129 native tests passed. [Verification](../maintenance/2026-12-31/performance/STATUS.md).
+
 ## 2026-12-31 garden and organic fox
 
 Added [daylight, trees, terrain, organic foxes, weight fitting, collision hulls and OpenEXR](SCENES.md#daylight-and-the-garden). Fixed GLB metal packing. [All 116 native tests passed](../maintenance/2026-12-31/outdoors/STATUS.md).

@@ -1,0 +1,39 @@
+namespace place
+
+test "pbr Poly Haven and ambientCG sets stay distinct, preserve geometry and other slots" {
+    provide { std.sys.MemFs } {
+        let p = new_piece("panel")
+        let k = p.stuff(Stuff { name: "wood" })
+        let other = p.stuff(Stuff { name: "screw", metal: 1.0 })
+        p.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, k), Put {})
+        save_piece("panel.pm", p)?
+        std.sys.Fs.make_dir_all("maps")?
+        for path in ["oak_diff_1k.png", "oak_nor_gl_1k.png", "oak_rough_1k.png", "oak_nor_dx_1k.png", "oak_rough_2k.png"] {
+            write_png("maps/$path", make_image(2, 2, 128, 128, 255))?
+        }
+        let first = pbr_apply(["pbr", "panel.pm", "wood", "oak.pm", "maps", "tile=2,1"])?
+        assert first.bump == "maps/oak_nor_gl_1k.png"
+        assert first.rough_picture == "maps/oak_rough_1k.png" && first.rough == 1.0
+        assert first.tile.x == 2.0
+        for path in ["Wood_1K-PNG_Color.png", "Wood_1K-PNG_NormalGL.png", "Wood_1K-PNG_Roughness.png"] {
+            write_png("maps/$path", make_image(2, 2, 128, 128, 255))?
+        }
+        let ambiguous = pbr_apply(["pbr", "oak.pm", "wood", "bad.pm", "maps"]) catch { Err { .. } => Stuff { name: "" }, _ => ? }
+        assert ambiguous.name == "" && !std.sys.Fs.exists("bad.pm")?
+        let second = pbr_apply(["pbr", "oak.pm", "wood", "result.pm", "maps/Wood_1K-PNG_Color.png", "metal=0.4", "rough=0.7"])?
+        let saved = load_piece("result.pm")?
+        assert second.rough_picture == "maps/Wood_1K-PNG_Roughness.png"
+        assert saved.stuffs[k.to_u64()].bump == "maps/Wood_1K-PNG_NormalGL.png"
+        assert saved.stuffs[k.to_u64()].rough == 0.7 && saved.stuffs[k.to_u64()].metal == 0.4
+        assert saved.stuffs[other.to_u64()].metal == 1.0
+        assert saved.solid.tri.len() == p.solid.tri.len()
+    }
+}
+
+test "pbr Matter Library base maps, tint, coat and scale, excluding overlay images" {
+    let xml = "<materialx><nodegraph name=\"NG\"><input name=\"base_color_tint\" value=\"1, 0.5, 1\"/><constant name=\"base_color_const\"><input name=\"value\" value=\"0.16, 0.07, 0.03\"/></constant><image name=\"roughness_tex\"><input name=\"file\" type=\"filename\" value=\"../rough.png\"/></image><image name=\"normal_tex\"><input name=\"file\" type=\"filename\" value=\"n.png\"/></image><image name=\"overlay1_tex\"><input name=\"file\" type=\"filename\" value=\"dust.png\"/></image></nodegraph><open_pbr_surface name=\"SR\"><input name=\"base_color\" nodegraph=\"NG\" output=\"base_color_out\"/><input name=\"coat_weight\" value=\"0.3\"/><input name=\"specular_ior\" value=\"1.5\"/></open_pbr_surface><nodedef name=\"metadata\"><input name=\"meters_per_tile\" value=\"0.01\"/></nodedef></materialx>"
+    let s = mx_material("leather", "folder", xml)?
+    assert s.picture == "" && s.bump == "folder/n.png" && s.rough_picture == "folder/../rough.png"
+    assert s.tile.x == 0.01 && s.coat == 0.3 && s.color.y == 0.035
+    assert (s.spec - 0.5).abs() < 0.0001
+}

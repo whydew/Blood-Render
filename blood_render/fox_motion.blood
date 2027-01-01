@@ -71,6 +71,7 @@ priv fn motion_palette(doc: std.json.Value, bin: [u8], clip: str, seconds: f32) 
             let target = channel.get_view("target") ?? fail Err { msg: bad }
             let id = check_number(target,"node","target")?
             if id >= nodes.len() { fail Err { msg: bad } }
+            if check_field(target,"path") == "weights" { continue }
             let sampler = samplers.at_view(check_number(channel,"sampler","channel")?) ?? fail Err { msg: bad }
             let mode = check_field(sampler,"interpolation")
             let times = accessor_values(doc,bin,check_number(sampler,"input","sampler")?)?
@@ -151,6 +152,7 @@ priv fn motion_pose(path: str, clip: str, seconds: f32, scale: f32) -> (Mesh, Ve
         if node.get_view("skin") is .None { continue }
         if check_number(node,"skin","node")? != 0 { fail Err { msg: bad } }
         let mesh = meshes.at_view(check_number(node,"mesh","node")?) ?? fail Err { msg: bad }
+        let blend = motion_weights(doc,bin,clip,seconds,i,node,mesh)?
         let prims = mesh.get_view("primitives") ?? fail Err { msg: bad }
         for j in 0..prims.len() {
             let prim = prims.at_view(j) ?? fail Err { msg: bad }
@@ -158,6 +160,20 @@ priv fn motion_pose(path: str, clip: str, seconds: f32, scale: f32) -> (Mesh, Ve
             if attr.get_view("JOINTS_1") is .Some(_) { fail Err { msg: "only four influences per vertex supported" } }
             check_primitive(prim,layout,bin,"primitive",palette.len())?
             let xyz = accessor_values(doc,bin,check_number(attr,"POSITION","attributes")?)?
+            if blend.len() > 0 {
+                let targets = prim.get_view("targets") ?? fail Err { msg: "missing morph targets" }
+                if targets.len() != blend.len() { fail Err { msg: "wrong morph weight count" } }
+                for h in 0..blend.len() {
+                    if blend[h] == 0.0 { continue }
+                    let target = targets.at_view(h) ?? fail Err { msg: bad }
+                    if target.get_view("POSITION") is .None { continue }
+                    let at = check_number(target,"POSITION","target")?
+                    if at >= layout.len() || layout[at].count * 3 != xyz.len() || layout[at].shape != "VEC3" { fail Err { msg: "bad morph positions" } }
+                    if layout[at].stride == 0 { continue } // validated sparse zero
+                    let delta = accessor_values(doc,bin,at)?
+                    for k in 0..xyz.len() { xyz[k] += blend[h] * delta[k] }
+                }
+            }
             let ids = accessor_values(doc,bin,check_number(attr,"JOINTS_0","attributes")?)?
             let weights = accessor_values(doc,bin,check_number(attr,"WEIGHTS_0","attributes")?)?
             let n = xyz.len()/3
@@ -264,4 +280,41 @@ test "motion round trips an indexed Blood animal through a static OBJ" {
         }
         assert travel > 0.001
     }
+}
+
+priv fn motion_weights(doc: std.json.Value, bin: [u8], clip: str, seconds: f32, id: u64, node: view std.json.Value, mesh: view std.json.Value) -> Vec<f32> fails { Err } {
+    let bad = "bad morph weight sampler"
+    let clips = doc.get_view("animations") ?? fail Err { msg: bad }
+    let out: Vec<f32> = []
+    for k in 0..clips.len() {
+        let anim = clips.at_view(k) ?? continue
+        if check_field(anim,"name") != clip { continue }
+        let channels = anim.get_view("channels") ?? fail Err { msg: bad }
+        for j in 0..channels.len() {
+            let ch = channels.at_view(j) ?? fail Err { msg: bad }
+            let target = ch.get_view("target") ?? fail Err { msg: bad }
+            if check_field(target,"path") != "weights" || check_number(target,"node","target")? != id { continue }
+            let samplers = anim.get_view("samplers") ?? fail Err { msg: bad }
+            let s = samplers.at_view(check_number(ch,"sampler","channel")?) ?? fail Err { msg: bad }
+            let mode = check_field(s,"interpolation")
+            if mode != "" && mode != "LINEAR" && mode != "STEP" { fail Err { msg: bad } }
+            let times = accessor_values(doc,bin,check_number(s,"input","sampler")?)?
+            let data = accessor_values(doc,bin,check_number(s,"output","sampler")?)?
+            if times.len() == 0 || data.len() == 0 || data.len() % times.len() != 0 { fail Err { msg: bad } }
+            let width = data.len()/times.len()
+            let a: u64 = 0
+            while a+1 < times.len() && times[a+1] <= seconds { a += 1 }
+            let b = if mode != "STEP" && seconds > times[a] && a+1 < times.len() { a+1 } else { a }
+            let u: f32 = if a == b { 0.0 } else { (seconds-times[a])/(times[b]-times[a]) }
+            for h in 0..width { out.push((1.0-u)*data[a*width+h]+u*data[b*width+h]) }
+            return out
+        }
+        break
+    }
+    if node.get_view("weights") is .Some(w) {
+        for i in 0..w.len() { out.push(json_f32(w,i)) }
+    } else if mesh.get_view("weights") is .Some(w) {
+        for i in 0..w.len() { out.push(json_f32(w,i)) }
+    }
+    out
 }
