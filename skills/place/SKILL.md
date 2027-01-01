@@ -92,6 +92,8 @@ vehicle/.build/vehicle.exe batch vehicle/out/many count=24 across=6 around=<x.hd
 
 ## Learned
 
+Building a whole room, or taking one into Unreal: read [the lessons from a marble hall](LESSONS.md) first.
+
 - `noise` and `fbm` run from -1 to 1, not 0 to 1.
 - A lamp shines along u x v. Dark room and bright window jambs: swap the sign of v.
 - Put lamps where the photograph has its light. A bright patch on a floor mirrors one window pane.
