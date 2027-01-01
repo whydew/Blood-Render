@@ -360,7 +360,7 @@ priv fn reel_sample(path: str, clips: [Clip]) needs { std.sys.Fs } fails { Err, 
     }
     std.sys.Fs.make_dir_all(std.path.parent(path) catch { std.NotFound => "." })?
     let bin = path.replace(".gltf", ".bin")
-    write_gltf_with(path, std.path.file_name(bin) catch { std.NotFound => "a.bin" }, bin, "sample", mats, m, rig, shapes, clips)?
+    write_gltf_with(path, std.path.file_name(bin) catch { std.NotFound => "a.bin" }, bin, "sample", mats, m, rig, [], shapes, clips)?
 }
 
 test "reel: a file goes through unchanged and keeps its clips" {

@@ -100,7 +100,7 @@ test "glTF loops, strides, held poses and Rhubarb weights round trip" {
     let path = std.path.join(dir,"a.gltf")
     provide { std.sys.Host } {
         std.sys.Fs.make_dir_all(dir)?
-        write_gltf_with(path,"a.bin",std.path.join(dir,"a.bin"),"a",mats,m,rig,shapes,clips)?
+        write_gltf_with(path,"a.bin",std.path.join(dir,"a.bin"),"a",mats,m,rig,[],shapes,clips)?
         assert motion_pose(path,"Idle",1.0,1.0)?.0.pos[0].x.abs() < 0.0001
         assert (motion_pose(path,"Stride",0.999,1.0)?.0.pos[0].x-0.999).abs() < 0.0001
         assert (motion_pose(path,"Stride",1.0,1.0)?.0.pos[0].x-1.0).abs() < 0.0001

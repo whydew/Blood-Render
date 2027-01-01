@@ -1,0 +1,11 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Blood Motion",
+	"Description": "What a person from Blood Render does on top of any animation: helper joints, soft-body motion and blinking.",
+	"Category": "Animation",
+	"EnabledByDefault": false,
+	"Modules": [ { "Name": "BloodMotion", "Type": "Runtime", "LoadingPhase": "Default" } ],
+	"Plugins": [ { "Name": "RigLogic", "Enabled": true }, { "Name": "HairStrands", "Enabled": true } ]
+}

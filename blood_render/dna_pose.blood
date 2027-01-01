@@ -491,6 +491,43 @@ pub fn stand_soft(rig: Rig, s: SoftRig, bends: [Bend]) -> Vec<Frame> {
     out
 }
 
+/// The turn that takes the body's axes to those of `f`.
+priv fn frame_turn(f: Frame) -> Quat {
+    let t = f.x.x + f.y.y + f.z.z
+    let q = if t > 0.0 { Quat { x: f.y.z - f.z.y, y: f.z.x - f.x.z, z: f.x.y - f.y.x, w: 1.0 + t } }
+        else if f.x.x > f.y.y && f.x.x > f.z.z { Quat { x: 1.0 + f.x.x - f.y.y - f.z.z, y: f.y.x + f.x.y, z: f.z.x + f.x.z, w: f.y.z - f.z.y } }
+        else if f.y.y > f.z.z { Quat { x: f.y.x + f.x.y, y: 1.0 + f.y.y - f.x.x - f.z.z, z: f.z.y + f.y.z, w: f.z.x - f.x.z } }
+        else { Quat { x: f.z.x + f.x.z, y: f.z.y + f.y.z, z: 1.0 + f.z.z - f.x.x - f.y.y, w: f.x.y - f.y.x } }
+    q_unit(q)
+}
+
+/// How each bone of `rig` is turned at rest in the body of the engine, whose animations count from there. Bones the file
+/// does not know are turned as what they hang on.
+pub fn soft_rests(rig: Rig, s: SoftRig) -> Vec<Quat> {
+    let out: Vec<Quat> = []
+    let filed: Vec<Quat> = []
+    for j in 0..rig.bones.len() {
+        let from = s.d.names.index_of(rig.names[j]) ?? NONE.to_u64()
+        let spun = if from == NONE.to_u64() { q_none() } else { s.d.spun[from] }
+        let q = if rig.bones[j].parent < 0 { spun } else { q_mul(filed[rig.bones[j].parent.to_u64()], spun) }
+        filed.push(q)
+        let goes: Vec<Vec3> = []
+        for v in [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)] { goes.push(dna_turned(q_turned(q, v), s.d.axes, 1.0)) }
+        out.push(frame_turn(Frame { x: goes[0], y: goes[1], z: goes[2], at: v3(0.0, 0.0, 0.0) }))
+    }
+    out
+}
+
+/// The body file of the engine with the joints of `rig` (centimetres): with it Unreal moves her small bones itself.
+pub fn soft_file(rig: Rig, s: SoftRig, body: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let raw = std.sys.Fs.read(body)?
+    let to: Vec<Vec3> = []
+    for b in s.d.bones { to.push(b.rest) }
+    for j in 0..rig.bones.len() { let i = s.d.names.index_of(rig.names[j]) ?? NONE.to_u64(); if i != NONE.to_u64() { to[i] = v_scale(rig.bones[j].rest, 0.01) } }
+    move_dna_bones(mut raw, s.d, to)
+    raw
+}
+
 /// A direction here in the axes of the file.
 priv fn dna_filed(v: Vec3, axes: [Vec3; 3]) -> Vec3 { v3(v_dot(v, axes[0]), v_dot(v, axes[1]), v_dot(v, axes[2])) }
 
@@ -521,4 +558,13 @@ test "a bent knee is told apart from the sculpted ones" {
     assert (half.x + 0.111535).abs() < 1e-4 && half.y.abs() < 1e-4 && (half.z - 0.258819).abs() < 1e-4 && (half.w - 0.959465).abs() < 1e-4
     let bends = parse_bends("calf_l=0,0,-90 hand_r=1.5,0,2")?
     assert bends.len() == 2 && bends[1].0 == "hand_r" && bends[1].1.x == 1.5
+}
+
+test "a bone's turn survives the way into a clip" {
+    let up = v3(0.0, 0.0, 1.0)
+    for deg in [0.0f32, 35.0, -120.0, 179.0] { for axis in [v3(1.0, 0.0, 0.0), v3(0.3, -0.8, 0.5), up] {
+        let f = Frame { x: about(v3(1.0, 0.0, 0.0), axis, deg), y: about(v3(0.0, 1.0, 0.0), axis, deg), z: about(up, axis, deg), at: v3(0.0, 0.0, 0.0) }
+        let q = frame_turn(f)
+        assert(v_len(v_sub(q_turned(q, v3(1.0, 0.0, 0.0)), f.x)) < 1e-3 && v_len(v_sub(q_turned(q, up), f.z)) < 1e-3)
+    } }
 }

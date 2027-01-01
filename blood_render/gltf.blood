@@ -59,7 +59,7 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
         let s = mat_slot_spec(c, i.to_u32())
         mats.push(GltfMaterial { name: mat_slot_name(i.to_u32()), r: s.r, g: s.g, b: s.b, rough: s.rough, color: "", normal: "", metal: false, cut: false })
     }
-    write_gltf_with(gltf_path, bin_name, bin_path, c.name, mats, m, rig, morphs, clips)?
+    write_gltf_with(gltf_path, bin_name, bin_path, c.name, mats, m, rig, [], morphs, clips)?
 }
 
 /// A shape a face can take: how far some of the mesh's vertices move (metres).
@@ -70,7 +70,8 @@ pub struct Morph {
 }
 
 /// A movement: at every moment how each bone is turned against its parent, where the first bone is, and which one of
-/// the shapes is on (moment i shows shape `first + i`; loops repeat with travel added to the root).
+/// the shapes is on (moment i shows shape `first + i`; loops repeat with travel added to the root), or how far each is on
+/// in `weights`, all shapes of a moment together. Bones that are turned at rest are the writer's concern.
 pub struct Clip {
     pub name: str
     pub seconds: f32
@@ -80,6 +81,7 @@ pub struct Clip {
     pub weights: Vec<f32> = []
     pub looped: bool = true
     pub travel: Vec3 = v3(0.0,0.0,0.0)
+    pub places: Vec<Vec<Vec3>> = []     // where each bone is, seen from its parent; none: as at rest
 }
 
 /// The parts of the binary file as glTF names them, one accessor per view.
@@ -133,16 +135,27 @@ priv fn put_still(mut p: Parts, n: u64) -> u64 {
     add_accessor(mut p, "\"componentType\": 5126, \"count\": $n, \"type\": \"VEC3\", \"min\": [0, 0, 0], \"max\": [0, 0, 0], \"sparse\": { \"count\": 1, \"indices\": { \"bufferView\": $iv, \"componentType\": 5125 }, \"values\": { \"bufferView\": $vv } }")
 }
 
+/// How the parent of a bone is turned at rest.
+priv fn over(rig: Rig, own: [Quat], b: u64) -> Quat { if rig.bones[b].parent < 0 { q_none() } else { own[rig.bones[b].parent.to_u64()] } }
+
 /// The same with any materials (`Tri.mat` counts into `mats`) and shapes (none is fine). Every material gets
-/// vertices of its own; vertices that no triangle uses are left out.
-pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, mats: [GltfMaterial], m: Mesh, rig: Rig, morphs: [Morph], clips: [Clip]) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// vertices of its own; vertices that no triangle uses are left out. `spun`: how each bone is turned at rest, as games
+/// with animations of their own expect it; none: not at all.
+pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, mats: [GltfMaterial], m: Mesh, rig: Rig, spun: [Quat], morphs: [Morph], clips: [Clip]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let nb = rig.bones.len()
     let p = Parts { bin: std.bytes.Bytes.with_capacity(m.pos.len() * 56 + m.tris.len() * 12 + nb * 64 + 128), views: "", accessors: "", n_views: 0, n_acc: 0 }
 
-    // inverseBindMatrices: bones do not turn at rest, so each only moves back
+    // inverseBindMatrices: each bone turns and moves back
+    let own: Vec<Quat> = if spun.len() == nb { spun.to_vec() } else { Vec.filled(nb, q_none()) }
     let ibm_off = p.bin.len()
-    for b in rig.bones {
-        for x in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -b.rest.x, -b.rest.z, b.rest.y, 1.0] { push_f32_le(mut p.bin, x) }
+    for i in 0..nb {
+        let back = q_back(own[i])
+        for v in [v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, -1.0, 0.0)] {
+            let r = q_turned(back, v)
+            for x in [r.x, r.z, -r.y, 0.0] { push_f32_le(mut p.bin, x) }
+        }
+        let at = q_turned(back, v_scale(rig.bones[i].rest, -1.0))
+        for x in [at.x, at.z, -at.y, 1.0] { push_f32_le(mut p.bin, x) }
     }
     let ibm_view = end_view(mut p, ibm_off, 0)
     let ibm = add_accessor(mut p, "\"bufferView\": $ibm_view, \"componentType\": 5126, \"count\": $nb, \"type\": \"MAT4\"")
@@ -259,12 +272,20 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
         if c.turns.len() > 0 {
         for b in 0..nb {
             off = p.bin.len()
-            for i in 0..=last { let q = c.turns[i % n][b]; for x in [q.x, q.z, -q.y, q.w] { push_f32_le(mut p.bin, x) } }
+            for i in 0..=last { let q = q_mul(q_back(over(rig, own, b)), q_mul(c.turns[i % n][b], own[b])); for x in [q.x, q.z, -q.y, q.w] { push_f32_le(mut p.bin, x) } }
             v = end_view(mut p, off, 0)
             let a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${last + 1}, \"type\": \"VEC4\"")
             channels.push("{ \"sampler\": ${samplers.len()}, \"target\": { \"node\": ${b + 1}, \"path\": \"rotation\" } }")
             samplers.push("{ \"input\": $when, \"output\": $a }")
         }
+        if c.places.len() > 0 { for b in 1..nb {
+            off = p.bin.len()
+            for i in 0..=last { let r = q_turned(q_back(over(rig, own, b)), c.places[i % n][b]); for x in [r.x, r.z, -r.y] { push_f32_le(mut p.bin, x) } }
+            v = end_view(mut p, off, 0)
+            let a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${last + 1}, \"type\": \"VEC3\"")
+            channels.push("{ \"sampler\": ${samplers.len()}, \"target\": { \"node\": ${b + 1}, \"path\": \"translation\" } }")
+            samplers.push("{ \"input\": $when, \"output\": $a }")
+        } }
         off = p.bin.len()
         for i in 0..=last { let r = c.root[i % n]; if i == n { r = v_add(r, c.travel) }; for x in [r.x, r.z, -r.y] { push_f32_le(mut p.bin, x) } }
         v = end_view(mut p, off, 0)
@@ -298,14 +319,16 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
     for i in 0..nb {
         let bp = rig.bones[i].parent
         let r = rig.bones[i].rest
-        let rel = if bp < 0 { r } else { v_sub(r, rig.bones[bp.to_u64()].rest) }
+        let rel = if bp < 0 { r } else { q_turned(q_back(own[bp.to_u64()]), v_sub(r, rig.bones[bp.to_u64()].rest)) }
+        let turn = q_mul(q_back(over(rig, own, i)), own[i])
+        let turned = if spun.len() == nb { ", \"rotation\": [${turn.x}, ${turn.z}, ${-turn.y}, ${turn.w}]" } else { "" }
         let children = ""
         for ci in 0..nb {
             if rig.bones[ci].parent == i.to_i32() { children.push("${if children.len() > 0 { ", " } else { "" }}${ci + 1}") }
         }
         let ch_part = if children.len() > 0 { ", \"children\": [$children]" } else { "" }
         let comma = if i + 1 < nb { "," } else { "" }
-        sb.push("    { \"name\": \"${rig.names[i]}\", \"translation\": [${rel.x}, ${rel.z}, ${-rel.y}]$ch_part }$comma\n")
+        sb.push("    { \"name\": \"${rig.names[i]}\", \"translation\": [${rel.x}, ${rel.z}, ${-rel.y}]$turned$ch_part }$comma\n")
         jlist.push("${if i > 0 { ", " } else { "" }}${i + 1}")
     }
     sb.push("  ],\n")
@@ -477,7 +500,7 @@ test "a skeleton of more than 256 bones keeps its bone numbers" {
     let dir = "test_run/wide_rig"
     provide { std.sys.Host } {
         std.sys.Fs.make_dir_all(dir)?
-        write_gltf_with(std.path.join(dir, "a.gltf"), "a.bin", std.path.join(dir, "a.bin"), "a", mats, m, rig, [], [])?
+        write_gltf_with(std.path.join(dir, "a.gltf"), "a.bin", std.path.join(dir, "a.bin"), "a", mats, m, rig, [], [], [])?
         let b = std.sys.Fs.read(std.path.join(dir, "a.bin"))?
         // matrices, three points, three directions, three picture places, then the bones
         assert read_u16_le(b, 301 * 64 + 36 + 36 + 24) == 300

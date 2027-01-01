@@ -434,12 +434,12 @@ pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         write_png_rgba("${path}_fur.png", w, h, pic)?
         let both = mats.clone()
         for q in mats { both.push(GltfMaterial { name: "${q.name}_fur", color: "${kind}_fur.png", cut: true, ..q.clone() }) }
-        write_gltf_with("$path.gltf", "$kind.bin", "$path.bin", kind, both, b.mesh, b.rig, [], clips)?
+        write_gltf_with("$path.gltf", "$kind.bin", "$path.bin", kind, both, b.mesh, b.rig, [], [], clips)?
         fauna_obj("$path.obj", a.mesh, mats)?
         std.sys.Stdio.write_out("$path.gltf: ${b.rig.bones.len()} joints, ${b.mesh.tris.len()} triangles in $SHELLS layers, ${path}_fur.png. $path.obj has the skin without fur\n")?
         return
     }
-    write_gltf_with("$path.gltf", "$kind.bin", "$path.bin", kind, mats, a.mesh, a.rig, [], clips)?
+    write_gltf_with("$path.gltf", "$kind.bin", "$path.bin", kind, mats, a.mesh, a.rig, [], [], clips)?
     fauna_obj("$path.obj", a.mesh, mats)?
     std.sys.Stdio.write_out("$path.gltf and $path.obj: ${a.rig.bones.len()} joints, ${a.mesh.tris.len()} triangles\n")?
 }

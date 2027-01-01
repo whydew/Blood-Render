@@ -75,7 +75,7 @@ test "mirrored tangent corners retain both signs after flipping v" {
     provide { std.sys.Host } {
         let dir = "test_run/mirrored"
         std.sys.Fs.make_dir_all(dir)?
-        write_gltf_with(std.path.join(dir, "a.gltf"), "a.bin", std.path.join(dir, "a.bin"), "a", mats, m, rig, morphs, [])?
+        write_gltf_with(std.path.join(dir, "a.gltf"), "a.bin", std.path.join(dir, "a.bin"), "a", mats, m, rig, [], morphs, [])?
         let bytes = std.sys.Fs.read(std.path.join(dir, "a.bin"))?
         // Two bind matrices, six positions and normals, then six VEC4 tangents.
         let t: u64 = 128 + 6 * 24

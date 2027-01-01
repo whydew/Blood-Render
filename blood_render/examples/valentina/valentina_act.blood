@@ -1,0 +1,135 @@
+namespace blood_render
+
+// What Valentina does in Unreal: she stands, runs, squats, dances and tries her face, each a clip that comes round to its
+// beginning. The soft bones only go along here; their springs swing in the engine, on top of any animation.
+
+const ACT_FPS: f32 = 30.0
+
+/// Her bones through a movement, as rigid as a game moves them, and how far she goes, in metres.
+priv fn clip_of(name: str, rig: Rig, all: [Vec<Frame>], gone: [Vec3], move shapes: Vec<Vec<f32>>) -> Clip {
+    let c = Clip { name: name.clone(), seconds: all.len().to_f32() / ACT_FPS, root: [], turns: [], first: .None }
+    for row in shapes { for x in row { c.weights.push(x) } }
+    for k in 0..all.len() {
+        let f = all[k]
+        let turns: Vec<Quat> = []
+        let places: Vec<Vec3> = []
+        for i in 0..rig.bones.len() {
+            let q = frame_turn(f[i])
+            let at = framed(f[i], rig.bones[i].rest)
+            if rig.bones[i].parent < 0 { turns.push(q); places.push(v_scale(v_add(at, gone[k]), 0.01)); continue }
+            let up = rig.bones[i].parent.to_u64()
+            let g = f[up]
+            let d = v_scale(v_sub(at, framed(g, rig.bones[up].rest)), 0.01)
+            turns.push(q_mul(q_back(frame_turn(g)), q))
+            places.push(v3(v_dot(d, g.x), v_dot(d, g.y), v_dot(d, g.z)))
+        }
+        c.root.push(places[0])
+        c.turns.push(turns)
+        c.places.push(places)
+    }
+    c
+}
+
+/// On from `a` and off at `b`, in `soft` seconds.
+priv fn held_on(t: f32, a: f32, b: f32, soft: f32) -> f32 { sstep(a, a + soft, t) - sstep(b, b + soft, t) }
+
+/// A blink that begins at `at`: down in 80 ms, up in 160.
+priv fn blinked(t: f32, at: f32) -> f32 { sstep(at, at + 0.08, t) * sstep(at + 0.24, at + 0.08, t) }
+
+/// How far each shape of her face is on, `t` seconds into eight: at ease, or trying everything out.
+priv fn vale_mimic(names: [str], t: f32, much: bool) -> Vec<f32> {
+    let on: Vec<(str, f32)> = []
+    if !much {
+        let lids = blinked(t, 1.4) + blinked(t, 4.1) + blinked(t, 4.5) + blinked(t, 6.9)
+        let smile = held_on(t, 2.2, 5.6, 1.1)
+        let aside = held_on(t, 5.1, 6.4, 0.10)
+        on = [("eyeBlink", lids), ("mouthSmile", 0.34 * smile), ("cheekSquint", 0.18 * smile), ("eyeLookOutLeft", 0.3 * aside), ("eyeLookInRight", 0.3 * aside)]
+    } else {
+        let smile = held_on(t, 0.2, 1.7, 0.35)
+        // words: the jaw a few times a second, the lips now wide, now round
+        let talk = held_on(t, 2.1, 4.9, 0.12)
+        let jaw = talk * std.f32.max(0.0, 0.16 + 0.17 * (27.0 * t).sin() + 0.10 * (16.3 * t + 1.0).sin())
+        let round = talk * std.f32.max(0.0, (7.1 * t).sin())
+        let wide = talk * std.f32.max(0.0, -(7.1 * t).sin())
+        let awe = held_on(t, 5.1, 6.0, 0.18)
+        let wink = held_on(t, 7.05, 7.4, 0.10)
+        on = [("mouthSmile", 0.75 * smile + 0.16 * wide), ("cheekSquint", 0.5 * smile), ("eyeSquint", 0.25 * smile),
+            ("jawOpen", jaw + 0.38 * awe), ("mouthFunnel", 0.35 * round), ("mouthPucker", 0.30 * round), ("mouthStretch", 0.22 * wide),
+            ("browInnerUp", 0.85 * awe + 0.15 * talk), ("browOuterUp", 0.7 * awe), ("eyeWide", 0.6 * awe),
+            ("eyeLookOutLeft", 0.6 * held_on(t, 6.3, 6.55, 0.06)), ("eyeLookInRight", 0.6 * held_on(t, 6.3, 6.55, 0.06)),
+            ("eyeLookInLeft", 0.6 * held_on(t, 6.65, 6.9, 0.06)), ("eyeLookOutRight", 0.6 * held_on(t, 6.65, 6.9, 0.06)),
+            ("eyeBlinkLeft", wink), ("mouthSmileLeft", 0.5 * held_on(t, 7.0, 7.5, 0.18)), ("cheekSquintLeft", 0.5 * wink),
+            ("eyeBlink", blinked(t, 1.95) + blinked(t, 3.6) + blinked(t, 6.12))]
+    }
+    let out: Vec<f32> = []
+    for n in names {
+        let sum: f32 = 0.0
+        for q in on { if n == q.0 || n == "${q.0}Left" || n == "${q.0}Right" { sum += q.1 } }
+        out.push(std.f32.clamp(sum, 0.0, 1.0))
+    }
+    out
+}
+
+/// At ease: as on her sheets at the start and end of the eight seconds, and breathing.
+priv fn at_ease(rig: Rig, t: f32) -> Vec<Bend> fails { Err } {
+    let across = v3(1.0, 0.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let out = vale_pose(rig)?
+    let breath = 0.5 - 0.5 * (1.5707963 * t).cos()
+    let round = 0.7853982 * t
+    out.push(Bend { bone: "spine_03", axis: across, deg: 1.0 * breath })
+    out.push(Bend { bone: "spine_05", axis: across, deg: 0.8 * breath })
+    out.push(Bend { bone: "spine_02", axis: v3(0.0, 1.0, 0.0), deg: 0.9 * round.sin() })
+    out.push(Bend { bone: "neck_01", axis: across, deg: -1.2 * breath })
+    out.push(Bend { bone: "head", axis: up, deg: 5.0 * round.sin() })
+    out.push(Bend { bone: "head", axis: across, deg: 1.5 * (2.0 * round).sin() })
+    for side in [("_r", 1.0f32), ("_l", -1.0)] {
+        out.push(Bend { bone: "clavicle${side.0}", axis: v3(0.0, 1.0, 0.0), deg: -0.9 * breath * side.1 })
+        out.push(Bend { bone: "lowerarm${side.0}", axis: across, deg: 1.5 * breath })
+    }
+    out
+}
+
+/// All her clips; `names` are the shapes of her face.
+priv fn vale_clips(p: Sitter, d: ValeDressed, rig: Rig, names: [str]) -> Vec<Clip> needs { std.tasks.Tasks } fails { Err } {
+    let lifts = run_lifts(p, d)?
+    let none: [Vec3; 2] = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)]
+    let out: Vec<Clip> = []
+    for act in [("stand", 240u64), ("face", 240), ("run", 23), ("squat", 90), ("dance", 64)] {
+        let bends: Vec<Vec<Bend>> = []
+        let gone: Vec<Vec3> = []
+        let shapes: Vec<Vec<f32>> = []
+        for i in 0..act.1 {
+            let u = i.to_f32() / act.1.to_f32()
+            let t = i.to_f32() / ACT_FPS
+            if act.0 == "stand" || act.0 == "face" {
+                bends.push(at_ease(p.rig, t)?)
+                gone.push(none[0])
+                if names.len() > 0 { shapes.push(vale_mimic(names, t, act.0 == "face")) }
+                continue
+            }
+            // no shapes here: the engine blinks by itself
+            let m = if act.0 == "run" { running(p.rig, u)? }
+                else if act.0 == "squat" { squat(p.rig, ease(0.02, 0.44, u) - ease(0.54, 0.96, u), 0.0)? }
+                else { side_step(p.rig, 4.0 * u, 1.0)? }
+            gone.push(if act.0 == "run" { v3(0.0, 0.0, run_lift(lifts, 0.75 * u)) } else { m.gone })
+            bends.push(m.bends.clone())
+        }
+        let all = std.tasks.par_map(bends, { b =>
+            let f = with_bust(stand_soft(p.rig, d.soft, b), d.bust, none)
+            [stiff(f[i], rig.bones[i].rest) for i in 0..f.len()]
+        })
+        out.push(clip_of(act.0, rig, all, gone, move shapes))
+    }
+    out
+}
+
+test "her face is at rest where a clip begins and ends, and moves between" {
+    let names: Vec<str> = ["eyeBlinkLeft", "jawOpen", "mouthSmileRight"]
+    for much in [false, true] {
+        for t in [0.0f32, 8.0] { for w in vale_mimic(names, t, much) { assert(w < 0.001) } }
+        let most: Vec<f32> = [0.0, 0.0, 0.0]
+        for i in 0..240u64 { let w = vale_mimic(names, i.to_f32() / 30.0, much); for k in 0..3 { most[k] = std.f32.max(most[k], w[k]) } }
+        assert(most[0] > 0.9 && most[2] > 0.3 && (most[1] > 0.3) == much)
+    }
+}
