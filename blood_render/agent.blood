@@ -42,7 +42,7 @@ pub fn schema_json() -> str {
     sb.push("    \"person\": \"person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle|--weight|--height|--proportions|--african|--asian|--caucasian 0..1] [--wear tee|skirt|pattern.json ...] [--out person.png]\",\n")
     sb.push("    \"shape-hair\": \"shape-hair <hair.obj> <head.obj> [--count 60000] [--color r,g,b] [--out DIR]\",\n")
     sb.push("    \"hair\": \"hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\",\n")
-    sb.push("    \"studio\": \"studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]\",\n")
+    sb.push("    \"studio\": \"studio <parts-dir or a finished person, see people.blood> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]\",\n")
     sb.push("    \"pack-faces\": \"pack-faces <FaceXModel-dir> <faces.bin>\",\n")
     sb.push("    \"carry\": \"carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin [--cues rhubarb.json|line.wav]] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]\",\n")
     sb.push("    \"bra\": \"bra list | info <preset> [--json] | score --cut X --body B --side S --strap T --hard H [--w-tight 15] [--w-hard 30] | render <preset> [--out bra.png] [--size 512]\",\n")

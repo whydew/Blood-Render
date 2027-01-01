@@ -1,5 +1,11 @@
 # Status
 
+## 2027-01-01: people of ue5-human-kit in the studio
+
+- `studio` photographs a finished person from another tool (`people.blood`). ue5-human-kit uses it to show a person in seconds, before Unreal.
+- Checked: a woman and a man of the kit, face and figure, laid beside their Unreal pictures.
+- Open: clear glass is not drawn and metal is lit like cloth.
+
 ## 2027-01-01: a server for AI clients
 
 - `blood_render.exe mcp` (`mcp.blood`) lets an MCP client list and run the commands of blood_render and Place and get the pictures back. Checked with the official Python MCP SDK as the client, see [README](README.md#use-it-from-an-ai-client).

@@ -362,6 +362,15 @@ First copy `ue_bridge/BloodMotion` into the project's `Plugins` folder and build
 
 Her skeleton has the names and rest pose of Epic's, so animations made for the Mannequin or a MetaHuman play on her. Import those first: `line_up.py` marks their skeletons as compatible. Judge hair and soft motion in play, because the editor's viewport skips frames.
 
+## Finished people from other tools
+
+```powershell
+.\blood_render.exe studio people --who <who> --sheet bust --ss 3 --lights 60 --out face.png     # front, three-quarter and profile
+.\blood_render.exe studio people --who <who> --sheet body --ss 2 --lights 40 --out figure.png   # four standing figures
+```
+
+`studio` also photographs a whole person as they are, without a look file: skin, eyes, clothes, accessories and single hairs. It does so when the folder has `<who>_all_v.bin`. [ue5-human-kit](https://github.com/Steve524/ue5-human-kit) writes such a folder with its `look` command; the top of [`people.blood`](people.blood) says what is in it, so any other tool can too. Clear glass is not drawn.
+
 ## Fitted characters
 
 Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their painted maps. The folder can be anywhere and is not in this repository.
@@ -537,6 +546,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `fiber.blood` | How hair scatters light |
 | `studio.blood` | Renderer for `studio`: area lights, shadows, skin, eyes, hair, cloth, nails |
 | `studio_view.blood` | Opens any fitted `studio` character in Blood Review |
+| `people.blood` | `studio` for a finished person from another tool, given as one part with its pictures and hairs |
 | `sheet.blood` | The body and portrait sheets: parts, the look applied to them, cameras |
 | `drawn_hair.blood` | Single hairs grown over outlines read from head drawings |
 | `layered.blood` | Loose untied hair falling in locks over the skull |
