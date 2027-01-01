@@ -1,0 +1,478 @@
+namespace place
+
+// The OpenPBR surface for a stuff that asks for it: tinted metal edges, a varnish that colours and darkens what it covers, cloth fuzz,
+// dull scattering and solid glass. A stuff without `open` never comes here.
+//
+// Ported from adobe/openpbr-bsdf at 38f6f0d (Apache-2.0 licence, Copyright 2026 Adobe), impl/: openpbr_diffuse_lobe.h (EON),
+// openpbr_fuzz_lobe.h and data/openpbr_ltc_data.h (the fuzz of Zeltner, Burley and Chiang), openpbr_coating_lobe.h and openpbr_bsdf.h
+// (how a varnish hides, widens, tints and darkens), openpbr_microfacet_multiple_scattering_lobes.h (light lost between facets of metal),
+// and from tunabrain/tungsten at 88ea020 (zlib licence, Copyright 2014 Benedikt Bitterli), src/core/bsdfs/RoughDielectricBsdf.cpp and
+// Fresnel.hpp (rough glass). Changes: one small table of how much GGX returns (head-on and at the edge) is worked out at the start
+// instead of the repo's stored ones; what lies under a layer is dimmed by what the layer returns both ways, so that light may be followed
+// from either end; fuzz is the mean of both ways for the same reason, with its return summed anew; the fuzz table is kept to 10 bits
+// a number. Glass facets are picked as the eye sees them (Heitz 2018), not by tungsten's wider lobe. Left out: thin films,
+// scattering inside, colour spread by glass, brushed directions, and varnish or fuzz on glass.
+
+/// What OpenPBR adds to a stuff. The stuff's own `spec`, `coat`, `coat_rough` and `sheen` (how much fuzz) still count.
+@derive(Copy)
+pub struct Open {
+    pub edge: Vec3 = v3(1.0, 1.0, 1.0)          // metal: its colour at the edge, times the ordinary one; other stuff: tint of the shine
+    pub coat_color: Vec3 = v3(1.0, 1.0, 1.0)    // what varnish leaves of light that goes in and out again
+    pub coat_ior: f32 = 1.6
+    pub fuzz_color: Vec3 = v3(1.0, 1.0, 1.0)
+    pub fuzz_rough: f32 = 0.5
+    pub clear: f32 = 0.0                        // 1: solid glass or water; the mesh must be closed
+    pub ior: f32 = 1.5
+    pub clear_color: Vec3 = v3(1.0, 1.0, 1.0)   // what is left after `clear_depth` metres, or after the whole thing if that is 0
+    pub clear_depth: f32 = 0.0
+    pub dull: f32 = 0.0                         // 1: scatters like dust or clay, flat to the edge
+}
+
+/// For a .pm file: the fields above in order.
+pub fn open_line(o: Open) -> str {
+    "${show3(o.edge)};${show3(o.coat_color)};${o.coat_ior};${show3(o.fuzz_color)};${o.fuzz_rough};${o.clear};${o.ior};${show3(o.clear_color)};${o.clear_depth};${o.dull}"
+}
+pub fn open_of(line: str) -> Option<Open> {
+    let q = line.split(";")
+    if q.len() != 10 { return .None }
+    .Some(Open { edge: v3_of(q[0]), coat_color: v3_of(q[1]), coat_ior: f_of(q[2]), fuzz_color: v3_of(q[3]), fuzz_rough: f_of(q[4]), clear: f_of(q[5]), ior: f_of(q[6]), clear_color: v3_of(q[7]), clear_depth: f_of(q[8]), dull: f_of(q[9]) })
+}
+
+/// The same for scene.json, with a comma before it; nothing where there is none.
+pub fn open_json(o: Option<Open>) -> str {
+    if o is .Some(o) { ",\"open\":{\"edge\":${js3(o.edge)},\"coat_color\":${js3(o.coat_color)},\"coat_ior\":${o.coat_ior},\"fuzz_color\":${js3(o.fuzz_color)},\"fuzz_rough\":${o.fuzz_rough},\"clear\":${o.clear},\"ior\":${o.ior},\"clear_color\":${js3(o.clear_color)},\"clear_depth\":${o.clear_depth},\"dull\":${o.dull}}" } else { "" }
+}
+
+const OPEN_N: u64 = 32
+
+/// How much a rough mirror returns by cosine and roughness, times f0 (x), at the edge (y) and times the dip at 82 degrees (z); the same
+/// over all directions; and how much fuzz returns.
+pub struct OpenTable { gloss: Vec<Vec3>, mean: Vec<Vec3>, fuzz: Vec<f32> }
+
+/// From a table of 32 rows by 32: rows by `r`, along by `c`, both 0..1.
+@inline
+priv fn open_read(t: [Vec3], c: f32, r: f32) -> Vec3 {
+    let x = sat(c) * 31.0
+    let y = sat(r) * 31.0
+    let i = std.num.min(x.to_u64(), 30)
+    let j = std.num.min(y.to_u64(), 30)
+    let fx = x - num(i)
+    let k = j * OPEN_N + i
+    mix3(mix3(t[k], t[k + 1], fx), mix3(t[k + OPEN_N], t[k + OPEN_N + 1], fx), y - num(j))
+}
+@inline
+priv fn open_gloss(t: OpenTable, c: f32, r: f32) -> Vec3 { open_read(t.gloss, sat(c).sqrt(), r) }
+@inline
+priv fn open_mean(t: OpenTable, r: f32) -> Vec3 {
+    let y = sat(r) * 31.0
+    let j = std.num.min(y.to_u64(), 30)
+    mix3(t.mean[j], t.mean[j + 1], y - num(j))
+}
+
+priv fn fuzz_one(k: u64) -> Vec3 {
+    let q = OPEN_FUZZ[k]
+    let a = (q >> 20).to_f32() / 1023.0
+    v3(a * a * 0.9, ((q >> 10) & 1023).to_f32() / 1023.0 * 0.2 - 0.19, (q & 1023).to_f32() / 1023.0 * 0.76)
+}
+priv fn fuzz_row(c: f32, r: f32) -> Vec3 {
+    let x = sat(c) * 31.0
+    let y = sat(r) * 31.0
+    let i = std.num.min(x.to_u64(), 30)
+    let j = std.num.min(y.to_u64(), 30)
+    let fx = x - num(i)
+    let k = j * OPEN_N + i
+    mix3(mix3(fuzz_one(k), fuzz_one(k + 1), fx), mix3(fuzz_one(k + OPEN_N), fuzz_one(k + OPEN_N + 1), fx), y - num(j))
+}
+/// Light from `l` to `v` by fuzz, as the repo has it, over the cosine of `l`. `vl` is the cosine between them.
+priv fn fuzz_way(nv: f32, nl: f32, vl: f32, r: f32) -> f32 {
+    let q = fuzz_row(nv, r)
+    let x = (vl - nv * nl) / most(1e-4, (1.0 - nv * nv)).sqrt()
+    let yy = most(0.0, 1.0 - nl * nl - x * x)
+    let wx = q.x * x + q.y * nl
+    let len = wx * wx + q.x * q.x * yy + nl * nl
+    if len <= 0.0 { return 0.0 }
+    let k = q.x / len
+    q.z * k * k / PI
+}
+/// The same from either end.
+priv fn fuzz_both(nv: f32, nl: f32, vl: f32, r: f32) -> f32 { 0.5 * (fuzz_way(nv, nl, vl, r) + fuzz_way(nl, nv, vl, r)) }
+priv fn fuzz_back(t: OpenTable, c: f32, r: f32) -> f32 {
+    let x = sat(c).sqrt() * 31.0
+    let y = sat(r) * 31.0
+    let i = std.num.min(x.to_u64(), 30)
+    let j = std.num.min(y.to_u64(), 30)
+    let k = j * OPEN_N + i
+    mix(mix(t.fuzz[k], t.fuzz[k + 1], x - num(i)), mix(t.fuzz[k + OPEN_N], t.fuzz[k + OPEN_N + 1], x - num(i)), y - num(j))
+}
+
+/// A facet of a surface as rough as `a` that `v` can see (Heitz 2018), in the frame of its normal.
+pub fn facet_seen(q: Vec3, a: f32, r1: f32, r2: f32) -> Vec3 {
+    let vh = norm(v3(a * q.x, a * q.y, q.z))
+    let len = vh.x * vh.x + vh.y * vh.y
+    let t1 = if len > 0.0 { scale(v3(-vh.y, vh.x, 0.0), 1.0 / len.sqrt()) } else { v3(1.0, 0.0, 0.0) }
+    let t2 = cross(vh, t1)
+    let rr = r1.sqrt()
+    let p1 = rr * r2.cos()
+    let p2 = rr * r2.sin()
+    let k = 0.5 * (1.0 + vh.z)
+    p2 = (1.0 - k) * most(0.0, 1.0 - p1 * p1).sqrt() + k * p2
+    let m = add(add(scale(t1, p1), scale(t2, p2)), scale(vh, most(0.0, 1.0 - p1 * p1 - p2 * p2).sqrt()))
+    norm(v3(a * m.x, a * m.y, most(1e-6, m.z)))
+}
+
+pub fn open_table() -> OpenTable {
+    let t = OpenTable { gloss: Vec.with_capacity(OPEN_N * OPEN_N), mean: Vec.with_capacity(OPEN_N), fuzz: Vec.with_capacity(OPEN_N * OPEN_N) }
+    for j in 0..OPEN_N {
+        let r = num(j) / 31.0
+        let a = most(r * r, 0.0009)
+        for i in 0..OPEN_N {
+            let c = most(num(i * i) / 961.0, 5e-4)
+            let v = v3((1.0 - c * c).sqrt(), 0.0, c)
+            let sum = v3(0.0, 0.0, 0.0)
+            let fuzz: f32 = 0.0
+            for q in 0..256u32 {
+                let e = even_group(q, 0, 7)
+                let u = even_read(e, 0)
+                let turn = even_read(e, 1) * TAU
+                let h = facet_seen(v, a, u, turn)
+                let vh = dot(v, h)
+                let lz = 2.0 * vh * h.z - c
+                if lz > 0.0 {
+                    let g = ggx_g1(lz, a)
+                    let m = sat(1.0 - vh)
+                    let f = fifth(vh)
+                    sum = add(sum, v3(g, g * f, g * vh * f * m))
+                }
+                // fuzz by plain cosine
+                let z = most((1.0 - u).sqrt(), 1e-3)
+                let s = u.sqrt()
+                fuzz += PI * fuzz_both(c, z, v.x * s * turn.cos() + c * z, r)
+            }
+            t.gloss.push(scale(sum, 1.0 / 256.0))
+            t.fuzz.push(least(1.0, fuzz / 256.0))
+        }
+        // over all directions: the cosine runs as the square of the place in the table
+        let sum = v3(0.0, 0.0, 0.0)
+        for i in 0..256u64 {
+            let x = (num(i) + 0.5) / 256.0
+            let c = x * x
+            sum = add(sum, scale(open_read_row(t.gloss, j, x), 4.0 * c * x / 256.0))
+        }
+        t.mean.push(sum)
+    }
+    t
+}
+priv fn open_read_row(t: [Vec3], j: u64, x: f32) -> Vec3 {
+    let i = std.num.min((x * 31.0).to_u64(), 30)
+    mix3(t[j * OPEN_N + i], t[j * OPEN_N + i + 1], x * 31.0 - num(i))
+}
+
+/// The plain numbers of a place.
+@derive(Copy)
+pub struct OpenSpot { base: Vec3, rough: f32, metal: f32, spec: f32, coat: f32, coat_rough: f32, sheen: f32, through: f32, o: Open }
+
+/// What does not change with where light comes from, for one place and one look at it.
+@derive(Copy)
+pub struct OpenView {
+    s: OpenSpot         // `rough` as the varnish leaves it
+    nv: f32
+    vary: Vec3          // tint of the varnish on the way out, and its darkening
+    f0: f32             // head on and at the edge
+    f90: f32
+    metal0: Vec3
+    dip: Vec3
+    lost: Vec3          // light that metal gives back after more than one facet
+    coat0: f32
+    tc: f32             // what the varnish and the shine let through
+    ts: f32
+    under: f32          // of both, over all directions
+    fuzz: f32
+}
+
+@inline
+priv fn open_f0(ior: f32) -> f32 { let q = (ior - 1.0) / (ior + 1.0); q * q }
+@inline
+priv fn open_gives(t: Vec3, f0: f32, f90: f32) -> f32 { f0 * (t.x - t.y) + f90 * t.y }
+priv fn open_tint(o: Open, w: f32, c: f32) -> Vec3 {
+    if w <= 0.0 || (o.coat_color.x >= 1.0 && o.coat_color.y >= 1.0 && o.coat_color.z >= 1.0) { return v3(1.0, 1.0, 1.0) }
+    let inside = (1.0 - (1.0 - c * c) / (o.coat_ior * o.coat_ior)).sqrt()
+    let e = 0.5 / most(inside, 0.1)
+    mix3(v3(1.0, 1.0, 1.0), v3(powf(o.coat_color.x, e), powf(o.coat_color.y, e), powf(o.coat_color.z, e)), w)
+}
+/// Diffuse light that a varnish sends down again makes what is under it darker and richer.
+priv fn open_dark(albedo: f32, k: f32, w: f32) -> f32 { mix(1.0, (1.0 - k) / (1.0 - k * least(albedo, 1.0)), w) }
+
+pub fn open_view(t: OpenTable, from: OpenSpot, nv: f32) -> OpenView {
+    let s = from
+    let w = s.coat
+    let ci = most(s.o.coat_ior, 1.0)
+    // what varnish touches is less unlike it than air
+    let ratio = mix(s.o.ior, most(s.o.ior / ci, ci / s.o.ior), w)
+    let f0 = least(1.0, open_f0(ratio) * 2.0 * s.spec)
+    let f90 = sat(f0 * 50.0)
+    let whole = least(1.0, 2.0 * s.spec)
+    let wide = s.rough * s.rough * s.rough * s.rough + (1.0 - 1.0 / ci) * s.coat_rough * s.coat_rough * s.coat_rough * s.coat_rough
+    s.rough = mix(s.rough, least(1.0, wide.sqrt().sqrt()), w)
+    let g = open_gloss(t, nv, s.rough)
+    let gm = open_mean(t, s.rough)
+    let coat0 = open_f0(ci)
+    let tc = 1.0 - w * open_gives(open_gloss(t, nv, s.coat_rough), coat0, 1.0)
+    let tcm = 1.0 - w * open_gives(open_mean(t, s.coat_rough), coat0, 1.0)
+    let ones = v3(1.0, 1.0, 1.0)
+    let edge = add(s.base, scale(sub(ones, s.base), 0.46266))          // (6/7)^5
+    let dip = scale(times(edge, sub(ones, s.o.edge)), 17.65138)         // over (1/7)(6/7)^6
+    let mean = sub(add(s.base, scale(sub(ones, s.base), 1.0 / 21.0)), scale(dip, 1.0 / 126.0))
+    let lost = scale(times(mean, mean), whole * s.metal * (1.0 - g.x) / most(1e-4, PI * (1.0 - gm.x)))
+    let back = open_gives(gm, f0, f90)
+    let k = 0.0
+    if w > 0.0 {
+        let ks = (ci - 1.0) / (4.08567 + 1.00071 * ci)
+        k = mix(ks, 1.0 - (1.0 - ks) / (ci * ci), s.rough)
+    }
+    let all = add(scale(mean, s.metal), scale(add(v3(back, back, back), scale(s.base, 1.0 - back)), 1.0 - s.metal))
+    let dark = v3(open_dark(all.x, k, w), open_dark(all.y, k, w), open_dark(all.z, k, w))
+    OpenView {
+        s, nv, vary: times(dark, open_tint(s.o, w, nv)), f0, f90, metal0: s.base, dip, lost, coat0, tc,
+        ts: 1.0 - open_gives(g, f0, f90), under: tcm * (1.0 - back),
+        fuzz: 1.0 - s.sheen * (if s.sheen > 0.0 { fuzz_back(t, nv, s.o.fuzz_rough) } else { 0.0 }),
+    }
+}
+
+/// How often to look for the next way by varnish, shine, scattering and the back.
+pub fn open_shares(q: OpenView) -> Shares {
+    let s = q.s
+    let lum = (s.base.x + s.base.y + s.base.z) / 3.0
+    let a = Shares {
+        coat: 1.0 - q.tc,
+        spec: most(0.05, q.tc * mix(1.0 - q.ts, lum + (1.0 - lum) * fifth(q.nv), s.metal)),
+        diff: lum * (1.0 - s.metal) * (1.0 - s.through) + s.sheen * 0.3,
+        back: lum * (1.0 - s.metal) * s.through,
+    }
+    let sum = 1.0 / (a.coat + a.spec + a.diff + a.back)
+    Shares { coat: a.coat * sum, spec: a.spec * sum, diff: a.diff * sum, back: a.back * sum }
+}
+
+/// Oren and Nayar's scattering that keeps all light (Portsmouth, Kutz and Hill), without the cosine.
+priv fn open_dust(rho: Vec3, r: f32, nv: f32, nl: f32, vl: f32) -> Vec3 {
+    if r <= 0.0 { return scale(rho, 1.0 / PI) }
+    let af = 1.0 / (1.0 + 0.28779341 * r)
+    let s = vl - nv * nl
+    let one = af * (1.0 + r * (if s > 0.0 { s / most(nl, nv) } else { s }))
+    let mean = af * (1.0 + 0.07248821 * r)
+    let more = most(1e-7, 1.0 - open_dust_back(nv, r, af)) * most(1e-7, 1.0 - open_dust_back(nl, r, af)) / most(1e-7, 1.0 - mean) * mean
+    v3((rho.x * one + rho.x * rho.x * more / (1.0 - rho.x * (1.0 - mean))) / PI,
+       (rho.y * one + rho.y * rho.y * more / (1.0 - rho.y * (1.0 - mean))) / PI,
+       (rho.z * one + rho.z * rho.z * more / (1.0 - rho.z * (1.0 - mean))) / PI)
+}
+@inline
+priv fn open_dust_back(c: f32, r: f32, af: f32) -> f32 {
+    let m = 1.0 - c
+    (1.0 + r * m * (0.0571085289 + m * (0.491881867 + m * (-0.332181442 + m * 0.0714429953)))) * af
+}
+
+/// Light from `l` on to `v` times the cosine, scattered and mirrored, and how likely `bounce` picks `l`. `nl` under 0: from the back.
+pub fn open_lit(t: OpenTable, q: OpenView, sh: Shares, nl: f32, nh: f32, vh: f32) -> (Vec3, Vec3, f32) {
+    let s = q.s
+    let nv = q.nv
+    let c = nl.abs()
+    let gl = open_gloss(t, c, s.rough)
+    let tcl = 1.0 - s.coat * (if s.coat > 0.0 { open_gives(open_gloss(t, c, s.coat_rough), q.coat0, 1.0) } else { 0.0 })
+    let tsl = 1.0 - open_gives(gl, q.f0, q.f90)
+    let fuzz = if s.sheen > 0.0 { least(q.fuzz, 1.0 - s.sheen * fuzz_back(t, c, s.o.fuzz_rough)) } else { 1.0 }
+    let tint = scale(times(q.vary, open_tint(s.o, s.coat, c)), fuzz)
+    let under = (1.0 - s.metal) * q.tc * q.ts * tcl * tsl / most(1e-4, q.under)
+    if nl < 0.0 { return (scale(times(s.base, tint), s.through * under * c / PI), v3(0.0, 0.0, 0.0), sh.back * c / PI) }
+    let vl = 2.0 * vh * vh - 1.0
+    let scatter = scale(times(open_dust(s.base, s.o.dull, nv, nl, vl), tint), (1.0 - s.through) * under * nl)
+    let fc = fifth(vh)
+    let a = most(s.rough * s.rough, 0.0009)
+    let d = ggx_d(nh, a)
+    let gv = ggx_g1(nv, a)
+    let whole = least(1.0, 2.0 * s.spec)
+    let m = sub(mix3(q.metal0, v3(1.0, 1.0, 1.0), fc), scale(q.dip, vh * fc * (1.0 - vh)))
+    m = scale(v3(most(m.x, 0.0), most(m.y, 0.0), most(m.z, 0.0)), whole)
+    let f = mix3(scale(s.o.edge, q.f0 + (q.f90 - q.f0) * fc), m, s.metal)
+    let pdf = sh.spec * d * gv / (4.0 * nv) + sh.diff * nl / PI
+    let mirror = add(scale(f, d * gv * ggx_g1(nl, a) / (4.0 * nv)), scale(q.lost, (1.0 - gl.x) * nl))
+    mirror = scale(times(mirror, tint), least(q.tc, tcl))
+    if s.coat > 0.0 {
+        let b = most(s.coat_rough * s.coat_rough, 0.0009)
+        let e = ggx_d(nh, b) * ggx_g1(nv, b) / (4.0 * nv)
+        let k = s.coat * (q.coat0 + (1.0 - q.coat0) * fc) * e * ggx_g1(nl, b) * fuzz
+        pdf += sh.coat * e
+        mirror = add(mirror, v3(k, k, k))
+    }
+    if s.sheen > 0.0 { scatter = add(scatter, scale(s.o.fuzz_color, s.sheen * nl * fuzz_both(nv, nl, vl, s.o.fuzz_rough))) }
+    (scatter, mirror, pdf)
+}
+
+/// How much is mirrored where light meets something `eta` times as dense, at cosine `c`.
+pub fn glass_mirror(c: f32, eta: f32) -> f32 {
+    let s = (1.0 - c * c) / (eta * eta)
+    if s >= 1.0 { return 1.0 }
+    let t = (1.0 - s).sqrt()
+    let p = (c - eta * t) / (c + eta * t)
+    let q = (eta * c - t) / (eta * c + t)
+    0.5 * (p * p + q * q)
+}
+/// Solid glass: light from `l` on to `v` times the cosine, and how likely `glass_way` picks `l`. `n` is on the side of `v`; `eta` is how
+/// much denser the other side is. Brightness is not raised inside by eta squared: it goes back down where light comes out.
+pub fn glass_lit(n: Vec3, v: Vec3, l: Vec3, rough: f32, eta: f32) -> (f32, f32) {
+    let a = most(rough * rough, 0.0009)
+    let nv = most(1e-3, dot(n, v))
+    let nl = dot(n, l)
+    if nl == 0.0 { return (0.0, 0.0) }
+    let h = norm(add(v, if nl > 0.0 { l } else { scale(l, eta) }))
+    if dot(h, n) < 0.0 { h = scale(h, -1.0) }
+    let vh = dot(v, h)
+    let lh = dot(l, h)
+    if vh <= 0.0 || lh * nl <= 0.0 { return (0.0, 0.0) }
+    let f = glass_mirror(vh, eta)
+    let seen = ggx_d(dot(n, h), a) * ggx_g1(nv, a) / nv
+    let pdf = if nl > 0.0 { f * seen * 0.25 } else { let k = vh + eta * lh; (1.0 - f) * seen * vh * eta * eta * -lh / most(k * k, 1e-12) }
+    (pdf * ggx_g1(nl.abs(), a), pdf)
+}
+pub fn glass_way(n: Vec3, v: Vec3, rough: f32, eta: f32, pick: f32, r1: f32, turn: f32) -> Vec3 {
+    let e = axes(n)
+    let q = facet_seen(v3(dot(v, e.0), dot(v, e.1), most(1e-4, dot(v, n))), most(rough * rough, 0.0009), r1, turn * TAU)
+    let h = add(add(scale(e.0, q.x), scale(e.1, q.y)), scale(n, q.z))
+    let vh = dot(v, h)
+    if pick < glass_mirror(vh, eta) { return norm(sub(scale(h, 2.0 * vh), v)) }
+    let c = most(0.0, 1.0 - (1.0 - vh * vh) / (eta * eta)).sqrt()
+    norm(sub(scale(h, vh / eta - c), scale(v, 1.0 / eta)))
+}
+
+// The repo's fuzz table: rows by roughness, along by the cosine of the eye. Its a (as a root), b and return, 10 bits each.
+const OPEN_FUZZ: [u32; 1024] = [
+    0x080f3c00, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000,
+    0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000,
+    0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x096f004f, 0x08eeb801, 0x0e8e9400, 0x15be9800,
+    0x10dd3c00, 0x20fefc00, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000,
+    0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000,
+    0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x096e0e0b, 0x094f0483, 0x0bbf080e, 0x0d5ee002, 0x0f0ea801, 0x0f7e4c00, 0x109e9800, 0x113de800,
+    0x136e5800, 0x1efdfc00, 0x182df800, 0x1d6e0c00, 0x1a5e2c00, 0x1b7d8800, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000,
+    0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000,
+    0x0bdb46e9, 0x0d1ea191, 0x0d6f009e, 0x0daf0831, 0x0e3ef40d, 0x0f1ec004, 0x0fee8401, 0x10de4c01, 0x116e2800, 0x12fdd400, 0x157de000, 0x162dcc00,
+    0x160d9000, 0x17fda000, 0x192d4c00, 0x1a7cdc00, 0x1b1d2400, 0x19ccdc00, 0x239cbc00, 0x201cc000, 0x1d5bf400, 0x1e5c9c00, 0x251c7000, 0x29ccc400,
+    0x2a2c4c00, 0x2ded9000, 0x2d1d1c00, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x000f3000, 0x0db6ab54, 0x0f5cfa43, 0x102e9d50, 0x105ed8b0,
+    0x107ee850, 0x10bedc21, 0x112ec40d, 0x11dea406, 0x12de8003, 0x13de5001, 0x14fe2001, 0x15fdec01, 0x161dd000, 0x179d8c00, 0x18bd6400, 0x18fd3000,
+    0x1a6d1000, 0x1a3cf000, 0x1c5ca400, 0x1ddcac00, 0x1ecc8400, 0x1dfc6800, 0x212c6c00, 0x26bcb000, 0x257c8c00, 0x2a7cc800, 0x29cca000, 0x2bfd2c00,
+    0x2b7ca000, 0x2bfddc00, 0x28dcd000, 0x2dfee000, 0x0f326786, 0x113ac2ac, 0x12be2dd0, 0x137e712c, 0x13deb8b3, 0x143ec863, 0x148ec434, 0x150eb01b,
+    0x157e8c0e, 0x164e6c08, 0x16fe4004, 0x17ce0c03, 0x185de002, 0x18ddb401, 0x1a2d6401, 0x1a4d3c01, 0x1add0400, 0x1b8cac00, 0x1cac8800, 0x1cac8c00,
+    0x1e1c6400, 0x1efc8000, 0x1f8c3400, 0x20fc0c00, 0x21fc1400, 0x234c5400, 0x240bec00, 0x246c5000, 0x248c1800, 0x270c5400, 0x28cd1800, 0x29ff4800,
+    0x1090b39e, 0x12b81aea, 0x14ecf628, 0x164e058f, 0x173e5914, 0x17de78b5, 0x184e8071, 0x18be7845, 0x191e6029, 0x198e4c19, 0x19fe1c0f, 0x1a7de40a,
+    0x1afda806, 0x1b9d8004, 0x1c4d4c03, 0x1c9d1c02, 0x1cdce001, 0x1dac9401, 0x1e3c6401, 0x1ecc4c01, 0x1f6c3800, 0x204c2000, 0x20fc2000, 0x218c0c00,
+    0x22cbf000, 0x22ebb000, 0x242c1800, 0x254c3c00, 0x25bbf800, 0x281cac00, 0x283d4c00, 0x291ef400, 0x11f0c7a7, 0x14368f10, 0x16bb3a67, 0x188d41db,
+    0x19dde166, 0x1ace2104, 0x1b7e38b8, 0x1c0e407e, 0x1c7e3c55, 0x1cce2838, 0x1d2e1025, 0x1d7dec19, 0x1dedc011, 0x1e4d8c0c, 0x1ebd6808, 0x1f0d2c06,
+    0x1f6cf004, 0x200ca803, 0x208c4802, 0x20dc1c02, 0x214bf801, 0x21db7801, 0x228ba401, 0x22fb7801, 0x23bbb001, 0x244b3000, 0x253b5800, 0x25eb6800,
+    0x26ebd800, 0x27fc5c00, 0x292d1400, 0x298f5800, 0x13512fab, 0x15c4b329, 0x1858ba95, 0x1a7bf218, 0x1c0d41ac, 0x1d1db54c, 0x1dede4fd, 0x1e8dfcbc,
+    0x1f0e048a, 0x1f7e0063, 0x1fddf447, 0x202ddc32, 0x207dc024, 0x20cd981a, 0x210d7013, 0x214d400d, 0x21ad140a, 0x221ce407, 0x226cb006, 0x22fc6c04,
+    0x234c3803, 0x23bc0c03, 0x245b8c02, 0x24cb5802, 0x254b3401, 0x25db4401, 0x269b5001, 0x273b9801, 0x282bbc01, 0x28fc0c01, 0x29ed0400, 0x2a7f4400,
+    0x14e14bac, 0x1753333b, 0x19f6e2b7, 0x1c1a2e47, 0x1dcc3de4, 0x1f0d0d8b, 0x1fed713c, 0x209d9cf9, 0x211db4c0, 0x219dbc94, 0x21fdb870, 0x225db054,
+    0x229d983f, 0x22fd8030, 0x233d6424, 0x239d401b, 0x23dd1814, 0x242cf010, 0x247cc00c, 0x24cca009, 0x251c7407, 0x257c4006, 0x25fc1404, 0x266be004,
+    0x26ebbc03, 0x275bb002, 0x27fb8402, 0x289b8402, 0x294bd401, 0x2a1c1801, 0x2adcc001, 0x2b9f3401, 0x16810fac, 0x18f23b49, 0x1ba58ad4, 0x1da82e6e,
+    0x1f5a9a14, 0x20ac15bf, 0x21acc175, 0x226d1932, 0x22fd40f7, 0x237d5cc6, 0x23ed649d, 0x244d687c, 0x249d5c61, 0x24ed504c, 0x253d3c3c, 0x258d242f,
+    0x25dd0024, 0x261ce81c, 0x265cc016, 0x26aca012, 0x270c740e, 0x276c4c0b, 0x27bc2c09, 0x281c0c07, 0x288bf006, 0x28fbe005, 0x294bf004, 0x29ebe403,
+    0x2a7c1003, 0x2b3c2c02, 0x2becd402, 0x2cbf3402, 0x1830dbab, 0x1ab1ab53, 0x1d444aea, 0x1f36868e, 0x20c8aa3a, 0x222aa9ee, 0x233bc9a6, 0x240c6165,
+    0x24acb12b, 0x253ce0f8, 0x25acfccc, 0x260d08a7, 0x266d1088, 0x26bd0c6e, 0x270d0459, 0x274cf447, 0x279ce43a, 0x27dccc2e, 0x282cac25, 0x286c941e,
+    0x28bc7018, 0x290c5414, 0x296c3010, 0x29bc280d, 0x2a2c080b, 0x2a8bfc09, 0x2aebfc07, 0x2b4c1406, 0x2bcc3405, 0x2c4c7c04, 0x2d1cf004, 0x2dbf3403,
+    0x19d0dba9, 0x1c715f5a, 0x1ee356fd, 0x20b53ea9, 0x22471a5c, 0x2398de16, 0x24aa7dd2, 0x258b6d94, 0x263bf55a, 0x26cc4926, 0x273c78f9, 0x27ac98d2,
+    0x280ca8b0, 0x285cb493, 0x28acb47a, 0x28fcb065, 0x294ca854, 0x298c9c45, 0x29cc8c39, 0x2a0c782f, 0x2a5c6026, 0x2aac5020, 0x2afc341a, 0x2b4c2016,
+    0x2b9c1012, 0x2c0c040f, 0x2c6c080c, 0x2ccc180a, 0x2d3c4409, 0x2dac9007, 0x2e4d1006, 0x2eef3005, 0x1b90f7a8, 0x1e413761, 0x2072a30c, 0x22444ec0,
+    0x23c5ea7a, 0x25076237, 0x2618d9f8, 0x26fa31bc, 0x27baf987, 0x284b8153, 0x28cbd126, 0x292c08fd, 0x298c2cd8, 0x29ec40b8, 0x2a3c549d, 0x2a8c5885,
+    0x2acc5c71, 0x2b1c5c5f, 0x2b5c5450, 0x2b9c4c43, 0x2bec4438, 0x2c2c342f, 0x2c7c2828, 0x2cbc2021, 0x2d0c1c1c, 0x2d6c1418, 0x2dcc1414, 0x2e2c2c11,
+    0x2e9c540e, 0x2f0ca00c, 0x2f8d0c0a, 0x300f3009, 0x1d7127a8, 0x1ff11b67, 0x22123b19, 0x23c3a2d3, 0x25350293, 0x26764655, 0x2787761b, 0x2868a5e2,
+    0x2919bdad, 0x29ba7d7d, 0x2a3b014f, 0x2aab5d26, 0x2b0b9900, 0x2b6bc0df, 0x2bbbe0c1, 0x2c0bf8a7, 0x2c4c0490, 0x2c9c087c, 0x2cdc086b, 0x2d1c0c5c,
+    0x2d5c144e, 0x2dac1443, 0x2dec1039, 0x2e3c1031, 0x2e7c0c2a, 0x2ecc0c24, 0x2f2c201e, 0x2f7c381a, 0x2fdc6c16, 0x303cb013, 0x30bd3410, 0x312f2c0e,
+    0x1f515ba6, 0x21a1236c, 0x23b1ff24, 0x256332e5, 0x26c45aa9, 0x27f57a71, 0x28f68239, 0x29d77605, 0x2a886dd1, 0x2b2945a2, 0x2baa0576, 0x2c1a854d,
+    0x2c8ae527, 0x2cdb2905, 0x2d2b54e6, 0x2d7b84ca, 0x2dcba4b1, 0x2e0ba89c, 0x2e4bc088, 0x2e9bd076, 0x2edbdc67, 0x2f1be05a, 0x2f5bf04e, 0x2f9bf843,
+    0x2fec043a, 0x302c1032, 0x307c242c, 0x30cc4826, 0x311c7020, 0x317cc41c, 0x31dd3018, 0x324f3014, 0x212193a6, 0x23514370, 0x2561f32f, 0x26f2eaf5,
+    0x2843eabd, 0x2974ea89, 0x2a65d256, 0x2b46a624, 0x2bf769f4, 0x2c9825c6, 0x2d18d59b, 0x2d897d73, 0x2dfa154c, 0x2e5a792a, 0x2eaab10b, 0x2efaf8ee,
+    0x2f3b2cd4, 0x2f8b58bc, 0x2fcb6ca7, 0x300b8094, 0x304b9c82, 0x308bac73, 0x30cbc465, 0x310be059, 0x313bec4e, 0x318c0c44, 0x31cc1c3c, 0x321c4435,
+    0x325c802e, 0x32acd028, 0x330d6023, 0x335f341e, 0x22e1d3a6, 0x25018375, 0x27120339, 0x2892d304, 0x29d3b2d1, 0x2af48ea0, 0x2be55a70, 0x2cb61640,
+    0x2d66c212, 0x2e0765e7, 0x2e8801bd, 0x2f088d96, 0x2f691171, 0x2fc9954f, 0x301a0d2e, 0x306a5512, 0x30aa98f7, 0x30faccde, 0x313b00c8, 0x317b2cb3,
+    0x31bb60a0, 0x31eb7c8f, 0x322ba07f, 0x326bbc71, 0x329bd865, 0x32dbf05a, 0x331c204f, 0x335c4847, 0x339c8c3e, 0x33ecec37, 0x342d7030, 0x347f342a,
+    0x24a22ba7, 0x26c1d37a, 0x28b23343, 0x2a32db11, 0x2b639ee2, 0x2c745ab4, 0x2d650e87, 0x2e25be5b, 0x2ed6562f, 0x2f76ea06, 0x2ff76dde, 0x3077edb8,
+    0x30d86594, 0x3138dd71, 0x31894951, 0x31d99d34, 0x3219ed19, 0x326a4cff, 0x329a7ce9, 0x32dabcd3, 0x331b04bf, 0x335b34ac, 0x338b689b, 0x33cb908c,
+    0x33fbb47e, 0x342be472, 0x346c1866, 0x349c485b, 0x34dc9452, 0x350ce849, 0x354d7841, 0x359f3439, 0x267293a9, 0x2872377f, 0x2a627b4b, 0x2bd3071d,
+    0x2cf3aaf1, 0x2df456c7, 0x2ed4f69d, 0x2f958e73, 0x30461a4a, 0x30d6a223, 0x316719fd, 0x31d78dd8, 0x3237f5b5, 0x32985993, 0x32e8bd73, 0x33391556,
+    0x3389653b, 0x33c9bd21, 0x3409fd0a, 0x343a44f3, 0x347a9cde, 0x34aae0cb, 0x34db20b9, 0x351b60a8, 0x354b9499, 0x357bcc8c, 0x35abf47f, 0x35dc4873,
+    0x360c9c68, 0x363cf45e, 0x366d8454, 0x36af304b, 0x283307ab, 0x2a32af84, 0x2c02df54, 0x2d735b2a, 0x2e93e701, 0x2f8476d9, 0x305506b2, 0x31058e8a,
+    0x31a61265, 0x32368a3f, 0x32b6f61a, 0x332759f6, 0x3387bdd4, 0x33e815b4, 0x34386d95, 0x3488c178, 0x34c9155d, 0x35096143, 0x3549a92b, 0x3589ed15,
+    0x35ba34ff, 0x35ea7ceb, 0x362ac4d8, 0x365b0cc7, 0x368b54b6, 0x36ab90a8, 0x36dbdc9a, 0x370c308d, 0x373c9480, 0x375cf476, 0x377d886b, 0x37af3061,
+    0x2a0393ae, 0x2bf3438a, 0x2db3675d, 0x2f13cf36, 0x30244710, 0x3114c6ea, 0x31d546c6, 0x3275baa1, 0x33162e7d, 0x33969659, 0x3406fe36, 0x34675613,
+    0x34c7b1f3, 0x352805d4, 0x357851b5, 0x35b8a199, 0x35f8e97d, 0x36393965, 0x36797d4c, 0x36a9c536, 0x36ea0520, 0x371a490b, 0x374a8cf8, 0x377ad0e7,
+    0x379b1cd5, 0x37cb60c6, 0x37fbb0b7, 0x381c08aa, 0x384c749c, 0x386cf090, 0x388d9484, 0x38af3079, 0x2bd433b2, 0x2db3ef91, 0x2f640f67, 0x30b46342,
+    0x31b4cb1e, 0x32953afb, 0x3345a6d9, 0x33e60eb6, 0x34767293, 0x34e6d272, 0x35572e51, 0x35b77e30, 0x3607d211, 0x365819f2, 0x369861d5, 0x36d8adb9,
+    0x3718ed9e, 0x37593185, 0x3789756d, 0x37b9b957, 0x37e9f941, 0x381a3d2c, 0x384a7d19, 0x387ac106, 0x38ab08f5, 0x38cb54e5, 0x38eba4d6, 0x391c00c8,
+    0x393c64ba, 0x395ce0ad, 0x397d88a0, 0x399f3094, 0x2da4efb7, 0x2f64bb97, 0x3114d370, 0x32451f4e, 0x3345772d, 0x3415d70d, 0x34b62eeb, 0x35568acb,
+    0x35c6e2aa, 0x3637368a, 0x3697826a, 0x36f7ce4b, 0x3738122c, 0x3788560f, 0x37c899f3, 0x37f8d9d8, 0x383919be, 0x386955a5, 0x3899958e, 0x38c9d577,
+    0x38ea1162, 0x391a554e, 0x393a913a, 0x396ad528, 0x398b1916, 0x39ab6906, 0x39cbb4f6, 0x39fc0ce7, 0x3a1c70d9, 0x3a3ce8cb, 0x3a4d90bf, 0x3a7f30b2,
+    0x2f75cfbb, 0x3115a39f, 0x32a5bb7a, 0x33d5f75a, 0x34b6433b, 0x3576931c, 0x3616defd, 0x36a72ade, 0x371772bf, 0x3777baa1, 0x37d7fe82, 0x38283e65,
+    0x38687a48, 0x38a8b62b, 0x38d8f210, 0x391925f5, 0x394961dd, 0x39699dc5, 0x3999d9ae, 0x39ba1198, 0x39ea4982, 0x3a0a856e, 0x3a2ac55b, 0x3a4b0149,
+    0x3a6b4938, 0x3a8b8d27, 0x3aabdd17, 0x3acc3508, 0x3aec94f9, 0x3afd10ec, 0x3b1db0df, 0x3b3f30d2, 0x3136cfc2, 0x32b6afa7, 0x3436c785, 0x3546f766,
+    0x36273348, 0x36d7732b, 0x3767b30e, 0x37e7eef1, 0x38482ad3, 0x38a862b5, 0x38f89e99, 0x3938d27d, 0x39790a62, 0x39b93a46, 0x39e96e2c, 0x3a199e12,
+    0x3a39d1fa, 0x3a6a01e3, 0x3a8a35cd, 0x3aaa69b7, 0x3aca9da2, 0x3aead18f, 0x3b0b0d7c, 0x3b2b496a, 0x3b4b8959, 0x3b5bc948, 0x3b7c1138, 0x3b9c6129,
+    0x3bacc11b, 0x3bbd390d, 0x3bddcd00, 0x3bef30f3, 0x32e7f3c9, 0x3447dfaf, 0x35a7ef8f, 0x36a81771, 0x37684756, 0x3808773a, 0x3898ab1f, 0x3908d702,
+    0x396906e7, 0x39b936cb, 0x3a0962af, 0x3a498a94, 0x3a79b679, 0x3aa9de60, 0x3ada0a46, 0x3b0a322e, 0x3b2a5e16, 0x3b4a8600, 0x3b6ab5eb, 0x3b8ae1d6,
+    0x3bab11c2, 0x3bbb41af, 0x3bdb759d, 0x3beba98b, 0x3c0be17a, 0x3c1c216a, 0x3c3c655b, 0x3c4cad4c, 0x3c5d053e, 0x3c7d6930, 0x3c8df123, 0x3c9f3117,
+    0x346937d0, 0x35b92bb9, 0x36f9379a, 0x37e9577e, 0x38997763, 0x39399f49, 0x39a9c32f, 0x3a19e714, 0x3a6a06fa, 0x3aba2adf, 0x3afa4ac4, 0x3b3a6aab,
+    0x3b6a8a91, 0x3b9aae78, 0x3bbace60, 0x3beaee49, 0x3bfb1232, 0x3c1b321c, 0x3c3b5a08, 0x3c5b7df4, 0x3c6ba1e1, 0x3c8bc9ce, 0x3c9bf5bc, 0x3cac25ac,
+    0x3cbc559c, 0x3ccc8d8d, 0x3cdcc57d, 0x3ced056f, 0x3d0d5161, 0x3d1da553, 0x3d2e1947, 0x3d3f313b, 0x35da9bd8, 0x370a93c2, 0x382a9ba5, 0x390aaf8a,
+    0x39aac770, 0x3a3adf57, 0x3aaaf73e, 0x3b0b0f25, 0x3b5b270b, 0x3bab3ef2, 0x3bdb56d9, 0x3c1b6ebf, 0x3c3b82a7, 0x3c6b9e90, 0x3c8bb679, 0x3cabce63,
+    0x3ccbe64d, 0x3cdbfe38, 0x3cfc1a24, 0x3d0c3611, 0x3d2c55ff, 0x3d3c71ed, 0x3d4c95dc, 0x3d5cb9cc, 0x3d6ce1bc, 0x3d7d09ad, 0x3d7d399f, 0x3d8d6d92,
+    0x3d9da584, 0x3daded77, 0x3dbe496a, 0x3dcf315e, 0x372c13e1, 0x383c0fcb, 0x394c17b0, 0x3a0c2396, 0x3aac2f7d, 0x3b2c3f65, 0x3b9c4b4d, 0x3bec5b35,
+    0x3c3c671d, 0x3c7c7704, 0x3cac82ec, 0x3cdc92d4, 0x3cfca2bd, 0x3d2caea6, 0x3d4cbe90, 0x3d6cce7b, 0x3d7cde66, 0x3d8cee53, 0x3dacfe3f, 0x3dbd122d,
+    0x3dcd261b, 0x3ddd3e0b, 0x3ded55fb, 0x3dfd6deb, 0x3dfd89dd, 0x3e0da5ce, 0x3e1dc5c1, 0x3e2de9b3, 0x3e2e15a7, 0x3e3e459b, 0x3e4e898f, 0x3e4f3183,
+    0x385d9fe9, 0x394d9fd4, 0x3a4d9fba, 0x3afda3a2, 0x3b8dab8b, 0x3bfdaf73, 0x3c6db75b, 0x3cbdbb44, 0x3cfdc32c, 0x3d2dc716, 0x3d5dceff, 0x3d8dd2e7,
+    0x3daddad1, 0x3dcde2bc, 0x3dede6a7, 0x3e0dee92, 0x3e1df67f, 0x3e2dfe6c, 0x3e3e065a, 0x3e4e1248, 0x3e5e1a38, 0x3e6e2628, 0x3e7e3218, 0x3e8e3e0a,
+    0x3e8e4dfc, 0x3e9e5def, 0x3e9e6de3, 0x3eae81d6, 0x3eae95c9, 0x3ebeb1be, 0x3ebed9b3, 0x3ecf31a8, 0x395f33f1, 0x3a3f33de, 0x3b2f33c5, 0x3bcf33ae,
+    0x3c4f3397, 0x3cbf3381, 0x3d1f336a, 0x3d6f3353, 0x3d9f333c, 0x3ddf3326, 0x3dff3310, 0x3e2f32fa, 0x3e4f32e5, 0x3e6f32d0, 0x3e7f32bc, 0x3e9f32a9,
+    0x3eaf3296, 0x3ebf3284, 0x3ecf3274, 0x3edf3263, 0x3eef3253, 0x3eff3243, 0x3eff3235, 0x3f0f3228, 0x3f0f321a, 0x3f1f320e, 0x3f1f3202, 0x3f2f31f7,
+    0x3f2f31ec, 0x3f3f31e0, 0x3f3f31d6, 0x3f3f31cc,
+]
+
+/// `surface in.pm material out.pm key=value ...`: change what one stuff of a piece is made of.
+pub fn surface_cli(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Err, std.sys.IoError } {
+    if a.len() < 5 || !a[3].ends_with(".pm") { fail Err { msg: "surface in.pm material out.pm key=value ..." } }
+    let p = load_piece(a[1])?
+    let k: u64 = 0
+    while k < p.stuffs.len() && p.stuffs[k].name != a[2] { k += 1 }
+    if k == p.stuffs.len() { fail Err { msg: "no such material: ${a[2]}" } }
+    for arg in a[4..] { surface_set(mut p.stuffs[k], arg)? }
+    save_piece(a[3], p)?
+    std.sys.Stdio.write_out("wrote ${a[3]} material ${a[2]}${open_json(p.stuffs[k].open)}\n")?
+}
+fn surface_set(mut s: Stuff, arg: str) fails { Err } {
+    let q = arg.split("=")
+    if q.len() != 2 { fail Err { msg: "expected key=value: $arg" } }
+    let colour = q[0] == "color" || q[0] == "edge" || q[0] == "coat_color" || q[0] == "fuzz_color" || q[0] == "clear_color"
+    let c = if colour { let c = picks(q[1], 3)?; v3(c[0], c[1], c[2]) } else { v3(0.0, 0.0, 0.0) }
+    if colour && (least(c.x, least(c.y, c.z)) < 0.0 || most(c.x, most(c.y, c.z)) > 1.0) { fail Err { msg: "expected r,g,b in 0..1: $arg" } }
+    let free = q[0] == "ior" || q[0] == "coat_ior" || q[0] == "clear_depth"
+    let n = if colour { 0.0 } else if free { pick_number(q[1])? } else { pbr_unit(q[1])? }
+    if q[0] == "clear_depth" && n < 0.0 { fail Err { msg: "clear_depth is in metres" } }
+    if (q[0] == "ior" || q[0] == "coat_ior") && (n < 1.0 || n > 4.0) { fail Err { msg: "expected 1..4: $arg" } }
+    let o = s.open ?? Open {}
+    match q[0] {
+        "color" => { s.color = c; return }
+        "rough" => { s.rough = n; return }
+        "metal" => { s.metal = n; return }
+        "spec" => { s.spec = n; return }
+        "coat" => { s.coat = n }
+        "coat_rough" => { s.coat_rough = n }
+        "fuzz" => { s.sheen = n }
+        "edge" => { o.edge = c }
+        "coat_color" => { o.coat_color = c }
+        "coat_ior" => { o.coat_ior = n }
+        "fuzz_color" => { o.fuzz_color = c }
+        "fuzz_rough" => { o.fuzz_rough = n }
+        "clear" => { o.clear = n }
+        "ior" => { o.ior = n }
+        "clear_color" => { o.clear_color = c }
+        "clear_depth" => { o.clear_depth = n }
+        "dull" => { o.dull = n }
+        _ => fail Err { msg: "unknown surface option: $arg" }
+    }
+    s.open = .Some(o)
+}

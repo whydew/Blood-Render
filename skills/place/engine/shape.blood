@@ -21,6 +21,7 @@ pub struct Stuff {
     pub bump_much: f32 = 1.0
     pub rough_picture: str = ""             // grey; its red channel times `rough`
     pub tile: V2 = v2(1.0, 1.0)             // metres one picture covers, across and up. v2(1,1) with uv 0..1 for a picture used once
+    pub open: Option<Open> = .None          // the OpenPBR surface: tinted edges and varnish, fuzz, solid glass (openpbr.blood)
 }
 
 /// Triangles with a normal, a uv and a tint (colour factor) at each corner point.
