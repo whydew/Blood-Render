@@ -1,0 +1,45 @@
+namespace place
+
+// Original Blood tests for building_tools 0216534 and WaveFunctionCollapse de7d22e (MIT).
+
+test "windows, doors, rails and stairs are closed bodies that stay in their place" {
+    let asks: Vec<(str, str, str)> = [("window", "1.2,0.3,1.5", "3,4"), ("door", "1.0,0.2,2.6", "0"), ("door", "0.9,0.1,2.05", "75"), ("railing", "4,1,1", ""), ("balcony", "3,1.2,1", ""), ("balcony", "3,1.2,1", "glass"), ("stoop", "1.6,1.1,0.9", ""), ("stoop", "1.6,1.1,0.15", ""), ("turnstairs", "2.2,3.6,2.9", "")]
+    for a in asks {
+        let p = if a.2 == "" { kit_piece(a.0, a.1, [])? } else { kit_piece(a.0, a.1, [a.2.clone()])? }
+        let d = picks(a.1, 3)?
+        let .Some(parts) = solid_parts(p.solid) else { assert false; return }
+        for q in parts { assert solid_closed(q); assert solid_volume(q) > 0.0 }
+        let lo = v3(1e9, 1e9, 1e9)
+        let hi = v3(-1e9, -1e9, -1e9)
+        for q in p.solid.pos { lo = v3(least(lo.x, q.x), least(lo.y, q.y), least(lo.z, q.z)); hi = v3(most(hi.x, q.x), most(hi.y, q.y), most(hi.z, q.z)) }
+        assert lo.x > -0.03 && hi.x < d[0] + 0.03
+        if a.0 == "window" || a.0 == "door" { assert (hi.z - d[2]).abs() < 1e-3 && lo.z > -1e-3 && lo.y > -0.06 }
+        if a.0 == "turnstairs" { assert lo.y > -1e-3 && hi.y < 3.6 + 1e-3 && lo.z > -1e-3 }
+    }
+    // glass area of three by four panes
+    let w = kit_piece("window", "1.2,0.3,1.5", ["3,4"])?
+    let glass: f32 = 0.0
+    for i in 0..w.solid.tri.len() { if w.solid.mat[i] == 1 { let t = w.solid.tri[i]; let a = w.solid.pos[t[0].to_u64()]; let c = cross(sub(w.solid.pos[t[1].to_u64()], a), sub(w.solid.pos[t[2].to_u64()], a)); if c.y.abs() > 0.99 * length(c) { glass += length(c) * 0.25 } } }
+    assert (glass - 1.01 * 1.245).abs() < 1e-3
+    let bad: u64 = 0
+    for a in [("turnstairs", "1.2,2,3", ""), ("window", "1,0.2,1", "30,2"), ("door", "1,0.2,2", "170"), ("stoop", "1,1,1", "x")] { let e: Vec<str> = if a.2 == "" { [] } else { [a.2.clone()] }; try { let _ = kit_piece(a.0, a.1, e)? } catch { Err { .. } => { bad += 1 } } }
+    assert bad == 4
+}
+
+test "woven facade leaves a masonry border and keeps glazing inside the facade" {
+    let p = kit_piece("wovenfacade", "8,0.24,6", ["7,5", "11"])?
+    let again = kit_piece("wovenfacade", "8,0.24,6", ["7,5", "11"])?
+    assert p.solid.pos.len() == again.solid.pos.len()
+    for i in 0..p.solid.pos.len() { assert length(sub(p.solid.pos[i], again.solid.pos[i])) == 0.0 }
+    let glass: u64 = 0
+    for i in 0..p.solid.tri.len() {
+        if p.solid.mat[i] != 1 { continue }
+        glass += 1
+        for k in p.solid.tri[i] {
+            let q = p.solid.pos[k.to_u64()]
+            assert q.x > 8.0 / 7.0 && q.x < 8.0 * 6.0 / 7.0
+            assert q.z > 6.0 / 5.0 && q.z < 6.0 * 4.0 / 5.0
+        }
+    }
+    assert glass >= 24
+}

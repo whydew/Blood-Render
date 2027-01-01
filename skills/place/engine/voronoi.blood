@@ -1,0 +1,306 @@
+namespace place
+
+// Cells round scattered points, clipped to any simple outline, and the paving and stone wall made of them.
+// Ported from JCash/voronoi 28bcb7b (src/jc_voronoi.h, src/jc_voronoi_clip.h, the relaxation example).
+// MIT, Copyright (c) 2015 Mathias Westerdahl.
+// Changed: each cell is the outline cut by the lines halfway to its neighbours, nearest first, where the source sweeps
+// (slower for thousands of points, but it takes concave outlines and a joint between cells). Points move to the
+// true middle of their cell, not to the average of its corners.
+
+/// One cell, or one piece of it where a concave outline splits it. Against the clock.
+pub struct VoronoiCell { pub site: u64, pub ring: Vec<V2> }
+
+/// The pieces of a simple polygon where nx x + ny y <= c.
+priv fn cut_ring(ring: [SolV2], nx: f64, ny: f64, c: f64) -> Vec<Vec<SolV2>> {
+    let n = ring.len()
+    let d: Vec<f64> = []
+    let in_any = false
+    let out_any = false
+    for q in ring { let e = nx * q.x + ny * q.y - c; d.push(e); if e <= 0.0 { in_any = true } else { out_any = true } }
+    if !out_any { return [ring.to_vec()] }
+    if !in_any { return [] }
+    // chains of corners that stay, each from where the ring comes in to where it goes out
+    let chains: Vec<Vec<SolV2>> = []
+    let start: u64 = 0
+    for i in 0..n { if d[i] > 0.0 && d[(i + 1) % n] <= 0.0 { start = i; break } }
+    for s in 0..n {
+        let i = (start + s) % n
+        let j = (i + 1) % n
+        let t = d[i] / (d[i] - d[j])
+        let x = SolV2 { x: ring[i].x + (ring[j].x - ring[i].x) * t, y: ring[i].y + (ring[j].y - ring[i].y) * t }
+        if d[i] > 0.0 && d[j] <= 0.0 { chains.push([x]) }
+        let k = chains.len()
+        if d[i] <= 0.0 && d[j] > 0.0 { chains[k - 1].push(x) }
+        if d[j] <= 0.0 { chains[k - 1].push(ring[j]) }
+    }
+    // along the cut, the ends pair up two by two
+    let ends: Vec<(f64, u64, bool)> = []
+    for i in 0..chains.len() {
+        let a = chains[i][0]
+        let b = chains[i][chains[i].len() - 1]
+        ends.push((a.y * nx - a.x * ny, i, true))
+        ends.push((b.y * nx - b.x * ny, i, false))
+    }
+    for i in 1..ends.len() { let j = i; while j > 0 && ends[j].0 < ends[j - 1].0 { let w = ends[j]; ends[j] = ends[j - 1]; ends[j - 1] = w; j -= 1 } }
+    let next: Vec<u64> = Vec.filled(chains.len(), 0)
+    for i in 0..(ends.len() / 2) {
+        let a = ends[2 * i]
+        let b = ends[2 * i + 1]
+        if a.2 { next[b.1] = a.1 } else { next[a.1] = b.1 }
+    }
+    let used: Vec<bool> = Vec.filled(chains.len(), false)
+    let out: Vec<Vec<SolV2>> = []
+    for i in 0..chains.len() {
+        if used[i] { continue }
+        let loose: Vec<SolV2> = []
+        let k = i
+        while !used[k] { used[k] = true; for q in chains[k] { loose.push(q) }; k = next[k] }
+        out.push(tidy_ring(loose))
+    }
+    out
+}
+/// Without corners that stand on the one before.
+priv fn tidy_ring(r: [SolV2]) -> Vec<SolV2> {
+    let out: Vec<SolV2> = []
+    for i in 0..r.len() {
+        let p = r[(i + r.len() - 1) % r.len()]
+        if (p.x - r[i].x).abs() + (p.y - r[i].y).abs() > 1e-9 { out.push(r[i]) }
+    }
+    out
+}
+priv fn ring_area(r: [SolV2]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..r.len() { let a = r[i]; let b = r[(i + 1) % r.len()]; sum += a.x * b.y - b.x * a.y }
+    sum * 0.5
+}
+
+/// The cells of `sites` inside `outline`, with a joint `gap` wide between them. `flat` above 1 makes cells that much wider than tall.
+pub fn voronoi_cells(outline: [V2], sites: [V2], gap: f32, flat: f32) -> Vec<VoronoiCell> {
+    let whole: Vec<SolV2> = []
+    let ccw = area(outline) > 0.0
+    for i in 0..outline.len() { let q = outline[if ccw { i } else { outline.len() - 1 - i }]; whole.push(SolV2 { x: q.x.to_f64(), y: q.y.to_f64() }) }
+    let m = flat.to_f64() * flat.to_f64()
+    let out: Vec<VoronoiCell> = []
+    for i in 0..sites.len() {
+        let px = sites[i].x.to_f64()
+        let py = sites[i].y.to_f64()
+        let order: Vec<(f64, u64)> = []
+        for j in 0..sites.len() {
+            let dx = sites[j].x.to_f64() - px
+            let dy = sites[j].y.to_f64() - py
+            if j != i { order.push((dx * dx + m * dy * dy, j)) }
+        }
+        order.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } })
+        let left: Vec<Vec<SolV2>> = [whole.clone()]
+        for o in order {
+            // two sites in one place: the first has the cell
+            if o.0 < 1e-16 { if o.1 < i { left = [] }; continue }
+            let far: f64 = 0.0
+            for r in left { for q in r { far = std.f64.max(far, (q.x - px) * (q.x - px) + m * (q.y - py) * (q.y - py)) } }
+            if left.len() == 0 || o.0 > 4.0 * far && o.0.sqrt() - 2.0 * far.sqrt() > gap.to_f64() * flat.to_f64() { break }
+            let qx = sites[o.1].x.to_f64()
+            let qy = sites[o.1].y.to_f64()
+            let nx = qx - px
+            let ny = m * (qy - py)
+            let c = 0.5 * (qx * qx + m * qy * qy - px * px - m * py * py) - 0.5 * gap.to_f64() * (nx * nx + ny * ny).sqrt()
+            let next: Vec<Vec<SolV2>> = []
+            for r in left { for w in cut_ring(r, nx, ny, c) { if w.len() >= 3 && ring_area(w) > 1e-10 { next.push(w.clone()) } } }
+            left = move next
+        }
+        for r in left {
+            let ring: Vec<V2> = []
+            for q in r { ring.push(v2(q.x.to_f32(), q.y.to_f32())) }
+            out.push(VoronoiCell { site: i, ring: move ring })
+        }
+    }
+    out
+}
+pub fn voronoi_inside(p: V2, ring: [V2]) -> bool {
+    let odd = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { odd = !odd }
+    }
+    odd
+}
+/// `n` points inside an outline, spread evenly by `rounds` of moving each to the middle of its cell.
+pub fn voronoi_sites(outline: [V2], n: u64, seed: u32, rounds: u64, flat: f32) -> Vec<V2> {
+    let lo = outline[0]
+    let hi = outline[0]
+    for q in outline { lo = v2(least(lo.x, q.x), least(lo.y, q.y)); hi = v2(most(hi.x, q.x), most(hi.y, q.y)) }
+    let out: Vec<V2> = []
+    let k: u64 = 0
+    while out.len() < n && k < n * 400 + 400 {
+        let p = v2(mix(lo.x, hi.x, chance(2 * k, seed)), mix(lo.y, hi.y, chance(2 * k + 1, seed)))
+        if voronoi_inside(p, outline) { out.push(p) }
+        k += 1
+    }
+    for _ in 0..rounds {
+        let sum: Vec<Vec3> = Vec.filled(out.len(), v3(0.0, 0.0, 0.0))
+        for c in voronoi_cells(outline, out, 0.0, flat) {
+            let o = c.ring[0]
+            for i in 2..c.ring.len() {
+                let a = c.ring[i - 1]
+                let b = c.ring[i]
+                let w = ((a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)) * 0.5
+                sum[c.site] = add(sum[c.site], scale(v3((o.x + a.x + b.x) / 3.0, (o.y + a.y + b.y) / 3.0, 1.0), w))
+            }
+        }
+        for i in 0..out.len() { if sum[i].z > 1e-10 { out[i] = v2(sum[i].x / sum[i].z, sum[i].y / sum[i].z) } }
+    }
+    out
+}
+
+// ---------- slabs
+
+/// The ring moved inward by `by`, corner for corner. None when a side would turn round.
+fn slab_inset(ring: [V2], by: f32) -> Option<Vec<V2>> {
+    let n = ring.len()
+    let out: Vec<V2> = []
+    for i in 0..n {
+        let a = ring[(i + n - 1) % n]
+        let b = ring[i]
+        let c = ring[(i + 1) % n]
+        let la = most(1e-9, v2_far(a, b))
+        let lb = most(1e-9, v2_far(b, c))
+        let p = v2(-(b.y - a.y) / la, (b.x - a.x) / la)
+        let q = v2(-(c.y - b.y) / lb, (c.x - b.x) / lb)
+        let k = by / most(0.15, 1.0 + p.x * q.x + p.y * q.y)
+        out.push(v2(b.x + (p.x + q.x) * k, b.y + (p.y + q.y) * k))
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        if (ring[j].x - ring[i].x) * (out[j].x - out[i].x) + (ring[j].y - ring[i].y) * (out[j].y - out[i].y) <= 0.0 { return .None }
+    }
+    .Some(move out)
+}
+/// A flat shape from z `lo` to `hi`, its rims rounded by up to `low` below and `top` above: less where a side is too short for it.
+/// uv is x, y on the faces, and along the rim and z on the side, in metres.
+pub fn rounded_slab(ring: [V2], lo: f32, hi: f32, low: f32, top: f32, mat: u32) -> Solid {
+    let n = ring.len()
+    let much: f32 = 1.0
+    let rows: Vec<(Vec<V2>, f32)> = []
+    for tries in 0..6 {
+        rows = []
+        let good = true
+        for k in 0..8 {
+            let r = if k < 4 { low * much } else { top * much }
+            if (k > 0 && k < 7) && r <= 0.0 && k != 3 && k != 4 { continue }
+            if r <= 0.0 && (k == 0 || k == 7) { continue }
+            // the last round goes square
+            let a = deg(30.0) * num(if k < 4 { 3 - k } else { k - 4 })
+            let z = if k < 4 { lo + r - r * a.sin() } else { hi - r + r * a.sin() }
+            if slab_inset(ring, r * (1.0 - a.cos())) is .Some(q) { rows.push((q.clone(), z)) } else { good = false }
+        }
+        if good { break }
+        much = if tries == 4 { 0.0 } else { much * 0.5 }
+    }
+    let s = new_solid()
+    for row in rows {
+        let far: f32 = 0.0
+        for i in 0..=n {
+            let p = row.0[i % n]
+            if i > 0 { far += v2_far(ring[i % n], ring[i - 1]) }
+            s.point(v3(p.x, p.y, row.1), v2(far, row.1))
+        }
+    }
+    let w = (n + 1).to_u32()
+    for k in 1..rows.len() { for i in 0..n { let a = (k.to_u32() - 1) * w + i.to_u32(); s.quad(a, a + 1, a + 1 + w, a + w, mat) } }
+    for end in 0..2 {
+        let row = if end == 0 { 0 } else { rows.len() - 1 }
+        let flat: Vec<SolV2> = []
+        let rim: Vec<u32> = []
+        let base = s.pos.len().to_u32()
+        for i in 0..n {
+            let p = rows[row].0[i]
+            flat.push(SolV2 { x: p.x.to_f64(), y: p.y.to_f64() })
+            rim.push(i.to_u32())
+            s.point(v3(p.x, p.y, rows[row].1), p)
+        }
+        if sol_fill_face(flat, rim, []) is .Done(f) { for t in f { if end == 0 { s.face(base + t[0], base + t[2], base + t[1], mat) } else { s.face(base + t[0], base + t[1], base + t[2], mat) } } }
+    }
+    s.smooth(38.0)
+    s
+}
+/// A cell as a worn stone: short sides gone, corners cut.
+priv fn worn_ring(ring: [V2], r: f32) -> Vec<V2> {
+    let a = ring.to_vec()
+    let i: u64 = 0
+    while a.len() > 3 && i < a.len() {
+        let j = (i + 1) % a.len()
+        if v2_far(a[i], a[j]) < 2.5 * r { a[i] = v2((a[i].x + a[j].x) * 0.5, (a[i].y + a[j].y) * 0.5); let _ = a.remove(j) ?? a[0]; i = 0 } else { i += 1 }
+    }
+    let out: Vec<V2> = []
+    for i in 0..a.len() {
+        let p = a[(i + a.len() - 1) % a.len()]
+        let q = a[i]
+        let n = a[(i + 1) % a.len()]
+        let u = least(0.45, 1.6 * r / v2_far(p, q))
+        let w = least(0.45, 1.6 * r / v2_far(q, n))
+        out.push(v2(mix(q.x, p.x, u), mix(q.y, p.y, u)))
+        // the middle of the round
+        let m = v2(mix(q.x, p.x, u) + mix(q.x, n.x, w), mix(q.y, p.y, u) + mix(q.y, n.y, w))
+        out.push(v2(0.5 * q.x + 0.25 * m.x, 0.5 * q.y + 0.25 * m.y))
+        out.push(v2(mix(q.x, n.x, w), mix(q.y, n.y, w)))
+    }
+    out
+}
+
+/// `paving`: stones in a bed, top at about `high`, over `outline`. `stonewall`: the same stood up along x, `deep` thick, stones on both sides.
+pub fn stone_piece(wall: bool, outline: [V2], deep: f32, count: u64, gap: f32, seed: u32) -> Piece fails { Err } {
+    let size = area(outline).abs()
+    let each = (size / num(count)).sqrt()
+    if count == 0 || count > 2000 { fail Err { msg: "expected 1 to 2000 stones" } }
+    if !(gap >= 0.0005) || gap > each * 0.5 { fail Err { msg: "the joint must be at least 0.0005 m and less than half a stone" } }
+    let ring: Vec<V2> = []
+    for i in 0..outline.len() { ring.push(outline[if area(outline) > 0.0 { i } else { outline.len() - 1 - i }]) }
+    let .Some(inner) = slab_inset(ring, gap * 0.5) else { fail Err { msg: "the outline is too narrow" } }
+    let flat: f32 = if wall { 1.7 } else { 1.0 }
+    let p = new_piece(if wall { "stonewall" } else { "paving" })
+    let stone = p.stuff(Stuff { name: "stone", color: rgb(150.0, 143.0, 132.0), rough: 0.85 })
+    let bed = p.stuff(Stuff { name: "mortar", color: rgb(112.0, 104.0, 94.0), rough: 0.95 })
+    let sunk = least(gap * 1.2, deep * 0.25)
+    let sites = voronoi_sites(ring, count, seed, 4, flat)
+    if sites.len() < count { fail Err { msg: "the outline leaves no room for the stones" } }
+    for c in voronoi_cells(inner, sites, gap, flat) {
+        let k = c.site
+        let edge = least(least(gap * 1.5, each * 0.08), deep * 0.2)
+        let worn = worn_ring(c.ring, edge)
+        let lift = (chance(k, seed + 11) - 0.5) * sunk * 0.6
+        let low = if wall { (chance(k, seed + 12) - 0.5) * sunk * 0.6 } else { 0.0 }
+        let s = rounded_slab(worn, low, deep + lift, if wall { edge } else { 0.0 }, edge, stone)
+        let tone = 0.72 + 0.5 * chance(k, seed + 13)
+        let warm = (chance(k, seed + 14) - 0.5) * 0.16
+        s.paint({ q, _ => scale(v3(1.0 + warm, 1.0, 1.0 - warm), tone * (1.0 + 0.16 * fbm(add(scale(q, 3.0 / each), v3(num(k), 0.0, 0.0)), 4, seed))) })
+        p.solid.join(s, Put {})
+    }
+    // the bed stays back behind the stones at the ends as well
+    p.solid.join(rounded_slab(slab_inset(ring, gap * 0.5 + sunk) ?? ring, if wall { sunk } else { deep * 0.1 }, deep - sunk, 0.0, 0.0, bed), Put {})
+    if wall {
+        for i in 0..p.solid.pos.len() {
+            let q = p.solid.pos[i]
+            let n = p.solid.nrm[i]
+            p.solid.pos[i] = v3(q.x, deep - q.z, q.y)
+            p.solid.nrm[i] = v3(n.x, -n.z, n.y)
+        }
+    }
+    p
+}
+/// The arguments after the size: count, joint, seed, then corners x,y (x,z for a wall) of another outline.
+pub fn stone_kit(kind: str, d: [f32], extra: [str]) -> Piece fails { Err } {
+    if extra.len() < 3 || (extra.len() > 3 && extra.len() < 6) { fail Err { msg: "$kind wants the number of stones, the joint in metres and a seed, then maybe three or more corners x,y of another outline" } }
+    let wall = kind == "stonewall"
+    let count = std.num.parse_u64(extra[0]) ?? 0
+    let seed = std.num.parse_u64(extra[2]) ?? 4294967296
+    if seed > 4294967000 { fail Err { msg: "expected a seed from 0 to 4294967000" } }
+    let wide = d[0]
+    let high = if wall { d[2] } else { d[1] }
+    let outline: Vec<V2> = [v2(0.0, 0.0), v2(wide, 0.0), v2(wide, high), v2(0.0, high)]
+    if extra.len() > 3 {
+        outline = []
+        for w in extra[3..] { let q = picks(w, 2)?; outline.push(v2(q[0], q[1])) }
+        if area(outline).abs() < 1e-6 { fail Err { msg: "the outline has no area" } }
+    }
+    stone_piece(wall, outline, if wall { d[1] } else { d[2] }, count, pick_number(extra[1])?, seed.to_u32())?
+}

@@ -51,7 +51,7 @@ pub fn clash_lines(r: ClashResult) -> Vec<str> {
 }
 
 const DIGITS: [u16; 10] = [0b111101101101111, 0b010110010010111, 0b111001111100111, 0b111001111001111, 0b101101111001001, 0b111100111001111, 0b111100111101111, 0b111001001001001, 0b111101111101111, 0b111101111001111]
-priv fn put_number(mut i: Image, n: u64, x: u64, y: u64, big: u64) {
+pub fn put_number(mut i: Image, n: u64, x: u64, y: u64, big: u64) {
     let t = "$n"
     for k in 0..t.len() {
         let d = DIGITS[(t.byte(k) - '0').to_u64()]

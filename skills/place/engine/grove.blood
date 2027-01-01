@@ -1,0 +1,97 @@
+namespace place
+
+// Seeded skeleton then detail pass as in dgreenheck/ez-tree (MIT).
+// Units are fractions of tree height until the final transform.
+@derive(Copy)
+priv struct Twig { a: Vec3, b: Vec3, radius: f32, level: u64 }
+
+priv fn skeleton_tree(seed: u32) -> Vec<Twig> {
+    let nodes: Vec<Twig> = []
+    let at = v3(0.0,0.0,0.0)
+    for i in 0..9 {
+        let angle = num(i)*2.4 + chance(i,seed)
+        let end = add(at,v3(0.02*angle.cos(),0.02*angle.sin(),0.103))
+        nodes.push(Twig { a: at,b: end,radius: 0.027-0.0027*num(i),level: 0 })
+        at = end
+    }
+    let i: u64 = 2
+    while i < nodes.len() {
+        let t = nodes[i]
+        if t.level < 3 {
+            let count: u64 = if t.level == 0 { 3 } else if t.level == 1 { 6 } else { 5 }
+            for j in 0..count {
+                let k = i*40+j*4
+                let f = (num(j)+0.25+0.7*chance(k,seed))/num(count)
+                let start = mix3(t.a,t.b,f)
+                let turn = 2.39996*num(j)+5.0*chance(i,seed)+chance(k+1,seed)*0.5
+                let dir = v3(turn.cos(),turn.sin(),0.2+chance(k+2,seed)*0.9)
+                let d = if t.level == 0 { norm(dir) } else { norm(add(dir,scale(norm(sub(t.b,t.a)),0.88))) }
+                let extent = if t.level == 0 { 0.34*(1.0-0.82*step(0.5,0.98,start.z)) } else if t.level == 1 { 0.148 } else { 0.077 }
+                let end = add(start,scale(d,extent*(0.65+0.45*chance(k+3,seed))))
+                nodes.push(Twig { a:start,b:end,radius: if t.level == 0 { 0.009 } else { t.radius*0.4 },level:t.level+1 })
+            }
+        }
+        i += 1
+    }
+    nodes
+}
+
+priv fn leafy(mut s: Solid, at: Vec3, phase: f32, tilt: f32, size: f32, mat: u32) {
+    let d = scale(v3(phase.cos()*tilt.cos(),phase.sin()*tilt.cos(),tilt.sin()),size)
+    let w = v3(-phase.sin()*size*0.43,phase.cos()*size*0.43,0.0)
+    let mid = add(at,scale(d,0.46))
+    let tip = add(at,d)
+    let a = s.point(at,v2(0.0,0.5))
+    s.point(sub(mid,w),v2(0.46,0.0))
+    s.point(tip,v2(1.0,0.5))
+    s.point(add(mid,w),v2(0.46,1.0))
+    for side in 0..2 {
+        let v = s.point(add(mid,v3(0.0,0.0,if side == 0 { size*0.09 } else { -size*0.06 })),v2(0.46,0.5))
+        for i in 0..4 {
+            let u = a+i.to_u32()
+            let b = a+((i+1)%4).to_u32()
+            if side == 0 { s.face(u,b,v,mat) } else { s.face(b,u,v,mat) }
+        }
+    }
+}
+
+pub fn grove_tree(seed: u32,height: f32,far: bool) -> Piece {
+    let p = new_piece("tree")
+    let bark = p.stuff(Stuff { name:"bark",color:rgb(97.0,68.0,45.0),rough:0.9 })
+    let green = p.stuff(Stuff { name:"leaves",color:rgb(68.0,118.0,42.0),through:0.22,rough:0.71 })
+    let light = p.stuff(Stuff { name:"shoots",color:rgb(140.0,173.0,54.0),through:0.24,rough:0.71 })
+    let twigs = skeleton_tree(seed)
+    let leaves = new_solid()
+    for i in 0..twigs.len() {
+        let t = twigs[i]
+        let r = t.radius
+        let sides: u64 = if far { 4 } else if t.level == 0 { 10 } else { 6 }
+        let taper: f32 = if t.level == 0 { most(0.3,1.0-0.0027/r) } else { 0.32 }
+        p.solid.join(rod([t.a,t.b],sides,true,bark,{ u => r*mix(1.0,taper,u) }),Put {})
+        if t.level == 3 {
+            let n: u64 = if far { 4 } else { 15 }
+            for j in 0..n {
+                let k = i*60+j*3
+                let angle = 2.39996*num(j)+chance(i,seed)*TAU
+                let at = mix3(t.a,t.b,0.13+0.87*chance(k,seed))
+                leafy(mut leaves,at,angle,1.85*chance(k+1,seed)-0.8,if far { 0.062 } else { 0.035 },if chance(k+2,seed)<0.29 { light } else { green })
+            }
+        }
+    }
+    leaves.smooth(60.0)
+    p.solid.join(leaves,Put {})
+    let top: f32 = 0.0
+    for t in twigs { top = most(top,t.b.z) }
+    for i in 0..p.solid.pos.len() { p.solid.pos[i] = scale(p.solid.pos[i],height/top) }
+    p
+}
+
+test "seeded trees keep branch positions while reducing detail" {
+    let a = grove_tree(47,5.0,false)
+    let b = grove_tree(47,5.0,true)
+    assert b.solid.tri.len()*2 < a.solid.tri.len()
+    let x = skeleton_tree(47)
+    let y = skeleton_tree(47)
+    for i in 0..x.len() { assert length(sub(x[i].b,y[i].b)) < 0.00001 }
+    assert length(sub(x[0].b,skeleton_tree(42)[0].b)) > 0.00001
+}

@@ -1,0 +1,144 @@
+namespace place
+
+test "pbr Poly Haven and ambientCG sets stay distinct, preserve geometry and other slots" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = new_piece("panel")
+        let k = p.stuff(Stuff { name: "wood" })
+        let other = p.stuff(Stuff { name: "screw", metal: 1.0 })
+        p.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, k), Put {})
+        save_piece("panel.pm", p)?
+        std.sys.Fs.make_dir_all("maps")?
+        for path in ["oak_diff_1k.png", "oak_nor_gl_1k.png", "oak_rough_1k.png", "oak_nor_dx_1k.png", "oak_rough_2k.png"] {
+            write_png("maps/$path", make_image(2, 2, 128, 128, 255))?
+        }
+        let first = pbr_apply(["pbr", "panel.pm", "wood", "oak.pm", "maps", "tile=2,1"])?.0
+        assert first.bump == "maps/oak_nor_gl_1k.png"
+        assert first.rough_picture == "maps/oak_rough_1k.png" && first.rough == 1.0
+        assert first.tile.x == 2.0
+        for path in ["Wood_1K-PNG_Color.png", "Wood_1K-PNG_NormalGL.png", "Wood_1K-PNG_Roughness.png", "Wood_1K-PNG_Metalness.png"] {
+            write_png("maps/$path", make_image(2, 2, 128, 128, 255))?
+        }
+        let ambiguous = pbr_apply(["pbr", "oak.pm", "wood", "bad.pm", "maps"]) catch { Err { .. } => (Stuff { name: "" }, ""), _ => ? }
+        assert ambiguous.0.name == "" && !std.sys.Fs.exists("bad.pm")?
+        let second = pbr_apply(["pbr", "oak.pm", "wood", "result.pm", "maps/Wood_1K-PNG_Color.png", "metal=0.4", "rough=0.7"])?.0
+        let saved = load_piece("result.pm")?
+        assert second.rough_picture == "maps/Wood_1K-PNG_Roughness.png"
+        assert saved.stuffs[k.to_u64()].bump == "maps/Wood_1K-PNG_NormalGL.png"
+        assert saved.stuffs[k.to_u64()].rough == 0.7 && saved.stuffs[k.to_u64()].metal == 0.4
+        assert saved.stuffs[k.to_u64()].metal_picture == "maps/Wood_1K-PNG_Metalness.png" && saved.stuffs[k.to_u64()].open is .None
+        assert saved.stuffs[other.to_u64()].metal == 1.0
+        assert saved.solid.tri.len() == p.solid.tri.len()
+    }
+}
+
+// Matter Library's shape of file: a tint, one layer of dirt with its mask, a place on the surface. Extra inputs and nodes go in by words.
+priv fn mx_file(colour: str, more: str, face: str) -> str {
+    "<?xml version=\"1.0\"?><!-- a > in <a comment> --><materialx version=\"1.39\" colorspace=\"lin_rec709\"><nodegraph name='NG'>
+    <input name=\"base_color_tint\" type=\"color3\" value=\"1, 0.5, 1\" /><input name=\"dirt\" type=\"float\" value=\"0\" /><input name=\"turn\" type=\"float\" value=\"0\" /><input name=\"uv_scale\" type=\"vector2\" value=\"1, 1\" />
+    <texcoord name=\"uv\" type=\"vector2\"><input name=\"index\" type=\"integer\" value=\"0\" /></texcoord>
+    <place2d name=\"place\" type=\"vector2\"><input name=\"texcoord\" type=\"vector2\" nodename=\"uv\" /><input name=\"rotate\" type=\"float\" interfacename=\"turn\" /><input name=\"scale\" type=\"vector2\" interfacename=\"uv_scale\" /></place2d>
+    <tiledimage name=\"dust\" type=\"color4\" colorspace=\"lin_rec709\"><input name=\"file\" type=\"filename\" value=\"dust.png\" /><input name=\"texcoord\" type=\"vector2\" nodename=\"place\" /><input name=\"realworldimagesize\" type=\"vector2\" value=\"0.3, 0.1\" /><input name=\"realworldtilesize\" type=\"vector2\" value=\"0.1, 0.1\" /></tiledimage>
+    <extract name=\"much\" type=\"float\"><input name=\"in\" type=\"color4\" nodename=\"dust\" /><input name=\"index\" type=\"integer\" value=\"3\" /></extract>
+    <multiply name=\"effect\" type=\"float\"><input name=\"in1\" type=\"float\" interfacename=\"dirt\" /><input name=\"in2\" type=\"float\" nodename=\"much\" /></multiply>
+    $colour
+    <multiply name=\"tinted\" type=\"color3\"><input name=\"in1\" type=\"color3\" nodename=\"base\" /><input name=\"in2\" type=\"color3\" interfacename=\"base_color_tint\" /></multiply>
+    <mix name=\"dirty\" type=\"color3\"><input name=\"bg\" type=\"color3\" nodename=\"tinted\" /><input name=\"fg\" type=\"color3\" value=\"0.4, 0.3, 0.2\" /><input name=\"mix\" type=\"float\" nodename=\"effect\" /></mix>
+    <output name=\"colour\" type=\"color3\" nodename=\"dirty\" />$more</nodegraph>
+    <open_pbr_surface name=\"SR\" type=\"surfaceshader\"><input name=\"base_color\" type=\"color3\" nodegraph=\"NG\" output=\"colour\" />$face</open_pbr_surface>
+    <nodedef name=\"metadata\"><input name=\"meters_per_tile\" type=\"float\" value=\"0.01\" /></nodedef></materialx>"
+}
+const MX_PLAIN: str = "<constant name=\"base\" type=\"color3\"><input name=\"value\" type=\"color3\" value=\"0.16, 0.07, 0.03\" /></constant>"
+const MX_PICTURE: str = "<image name=\"base\" type=\"color3\" colorspace=\"srgb_texture\"><input name=\"file\" type=\"filename\" value=\"base.png\" /><input name=\"texcoord\" type=\"vector2\" nodename=\"place\" /></image>"
+
+priv fn mx_try(xml: str, set: [(str, str)]) -> (Stuff, str, V2) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let m: Map<str, str> = Map.new()
+    for q in set { m.insert(q.0.clone(), q.1.clone()) }
+    materialx_stuff("x", "in", xml, m, 64, "made") catch { Err { msg } => (Stuff { name: "" }, msg, v2(0.0, 0.0)), _ => ? }
+}
+
+test "materialx: what does not vary needs no picture, and the surface fills OpenPBR" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    // dust.png is not there, and with no dirt it is not missed
+    let r = mx_try(mx_file(MX_PLAIN, "", "<input name=\"coat_weight\" type=\"float\" value=\"0.3\" /><input name=\"coat_ior\" type=\"float\" value=\"1.5\" /><input name=\"fuzz_color\" type=\"color3\" value=\"1,0,0.5\" /><input name=\"specular_ior\" type=\"float\" value=\"1.7\" /><input name=\"subsurface_weight\" type=\"float\" value=\"0.4\" />"), [])?
+    let s = r.0
+    assert s.picture == "" && s.color.x == 0.16 && s.color.y == 0.035 && s.tile.x == 0.01 && s.rough == 0.3 && s.coat == 0.3 && s.spec == 0.5
+    let .Some(o) = s.open else { assert false; return }
+    assert o.coat_ior == 1.5 && o.ior == 1.7 && o.fuzz_color.z == 0.5 && o.clear == 0.0
+    assert r.1.contains("left out: subsurface_weight 0.4")
+    // a colour picture alone is used as it lies, tinted
+    let t = mx_try(mx_file(MX_PICTURE, "", ""), [("base_color_tint", "0.5,1,1")])?.0
+    assert t.picture == "in/base.png" && t.color.x == 0.5 && t.tile.y == 0.01
+    // glass: solid, or a pane
+    let g = mx_try(mx_file(MX_PLAIN, "", "<input name=\"transmission_weight\" type=\"float\" value=\"1\" /><input name=\"transmission_color\" type=\"color3\" value=\"0.9,0.8,0.7\" />"), [])?.0
+    let .Some(q) = g.open else { assert false; return }
+    assert g.glass == 0.0 && q.clear == 1.0 && q.clear_color.y == 0.8 && q.abbe == 0.0
+    let h = mx_try(mx_file(MX_PLAIN, "", "<input name=\"transmission_weight\" type=\"float\" value=\"1\" /><input name=\"transmission_dispersion_scale\" type=\"float\" value=\"0.5\" /><input name=\"transmission_dispersion_abbe_number\" type=\"float\" value=\"25\" />"), [])?
+    let .Some(z) = h.0.open else { assert false; return }
+    assert z.abbe == 50.0 && !h.1.contains("left out")
+    let p = mx_try(mx_file(MX_PLAIN, "", "<input name=\"transmission_weight\" type=\"float\" value=\"1\" /><input name=\"transmission_color\" type=\"color3\" value=\"0.9,0.8,0.7\" /><input name=\"geometry_thin_walled\" type=\"boolean\" value=\"true\" />"), [])?.0
+    assert p.glass == 1.0 && p.color.z == 0.7
+} }
+
+test "materialx: a layer of dirt is laid down as worked out by hand, over as many tiles as it takes" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    std.sys.Fs.make_dir_all("in")?
+    // three pixels across, one shown by each tile; the cover is 0, 51 and 255
+    write_png_rgba("in/dust.png", 3, 1, [9, 9, 9, 0, 9, 9, 9, 51, 9, 9, 9, 255])?
+    write_png("in/base.png", Image { w: 1, h: 1, data: [188, 128, 0] })?
+    let r = mx_try(mx_file(MX_PICTURE, "", ""), [("dirt", "0.5")])?
+    assert r.0.picture == "made_Color.png" && r.2.x == 3.0 && r.2.y == 1.0 && (r.0.tile.x - 0.03).abs() < 1e-6 && r.0.tile.y == 0.01
+    let i = read_picture("made_Color.png")?
+    assert i.w == 3 && i.h == 1
+    for x in 0..3 {
+        let k = [0.0f32, 0.1, 0.5][x]
+        // 188 is 0.5029 as light, 128 is 0.2159 and halved by the tint
+        let want = v3(mix(0.5029, 0.4, k), mix(0.10795, 0.3, k), mix(0.0, 0.2, k))
+        assert (i.data[x * 3].to_f32() - 255.0 * to_srgb(want.x)).abs() < 0.8 && (i.data[x * 3 + 1].to_f32() - 255.0 * to_srgb(want.y)).abs() < 0.8 && (i.data[x * 3 + 2].to_f32() - 255.0 * to_srgb(want.z)).abs() < 0.8
+    }
+    // scale 0.5 shows the pictures twice as often; a quarter turn sends them up the other side
+    let half = mx_try(mx_file(MX_PICTURE, "", ""), [("dirt", "0.5"), ("uv_scale", "0.5,1")])?
+    assert half.2.x == 3.0 && read_picture("made_Color.png")?.w == 6
+    let turned = mx_try(mx_file(MX_PICTURE, "", ""), [("dirt", "0.5"), ("turn", "90")])?
+    assert turned.2.x == 1.0 && turned.2.y == 3.0
+    // u' = v: it gets dirtier upwards
+    let up = read_picture("made_Color.png")?
+    assert up.w == 1 && up.h == 3 && up.data[2] > up.data[5] && up.data[5] > up.data[8]
+} }
+
+test "materialx: normals, a metal map, a mean, and the pixel a picture shows at a place" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    std.sys.Fs.make_dir_all("in")?
+    write_png("in/n.png", Image { w: 2, h: 2, data: [128, 128, 255, 218, 128, 218, 128, 218, 218, 0, 0, 0] })?
+    write_png("in/m.png", Image { w: 2, h: 2, data: [0, 0, 0, 255, 255, 255, 51, 51, 51, 102, 102, 102] })?
+    let look = "<input name=\"texcoord\" type=\"vector2\" nodename=\"place\" /></image>"
+    let more = "<image name=\"n\" type=\"vector3\"><input name=\"file\" type=\"filename\" value=\"n.png\" />$look<image name=\"m\" type=\"float\"><input name=\"file\" type=\"filename\" value=\"m.png\" />$look
+    <normalmap name=\"bump\" type=\"vector3\"><input name=\"in\" type=\"vector3\" nodename=\"n\" /></normalmap><subtract name=\"less\" type=\"float\"><input name=\"in1\" type=\"float\" value=\"1\" /><input name=\"in2\" type=\"float\" nodename=\"m\" /></subtract>
+    <add name=\"lean\" type=\"vector3\"><input name=\"in1\" type=\"vector3\" nodename=\"n\" /><input name=\"in2\" type=\"vector3\" value=\"0.1,0,0\" /></add><normalmap name=\"bump2\" type=\"vector3\"><input name=\"in\" type=\"vector3\" nodename=\"lean\" /></normalmap>
+    <output name=\"bump_out\" type=\"vector3\" nodename=\"bump\" /><output name=\"bump2_out\" type=\"vector3\" nodename=\"bump2\" /><output name=\"m_out\" type=\"float\" nodename=\"m\" /><output name=\"less_out\" type=\"float\" nodename=\"less\" />"
+    let face = "<input name=\"base_metalness\" type=\"float\" nodegraph=\"NG\" output=\"less_out\" /><input name=\"specular_roughness\" type=\"float\" nodegraph=\"NG\" output=\"m_out\" /><input name=\"coat_weight\" type=\"float\" nodegraph=\"NG\" output=\"m_out\" />"
+    let r = mx_try(mx_file(MX_PLAIN, more, "$face<input name=\"geometry_normal\" type=\"vector3\" nodegraph=\"NG\" output=\"bump_out\" />"), [])?
+    assert r.0.bump == "in/n.png" && r.0.rough_picture == "in/m.png" && r.0.metal_picture == "made_Metalness.png"
+    assert (r.0.coat - 0.4).abs() < 1e-5 && r.1.contains("coat_weight varies")
+    let m = read_picture("made_Metalness.png")?
+    assert m.data[0] == 255 && m.data[3] == 0 && m.data[6] == 204 && m.data[9] == 153
+    let b = mx_try(mx_file(MX_PLAIN, more, "<input name=\"geometry_normal\" type=\"vector3\" nodegraph=\"NG\" output=\"bump2_out\" />"), [])?
+    assert b.0.bump == "made_NormalGL.png"
+    // the first pixel: 128 + 25.5 and 128 of 255 make .2039, .0039 and 1, then of length 1
+    let n = read_picture("made_NormalGL.png")?
+    let long = 1.02058f32
+    assert (n.data[0].to_f32() - 255.0 * (0.5 + 0.5 * 0.2039 / long)).abs() < 0.8 && (n.data[2].to_f32() - 255.0 * (0.5 + 0.5 / long)).abs() < 0.8
+} }
+
+test "materialx: what it cannot do is refused by name" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    let odd = mx_try(mx_file("<fractal3d name=\"base\" type=\"color3\" />", "", ""), [])?
+    assert odd.0.name == "" && odd.1.contains("fractal3d base")
+    let extra = mx_try(mx_file(MX_PICTURE.replace("</image>", "<input name=\"uaddressmode\" type=\"string\" value=\"mirror\" /></image>"), "", ""), [])?
+    assert extra.0.name == "" && extra.1.contains("uaddressmode mirror")
+    assert mx_try(mx_file(MX_PICTURE.replace("srgb_texture", "acescg"), "", ""), [])?.1.contains("colour space acescg")
+    assert mx_try(mx_file(MX_PLAIN, "", ""), [("rust", "1")])?.1.contains("no input rust")
+    assert mx_try(mx_file(MX_PLAIN, "", "<input name=\"shininess\" type=\"float\" value=\"1\" />"), [])?.1.contains("shininess")
+    assert mx_try(mx_file(MX_PICTURE, "", ""), [("turn", "30")])?.1.contains("do not repeat")
+    let ring = "<add name=\"base\" type=\"color3\"><input name=\"in1\" type=\"color3\" nodename=\"tinted\" /></add>"
+    assert mx_try(mx_file(ring, "", ""), [])?.1.contains("feeds itself")
+    assert mx_try("<materialx><nodegraph name=\"a\"></materialx>", [])?.1.contains("closes nothing")
+    std.sys.Fs.make_dir_all("in")?
+    std.sys.Fs.write("in/dust.png", std.bytes.of_str("version https://git-lfs.github.com/spec/v1"))?
+    assert mx_try(mx_file(MX_PLAIN, "", ""), [("dirt", "1")])?.1.contains("git lfs pull")
+} }

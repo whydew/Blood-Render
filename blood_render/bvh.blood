@@ -119,6 +119,17 @@ priv fn bvh_grow(lo: [Vec3], hi: [Vec3], mut ids: Vec<u32>, mut nodes: Vec<BvhNo
     later
 }
 
+/// The same without other threads, for where there are none to ask.
+pub fn build_bvh_alone(lo: Vec<Vec3>, hi: Vec<Vec3>) -> Bvh {
+    let ids: Vec<u32> = Vec.with_capacity(lo.len())
+    let a = v3(BVH_FAR, BVH_FAR, BVH_FAR)
+    let b = v3(-BVH_FAR, -BVH_FAR, -BVH_FAR)
+    for i in 0..lo.len() { ids.push(i.to_u32()); a = v_least(a, lo[i]); b = v_most(b, hi[i]) }
+    let nodes: Vec<BvhNode> = [BvhNode { lo: a, first: 0, hi: b, count: lo.len().to_u32() }]
+    bvh_grow(lo, hi, mut ids, mut nodes, 0, 0)
+    Bvh { nodes, order: ids }
+}
+
 /// Sort things with the boxes `lo`..`hi`.
 pub fn build_bvh(lo: Vec<Vec3>, hi: Vec<Vec3>) -> Bvh needs { std.tasks.Tasks } {
     let ids: Vec<u32> = Vec.with_capacity(lo.len())

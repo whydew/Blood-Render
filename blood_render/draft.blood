@@ -1,0 +1,374 @@
+namespace blood_render
+
+// Clothes drawn for one person: a tee and a half circle skirt, from the person's own measures.
+//
+// Ported from freesewing/freesewing at 8a8de5a2, MIT, Copyright (c) 2022 Joost De Cock: the body block and sleeve cap of designs/brian
+// (base.mjs, sleevecap.mjs), the tee of designs/teagan on top of it, and the skirt of designs/sandy, all with the options they come with.
+// Changes: metres; curves are cut into short straight edges, so many on both sides of a seam; sleeves and waistband are cut in a front
+// and a back half, and every panel starts
+// bent round the trunk, the arm or a cone, close to where it will lie. The sleeve cap is fitted at a fixed cuff width.
+
+/// A person's measures in metres; heights are above the ground.
+pub struct Tape {
+    pub neck: f32                   // girths
+    pub chest: f32
+    pub waist: f32
+    pub hips: f32
+    pub biceps: f32
+    pub shoulder: f32               // from the middle to the tip
+    pub slope: f32                  // of the shoulder, radians
+    pub top: f32                    // heights: where the shoulder's line meets the neck
+    pub armpit: f32
+    pub waist_z: f32
+    pub hips_z: f32
+    pub arm: Vec3                   // the right shoulder joint
+    pub droop: f32                  // of the arm, radians
+    pub front: f32                  // the trunk's foremost and hindmost place
+    pub back: f32
+}
+
+/// Is this the name of a garment drawn here?
+pub fn is_draft(name: str) -> bool { name == "tee" || name == "skirt" }
+
+/// Measure a standing person whose arms hang away from the body. `dressed`: leave out what is worn already.
+pub fn tape_of(m: Mesh, rig: Rig, dressed: bool) -> Tape fails { Err } {
+    // what is worn comes after the body
+    let bare = m.clone()
+    let n_body = m.pos.len()
+    if dressed { for t in m.tris { if t.mat == MAT_SHIRT || t.mat == MAT_TROUSERS { n_body = std.num.min(n_body, std.num.min(t.a, std.num.min(t.b, t.c)).to_u64()) } } }
+    bare.pos.truncate(n_body)
+    let s = sizes_of(bare, rig)?
+    let up = spot_of(rig, "upperarm_r")?
+    let low = spot_of(rig, "lowerarm_r")?
+    let neck_z = spot_of(rig, "neck_01")?.z
+    let head_z = spot_of(rig, "head")?.z
+    let trunk: Vec<Vec3> = []
+    let neck: Vec<Vec3> = []
+    let ring: Vec<Vec3> = []                    // the upper arm cut across
+    let axis = v_norm(v_sub(low, up))
+    let side = v_norm(v_cross(axis, v3(0.0, 1.0, 0.0)))
+    let over = v_cross(axis, side)
+    let ridge: Vec<f32> = Vec.filled(32, 0.0)   // the shoulder's highest place for each centimetre from the middle
+    let armpit: f32 = 0.0
+    for i in 0..n_body {
+        let p = m.pos[i]
+        let b = rig.names[rig.held[i].b[0].to_u64()]
+        let x = p.x.abs()
+        if b == "head" || b.starts_with("neck") { if p.z > neck_z && p.z < head_z { neck.push(p) }; continue }
+        if x < 0.32 { let k = (x * 100.0).to_u64(); ridge[k] = std.f32.max(ridge[k], p.z) }
+        if p.z > s.heights[3] && p.z < up.z && x > 0.5 * up.x.abs() && x < up.x.abs() + 0.06 && m.nrm[i].z < -0.5 { armpit = std.f32.max(armpit, p.z) }
+        if of_arm(b) {
+            let d = v_sub(p, up)
+            if p.x * up.x > 0.0 && (v_dot(d, axis) - 0.5 * v_len(v_sub(low, up))).abs() < 0.015 { ring.push(v3(v_dot(d, side), v_dot(d, over), 0.0)) }
+        } else { trunk.push(p) }
+    }
+    if armpit == 0.0 || neck.len() < 8 || ring.len() < 8 { fail Err { msg: "cannot measure the neck, armpit and arm of this body" } }
+
+    let slim: f32 = 1e9
+    for k in 0..12 {
+        let at: Vec<Vec3> = []
+        let z = neck_z + (head_z - neck_z) * (k.to_f32() + 0.5) / 12.0
+        for p in neck { if (p.z - z).abs() < 0.01 { at.push(p) } }
+        if at.len() > 7 { slim = std.f32.min(slim, girth(move at)) }
+    }
+    let chest: f32 = 0.0
+    let hips = s.hips
+    for k in 0..20 {
+        let u = k.to_f32() / 20.0
+        chest = std.f32.max(chest, tape_at(trunk, s.heights[3] + (armpit - 0.01 - s.heights[3]) * (0.3 + 0.7 * u)))
+        hips = std.f32.max(hips, tape_at(trunk, s.heights[1] + 0.02 + (s.heights[3] - s.heights[1] - 0.02) * u))
+    }
+    // the shoulder's line: the best one through its ridge
+    let n: f32 = 0.0
+    let mx: f32 = 0.0
+    let mz: f32 = 0.0
+    let xx: f32 = 0.0
+    let xz: f32 = 0.0
+    for pass in 0..2 { for k in 9..(s.shoulder * 100.0).to_u64() {
+        if ridge[k] == 0.0 { continue }
+        let x = k.to_f32() * 0.01 + 0.005
+        if pass == 0 { n += 1.0; mx += x; mz += ridge[k] } else { xx += (x - mx / n) * (x - mx / n); xz += (x - mx / n) * (ridge[k] - mz / n) }
+    } }
+    if n < 3.0 { fail Err { msg: "cannot measure the shoulders of this body" } }
+    let fall = std.f32.max(0.0, -xz / xx)
+    let front: f32 = -1e9
+    let back: f32 = 1e9
+    for p in trunk { if p.z > s.heights[1] && p.z < up.z { front = std.f32.max(front, p.y); back = std.f32.min(back, p.y) } }
+    Tape {
+        neck: slim, chest, waist: s.waist, hips, biceps: girth(move ring), shoulder: s.shoulder, slope: fall.atan2(1.0),
+        top: mz / n + fall * (mx / n - slim / 4.8), armpit, waist_z: s.heights[3], hips_z: s.heights[2],
+        arm: v3(up.x.abs(), up.y, up.z), droop: s.droop, front, back,
+    }
+}
+
+/// A line of points that goes on through curves, each given by two handles and its end.
+priv fn draft_line(from: Vec3, curves: [[Vec3; 3]]) -> Vec<Vec3> {
+    let out: Vec<Vec3> = [from]
+    let a = from
+    for c in curves {
+        for i in 1..=64 {
+            let t = i.to_f32() / 64.0
+            let u = 1.0 - t
+            out.push(v_add(v_add(v_scale(a, u * u * u), v_scale(c[0], 3.0 * u * u * t)), v_add(v_scale(c[1], 3.0 * u * t * t), v_scale(c[2], t * t * t))))
+        }
+        a = c[2]
+    }
+    out
+}
+
+priv fn draft_long(line: [Vec3]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..line.len() { sum += v_len(v_sub(line[i], line[i - 1])) }
+    sum
+}
+
+/// `n + 1` points equally far apart along the part of a line between two shares of its length.
+priv fn draft_even(line: [Vec3], from: f32, to: f32, n: u64) -> Vec<Vec3> {
+    if from > to {
+        let forward = draft_even(line, to, from, n)
+        let back: Vec<Vec3> = []
+        for i in 0..=n { back.push(forward[n-i]) }
+        return back
+    }
+    let all = draft_long(line)
+    let out: Vec<Vec3> = []
+    let k: u64 = 1
+    let run: f32 = 0.0
+    for i in 0..=n {
+        let want = all * (from + (to - from) * i.to_f32() / n.to_f32())
+        let d = v_len(v_sub(line[k], line[k - 1]))
+        while k + 1 < line.len() && run + d < want { run += d; k += 1; d = v_len(v_sub(line[k], line[k - 1])) }
+        out.push(v_add(line[k - 1], v_scale(v_sub(line[k], line[k - 1]), std.f32.min(1.0, (want - run) / std.f32.max(d, 1e-9)))))
+    }
+    out
+}
+
+/// Short edges enough for a curve, so that each holds two points of the cloth.
+priv fn draft_edges(long: f32) -> u64 { std.num.max(1, (long / SEW_STEP).ceil().to_u64()) }
+
+/// How a flat panel bends before it is turned and moved. `x` and `z`: the half axes of the oval it goes round, `z` negative behind.
+/// `y`: its half width, which takes a quarter of the way round; or 0 for a part of a ring about the origin, rolled up to a cone.
+priv fn draft_bent(p: Vec3, by: Vec3) -> Vec3 {
+    if by.y > 0.0 { let a = p.x / by.y * PI * 0.5; return v3(by.x * a.sin(), p.y, by.z * a.cos()) }
+    let a = 2.0 * p.x.atan2(-p.y)
+    let r = v_len(p)
+    v3(by.x * r * a.sin(), -0.86603 * r, by.z * r * a.cos())
+}
+
+/// Half axes of an oval `round` about that is `deep` from front to back.
+priv fn draft_oval(round: f32, deep: f32) -> (f32, f32) {
+    let r = round / (2.0 * PI)
+    let b = std.f32.min(r, deep * 0.5)
+    ((2.0 * r * r - b * b).sqrt(), b)
+}
+
+/// A panel whose outline runs through `ring`, `y` up.
+priv fn draft_panel(name: str, move ring: Vec<Vec3>, bend: Vec3, turn: f32, move_to: Vec3) -> Panel {
+    let p = Panel { name: name.clone(), at: ring, ends: [], bows: [], bend: .Some(bend), turn: v3(0.0, 0.0, turn), move_to: v3(move_to.x, move_to.y - SEW_LIFT, move_to.z) }
+    for i in 0..p.at.len() { p.ends.push((i, (i + 1) % p.at.len())); p.bows.push(.None) }
+    p
+}
+
+priv struct Draft { panels: Vec<Panel>, seams: Vec<[u64; 4]>, flip: Vec<bool> }
+
+priv fn draft_seam(mut d: Draft, a: u64, ea: u64, b: u64, eb: u64, flip: bool) { d.seams.push([a, ea, b, eb]); d.flip.push(flip) }
+
+/// Halfway between two places and `off` to the side: a place on the sleeve cap, and the way the cap goes there.
+priv fn draft_spot(a: Vec3, b: Vec3, off: f32) -> (Vec3, Vec3) {
+    let d = v_norm(v_sub(b, a))
+    (v_add(v_scale(v_add(a, b), 0.5), v_scale(v3(d.y, -d.x, 0.0), off)), d)
+}
+priv fn draft_by(q: (Vec3, Vec3), far: f32) -> Vec3 { v_add(q.0, v_scale(q.1, far)) }
+
+/// A sleeve cap as high as `high` says, from under the arm in front over its top to under the arm behind. `y` is up, 0 under the arm.
+priv fn draft_cap(round: f32, high: f32) -> Vec<Vec3> {
+    let w = round * 0.5
+    let h = 0.45 * round * 0.55 * high
+    let right = v3(w, 0.0, 0.0)
+    let left = v3(-w, 0.0, 0.0)
+    let top = v3(0.0, h, 0.0)
+    let fore = v3(w * 0.55, h * 0.33, 0.0)
+    let hind = v3(-w * 0.60, h * 0.33, 0.0)
+    let q1 = draft_spot(right, fore, -0.017 * round)
+    let q2 = draft_spot(fore, top, 0.035 * round)
+    let q3 = draft_spot(top, hind, 0.025 * round)
+    let q4 = draft_spot(hind, left, -0.01 * round)
+    draft_line(right, [
+        [right, draft_by(q1, -0.10 * round), q1.0], [draft_by(q1, 0.15 * round), draft_by(q2, -0.15 * round), q2.0], [draft_by(q2, 0.10 * round), draft_by(q3, -0.10 * round), q3.0],
+        [draft_by(q3, 0.08 * round), draft_by(q4, -0.07 * round), q4.0], [draft_by(q4, 0.063 * round), left, left],
+    ])
+}
+
+/// The tee. `y` is measured down from the neck's side while drawing, as FreeSewing does.
+priv fn draft_tee(t: Tape) -> Draft {
+    let fall = t.slope.tan()
+    let to_waist = t.top - t.waist_z
+    let hps = v3(t.neck / 4.8, 0.0, 0.0)
+    let shoulder = v3(t.shoulder, (t.shoulder - hps.x) * fall, 0.0)
+    let armhole = v3(t.chest * 1.12 / 4.0, to_waist - (t.armpit - t.waist_z) * (1.0 - 0.02 - 0.05 / 2.0), 0.0)
+    let wide = std.f32.max(t.hips, t.waist) * 1.18 / 4.0
+    let hem = v3(wide, (t.top - t.hips_z) * 1.15, 0.0)
+    let pitch = v3(t.shoulder * 0.98, (shoulder.y + armhole.y) * 0.5, 0.0)
+    // the hollow of the armhole, on the way from its corner to the straight line over it
+    let dx = armhole.x - pitch.x
+    let dy = armhole.y - pitch.y
+    let r = dx * dy / (dx + dy)
+    let hollow = v3(pitch.x + r * 0.5, armhole.y - r * 0.5, 0.0)
+    let s = 0.25 * r * 0.70711
+    let deep = pitch.y - shoulder.y
+    let side = draft_line(hem, [[v3(wide, to_waist - (to_waist - armhole.y) / 3.0, 0.0), armhole, armhole]])
+    let neck = v_add(hps, v_scale(v_sub(shoulder, hps), 0.30))
+    let holes: Vec<Vec<Vec3>> = []
+    let necks: Vec<Vec<Vec3>> = []
+    for back in [false, true] {
+        let share: f32 = if back { 0.75 } else { 1.0 }
+        holes.push(draft_line(armhole, [
+            [v3(armhole.x - dx * 0.25, armhole.y, 0.0), v3(hollow.x + s, hollow.y + s, 0.0), hollow],
+            [v3(pitch.x, armhole.y - r, 0.0), v3(shoulder.x - fall * deep * share, shoulder.y + deep * share, 0.0), shoulder],
+        ]))
+        let low = v3(0.0, if back { neck.y + 0.08 * t.neck } else { 0.25 * to_waist }, 0.0)
+        let bow = if back { low.y - neck.y } else { (low.y - neck.y) * 0.5 * t.slope.cos() }
+        necks.push(draft_line(neck, [[v3(neck.x - fall * bow, neck.y + bow, 0.0), v3(if back { neck.x * 0.5 } else { hps.x * 0.6 }, low.y, 0.0), low]]))
+    }
+    let n_side = draft_edges(draft_long(side))
+    let n_hole = draft_edges(std.f32.max(draft_long(holes[0]), draft_long(holes[1])))
+    let n_neck = draft_edges(std.f32.max(draft_long(necks[0]), draft_long(necks[1])))
+
+    let d = Draft { panels: [], seams: [], flip: [] }
+    let half_wide = std.f32.max(armhole.x, wide)
+    let oval = draft_oval(4.0 * half_wide, t.front - t.back + 0.04)
+    let mid = (t.front + t.back) * 0.5
+    for b in 0..2 {
+        // one half going up, then the other going down
+        let half: Vec<Vec3> = []
+        let up = draft_even(side, 0.0, 1.0, n_side)
+        for k in 0..n_side { half.push(up[k]) }
+        for p in draft_even(holes[b], 0.0, 1.0, n_hole) { half.push(p) }
+        let scoop = draft_even(necks[b], 0.0, 1.0, n_neck)
+        for k in 0..n_neck { half.push(scoop[k]) }
+        let ring: Vec<Vec3> = []
+        for p in half { ring.push(v3(p.x, -p.y, 0.0)) }
+        ring.push(v3(0.0, -scoop[n_neck].y, 0.0))
+        for k in 0..half.len() { let p = half[half.len() - 1 - k]; ring.push(v3(-p.x, -p.y, 0.0)) }
+        d.panels.push(draft_panel(if b == 0 { "front" } else { "back" }, move ring, v3(oval.0, half_wide, if b == 0 { oval.1 } else { -oval.1 }), 0.0, v3(0.0, t.top + 0.02, mid)))
+    }
+    // the edges run: side, armhole, shoulder, neck there and back, shoulder, armhole, side, hem
+    let over = n_side + n_hole
+    let other = over + 1 + 2 * n_neck
+    for k in 0..n_side { draft_seam(mut d, 0, k, 1, k, false); draft_seam(mut d, 0, other + 1 + n_hole + k, 1, other + 1 + n_hole + k, false) }
+    draft_seam(mut d, 0, over, 1, over, false)
+    draft_seam(mut d, 0, other, 1, other, false)
+
+    // make the cap as long as the armhole
+    let round = t.biceps * 1.05
+    let want = draft_long(holes[0]) + draft_long(holes[1])
+    let high: f32 = 1.0
+    let cap = draft_cap(round, high)
+    for _ in 0..50 {
+        let off = (draft_long(cap) - want) / draft_long(cap)
+        if (off * draft_long(cap)).abs() <= 0.002 { break }
+        if off > 0.1 { high = high * 0.8 }
+        high = high * (if off > 0.02 { 0.9 } else if off < -0.1 { 1.3 } else if off < -0.02 { 1.15 } else if off > 0.0 { 0.99 } else { 1.008 })
+        cap = draft_cap(round, high)
+    }
+    let w = cap[0].x
+    let share = draft_long(holes[0]) / want
+    let tube = t.biceps / (2.0 * PI) + 0.008
+    // far enough down the arm that under it the sleeve begins beside the body
+    let start = (oval.0 + 0.02 - t.arm.x + tube * t.droop.sin()) / std.f32.max(t.droop.cos(), 0.2)
+    for s in [1.0f32, -1.0f32] {
+        let at = d.panels.len()
+        for b in 0..2 {
+            let line = draft_even(cap, share, if b == 0 { 0.0 } else { 1.0 }, n_hole)
+            line.push(v3(line[n_hole].x, -0.30 * w, 0.0))
+            line.push(v3(line[0].x, -0.30 * w, 0.0))
+            let mid = (line[0].x + line[n_hole].x) * 0.5
+            let ring: Vec<Vec3> = []
+            // the top of the arm is on the side of `s`
+            for p in line { ring.push(v3(s * (if b == 0 { mid - p.x } else { p.x - mid }), p.y, 0.0)) }
+            d.panels.push(draft_panel(if b == 0 { "front sleeve" } else { "back sleeve" }, move ring, v3(tube, (line[0].x - line[n_hole].x).abs() * 0.5, if b == 0 { tube } else { -tube }),
+                s * (PI * 0.5 - t.droop), v3(s * (t.arm.x + start * t.droop.cos()), t.arm.z - start * t.droop.sin(), t.arm.y)))
+            for k in 0..n_hole { if s > 0.0 { draft_seam(mut d, at + b, k, b, n_side + n_hole - 1 - k, true) } else { draft_seam(mut d, at + b, k, b, other + 1 + k, false) } }
+        }
+        draft_seam(mut d, at, n_hole, at + 1, n_hole, false)
+        draft_seam(mut d, at, n_hole + 2, at + 1, n_hole + 2, false)
+    }
+    d
+}
+
+/// A quarter of a circle hanging under its middle, in `n` even parts.
+priv fn draft_arc(r: f32, n: u64) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in 0..=n { let a = PI * 0.25 * (2.0 * i.to_f32() / n.to_f32() - 1.0); out.push(v3(r * a.sin(), -r * a.cos(), 0.0)) }
+    out
+}
+
+/// The skirt: half a circle in two panels on a straight band that sits halfway between waist and hips.
+priv fn draft_skirt(t: Tape) -> Draft {
+    let round = 0.5 * (t.hips + t.waist)
+    let band: f32 = 0.04 * t.waist_z
+    let r = round / PI
+    let low = r + 0.5 * (t.waist_z - 0.5 * (t.waist_z - t.hips_z)) - band
+    let d = Draft { panels: [], seams: [], flip: [] }
+    let n = draft_edges(round * 0.5)
+    let m = draft_edges(low * PI * 0.5)
+    let top = t.waist_z + 0.01
+    let oval = draft_oval(round, t.front - t.back)
+    let mid = (t.front + t.back) * 0.5
+    for b in 0..2 {
+        // waist from one side to the other, down the side, hem back, up the side
+        let ring = draft_arc(r, n)
+        let hem = draft_arc(low, m)
+        for i in 0..=m { ring.push(hem[m - i]) }
+        d.panels.push(draft_panel(if b == 0 { "front" } else { "back" }, move ring, v3(oval.0 / r, 0.0, (if b == 0 { oval.1 } else { -oval.1 }) / r), 0.0, v3(0.0, top - band - 0.01 + r * 0.86603, mid)))
+    }
+    for b in 0..2 {
+        let ring: Vec<Vec3> = []
+        for i in 0..=n { ring.push(v3(round * 0.5 * (i.to_f32() / n.to_f32() - 0.5), 0.0, 0.0)) }
+        ring.push(v3(round * 0.25, band, 0.0))
+        ring.push(v3(-round * 0.25, band, 0.0))
+        d.panels.push(draft_panel(if b == 0 { "front band" } else { "back band" }, move ring, v3(oval.0, round * 0.25, if b == 0 { oval.1 } else { -oval.1 }), 0.0, v3(0.0, top - band, mid)))
+        for k in 0..n { draft_seam(mut d, b, k, b + 2, k, false) }
+    }
+    for e in [n, n + m + 1] { draft_seam(mut d, 0, e, 1, e, false) }
+    for e in [n, n + 2] { draft_seam(mut d, 2, e, 3, e, false) }
+    d
+}
+
+/// Draw a garment for these measures, cut it and sew it.
+pub fn draft(name: str, t: Tape) -> Sewn fails { Err } {
+    if !is_draft(name) { fail Err { msg: "unknown garment $name" } }
+    let d = if name == "skirt" { draft_skirt(t) } else { draft_tee(t) }
+    sew_panels(d.panels, d.seams, d.flip, (t.front + t.back) * 0.5)?
+}
+
+/// Spread what a seam moved, when its sides became one, over the cloth beside it. Open ends stay.
+priv fn draft_ease(w: Drape, start: [Vec3]) -> Vec<Vec3> {
+    let x = start.to_vec()
+    let free: Vec<bool> = Vec.filled(x.len(), true)
+    let uses: Map<u64, u32> = Map.new<u64, u32>()
+    for t in w.tris { for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { let k = (std.num.min(e.0, e.1).to_u64() << 32) | std.num.max(e.0, e.1).to_u64(); uses.insert(k, (uses.lookup(k) ?? 0) + 1) } }
+    for e in w.edges { let k = (std.num.min(e.0, e.1).to_u64() << 32) | std.num.max(e.0, e.1).to_u64(); if (uses.lookup(k) ?? 0) == 1 { free[e.0.to_u64()] = false; free[e.1.to_u64()] = false } }
+    for _ in 0..12 {
+        let sum: Vec<Vec3> = Vec.filled(x.len(), v3(0.0, 0.0, 0.0))
+        let n: Vec<f32> = Vec.filled(x.len(), 0.0)
+        for e in w.edges {
+            let a = e.0.to_u64()
+            let b = e.1.to_u64()
+            sum[a] = v_add(sum[a], x[b])
+            sum[b] = v_add(sum[b], x[a])
+            n[a] += 1.0
+            n[b] += 1.0
+        }
+        for i in 0..x.len() { if free[i] && n[i] > 0.0 { x[i] = v_scale(sum[i], 1.0 / n[i]) } }
+    }
+    x
+}
+
+/// Draw the seams together round the body, then let the cloth hang, with drape.blood: it never goes through itself.
+pub fn hang_on(s: Sewn, skin: Nearby, seconds: f32) -> Vec<Vec3> needs { std.tasks.Tasks } fails { Err } {
+    let w = weave(s.start.len(), s.tris, s.flat, WEAVE_BEND)
+    let start = draft_ease(w, s.start)
+    if cloth_crossings(w, start) > 0 { fail Err { msg: "the panels of this garment cross each other before they are worn: are the arms too near the body?" } }
+    drape(w, start, Vec.filled(s.start.len(), false), skin, 500, seconds)
+}

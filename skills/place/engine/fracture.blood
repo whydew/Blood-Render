@@ -1,0 +1,452 @@
+namespace place
+
+// Break a closed solid into closed chunks whose insides have their own stuff, and split one into convex parts.
+// Ported from dgreenheck/three-pinata 47f4767 (lib/src/fracture/VoronoiFracture.ts, VoronoiCell.ts,
+// utils/SeedPointGenerator.ts), MIT, Copyright (c) 2026 Dan Greenheck, and dgreenheck/OpenFracture 6d0ddff
+// (Runtime/Scripts/Fragment/MeshSlicer.cs, Fragmenter.cs), MIT, Copyright (c) 2021 Daniel Greenheck.
+// Changed: a cell is built first as a convex body and cut out of the solid once, where both sources slice the mesh
+// plane by plane. Seed points outside the solid are drawn again, so that the count is about what was asked for.
+
+/// A convex body, face by face. Starts as a box round everything.
+priv struct Hull3 { faces: Vec<Vec<D3>> }
+priv fn hull_box(lo: D3, hi: D3) -> Hull3 {
+    let p: Vec<D3> = []
+    for i in 0..8 { p.push(d3(if i % 2 == 0 { lo.x } else { hi.x }, if (i / 2) % 2 == 0 { lo.y } else { hi.y }, if i < 4 { lo.z } else { hi.z })) }
+    let h = Hull3 { faces: [] }
+    let sides: [[u64; 4]; 6] = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+    for f in sides { h.faces.push([p[f[0]], p[f[1]], p[f[2]], p[f[3]]]) }
+    h
+}
+/// Keep what lies behind the plane: n . p <= c.
+priv fn Hull3.cut(mut h: Hull3, n: D3, c: f64) {
+    let keep: Vec<Vec<D3>> = []
+    let rim: Vec<D3> = []
+    let gone = false
+    for f in h.faces {
+        let out: Vec<D3> = []
+        for i in 0..f.len() {
+            let a = f[i]
+            let b = f[(i + 1) % f.len()]
+            let u = d3_dot(n, a) - c
+            let v = d3_dot(n, b) - c
+            if u <= 0.0 { out.push(a) } else { gone = true }
+            if (u <= 0.0) != (v <= 0.0) {
+                // from the inner end, so that both faces at this side find the same point
+                let p = if u <= 0.0 { d3_add(a, d3_by(d3_sub(b, a), u / (u - v))) } else { d3_add(b, d3_by(d3_sub(a, b), v / (v - u))) }
+                out.push(p)
+                rim.push(p)
+            }
+        }
+        if out.len() >= 3 { keep.push(move out) }
+    }
+    if !gone { return }
+    h.faces = move keep
+    if rim.len() < 3 { return }
+    // the new face: the cut points in order round their middle
+    let mid = d3(0.0, 0.0, 0.0)
+    for p in rim { mid = d3_add(mid, d3_by(p, 1.0 / rim.len().to_f64())) }
+    let ex = d3_norm(d3_cross(n, if n.x.abs() < 0.6 { d3(1.0, 0.0, 0.0) } else { d3(0.0, 1.0, 0.0) }))
+    let ey = d3_cross(d3_norm(n), ex)
+    let ring: Vec<(f64, D3)> = []
+    for p in rim { let d = d3_sub(p, mid); ring.push((std.f64.atan2(d3_dot(d, ey), d3_dot(d, ex)), p)) }
+    for i in 1..ring.len() { let j = i; while j > 0 && ring[j].0 < ring[j - 1].0 { let w = ring[j]; ring[j] = ring[j - 1]; ring[j - 1] = w; j -= 1 } }
+    let face: Vec<D3> = []
+    for i in 0..ring.len() { if d3_len(d3_sub(ring[i].1, ring[(i + 1) % ring.len()].1)) > 1e-12 { face.push(ring[i].1) } }
+    if face.len() >= 3 { h.faces.push(move face) }
+}
+/// uv in metres across each face.
+priv fn Hull3.solid(h: Hull3, mat: u32) -> Solid {
+    let s = new_solid()
+    for f in h.faces {
+        let n = d3(0.0, 0.0, 0.0)
+        for i in 2..f.len() { n = d3_add(n, d3_cross(d3_sub(f[i - 1], f[0]), d3_sub(f[i], f[0]))) }
+        n = d3_norm(n)
+        let ex = d3_norm(d3_cross(if n.z.abs() < 0.9 { d3(0.0, 0.0, 1.0) } else { d3(0.0, 1.0, 0.0) }, n))
+        let ey = d3_cross(n, ex)
+        let base = s.pos.len().to_u32()
+        for p in f { let id = s.point(d3_vec(p), v2(d3_dot(p, ex).to_f32(), d3_dot(p, ey).to_f32())); s.nrm[id.to_u64()] = d3_vec(n) }
+        for i in 2..f.len() { s.face(base, base + i.to_u32() - 1, base + i.to_u32(), mat) }
+    }
+    s
+}
+
+/// Where the cells of a broken solid have their middles. Six in ten lie close to `hit`, if there is one.
+/// A thin sheet breaks straight through: its points lie on one plane.
+pub fn fracture_sites(s: Solid, count: u64, seed: u32, hit: Option<Vec3>) -> Vec<Vec3> {
+    let (lo, hi) = sol_reach(s)
+    let a = d3_vec(lo)
+    let e = sub(d3_vec(hi), a)
+    let thin: u64 = if e.x <= e.y && e.x <= e.z { 0 } else if e.y <= e.z { 1 } else { 2 }
+    let small = least(e.x, least(e.y, e.z))
+    let sheet = small < 0.25 * (e.x + e.y + e.z - small - most(e.x, most(e.y, e.z)))
+    let at: Vec<D3> = []
+    for q in s.pos { at.push(d3_of(q)) }
+    let near = most(small, 0.3 * (e.x + e.y + e.z - small - most(e.x, most(e.y, e.z))))
+    let out: Vec<Vec3> = []
+    let k: u64 = 0
+    while out.len() < count {
+        let p = v3(0.0, 0.0, 0.0)
+        for tries in 0..200 {
+            p = add(a, times(e, v3(chance(3 * k, seed), chance(3 * k + 1, seed), chance(3 * k + 2, seed))))
+            if hit is .Some(h) { if out.len() * 10 < count * 6 {
+                let r = chance(3 * k, seed + 1)
+                let u = chance(3 * k + 1, seed) * TAU
+                let c = 1.0 - 2.0 * chance(3 * k + 2, seed)
+                let w = (1.0 - c * c).sqrt()
+                p = add(h, scale(v3(w * u.cos(), w * u.sin(), c), r * r * near))
+            } }
+            if sheet { let m = add(a, scale(e, 0.5)); if thin == 0 { p.x = m.x } else if thin == 1 { p.y = m.y } else { p.z = m.z } }
+            k += 1
+            if tries < 199 && sol_turns(at, s.tri, d3_of(p)) < 0.5 { continue }
+            break
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Break `s` at the cells round `sites`. Each chunk is one closed body, and its new faces have the stuff `inside`.
+pub fn solid_fracture(s: Solid, sites: [Vec3], inside: u32) -> Vec<Solid> fails { Err } {
+    let .Some(parts) = solid_parts(s) else { fail Err { msg: "the solid is open or inside out" } }
+    for p in parts { if !solid_closed(p) { fail Err { msg: "the solid touches itself along an edge" } } }
+    let (lo, hi) = sol_reach(s)
+    let m = d3(d3_len(d3_sub(hi, lo)) * 0.05, d3_len(d3_sub(hi, lo)) * 0.06, d3_len(d3_sub(hi, lo)) * 0.07)
+    let out: Vec<Solid> = []
+    let sum: f64 = 0.0
+    for i in 0..sites.len() {
+        let h = hull_box(d3_sub(lo, m), d3_add(hi, m))
+        let p = d3_of(sites[i])
+        for j in 0..sites.len() {
+            let q = d3_of(sites[j])
+            let d = d3_sub(q, p)
+            if d3_len(d) < 1e-9 { if j < i { h.faces = [] }; continue }
+            let n = d3_norm(d)
+            h.cut(n, d3_dot(n, d3_by(d3_add(p, q), 0.5)))
+        }
+        if h.faces.len() < 4 { continue }
+        let cell = h.solid(inside)
+        for b in parts {
+            if sol_apart(b, cell) { continue }
+            let .Some(r) = sol_bodies(b, cell, "intersection") else { fail Err { msg: "a crack runs too close to an edge: take another seed" } }
+            for c in r { sum += solid_volume(c).to_f64(); out.push(c.clone()) }
+        }
+    }
+    let whole: f64 = 0.0
+    for b in parts { whole += solid_volume(b).to_f64() }
+    if (sum - whole).abs() > whole * 1e-3 { fail Err { msg: "the chunks do not add up to the whole: take another seed" } }
+    out
+}
+
+// ---------- convex parts for collision
+
+/// What of `s` lies behind a plane, in separate bodies.
+priv fn fracture_behind(s: Solid, n: D3, c: f64) -> Option<Vec<Solid>> {
+    let (lo, hi) = sol_reach(s)
+    let g = d3_len(d3_sub(hi, lo))
+    let h = hull_box(d3_sub(lo, d3(g * 0.11, g * 0.12, g * 0.13)), d3_add(hi, d3(g * 0.13, g * 0.11, g * 0.12)))
+    h.cut(n, c)
+    sol_bodies(s, h.solid(0), "intersection")
+}
+/// The hull of points about a size of 1, each known face with its plane, so that 300 points take a moment where
+/// convex_hull takes a second. Works on points moved by up to 1e-7, so that no four lie on one plane: flat faces can keep
+/// points inside them.
+priv fn swift_hull(given: [Vec3]) -> Option<Solid> {
+    if given.len() < 4 { return .None }
+    let pts: Vec<D3> = []
+    for i in 0..given.len() { pts.push(d3_add(d3_of(given[i]), d3_by(d3((num(i) * 12.9898).sin().to_f64(), (num(i) * 78.233).sin().to_f64(), (num(i) * 37.719).sin().to_f64()), 1e-7))) }
+    // a large tetrahedron to start from
+    let seed: [u64; 4] = [0, 0, 0, 0]
+    for step in 1..4 {
+        let far: f64 = 1e-5
+        let u = d3_norm(d3_sub(pts[seed[1]], pts[0]))
+        let n = d3_norm(d3_cross(u, d3_sub(pts[seed[2]], pts[0])))
+        for i in 1..pts.len() {
+            let d = d3_sub(pts[i], pts[0])
+            let w = if step == 1 { d3_len(d) } else if step == 2 { d3_len(d3_cross(u, d)) } else { d3_dot(n, d).abs() }
+            if w > far { far = w; seed[step] = i }
+        }
+        if seed[step] == 0 { return .None }
+    }
+    let mid = d3(0.0, 0.0, 0.0)
+    for i in seed { mid = d3_add(mid, d3_by(pts[i], 0.25)) }
+    let faces: Vec<([u64; 3], D3, f64)> = []
+    for i in 0..4 {
+        let t = [seed[i], seed[(i + 1) % 4], seed[(i + 2) % 4]]
+        let n = d3_norm(d3_cross(d3_sub(pts[t[1]], pts[t[0]]), d3_sub(pts[t[2]], pts[t[0]])))
+        if d3_dot(n, d3_sub(mid, pts[t[0]])) > 0.0 { t = [t[0], t[2], t[1]]; n = d3_by(n, -1.0) }
+        faces.push((t, n, d3_dot(n, pts[t[0]])))
+    }
+    for i in 0..pts.len() {
+        if i == seed[0] || i == seed[1] || i == seed[2] || i == seed[3] { continue }
+        let keep: Vec<([u64; 3], D3, f64)> = []
+        let rim: Map<(u64, u64), bool> = Map.new()
+        let seen: Vec<(u64, u64)> = []
+        for f in faces {
+            if d3_dot(f.1, pts[i]) <= f.2 { keep.push(f); continue }
+            for k in 0..3 { rim.insert((f.0[k], f.0[(k + 1) % 3]), true); seen.push((f.0[k], f.0[(k + 1) % 3])) }
+        }
+        if seen.len() == 0 { continue }
+        for e in seen {
+            if rim.contains((e.1, e.0)) { continue }
+            let n = d3_norm(d3_cross(d3_sub(pts[e.1], pts[e.0]), d3_sub(pts[i], pts[e.0])))
+            keep.push(([e.0, e.1, i], n, d3_dot(n, pts[i])))
+        }
+        faces = move keep
+    }
+    for f in faces { for p in pts { if d3_dot(f.1, p) > f.2 + 1e-6 { return .None } } }
+    let s = new_solid()
+    let ids: Map<u64, u32> = Map.new()
+    for f in faces {
+        let t: [u32; 3] = [0, 0, 0]
+        for k in 0..3 { t[k] = ids.get_cloned(f.0[k]) ?? s.point(given[f.0[k]], v2(0.0, 0.0)); ids.insert(f.0[k], t[k]) }
+        s.face(t[0], t[1], t[2], 0)
+    }
+    if !(solid_volume(s) > 0.0) { return .None }
+    s.smooth(0.0)
+    .Some(move s)
+}
+/// The hull of points of any size and number: worked out at a size of 1, and above `looks` points from those that reach
+/// furthest in `looks` directions, then grown until it holds them all.
+/// Also how much it was grown.
+priv fn body_hull(pts: [Vec3], looks: u64) -> Option<(Solid, f32)> {
+    let lo = pts[0]
+    let hi = pts[0]
+    for p in pts { lo = v3(least(lo.x, p.x), least(lo.y, p.y), least(lo.z, p.z)); hi = v3(most(hi.x, p.x), most(hi.y, p.y), most(hi.z, p.z)) }
+    let mid = scale(add(lo, hi), 0.5)
+    let size = length(sub(hi, lo))
+    if !(size > 0.0) { return .None }
+    let pool = sol_pool(4e-6)
+    for p in pts { let _ = pool.add(d3_of(scale(sub(p, mid), 1.0 / size))) }
+    let few: Vec<Vec3> = []
+    for p in pool.at { few.push(d3_vec(p)) }
+    let thin = few.len() > looks
+    if thin {
+        let used: Vec<bool> = Vec.filled(few.len(), false)
+        for i in 0..looks {
+            // evenly over the ball
+            let z = 1.0 - 2.0 * (num(i) + 0.5) / num(looks)
+            let a = 2.3999632 * num(i)
+            let r = (1.0 - z * z).sqrt()
+            let d = v3(r * a.cos(), r * a.sin(), z)
+            let best: u64 = 0
+            for k in 1..few.len() { if dot(few[k], d) > dot(few[best], d) { best = k } }
+            used[best] = true
+        }
+        let keep: Vec<Vec3> = []
+        for k in 0..few.len() { if used[k] { keep.push(few[k]) } }
+        few = move keep
+    }
+    let quick: Option<Solid> = if few.len() > 64 { swift_hull(few) } else { .None }
+    if quick is .None { quick = convex_hull(few) }
+    let .Some(h) = quick else { return .None }
+    let grow: f32 = 1.0
+    if thin {
+        for i in 0..h.tri.len() {
+            let t = h.tri[i]
+            let p = h.pos[t[0].to_u64()]
+            let n = norm(cross(sub(h.pos[t[1].to_u64()], p), sub(h.pos[t[2].to_u64()], p)))
+            let c = dot(n, p)
+            if c > 1e-4 { for q in pool.at { grow = most(grow, dot(n, d3_vec(q)) / c) } }
+        }
+    }
+    for i in 0..h.pos.len() { h.pos[i] = add(mid, scale(h.pos[i], size * grow)) }
+    .Some((move h, grow))
+}
+/// The hull and the air in it.
+priv fn hull_air(s: Solid) -> (Solid, f32) {
+    // a small body that is convex already is its own hull, whatever the little corners on it
+    if s.pos.len() <= 1000 && bulges(s) { let same = s.clone(); for i in 0..same.mat.len() { same.mat[i] = 0 }; return (move same, 0.0) }
+    let (h, grow) = body_hull(s.pos, 300) ?? (new_solid(), 1.0)
+    if h.tri.len() == 0 {
+        // too flat or too fine for a hull: its box
+        let (lo, hi) = sol_reach(s)
+        h = block(d3_vec(lo), d3_vec(hi), 0.0, 0, 0)
+    }
+    // what it was grown by is no hollow of the body's
+    let air = most(0.0, solid_volume(h) / (grow * grow * grow) - solid_volume(s))
+    (move h, air)
+}
+/// The most air in any one body behind a plane, near enough to choose between planes without cutting: the cap is left
+/// out, which takes nothing from a volume measured from a point on the plane. None: nothing on that side.
+priv fn air_behind(s: Solid, ids: [u32], n: D3, c: f64) -> Option<f32> {
+    let from = d3_by(n, c)
+    let far: Vec<f64> = []
+    for p in s.pos { far.push(d3_dot(n, d3_of(p)) - c) }
+    let root: Vec<u64> = []
+    for i in 0..s.pos.len() { root.push(i) }
+    for t in s.tri {
+        // the corners of a face that are behind, joined up
+        let first: Option<u64> = .None
+        for k in t {
+            let i = ids[k.to_u64()].to_u64()
+            if far[k.to_u64()] >= 0.0 { continue }
+            while root[i] != i { root[i] = root[root[i]]; i = root[i] }
+            if first is .Some(j) { root[i] = j } else { first = .Some(i) }
+        }
+    }
+    let slot: Map<u64, u64> = Map.new()
+    let pts: Vec<Vec<Vec3>> = []
+    let vol: Vec<f64> = []
+    for t in s.tri {
+        let ring: Vec<D3> = []
+        let body: Option<u64> = .None
+        for k in 0..3 {
+            let u = t[k].to_u64()
+            let v = t[(k + 1) % 3].to_u64()
+            let p = d3_sub(d3_of(s.pos[u]), from)
+            if far[u] < 0.0 { ring.push(p); let i = ids[u].to_u64(); while root[i] != i { i = root[i] }; body = .Some(i) }
+            if (far[u] < 0.0) != (far[v] < 0.0) { ring.push(d3_add(p, d3_by(d3_sub(d3_of(s.pos[v]), d3_of(s.pos[u])), far[u] / (far[u] - far[v])))) }
+        }
+        let .Some(r) = body else { continue }
+        let at = slot.get_cloned(r) ?? pts.len()
+        if at == pts.len() { slot.insert(r, at); pts.push([]); vol.push(0.0) }
+        for p in ring { pts[at].push(d3_vec(p)) }
+        for k in 2..ring.len() { vol[at] += d3_dot(ring[0], d3_cross(ring[k - 1], ring[k])) / 6.0 }
+    }
+    if pts.len() == 0 { return .None }
+    let hollow = false
+    for v in vol { if v < 0.0 { hollow = true } }
+    if hollow {
+        // an inside wall: its outside is another of these, so take them as one
+        for i in 1..pts.len() { for p in pts[i].clone() { pts[0].push(p) }; vol[0] += vol[i] }
+        pts.truncate(1)
+    }
+    let worst: f32 = 0.0
+    for i in 0..pts.len() { if body_hull(pts[i], 100) is .Some(h) { worst = most(worst, solid_volume(h.0) / (h.1 * h.1 * h.1) - vol[i].to_f32()) } }
+    .Some(worst)
+}
+priv fn bulges(s: Solid) -> bool {
+    let (from, to) = sol_reach(s)
+    let gap = sol_weld_gap(from, to) * 4.0
+    for t in s.tri {
+        let p = d3_of(s.pos[t[0].to_u64()])
+        let u = d3_sub(d3_of(s.pos[t[1].to_u64()]), p)
+        let v = d3_sub(d3_of(s.pos[t[2].to_u64()]), p)
+        let c = d3_cross(u, v)
+        if d3_len(c) == 0.0 { continue }
+        let n = d3_norm(c)
+        // the narrower a face, the less it knows which way it looks
+        let long = std.f64.max(d3_len(u), std.f64.max(d3_len(v), d3_len(d3_sub(u, v))))
+        let loose = gap * (1.0 + 0.5 * d3_len(d3_sub(to, from)) * long / d3_len(c))
+        for q in s.pos { if d3_dot(n, d3_sub(d3_of(q), p)) > loose { return false } }
+    }
+    true
+}
+/// Any closed solid in convex hulls, cut along its inward edges until the air left in each is no more than a ball
+/// of radius `tolerance`. CoACD's measure with one step of search, as in solids_collision.blood. None: open, or it takes over 256 parts.
+pub fn collision_convex(s: Solid, tolerance: f32) -> Option<Vec<Solid>> {
+    if !(tolerance > 0.0) { return .None }
+    let .Some(todo) = solid_parts(s) else { return .None }
+    for p in todo { if !solid_closed(p) { return .None } }
+    let out: Vec<Solid> = []
+    while todo.len() > 0 {
+        if todo.len() + out.len() > 256 { return .None }
+        let b = todo[todo.len() - 1].clone()
+        todo.truncate(todo.len() - 1)
+        let (h, air) = hull_air(b)
+        if air <= 4.0 * PI * tolerance * tolerance * tolerance / 3.0 { out.push(move h); continue }
+        // the planes of the faces at the longest and deepest inward edges, and the three through the middle
+        let planes: Vec<(f64, D3, f64)> = []
+        let ids = sol_places(b)
+        let face: Map<(u32, u32), u32> = Map.new()
+        for f in 0..b.tri.len() { for k in 0..3 { face.insert((ids[b.tri[f][k].to_u64()], ids[b.tri[f][(k + 1) % 3].to_u64()]), f.to_u32()) } }
+        for f in 0..b.tri.len() {
+            let t = b.tri[f]
+            let p = d3_of(b.pos[t[0].to_u64()])
+            let n = d3_norm(d3_cross(d3_sub(d3_of(b.pos[t[1].to_u64()]), p), d3_sub(d3_of(b.pos[t[2].to_u64()]), p)))
+            let score: f64 = 0.0
+            for k in 0..3 {
+                let u = t[k].to_u64()
+                let v = t[(k + 1) % 3].to_u64()
+                let g = face.get_cloned((ids[v], ids[u])) ?? f.to_u32()
+                for w in b.tri[g.to_u64()] {
+                    let over = d3_dot(n, d3_sub(d3_of(b.pos[w.to_u64()]), p))
+                    let long = d3_len(d3_sub(d3_of(b.pos[u]), d3_of(b.pos[v])))
+                    if over > long * 1e-3 { score += long * least(1.0, (over / long).to_f32()).to_f64() }
+                }
+            }
+            if score <= 0.0 { continue }
+            let c = d3_dot(n, p)
+            let known = false
+            for i in 0..planes.len() { if d3_dot(planes[i].1, n) > 0.999 && (planes[i].2 - c).abs() < 1e-4 { planes[i] = (planes[i].0 + score, planes[i].1, planes[i].2); known = true; break } }
+            if !known { planes.push((score, n, c)) }
+        }
+        for i in 1..planes.len() { let j = i; while j > 0 && planes[j].0 > planes[j - 1].0 { let w = planes[j]; planes[j] = planes[j - 1]; planes[j - 1] = w; j -= 1 } }
+        if planes.len() > 6 { planes.truncate(6) }
+        let (lo, hi) = sol_reach(b)
+        let mid = d3_by(d3_add(lo, hi), 0.5)
+        planes.push((0.0, d3(1.0, 0.0, 0.0), mid.x))
+        planes.push((0.0, d3(0.0, 1.0, 0.0), mid.y))
+        planes.push((0.0, d3(0.0, 0.0, 1.0), mid.z))
+        let order: Vec<(f32, u64)> = []
+        for i in 0..planes.len() {
+            let .Some(x) = air_behind(b, ids, planes[i].1, planes[i].2) else { continue }
+            let .Some(y) = air_behind(b, ids, d3_by(planes[i].1, -1.0), -planes[i].2) else { continue }
+            order.push((most(x, y), i))
+            let j = order.len() - 1
+            while j > 0 && order[j].0 < order[j - 1].0 * 0.999 { let w = order[j]; order[j] = order[j - 1]; order[j - 1] = w; j -= 1 }
+        }
+        let cut: Vec<Solid> = []
+        for o in order {
+            let q = planes[o.1]
+            let .Some(x) = fracture_behind(b, q.1, q.2) else { continue }
+            let .Some(y) = fracture_behind(b, d3_by(q.1, -1.0), -q.2) else { continue }
+            if x.len() == 0 || y.len() == 0 { continue }
+            for w in x { cut.push(w.clone()) }
+            for w in y { cut.push(w.clone()) }
+            break
+        }
+        if cut.len() == 0 { out.push(move h); continue }
+        for w in cut { todo.push(w.clone()) }
+    }
+    .Some(move out)
+}
+
+/// One hull for each connected component, as convex_hulls. Chunks that touch are told apart.
+pub fn fracture_hulls(s: Solid) -> Option<Vec<Solid>> {
+    let .Some(parts) = solid_parts(s) else { return convex_hulls(s) }
+    // convex_hulls is exact, but melts bodies that touch and takes minutes for a thread
+    let big = !solid_closed(s)
+    for p in parts { if p.pos.len() > 3000 { big = true } }
+    if !big { if convex_hulls(s) is .Some(o) { if o.len() >= parts.len() { return .Some(o.clone()) } } }
+    let out: Vec<Solid> = []
+    for p in parts { let h = hull_air(p); out.push(h.0.clone()) }
+    .Some(move out)
+}
+
+/// place fracture in.pm out.pm|folder count seed [at=x,y,z] [inside=r,g,b] [spread=metres]
+pub fn fracture_cli(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Err, std.sys.IoError } {
+    let usage = "fracture in.pm out.pm|folder count seed [at=x,y,z] [inside=r,g,b] [spread=metres]"
+    if a.len() < 5 { fail Err { msg: usage } }
+    let count = std.num.parse_u64(a[3]) ?? 0
+    let seed = std.num.parse_u64(a[4]) ?? 4294967296
+    if count < 2 || count > 500 { fail Err { msg: "expected 2 to 500 chunks" } }
+    if seed > 4294967000 { fail Err { msg: "expected a seed from 0 to 4294967000" } }
+    let p = load_piece(a[1])?
+    let hit: Option<Vec3> = .None
+    let color = v3(0.0, 0.0, 0.0)
+    if p.stuffs.len() > 0 { color = scale(p.stuffs[0].color, 0.8) }
+    let spread: f32 = 0.0
+    for w in a[5..] {
+        if w.starts_with("at=") { let q = picks(w[3..], 3)?; hit = .Some(v3(q[0], q[1], q[2])) }
+        else if w.starts_with("inside=") { let q = picks(w[7..], 3)?; color = rgb(q[0], q[1], q[2]) }
+        else if w.starts_with("spread=") { spread = pick_number(w[7..])? }
+        else { fail Err { msg: usage } }
+    }
+    let m = p.stuff(Stuff { name: "broken", color, rough: 0.9 })
+    let chunks = solid_fracture(p.solid, fracture_sites(p.solid, count, seed.to_u32(), hit), m)?
+    let (lo, hi) = sol_reach(p.solid)
+    let from = hit ?? d3_vec(d3_by(d3_add(lo, hi), 0.5))
+    let whole = Piece { name: stem_of(a[2]), stuffs: p.stuffs.clone(), solid: new_solid() }
+    let one_file = a[2].ends_with(".pm")
+    if !one_file { std.sys.Fs.make_dir_all(a[2])? }
+    for i in 0..chunks.len() {
+        let (l, h) = sol_reach(chunks[i])
+        let go = sub(d3_vec(d3_by(d3_add(l, h), 0.5)), from)
+        let moved = new_solid()
+        moved.join(chunks[i], Put { at: scale(go, spread / most(1e-6, d3_len(d3_sub(hi, lo)).to_f32() * 0.5)) })
+        if one_file { whole.solid.join(moved, Put {}) } else { save_piece("${a[2]}/${stem_of(a[1])}_$i.pm", Piece { name: "${stem_of(a[1])}_$i", stuffs: p.stuffs.clone(), solid: move moved })? }
+    }
+    if one_file { save_piece(a[2], whole)? }
+    std.sys.Stdio.write_out("${chunks.len()} chunks\n")?
+}

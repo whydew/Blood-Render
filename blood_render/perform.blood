@@ -1,0 +1,557 @@
+namespace blood_render
+
+// Captured people on Blood ground. Independent offline version of
+//   orangeduck/Motion-Matching controller.cpp (contact locks, inertialized transitions, feature search), MIT
+//   Sixze/ALS-Refactored foot offset trace and rotation, pelvis offset, MIT
+//   JLPM22/MotionMatching and vrm-c/UniVRM for the capture itself, see perform_bvh.blood
+
+priv const PERFORM_FPS: f32 = 30.0
+
+/// What she walks on, along +Y from where she starts: flat, ramp:GRADE or steps:RISE,RUN[,COUNT].
+@derive(Copy)
+pub struct Ground {
+    pub kind: u64
+    pub rise: f32
+    pub run: f32
+    pub count: f32
+}
+
+pub fn ground_of(s: str) -> Ground fails { Err } {
+    let bad = "ground is flat, ramp:GRADE (-0.5..0.5) or steps:RISE,RUN[,COUNT] in metres (rise -0.25..0.25, run 0.2..2)"
+    if s == "" || s == "flat" { return Ground { kind: 0, rise: 0.0, run: 1.0, count: 0.0 } }
+    let parts = s.split(":")
+    if parts.len() != 2 { fail Err { msg: bad } }
+    let n: Vec<f32> = []
+    for x in parts[1].split(",") { n.push(parse_f32_or(x, 1e9)) }
+    if parts[0] == "ramp" && n.len() == 1 && n[0].abs() <= 0.5 { return Ground { kind: 1, rise: n[0], run: 1.0, count: 0.0 } }
+    let count: f32 = if n.len() == 3 { n[2].floor() } else { 8.0 }
+    if parts[0] == "steps" && (n.len() == 2 || n.len() == 3) && n[0].abs() <= 0.25 && n[1] >= 0.2 && n[1] <= 2.0 && count >= 1.0 && count <= 200.0 {
+        return Ground { kind: 2, rise: n[0], run: n[1], count }
+    }
+    fail Err { msg: bad }
+}
+
+/// Height under a point. The first step's edge is one run ahead of the start.
+pub fn ground_at(g: Ground, p: Vec3) -> f32 {
+    if g.kind == 1 { return g.rise * p.y }
+    if g.kind == 2 { return g.rise * std.f32.max(0.0, std.f32.min(g.count, (p.y / g.run).floor())) }
+    0.0
+}
+
+// Height and pitch of the sole over heel and toe. A step's edge is no slope: the sole then lies flat on the higher part.
+priv fn sole_on(g: Ground, ankle: Vec3, yaw: f32, tall: f32) -> (f32, f32) {
+    let ahead = v3(-yaw.sin(), yaw.cos(), 0.0)
+    let back = 0.03 * tall
+    let front = 0.08 * tall
+    let h: Vec<f32> = []
+    let most: f32 = -1e9
+    for k in 0..5 {
+        let z = ground_at(g, v_add(ankle, v_scale(ahead, (back + front) * k.to_f32() / 4.0 - back)))
+        h.push(z)
+        most = std.f32.max(most, z)
+    }
+    let slope = (h[4] - h[0]) / (back + front)
+    for k in 1..4 { if (h[k] - h[0] - (h[4] - h[0]) * k.to_f32() / 4.0).abs() > 0.004 { return (most, 0.0) } }
+    if slope.abs() > 0.8 { return (most, 0.0) }
+    (h[0] + slope * back, std.f32.atan2(slope, 1.0))
+}
+
+// How far heel, ball or toe is under the ground, for an ankle at `p` with the foot turned by `q`. Below zero is clear.
+priv fn sunk(g: Ground, p: Vec3, q: Quat, high: f32, tall: f32) -> f32 {
+    let most: f32 = -1e9
+    for d in [-0.03f32, 0.03, 0.08] {
+        let at = v_add(p, q_turned(q, v3(0.0, d * tall, -high)))
+        most = std.f32.max(most, ground_at(g, at) - at.z)
+    }
+    most
+}
+
+priv fn turn_between(a: Quat, b: Quat, t: f32) -> Quat { q_unit(q_mul(a, q_less(q_mul(q_back(a), b), 1.0 - t))) }
+
+// A turn as axis times angle, the short way round, and back.
+priv fn turn_log(q: Quat) -> Vec3 {
+    let s: f32 = if q.w < 0.0 { -1.0 } else { 1.0 }
+    let v = v3(q.x * s, q.y * s, q.z * s)
+    let l = v_len(v)
+    if l < 0.0000001 { return v_scale(v, 2.0) }
+    v_scale(v, 2.0 * std.f32.atan2(l, q.w * s) / l)
+}
+
+priv fn turn_exp(v: Vec3) -> Quat {
+    let a = v_len(v)
+    let k: f32 = if a < 0.0001 { 0.5 } else { (a * 0.5).sin() / a }
+    Quat { x: v.x * k, y: v.y * k, z: v.z * k, w: (a * 0.5).cos() }
+}
+
+priv fn turn_yaw(q: Quat) -> f32 { let f = q_turned(q, v3(0.0, 1.0, 0.0)); std.f32.atan2(-f.x, f.y) }
+
+priv fn world_turn(r: Rig, row: [Quat], bone: u64) -> Quat {
+    let q = row[bone]
+    let j = r.bones[bone].parent
+    while j >= 0 { q = q_mul(row[j.to_u64()], q); j = r.bones[j.to_u64()].parent }
+    q
+}
+
+priv fn clip_joint(r: Rig, c: Clip, i: u64, bone: u64) -> Vec3 {
+    v_add(v_sub(c.root[i], r.bones[0].rest), walk_point(r, c.turns[i], bone.to_u32(), r.bones[bone].rest))
+}
+
+// Captures come at 24 to 120 frames a second. One rate keeps speeds comparable and files small.
+priv fn steady(c: Clip) -> Clip {
+    let n = std.num.max(2, (c.seconds * PERFORM_FPS + 0.5).to_u64() + 1)
+    let out = Clip { name: c.name.clone(), seconds: (n - 1).to_f32() / PERFORM_FPS, turns: [], root: [], first: .None, looped: false }
+    for i in 0..n {
+        let x = (c.turns.len() - 1).to_f32() * i.to_f32() / (n - 1).to_f32()
+        let a = std.num.min(x.to_u64(), c.turns.len() - 2)
+        let t = std.f32.min(1.0, x - a.to_f32())
+        let row: Vec<Quat> = []
+        for b in 0..c.turns[a].len() { row.push(turn_between(c.turns[a][b], c.turns[a + 1][b], t)) }
+        out.turns.push(row)
+        out.root.push(v_mix(c.root[a], c.root[a + 1], t))
+    }
+    out
+}
+
+// Feet and their speeds and the hips' speed, seen from the hips with the heading taken out.
+priv fn features(r: Rig, c: Clip, i: u64) -> Vec<Vec3> {
+    let back = euler_quat(v3(0.0, 0.0, -turn_yaw(c.turns[i][0])))
+    let j = if i == 0 { 1 } else { i }
+    let hip = v_scale(v_sub(c.root[j], c.root[j - 1]), PERFORM_FPS)
+    let out: Vec<Vec3> = [v_scale(q_turned(back, hip), 0.5)]
+    for b in [BONE_FOOT_L, BONE_FOOT_R] {
+        out.push(v_scale(q_turned(back, v_sub(clip_joint(r, c, i, b), c.root[i])), 3.0))
+        out.push(v_scale(q_turned(back, v_scale(v_sub(clip_joint(r, c, j, b), clip_joint(r, c, j - 1, b)), PERFORM_FPS)), 0.5))
+    }
+    out
+}
+
+/// The moment in the first half of `b` that goes on best from the end of `a`.
+priv fn best_entry(r: Rig, a: Clip, b: Clip) -> u64 {
+    let want = features(r, a, a.turns.len() - 1)
+    let best: (f32, u64) = (1e30, 0)
+    for i in 0..std.num.max(1, b.turns.len() / 2) {
+        let have = features(r, b, i)
+        let cost: f32 = 0.0
+        for k in 0..want.len() { let d = v_sub(want[k], have[k]); cost += v_dot(d, d) }
+        if cost < best.0 { best = (cost, i) }
+    }
+    best.1
+}
+
+// Critically damped offset that starts with a given speed.
+priv fn fade(x: Vec3, v: Vec3, half: f32, t: f32) -> Vec3 {
+    let y = 1.3862944 / half
+    v_scale(v_add(x, v_scale(v_add(v, v_scale(x, y)), t)), (-y * t).exp())
+}
+
+/// Go on from `a` into `b` at frame `enter`. The difference in pose and speed dies away over `half` seconds a half;
+/// 0 cuts hard.
+priv fn go_on(mut a: Clip, b: Clip, enter: u64, half: f32) {
+    let last = a.turns.len() - 1
+    if enter + 1 >= b.turns.len() || last == 0 { return }
+    let dt = 1.0 / PERFORM_FPS
+    let yaw = euler_quat(v3(0.0, 0.0, turn_yaw(a.turns[last][0]) - turn_yaw(b.turns[enter][0])))
+    let rows: Vec<Vec<Quat>> = []
+    let path: Vec<Vec3> = []
+    for i in enter..b.turns.len() {
+        let row = b.turns[i].clone()
+        row[0] = q_mul(yaw, row[0])
+        rows.push(row)
+        let p = q_turned(yaw, v_sub(b.root[i], b.root[enter]))
+        path.push(v3(a.root[last].x + p.x, a.root[last].y + p.y, b.root[i].z))
+    }
+    let off: Vec<(Vec3, Vec3)> = []
+    for j in 0..rows[0].len() {
+        let was = turn_log(q_mul(a.turns[last][j], q_back(a.turns[last - 1][j])))
+        let will = turn_log(q_mul(rows[1][j], q_back(rows[0][j])))
+        off.push((turn_log(q_mul(a.turns[last][j], q_back(rows[0][j]))), v_scale(v_sub(was, will), PERFORM_FPS)))
+    }
+    let slip = v_scale(v_sub(v_sub(a.root[last], a.root[last - 1]), v_sub(path[1], path[0])), PERFORM_FPS)
+    let gap = v_sub(a.root[last], path[0])
+    for i in 1..rows.len() {
+        let t = dt * i.to_f32()
+        if half > 0.0 {
+            for j in 0..off.len() { rows[i][j] = q_unit(q_mul(turn_exp(fade(off[j].0, off[j].1, half, t)), rows[i][j])) }
+            path[i] = v_add(path[i], fade(gap, slip, half, t))
+        }
+        a.turns.push(rows[i].clone())
+        a.root.push(path[i])
+    }
+    a.seconds = (a.turns.len() - 1).to_f32() * dt
+}
+
+// The least of a row within `w` places of each one, then the mean of those: smooth, and nowhere above the row itself.
+priv fn smooth_under(row: [f32], w: u64) -> Vec<f32> {
+    let n = row.len()
+    let least: Vec<f32> = []
+    for i in 0..n {
+        let d: f32 = 1e30
+        for k in (if i < w { 0 } else { i - w })..std.num.min(n, i + w + 1) { d = std.f32.min(d, row[k]) }
+        least.push(d)
+    }
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let sum: f32 = 0.0
+        for k in 0..(2 * w + 1) { sum += least[if i + k < w { 0 } else { std.num.min(n - 1, i + k - w) }] }
+        out.push(sum / (2 * w + 1).to_f32())
+    }
+    out
+}
+
+// Captured floors are seldom level: ankles creep up or down by centimetres over a few steps. Bring the lower foot of
+// every stretch of half a second back to rest height. Time in the air between two running steps is shorter than that.
+priv fn floor_level(r: Rig, mut c: Clip) {
+    let low: Vec<f32> = []
+    for i in 0..c.turns.len() {
+        low.push(std.f32.min(clip_joint(r, c, i, BONE_FOOT_L).z - r.bones[BONE_FOOT_L].rest.z, clip_joint(r, c, i, BONE_FOOT_R).z - r.bones[BONE_FOOT_R].rest.z))
+    }
+    let floor = smooth_under(low, 8)
+    for i in 0..c.turns.len() { c.root[i].z -= floor[i] }
+}
+
+// Frames where a foot is on the ground: slow and near its lowest. Flickers under 0.1 s go either way.
+priv fn contacts(r: Rig, c: Clip, bone: u64, tall: f32) -> Vec<bool> {
+    let n = c.turns.len()
+    let at: Vec<Vec3> = []
+    for i in 0..n { at.push(clip_joint(r, c, i, bone)) }
+    let on: Vec<bool> = []
+    for i in 0..n {
+        let a = if i == 0 { 0 } else { i - 1 }
+        let b = std.num.min(n - 1, i + 1)
+        let speed = v_len(v_sub(at[b], at[a])) * PERFORM_FPS / (b - a).to_f32()
+        on.push(speed < 0.22 * tall && at[i].z < r.bones[bone].rest.z + 0.045 * tall)
+    }
+    for want in [true, false] {
+        let i: u64 = 0
+        while i < n {
+            let e = i
+            while e < n && on[e] == on[i] { e += 1 }
+            if on[i] != want && e - i < 3 && i > 0 && e < n { for k in i..e { on[k] = want } }
+            i = e
+        }
+    }
+    on
+}
+
+/// What planting did: how many foot plants, how far a planted ankle still slides and how far one is off its ground, metres.
+pub struct Planted {
+    pub plants: u64
+    pub slide: f32
+    pub off: f32
+}
+
+/// Hold every planted foot where it stands on `g`, carry swinging feet over it and lower the hips to reach.
+priv fn plant(r: Rig, mut c: Clip, g: Ground) -> Planted {
+    floor_level(r, mut c)
+    let n = c.turns.len()
+    let tall = r.bones[BONE_HEAD].rest.z / 1.56 * 1.76
+    let legs: [u64; 2] = [BONE_THIGH_L, BONE_THIGH_R]
+    let goals: Vec<Vec<Vec3>> = []
+    let soles: Vec<Vec<Quat>> = []
+    let holds: Vec<Vec<bool>> = []
+    let count: u64 = 0
+    for leg in legs {
+        let foot = leg + 2
+        let rest = r.bones[foot].rest
+        let on = contacts(r, c, foot, tall)
+        let goal: Vec<Vec3> = []
+        let sole: Vec<Quat> = []
+        for i in 0..n { goal.push(clip_joint(r, c, i, foot)); sole.push(world_turn(r, c.turns[i], foot)) }
+        let shift: Vec<Vec3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+        let twist: Vec<Quat> = Vec.filled(n, q_none())
+        let i: u64 = 0
+        while i < n {
+            if !on[i] { i += 1; continue }
+            let e = i
+            while e < n && on[e] { e += 1 }
+            let mid = (i + e) / 2
+            let yaw = turn_yaw(sole[mid])
+            let (z, pitch) = sole_on(g, goal[mid], yaw, tall)
+            let spot = v3(goal[mid].x, goal[mid].y, z + rest.z)
+            let flat = q_mul(euler_quat(v3(0.0, 0.0, yaw)), euler_quat(v3(pitch, 0.0, 0.0)))
+            for k in i..e { shift[k] = v_sub(spot, goal[k]); twist[k] = q_mul(flat, q_back(sole[k])) }
+            count += 1
+            i = e
+        }
+        // between plants the correction moves from one to the next, with extra lift where the ground asks for it
+        i = 0
+        while i < n {
+            if on[i] { i += 1; continue }
+            let e = i
+            while e < n && !on[e] { e += 1 }
+            let before = i > 0
+            let after = e < n
+            let lift: f32 = 0.0
+            for k in i..e {
+                let u = (k + 1 - i).to_f32() / (e + 1 - i).to_f32()
+                let s = u * u * (3.0 - 2.0 * u)
+                // a clip that starts or ends in mid-step has the ground under the foot instead of a plant
+                let from = if before { shift[i - 1] } else { v3(0.0, 0.0, sole_on(g, goal[i], turn_yaw(sole[i]), tall).0) }
+                let to = if after { shift[e] } else { v3(0.0, 0.0, sole_on(g, goal[e - 1], turn_yaw(sole[e - 1]), tall).0) }
+                shift[k] = v_mix(from, to, s)
+                twist[k] = turn_between(if before { twist[i - 1] } else { q_none() }, if after { twist[e] } else { q_none() }, s)
+                let need = sunk(g, v_add(goal[k], shift[k]), q_mul(twist[k], sole[k]), rest.z, tall)
+                if before && after { lift = std.f32.max(lift, need / std.f32.max(0.5, (u * W_PI).sin())) }
+            }
+            let left: Vec<f32> = []             // still under the ground, as a negative height
+            for k in i..e {
+                let u = (k + 1 - i).to_f32() / (e + 1 - i).to_f32()
+                shift[k].z += lift * (u * W_PI).sin()
+                left.push(-std.f32.max(0.0, sunk(g, v_add(goal[k], shift[k]), q_mul(twist[k], sole[k]), rest.z, tall)))
+            }
+            let more = smooth_under(left, 2)
+            for k in 0..more.len() { shift[i + k].z -= more[k] }
+            i = e
+        }
+        for k in 0..n { goal[k] = v_add(goal[k], shift[k]); sole[k] = q_unit(q_mul(twist[k], sole[k])) }
+        goals.push(goal)
+        soles.push(sole)
+        holds.push(on)
+    }
+    // Hips: follow the lower foot, and never so high that a leg cannot reach. The window keeps that true after smoothing.
+    let drop: Vec<f32> = []
+    for i in 0..n {
+        let d: f32 = 1e9
+        for s in 0..2 { d = std.f32.min(d, goals[s][i].z - clip_joint(r, c, i, legs[s] + 2).z) }
+        for s in 0..2 {
+            let hip = clip_joint(r, c, i, legs[s])
+            let reach = 0.998 * (v_len(v_sub(r.bones[legs[s] + 1].rest, r.bones[legs[s]].rest)) + v_len(v_sub(r.bones[legs[s] + 2].rest, r.bones[legs[s] + 1].rest)))
+            let flat = v3(goals[s][i].x - hip.x, goals[s][i].y - hip.y, 0.0)
+            d = std.f32.min(d, goals[s][i].z + std.f32.max(0.0, reach * reach - v_dot(flat, flat)).sqrt() - hip.z)
+        }
+        drop.push(d)
+    }
+    let down = smooth_under(drop, 3)
+    for i in 0..n { c.root[i].z += down[i] }
+    for i in 0..n {
+        let shift = v_sub(c.root[i], r.bones[0].rest)
+        for s in 0..2 {
+            let leg = legs[s]
+            let hip = v_add(shift, walk_point(r, c.turns[i], leg.to_u32(), r.bones[leg].rest))
+            let knee = clip_joint(r, c, i, leg + 1)
+            let ankle = clip_joint(r, c, i, leg + 2)
+            let upper = v_sub(r.bones[leg + 1].rest, r.bones[leg].rest)
+            let lower = v_sub(r.bones[leg + 2].rest, r.bones[leg + 1].rest)
+            // the knee keeps bending the way it did, and forward when the leg was straight
+            let pole = v_add(v_sub(knee, v_mix(hip, ankle, 0.5)), q_turned(world_turn(r, c.turns[i], leg), v3(0.0, 0.02, 0.0)))
+            let (bend, end) = fauna_ik(hip, goals[s][i], pole, v_len(upper), v_len(lower))
+            let over = world_turn(r, c.turns[i], 0)
+            let thigh = world_turn(r, c.turns[i], leg)
+            let shin = world_turn(r, c.turns[i], leg + 1)
+            thigh = q_mul(capture_align(q_turned(thigh, upper), v_sub(bend, hip)), thigh)
+            shin = q_mul(capture_align(q_turned(shin, lower), v_sub(end, bend)), shin)
+            c.turns[i][leg] = q_unit(q_mul(q_back(over), thigh))
+            c.turns[i][leg + 1] = q_unit(q_mul(q_back(thigh), shin))
+            c.turns[i][leg + 2] = q_unit(q_mul(q_back(shin), soles[s][i]))
+        }
+    }
+    let out = Planted { plants: count, slide: 0.0, off: 0.0 }
+    for s in 0..2 {
+        let start = v3(0.0, 0.0, 0.0)
+        for i in 0..n {
+            if !holds[s][i] { continue }
+            let p = clip_joint(r, c, i, legs[s] + 2)
+            if i == 0 || !holds[s][i - 1] { start = p }
+            out.slide = std.f32.max(out.slide, v_len(v_sub(p, start)))
+            let z = sole_on(g, p, turn_yaw(world_turn(r, c.turns[i], legs[s] + 2)), tall).0
+            out.off = std.f32.max(out.off, (p.z - z - r.bones[legs[s] + 2].rest.z).abs())
+        }
+    }
+    out
+}
+
+/// Read captures (`a.bvh,b.bvh` go on into one another), put them on `rig` and stand them on `ground`.
+/// Gives the clip and a line about it. "" gives none.
+pub fn load_performance(paths: str, ground: str, rig: Rig) -> (Vec<Clip>, str) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    if paths == "" {
+        if ground != "" { fail Err { msg: "--ground needs --bvh" } }
+        return ([], "")
+    }
+    let g = ground_of(ground)?
+    let clips: Vec<Clip> = []
+    for path in paths.split(",") {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+            std.Malformed { .. } => fail Err { msg: "invalid UTF-8 $path" }
+        }
+        let next = steady(capture_clip(raw, rig, 0.0)?)
+        if clips.len() == 0 { clips.push(next); continue }
+        let enter = best_entry(rig, clips[0], next)
+        go_on(mut clips[0], next, enter, 0.12)
+    }
+    let did = plant(rig, mut clips[0], g)
+    let says = "capture: ${clips[0].seconds} s, ${did.plants} foot plants, planted feet slide ${did.slide * 1000.0} mm and stand ${did.off * 1000.0} mm off the ground at worst"
+    (clips, says)
+}
+
+// A small authored walk: a T-posed figure in centimetres, Y up, facing +Z, stance feet still on the floor.
+// Thighs are longer than shins by `bias`; `turn` is the heading change in degrees over the clip.
+priv fn walk_bvh(steps: f32, bias: f32, turn: f32) -> str {
+    let up = 45.0 + bias
+    let low = 45.0 - bias
+    let s = "HIERARCHY\nROOT Hips\n{\nOFFSET 0 0 0\nCHANNELS 6 Xposition Yposition Zposition Yrotation Zrotation Xrotation\n"
+    s = "${s}JOINT Spine\n{\nOFFSET 0 15 0\nCHANNELS 3 Zrotation Xrotation Yrotation\nJOINT Spine1\n{\nOFFSET 0 20 0\nCHANNELS 3 Zrotation Xrotation Yrotation\n"
+    for side in ["Left", "Right"] {
+        let x: f32 = if side == "Left" { 1.0 } else { -1.0 }
+        s = "${s}JOINT ${side}Shoulder\n{\nOFFSET ${x * 4.0} 12 0\nCHANNELS 3 Zrotation Xrotation Yrotation\n"
+        s = "${s}JOINT ${side}Arm\n{\nOFFSET ${x * 13.0} 0 0\nCHANNELS 3 Xrotation Zrotation Yrotation\n"
+        s = "${s}JOINT ${side}ForeArm\n{\nOFFSET ${x * 28.0} 0 0\nCHANNELS 3 Zrotation Xrotation Yrotation\n"
+        s = "${s}JOINT ${side}Hand\n{\nOFFSET ${x * 25.0} 0 0\nCHANNELS 3 Zrotation Xrotation Yrotation\nEnd Site\n{\nOFFSET ${x * 8.0} 0 0\n}\n}\n}\n}\n}\n"
+    }
+    s = "$s}\n}\n"
+    for side in ["Left", "Right"] {
+        let x: f32 = if side == "Left" { 9.0 } else { -9.0 }
+        s = "${s}JOINT ${side}UpLeg\n{\nOFFSET $x -2 0\nCHANNELS 3 Zrotation Yrotation Xrotation\n"
+        s = "${s}JOINT ${side}Leg\n{\nOFFSET 0 ${-up} 0\nCHANNELS 3 Zrotation Yrotation Xrotation\n"
+        s = "${s}JOINT ${side}Foot\n{\nOFFSET 0 ${-low} 0\nCHANNELS 3 Zrotation Yrotation Xrotation\nEnd Site\n{\nOFFSET 0 -6 14\n}\n}\n}\n}\n"
+    }
+    let n = (steps * 60.0).to_u64() + 1
+    s = "$s}\nMOTION\nFrames: $n\nFrame Time: 0.0166666667\n"
+    let deg: f32 = 57.29577951
+    for i in 0..n {
+        let t = i.to_f32() / 60.0
+        let z = 110.0 * t
+        // hips follow the heading round a circle
+        let w = turn / deg / steps
+        let px = if turn == 0.0 { 0.0 } else { 110.0 * (1.0 - (w * t).cos()) / w }
+        let pz = if turn == 0.0 { z } else { 110.0 * (w * t).sin() / w }
+        let row = "$px 91 $pz ${turn * t / steps} 0 0 0 0 0 0 0 0"
+        let sway = 25.0 * (t * TWO_PI).sin()
+        for x in [1.0f32, -1.0] { row = "$row 0 0 0 ${x * sway} ${-x * 78.0} 0 0 0 0 0 0 0" }
+        for leg in 0..2 {
+            let p = t + leg.to_f32() * 0.5
+            let k = p.floor()
+            let u = std.f32.max(0.0, (p - k - 0.6) / 0.4)
+            let e = u * u * (3.0 - 2.0 * u)
+            let dz = 110.0 * (k + 0.3 - leg.to_f32() * 0.5 + e) - z
+            let dy = 6.0 + 11.0 * (u * W_PI).sin() - 89.0
+            let r = std.f32.min(up + low - 0.01, (dz * dz + dy * dy).sqrt())
+            let line = std.f32.atan2(-dz, -dy)
+            let a = line - ((up * up + r * r - low * low) / (2.0 * up * r)).acos()
+            let b = line + ((low * low + r * r - up * up) / (2.0 * low * r)).acos()
+            row = "$row 0 0 ${a * deg} 0 0 ${(b - a) * deg} 0 0 ${-b * deg}"
+        }
+        s = "$s$row\n"
+    }
+    s
+}
+
+priv fn perform_rig() -> Rig fails { Err } {
+    let c = make_preset("default", "actor")
+    c.skirt = "none"
+    build_rig(c, Mesh { pos: [v3(0.0, 0.0, 1.0)], nrm: [v3(0.0, 0.0, 1.0)], uv: [(0.0, 0.0)], tris: [Tri { a: 0, b: 0, c: 0, mat: 0 }] })
+}
+
+test "perform: a T-posed centimetre capture walks forwards with its arms down on Blood's bones" {
+    let r = perform_rig()?
+    let c = steady(capture_clip(walk_bvh(2.0, 3.0, 0.0), r, 0.0)?)
+    let n = c.turns.len()
+    assert n == 61 && (c.seconds - 2.0).abs() < 0.001
+    let legs = r.bones[BONE_THIGH_L].rest.z - r.bones[BONE_FOOT_L].rest.z
+    let far = v_sub(c.root[n - 1], c.root[0])
+    assert (far.y - 2.2 * legs / 0.9).abs() < 0.03 && far.x.abs() < 0.001
+    let least: f32 = 9.0
+    for i in 0..n {
+        for b in [BONE_HAND_L, BONE_HAND_R] {
+            let hand = clip_joint(r, c, i, b)
+            let arm = clip_joint(r, c, i, b - 2)
+            assert arm.z - hand.z > 0.35 && hand.x * r.bones[b].rest.x > 0.0
+        }
+        for b in [BONE_FOOT_L, BONE_FOOT_R] { least = std.f32.min(least, clip_joint(r, c, i, b).z - r.bones[b].rest.z) }
+        // knees point forward
+        for b in [BONE_CALF_L, BONE_CALF_R] {
+            let mid = v_mix(clip_joint(r, c, i, b - 1), clip_joint(r, c, i, b + 1), 0.5)
+            assert clip_joint(r, c, i, b).y > mid.y - 0.001
+        }
+    }
+    assert least.abs() < 0.005
+}
+
+test "perform: planted feet stay put on flat ground, a ramp and stairs" {
+    let r = perform_rig()?
+    for where in ["flat", "ramp:0.2", "ramp:-0.2", "steps:0.15,0.5,3"] {
+        for turn in [0.0f32, 60.0] {
+            let c = steady(capture_clip(walk_bvh(4.0, 4.0, turn), r, 0.0)?)
+            let g = ground_of(where)?
+            let did = plant(r, mut c, g)
+            assert did.plants >= 7
+            assert did.slide < 0.001 && did.off < 0.001
+            for i in 0..c.turns.len() { for b in [BONE_FOOT_L, BONE_FOOT_R] {
+                let p = clip_joint(r, c, i, b)
+                assert sunk(g, p, world_turn(r, c.turns[i], b), r.bones[b].rest.z, 1.76) < 0.002
+                if i > 0 { assert (p.z - clip_joint(r, c, i - 1, b).z).abs() < 0.12 }
+            } }
+            // hips move without jumps
+            for i in 2..c.root.len() {
+                let jolt = (c.root[i].z - 2.0 * c.root[i - 1].z + c.root[i - 2].z).abs()
+                assert jolt < 0.03
+            }
+        }
+    }
+}
+
+test "perform: a capture whose floor creeps upwards still plants its last steps" {
+    let r = perform_rig()?
+    let c = steady(capture_clip(walk_bvh(4.0, 0.0, 0.0), r, 0.0)?)
+    let n = c.root.len()
+    for i in 0..n { c.root[i].z += 0.15 * i.to_f32() / n.to_f32() }
+    let did = plant(r, mut c, ground_of("flat")?)
+    assert did.plants >= 7 && did.slide < 0.001
+    for i in 0..n {
+        let low = std.f32.min(clip_joint(r, c, i, BONE_FOOT_L).z, clip_joint(r, c, i, BONE_FOOT_R).z) - r.bones[BONE_FOOT_L].rest.z
+        assert low > -0.001 && low < 0.012
+    }
+}
+
+test "perform: ground rejects step faces and bad input" {
+    let g = ground_of("steps:0.17,0.3,2")?
+    assert ground_at(g, v3(0.0, 0.29, 0.0)) == 0.0 && ground_at(g, v3(0.0, 9.0, 0.0)) == 0.34
+    let edge = sole_on(g, v3(0.0, 0.2, 0.0), 0.0, 1.76)
+    assert edge.0 == 0.17 && edge.1 == 0.0
+    let slope = sole_on(ground_of("ramp:0.2")?, v3(0.0, 1.0, 0.0), 0.0, 1.76)
+    assert (slope.0 - 0.2).abs() < 0.0001 && (slope.1 - 0.1973956).abs() < 0.0001
+    for bad in ["hill", "ramp:3", "steps:0.1", "steps:9,1", "ramp:x"] {
+        let ok = true
+        let _ = ground_of(bad) catch { _ => { ok = false; g } }
+        assert !ok
+    }
+}
+
+test "perform: a transition keeps pose and speed and picks the matching step" {
+    let r = perform_rig()?
+    let whole = steady(capture_clip(walk_bvh(4.0, 0.0, 0.0), r, 0.0)?)
+    let a = steady(capture_clip(walk_bvh(1.3, 0.0, 0.0), r, 0.0)?)
+    let enter = best_entry(r, a, whole)
+    assert enter % 30 >= 8 && enter % 30 <= 10          // 1.3 s is 0.3 s into a one-second cycle
+    let worst: [f32; 2] = [0.0, 0.0]
+    let join = a.turns.len() - 1
+    for k in 0..2 {
+        let c = Clip { name: "a", seconds: a.seconds, turns: a.turns.clone(), root: a.root.clone(), first: .None, looped: false }
+        go_on(mut c, whole, 45, if k == 0 { 0.0 } else { 0.12 })        // opposite leg: hardest
+        for j in 0..NUM_BONES { worst[k] = std.f32.max(worst[k], v_len(turn_log(q_mul(c.turns[join + 1][j], q_back(c.turns[join][j]))))) }
+        assert c.turns.len() == join + whole.turns.len() - 45
+        if k == 1 { assert plant(r, mut c, ground_of("flat")?).slide < 0.001 }
+    }
+    assert worst[1] < worst[0] * 0.4
+}
+
+test "perform: broken captures are refused and helper joints may carry positions" {
+    let r = perform_rig()?
+    let good = walk_bvh(1.0, 0.0, 0.0)
+    for bad in [good.replace("Frames: 61", "Frames: 62"), good.replace("LeftUpLeg", "Tail"), good.replace("Zrotation Xrotation Yrotation", "Zrotation Zrotation Yrotation"), "HIERARCHY ROOT a {"] {
+        let ok = true
+        let _ = capture_clip(bad, r, 0.0) catch { _ => { ok = false; Clip { name: "", seconds: 0.0, turns: [], root: [], first: .None } } }
+        assert !ok
+    }
+}
+
+test "perform: writes the sample walk through the file loader" {
+    let r = perform_rig()?
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("test_run/perform")?
+        std.sys.write_text("test_run/perform/a.bvh", walk_bvh(2.0, 3.0, 0.0))?
+        std.sys.write_text("test_run/perform/b.bvh", walk_bvh(4.0, 3.0, 70.0))?
+        let got = load_performance("test_run/perform/a.bvh,test_run/perform/b.bvh", "steps:0.15,0.5,4", r)?
+        assert got.0.len() == 1 && got.0[0].seconds > 4.0
+    }
+}

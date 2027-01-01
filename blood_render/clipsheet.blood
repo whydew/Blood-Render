@@ -1,0 +1,231 @@
+// A contact sheet of a clip: the person at even moments, hips in the middle, skeleton and standing feet drawn on top.
+//
+// orangeduck/GenoView at 3bdab03, MIT, Copyright (c) 2024 Daniel Holden: genoview.c draws a skinned character from a
+// camera that follows the hips, with its joints and the floor, to judge captured motion by eye. After that idea; the
+// picture is made by Blood's own renderer, and a foot is marked standing by how fast it moves in the world.
+// Left out: the window, shadows, ambient occlusion and FBX or BVH loading (`export --bvh` does that).
+namespace blood_render
+
+priv const SHEET_STILL: f32 = 0.12      // metres a second: a slower ankle stands
+
+priv fn sheet_line(mut img: Image, x0: f32, y0: f32, x1: f32, y1: f32, thick: i64, c: (f32, f32, f32)) {
+    let n = std.f32.max((x1 - x0).abs(), (y1 - y0).abs()).ceil() + 1.0
+    if !(n < 20000.0) { return }
+    for i in 0..=n.to_u64() {
+        let u = i.to_f32() / n
+        let x = (x0 + (x1 - x0) * u).round().to_i64()
+        let y = (y0 + (y1 - y0) * u).round().to_i64()
+        for a in 0..thick { for b in 0..thick { grid_px(mut img, x + a - thick / 2, y + b - thick / 2, c, 0.9) } }
+    }
+}
+
+priv fn sheet_ring(mut img: Image, x: f32, y: f32, r: f32, c: (f32, f32, f32)) {
+    for k in 0..24 {
+        let a = 0.2617994 * k.to_f32()
+        let b = a + 0.2617994
+        sheet_line(mut img, x + r * a.cos(), y + r * a.sin(), x + r * b.cos(), y + r * b.sin(), 3, c)
+    }
+}
+
+// Where a panel lies in the picture and what it looks at.
+@derive(Copy)
+priv struct SheetView { eye: Vec3, right: Vec3, up: Vec3, px: f32, mx: f32, my: f32, lo: f32, hi: f32, top: f32, low: f32 }
+
+priv fn sheet_spot(v: SheetView, q: Vec3) -> (f32, f32) { (v.mx + v_dot(v_sub(q, v.eye), v.right) * v.px, v.my - v_dot(v_sub(q, v.eye), v.up) * v.px) }
+
+// A line that ends where its panel does.
+priv fn sheet_cut(mut img: Image, v: SheetView, a: (f32, f32), b: (f32, f32), thick: i64, c: (f32, f32, f32)) {
+    for p in [a, b] { if p.0 < v.lo || p.0 > v.hi || p.1 < v.top || p.1 > v.low { return } }
+    sheet_line(mut img, a.0, a.1, b.0, b.1, thick, c)
+}
+
+// The bones a viewer wants: the seventeen and what lies between, not the helpers of a skin.
+priv fn sheet_bones(rig: Rig) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let small = rig.names.len() <= 60
+    for n in rig.names {
+        let keep = small
+        for w in ["pelvis", "spine_01", "spine_02", "spine_03", "spine_04", "spine_05", "neck_01", "neck_02", "head", "clavicle_l", "clavicle_r", "upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r", "hand_l", "hand_r", "thigh_l", "thigh_r", "calf_l", "calf_r", "foot_l", "foot_r", "ball_l", "ball_r"] { if n == w { keep = true } }
+        out.push(keep)
+    }
+    out
+}
+
+/// Which feet stand at a moment, and how far each ankle slides in the longest time it stands. By speed in the world,
+/// so that stairs and slopes need no floor.
+priv fn sheet_stands(r: Reel, a: ReelAnim, bone: u64) -> (Vec<bool>, f32) {
+    let end = reel_end(a)
+    let n = (end * LIFE_FPS).round().to_u64() + 1
+    let at: Vec<Vec3> = []
+    for i in 0..n { let p = reel_pose(r, a, std.f32.min(end, i.to_f32() / LIFE_FPS)); at.push(ik_stand(r.rig, p.0, p.1).0[bone]) }
+    let on: Vec<bool> = []
+    for i in 0..n {
+        let b = if i == 0 { 0 } else { i - 1 }
+        let c = std.num.min(n - 1, i + 1)
+        on.push(c == b || v_len(v_sub(at[c], at[b])) * LIFE_FPS / (c - b).to_f32() < SHEET_STILL)
+    }
+    let slide: f32 = 0.0
+    let from: u64 = 0
+    for i in 0..n {
+        if !on[i] { from = i + 1; continue }
+        let d = v_sub(at[i], at[from])
+        slide = std.f32.max(slide, (d.x * d.x + d.y * d.y).sqrt())
+    }
+    (on, slide)
+}
+
+// The triangles round the front of each eyeball, so that a picture shows where the eyes look.
+priv fn sheet_irises(r: Rigged) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for side in [-1.0f32, 1.0] {
+        let pole = v3(0.0, -1e9, 0.0)
+        for pass in 0..2 { for k in 0..r.mesh.tris.len() {
+            let t = r.mesh.tris[k]
+            let n = if t.mat.to_u64() < r.mats.len() { r.mats[t.mat.to_u64()].lower() } else { "" }
+            if part_colour(n) != MAT_EYE { continue }
+            let all = true
+            for i in [t.a, t.b, t.c] {
+                let p = r.mesh.pos[i.to_u64()]
+                if p.x * side < 0.0 { all = false; break }
+                if pass == 0 && p.y > pole.y { pole = p }
+                if v_len(v_sub(p, pole)) > 0.0062 { all = false }
+            }
+            if pass == 1 && all { out.push(k) }
+        } }
+    }
+    out
+}
+
+pub fn clip_sheet_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Err, std.sys.IoError } {
+    let usage = "usage: clip-sheet file.gltf Clip out.png [--count 1..24 | --times S,S,...] [--yaw DEGREES] [--on body|head] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]] [--size PX]"
+    if args.len() < 4 || args.len() % 2 != 0 || !args[3].lower().ends_with(".png") { fail Err { msg: usage } }
+    let count: u64 = 8
+    let times: Vec<f32> = []
+    let yaw: f32 = 1000.0
+    let face = false
+    let ground: Option<Ground> = .None
+    let high: u64 = 420
+    for i in 0..((args.len() - 4) / 2) {
+        let k = args[4 + i * 2]
+        let v = args[5 + i * 2]
+        let x = parse_f32_or(v, -1e9)
+        if k == "--count" && x >= 1.0 && x <= 24.0 { count = x.to_u64() }
+        else if k == "--times" {
+            for s in v.split(",") { let t = parse_f32_or(s, -1.0); if t < 0.0 || times.len() == 24 { fail Err { msg: usage } }; times.push(t) }
+        } else if k == "--yaw" && x.abs() <= 360.0 { yaw = x }
+        else if k == "--on" && (v == "body" || v == "head") { face = v == "head" }
+        else if k == "--ground" { ground = .Some(ground_of(v)?) }
+        else if k == "--size" && x >= 64.0 && x <= 2000.0 { high = x.to_u64() }
+        else { fail Err { msg: usage } }
+    }
+    let r = reel_open(args[1])?
+    let a = r.anims[reel_find(r, args[2])?].clone()
+    let end = reel_end(a)
+    if times.len() == 0 { for i in 0..count { times.push(if count == 1 { 0.0 } else { end * i.to_f32() / (count - 1).to_f32() }) } }
+    let (img, told) = clip_sheet(r, a, args[1], times, if yaw < 999.0 { yaw } else if face || life_bone(r.rig, "upperarm_l") is .None { 0.0 } else { 90.0 }, face, ground, high)?
+    write_png(args[3], img)?
+    std.sys.Stdio.write_out("${args[3]}\n$told")?
+}
+
+priv fn clip_sheet(r: Reel, a: ReelAnim, path: str, times: [f32], yaw: f32, face: bool, ground: Option<Ground>, high: u64) -> (Image, str) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let c = make_preset("default", "sheet")
+    let count = times.len()
+    let feet: Vec<u64> = []
+    let stands: Vec<Vec<bool>> = []
+    let told = ""
+    for j in 0..r.rig.names.len() {
+        if !r.rig.names[j].starts_with("foot_") || r.rig.names[j].len() > 8 { continue }
+        let (on, slide) = sheet_stands(r, a, j)
+        let n: u64 = 0
+        for x in on { if x { n += 1 } }
+        told.push("${r.rig.names[j]}: stands ${n * 100 / on.len()}% of the clip, slides at most ${(slide * 10000.0).round() / 10.0} mm in one stand\n")
+        feet.push(j)
+        stands.push(on)
+    }
+    let show = sheet_bones(r.rig)
+    let head = life_bone(r.rig, "head") ?? 0
+    if face && head == 0 { fail Err { msg: "--on head needs a bone named head" } }
+    let first = reel_pose(r, a, 0.0)
+    let box = mesh_bounds(motion_pose(path, a.name, 0.0, 1.0)?.0)
+    // animals are longer than they are high
+    let long = std.f32.max(box.1.x - box.0.x, box.1.y - box.0.y)
+    let beast = long > 1.1 * (box.1.z - box.0.z)
+    let tall = if face { 0.34 * r.rig.bones[head].rest.z / 1.55 } else if beast { std.f32.max(1.18 * (box.1.z - box.0.z), 0.9 * long) } else { 1.18 * std.f32.max(box.1.z - box.0.z, 1.2 * long) }
+    let px = high.to_f32() / tall
+    let wide = if face { high * 7 / 8 } else if beast { high * 5 / 4 } else { high * 5 / 8 }
+    let cols = std.num.min(count, if count <= 6 { 6 } else { (count + 1) / 2 })
+    let img = make_image(wide * cols, high * ((count + cols - 1) / cols), 24, 26, 30)
+    let (right, up, _) = view_axes(yaw, 0.0)
+    // the middle of the body from its hips at the start, kept all through
+    let mid = v_sub(v3((box.0.x + box.1.x) * 0.5, (box.0.y + box.1.y) * 0.5, (box.0.z + box.1.z) * 0.5), first.1)
+    let irises: Vec<u64> = if face { sheet_irises(load_rigged(path)?) } else { [] }
+    if face { c.eye.r = 0.05; c.eye.g = 0.08; c.eye.b = 0.12; c.shirt.r = 0.9; c.shirt.g = 0.9; c.shirt.b = 0.9 }
+    for i in 0..count {
+        let t = times[i]
+        let (m, mats) = motion_pose(path, a.name, t, 1.0)?
+        let names: Vec<str> = []
+        for x in mats { names.push(x.name.clone()) }
+        let p = reel_pose(r, a, t)
+        let (at, _) = ik_stand(r.rig, p.0, p.1)
+        let eye = if face { v_add(at[head], v_scale(v3(0.0, 0.03, 0.07), r.rig.bones[head].rest.z / 1.55)) } else { v_add(p.1, mid) }
+        let shown = coloured(m, names)
+        if face {
+            for k in 0..shown.tris.len() { if shown.tris[k].mat == MAT_EYE { shown.tris[k].mat = MAT_SHIRT } }
+            for k in irises { shown.tris[k].mat = MAT_EYE }
+        }
+        let one = model_from(shown, c, yaw, 0.0, eye, px, wide, high).0
+        let ox = (i % cols) * wide
+        let oy = (i / cols) * high
+        for y in 0..high { for x in 0..wide { for k in 0..3 { img.data[((oy + y) * img.w + ox + x) * 3 + k] = one.data[(y * wide + x) * 3 + k] } } }
+        let view = SheetView { eye, right, up, px, mx: ox.to_f32() + wide.to_f32() * 0.5, my: oy.to_f32() + high.to_f32() * 0.5, lo: ox.to_f32(), hi: (ox + wide).to_f32() - 2.0, top: oy.to_f32(), low: (oy + high).to_f32() - 2.0 }
+        if ground is .Some(g) {
+            // the floor in the plane through the hips
+            let old = (0.0f32, 0.0f32)
+            for x in 0..=wide {
+                let q = v_add(eye, v_scale(right, (x.to_f32() - wide.to_f32() * 0.5) / px))
+                let s = sheet_spot(view, v3(q.x, q.y, ground_at(g, q)))
+                if x > 0 { sheet_cut(mut img, view, old, s, 2, (230.0, 180.0, 60.0)) }
+                old = s
+            }
+        }
+        if !face { for j in 0..at.len() {
+            if !show[j] || r.rig.bones[j].parent < 0 || r.rig.names[r.rig.bones[j].parent.to_u64()] == "root" { continue }
+            let u = r.rig.bones[j].parent.to_u64()
+            sheet_cut(mut img, view, sheet_spot(view, at[u]), sheet_spot(view, at[j]), 2, if r.rig.names[j].ends_with("_l") { (90.0, 190.0, 255.0) } else if r.rig.names[j].ends_with("_r") { (255.0, 120.0, 90.0) } else { (245.0, 245.0, 245.0) })
+        }
+        for k in 0..feet.len() { if stands[k][std.num.min(stands[k].len() - 1, (t * LIFE_FPS).round().to_u64())] {
+            let s = sheet_spot(view, at[feet[k]])
+            sheet_ring(mut img, s.0, s.1, 0.05 * px, (70.0, 230.0, 110.0))
+        } } }
+        grid_text(mut img, "${(t * 100.0).round() / 100.0}", ox.to_i64() + 8, oy.to_i64() + 8, 2, (30.0, 30.0, 30.0))
+    }
+    (img, told)
+}
+
+test "clip sheet: standing feet are found, their slide measured, and the marks land on the person" {
+    provide { std.sys.Host } {
+        let rig = perform_rig()?
+        // one foot steps 0.4 m in the middle second, the other creeps 3 mm
+        let n: u64 = 91
+        let clip = Clip { name: "Step", seconds: 3.0, turns: [], root: [], first: .None, looped: false }
+        for i in 0..n {
+            let t = i.to_f32() / 30.0
+            let row = ik_rest(rig)
+            row[BONE_THIGH_L] = turn_exp(v3(0.6 * sstep(1.0, 2.0, t), 0.0, 0.0))
+            clip.turns.push(row)
+            clip.root.push(v_add(rig.bones[0].rest, v3(0.0, 0.001 * t, 0.0)))
+        }
+        reel_sample("test_run/sheet/in.gltf", [clip])?
+        let r = reel_open("test_run/sheet/in.gltf")?
+        let (l, _) = sheet_stands(r, r.anims[0], BONE_FOOT_L)
+        let (q, slide) = sheet_stands(r, r.anims[0], BONE_FOOT_R)
+        assert l[5] && l[25] && !l[45] && l[85] && (slide - 0.003).abs() < 0.0003
+        for x in q { assert x }
+        clip_sheet_cli(["clip-sheet", "test_run/sheet/in.gltf", "Step", "test_run/sheet/out.png", "--count", "3", "--size", "200", "--ground", "flat"])?
+        let (img, _) = clip_sheet(r, r.anims[0], "test_run/sheet/in.gltf", [0.0, 1.5, 3.0], 90.0, false, .Some(ground_of("flat")?), 200)?
+        // rings: seen from the side the feet share one at the start, one stays while the left foot is in the air, two after
+        let green: [u64; 3] = [0, 0, 0]
+        for y in 0..200 { for x in 0..375 { let k = (y * img.w + x) * 3; if img.data[k + 1] > 200 && img.data[k] < 110 && img.data[k + 2] < 150 { green[x / 125] += 1 } } }
+        assert green[0] > 60 && green[1] > 60 && green[2] * 10 > green[1] * 15
+    }
+}

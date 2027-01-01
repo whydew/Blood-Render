@@ -1,0 +1,38 @@
+namespace place
+
+test "daylight is opt-in and Perez sky normalizes zenith luminance" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt","view a sky=1,2,3\nview b sun=1,0,1 skylight=0.6 sunlight=2\npiece x.pm\n")?
+        let sc = read_scene("a.txt")?
+        assert sc.views[0].day.sun.z == 0.0 && sc.views[0].back.z == 3.0
+        let d = sc.views[1].day
+        let rgb = sky_light(d, v3(0.0,0.0,1.0), 1.0)
+        assert (dot(rgb, v3(0.2126,0.7152,0.0722)) - 0.6).abs() < 0.001
+        assert d.beam.x == 2.0 && (length(d.sun) - 1.0).abs() < 0.00001
+        let a = sky_light(d, d.sun, 0.0)
+        let b = sky_light(d, d.sun, 1.0)
+        let weight = sun_share(5000.0)
+        let combined = sky_light(d, d.sun, 1.0 - weight).x + d.beam.x * weight / DISK_AREA
+        assert (combined - b.x).abs() < 0.01 && a.x < 100.0 && b.x > 10000.0
+    }
+}
+
+test "daylight projects the bar shadow to the predicted floor point when the sun turns" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let w = new_world()
+        let known: Map<str, u32> = Map.new()
+        let none: Map<str, Vec3> = Map.new()
+        let p = new_piece("frame")
+        let m = p.stuff(Stuff { name: "wall" })
+        p.solid.join(block(v3(-3.0,-3.0,-0.1),v3(3.0,3.0,0.0),0.0,0,m),Put {})
+        p.solid.join(block(v3(-0.1,-2.0,0.98),v3(0.1,2.0,1.02),0.0,0,m),Put {})
+        w.place(p, Put {}, none, mut known)?
+        w.ready()
+        let c = Lens { at: v3(-1.0,0.0,0.5), right: v3(1.0,0.0,0.0), up: v3(0.0,1.0,0.0), ahead: v3(0.0,0.0,-1.0), f: 100.0, cx: 1.0, cy: 1.0, w: 2.0, h: 2.0, open: 0.0, focus: 1.0 }
+        for i in 0..2 {
+            w.day = make_daylight(v3(if i == 0 { 1.0 } else { -1.0 },0.0,1.0),3.0,4.0,0.0)?
+            let film = shoot(w,c,2,[0.0,0.0,1.0,1.0],4,0,10.0,0.0)
+            for q in film.light { if i == 0 { assert q.x == 0.0 } else { assert q.x > 0.1 } }
+        }
+    }
+}

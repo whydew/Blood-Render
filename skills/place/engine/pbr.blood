@@ -1,0 +1,109 @@
+namespace place
+
+// Place consumes OpenGL normals and separate red-channel roughness maps.
+// A MaterialX file goes through materialx.blood.
+// Match the complete basename so downloads at different resolutions never mix.
+priv fn pbr_image(s: str) -> bool {
+    s.ends_with(".jpg") || s.ends_with(".jpeg") || s.ends_with(".png")
+}
+
+priv fn pbr_dir(path: str) -> str {
+    let words = path.split("/")
+    if words.len() == 1 { return "." }
+    let dirs: Vec<str> = []
+    for part in words[0..(words.len() - 1)] { dirs.push(part.clone()) }
+    std.text.join(dirs, "/")
+}
+
+priv fn pbr_set(name: str, source: str) -> Stuff needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let file = pbr_image(source)
+    let dir = if file { pbr_dir(source) } else { source.clone() }
+    let entries = std.sys.Fs.list(dir)?
+    let base = ""
+    let ambient = false
+    for e in entries {
+        if !pbr_image(e.name) || (file && stem_of(source) != e.name) { continue }
+        if e.name.contains("_Color.") || e.name.contains("_diff_") || e.name.contains("_basecolor_") {
+            if base != "" { fail Err { msg: "multiple PBR sets in $dir; select a color file" } }
+            base = e.name.clone()
+            ambient = base.contains("_Color.")
+        }
+    }
+    if base == "" { fail Err { msg: "expected a Poly Haven _diff_ or ambientCG _Color PNG/JPEG in $source" } }
+    let key = base.replace(".jpg", "").replace(".jpeg", "").replace(".png", "")
+    let marker = if ambient { "_Color" } else if key.contains("_basecolor_") { "_basecolor_" } else { "_diff_" }
+    let rough = key.replace(marker, if ambient { "_Roughness" } else { "_rough_" })
+    let normal = key.replace(marker, if ambient { "_NormalGL" } else { "_nor_gl_" })
+    let metal = key.replace(marker, if ambient { "_Metalness" } else { "_metal_" })
+    let s = Stuff { name: name.clone(), color: v3(1.0, 1.0, 1.0), picture: "$dir/$base" }
+    for e in entries {
+        if !pbr_image(e.name) { continue }
+        if e.name.starts_with("$rough.") { s.rough_picture = "$dir/${e.name}"; s.rough = 1.0 }
+        if e.name.starts_with("$metal.") { s.metal_picture = "$dir/${e.name}"; s.metal = 1.0 }
+        if e.name.starts_with("$normal.") { s.bump = "$dir/${e.name}" }
+    }
+    s
+}
+
+priv fn pbr_pointer(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)?.view_of().starts_with(std.bytes.of_str("version https://git-lfs")) }
+
+priv fn pbr_unit(word: str) -> f32 fails { Err } {
+    let n = pick_number(word.trim())?
+    if n < 0.0 || n > 1.0 { fail Err { msg: "expected a value in 0..1, got $word" } }
+    n
+}
+
+fn pbr_apply(a: [str]) -> (Stuff, str) needs { std.sys.Fs, std.tasks.Tasks } fails { Err, std.sys.IoError } {
+    if a.len() < 5 || !a[3].ends_with(".pm") { fail Err { msg: "pbr in.pm material out.pm folder|color.jpg|material.mtlx [tile=w,h] [metal=n] [rough=n], and for a .mtlx [size=2048] [input=value ...]" } }
+    let p = load_piece(a[1])?
+    let k: u64 = 0
+    while k < p.stuffs.len() && p.stuffs[k].name != a[2] { k += 1 }
+    if k == p.stuffs.len() { fail Err { msg: "no such material: ${a[2]}" } }
+    let source = a[4].replace("\\", "/")
+    let size: u64 = 2048
+    let inputs: Map<str, str> = Map.new()
+    let notes = ""
+    let many = v2(1.0, 1.0)
+    let plain = source.ends_with(".mtlx")
+    if plain { for arg in a[5..] {
+        let pair = arg.split("=")
+        if pair.len() != 2 { fail Err { msg: "expected key=value: $arg" } }
+        if pair[0] == "size" {
+            let n = pick_number(pair[1])?
+            if n < 16.0 || n > 8192.0 { fail Err { msg: "size is 16..8192 pixels" } }
+            size = n.to_u64()
+        } else if pair[0] != "tile" && pair[0] != "metal" && pair[0] != "rough" { inputs.insert(pair[0].clone(), pair[1].clone()) }
+    } }
+    let s = if plain {
+        let xml = std.sys.Fs.read_text(source) catch { std.Malformed { .. } => fail Err { msg: "invalid MaterialX text" }, _ => ? }
+        let made = materialx_stuff(a[2], pbr_dir(source), xml, inputs, size, "${a[3][0..(a[3].len() - 3)]}_${a[2].replace(" ", "_").replace("/", "_")}")?
+        notes = made.1
+        many = made.2
+        made.0
+    } else { pbr_set(a[2], source)? }
+    for arg in a[5..] {
+        let pair = arg.split("=")
+        if pair.len() != 2 { fail Err { msg: "expected key=value: $arg" } }
+        if pair[0] == "tile" {
+            let xy = picks(pair[1], 2)?
+            if xy[0] <= 0.0 || xy[1] <= 0.0 { fail Err { msg: "tile size must be positive" } }
+            s.tile = v2(xy[0] * many.x, xy[1] * many.y)
+        } else if pair[0] == "metal" { s.metal = pbr_unit(pair[1])? }
+        else if pair[0] == "rough" { s.rough = pbr_unit(pair[1])? }
+        else if !plain { fail Err { msg: "unknown PBR option: $arg" } }
+    }
+    for path in [s.picture.clone(), s.bump.clone(), s.rough_picture.clone(), s.metal_picture.clone()] {
+        if path == "" { continue }
+        if path.contains("|") || path.contains("\n") || path.contains("\r") { fail Err { msg: "invalid PM texture path" } }
+        let image = read_picture(path) catch { Err { msg } => fail Err { msg: "$path: $msg${if pbr_pointer(path)? { ". It is a Git LFS pointer: run git lfs pull" } else { "" }}" }, _ => ? }
+        if image.w == 0 || image.h == 0 { fail Err { msg: "empty map: $path" } }
+    }
+    p.stuffs[k] = s.clone()
+    save_piece(a[3], p)?
+    (s, notes)
+}
+
+pub fn pbr_cli(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Err, std.sys.IoError } {
+    let (s, notes) = pbr_apply(a)?
+    std.sys.Stdio.write_out("wrote ${a[3]} material ${s.name} color=${s.picture} normal=${s.bump} roughness=${s.rough_picture}${if s.metal_picture != "" { " metalness=${s.metal_picture}" } else { "" }} tile=${s.tile.x},${s.tile.y} metal=${s.metal} rough=${s.rough}$notes\n")?
+}

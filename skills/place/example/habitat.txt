@@ -1,0 +1,12 @@
+# Run from skills/place. Build architecture_demo and stage the fox first.
+view room w=900 pw=900 ph=600 f=1030 at=3.55,-5.15,1.55 right=.936329,.351123,0 up=-.0622,.1659,.98418 ahead=-.34557,.92152,-.1772 sky=.48,.59,.75 back=.77,.85,.94 bounces=4 contrast=1.14
+piece example/out/floor.pm
+piece example/out/facade.pm
+piece example/out/cabinet.pm at=1.5,-.5,0
+piece example/out/bench.pm at=2.57,-.6,0
+piece example/out/fox.pm at=2.3,-1.48,0 turn=0,0,-24
+lamp all at=2.65,0.45,1.65 u=.73,0,0 v=0,0,.62 power=6,5.4,4.6
+lamp all at=1.2,-2.4,3.5 u=1,0,0 v=0,-1,0 power=2,1.83,1.6
+piece example/out/side.pm at=0,-3,0 turn=0,0,90
+piece example/out/side.pm at=4.12,-3,0 turn=0,0,90
+piece example/out/human.pm at=1.12,-.96,0 turn=0,0,-115

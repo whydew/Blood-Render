@@ -44,7 +44,7 @@ pub fn StudioView.picture(f: StudioView, view: str, size: u64) -> Image needs { 
     let sh = Shot {
         yaw: if part.len() > 1 { parse_f32_or(part[1], 0.0) } else { 0.0 }, pitch: if part.len() > 2 { parse_f32_or(part[2], 0.0) } else { 0.0 },
         x0: 0.0, x1: n, at_x: n * 0.5, at_y: n * 0.5, focus: f.at.focus, px_cm: n / f.at.tall,
-        cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: f.at.fill, floor_y: 0.0,
+        cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: f.at.fill, floor_y: 0.0, quick: size < 1280,
     }
     let quick = size < 1280
     shoot(mut img, f.stage, sh, 1.0, if quick { 1 } else { 2 }, if quick { 8 } else { 40 }, f.at.tall * 0.55, f.at.focus, 0)

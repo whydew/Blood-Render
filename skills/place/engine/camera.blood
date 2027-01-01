@@ -1,0 +1,71 @@
+namespace place
+
+// Two perpendicular horizontal vanishing directions and a known +X span.
+// Independent pinhole derivation of the two-point workflow in perarnia/fSpy.
+// Pixel coordinates start at top left. Camera coordinates are right, up, forward.
+fn pick_number(word: str) -> f32 fails { Err } {
+    let n = std.num.parse_f64(word) ?? 1e9
+    if !(n > -1e8 && n < 1e8) { fail Err { msg: "coordinate out of range" } }
+    n.to_f32()
+}
+
+fn picks(word: str, count: u64) -> Vec<f32> fails { Err } {
+    let words = word.split(",")
+    if words.len() != count { fail Err { msg: "expected $count comma-separated numbers in $word" } }
+    let out: Vec<f32> = []
+    for w in words { out.push(pick_number(w)?) }
+    out
+}
+
+// Homogeneous image point. Its sign indicates whether the axis recedes.
+priv fn vanishing(a: [f32], b: [f32]) -> Vec3 fails { Err } {
+    let p = cross(v3(a[0], a[1], 1.0), v3(a[2], a[3], 1.0))
+    let q = cross(v3(b[0], b[1], 1.0), v3(b[2], b[3], 1.0))
+    let h = cross(p, q)
+    if h.z.abs() < 1e-6 * length(v3(p.x, p.y, 0.0)) * length(v3(q.x, q.y, 0.0)) || h.z == 0.0 {
+        fail Err { msg: "parallel or empty segments do not define a finite vanishing point" }
+    }
+    let x = h.x / h.z
+    let y = h.y / h.z
+    let da = (x - a[0]) * (a[2] - a[0]) + (y - a[1]) * (a[3] - a[1])
+    let db = (x - b[0]) * (b[2] - b[0]) + (y - b[1]) * (b[3] - b[1])
+    if da * db <= 0.0 { fail Err { msg: "draw both segments toward the same positive axis" } }
+    v3(x, y, if da > 0.0 { 1.0 } else { -1.0 })
+}
+
+pub fn matched_camera(size: V2, x: Vec3, y: Vec3, origin: V2, end: V2, metres: f32) -> Lens fails { Err } {
+    let cx = size.x * 0.5
+    let cy = size.y * 0.5
+    let ff = -((x.x - cx) * (y.x - cx) + (x.y - cy) * (y.y - cy))
+    if !(ff > 0.0 && cx > 0.0 && cy > 0.0 && metres > 0.0) { fail Err { msg: "invalid image size, span or perpendicular vanishing points" } }
+    let f = ff.sqrt()
+    let i = scale(norm(v3(x.x - cx, cy - x.y, f)), x.z)
+    let j = scale(norm(v3(y.x - cx, cy - y.y, f)), y.z)
+    let k = cross(j, i)
+    let right = v3(i.x, j.x, k.x)
+    let up = v3(i.y, j.y, k.y)
+    let ahead = v3(i.z, j.z, k.z)
+    let lens = Lens { at: v3(0.0, 0.0, 0.0), right, up, ahead, f, cx, cy, w: size.x, h: size.y, open: 0.0, focus: 1.0 }
+    // depth * ray(origin) + metres * X must lie on ray(end).
+    let a = lens.way(origin)
+    let b = lens.way(end)
+    let n = cross(a, b)
+    if dot(n, n) < 1e-10 { fail Err { msg: "reference endpoints coincide" } }
+    let depth = -metres * dot(cross(v3(1.0, 0.0, 0.0), b), n) / dot(n, n)
+    if !(depth > 0.0 && depth + metres * i.z > 0.0) { fail Err { msg: "reference span points away from +X" } }
+    lens.at = scale(a, -depth)
+    lens.focus = depth
+    let .Some(check) = lens.see(v3(metres, 0.0, 0.0)) else { fail Err { msg: "reference behind camera" } }
+    if v2_far(check, end) > 3.0 { fail Err { msg: "reference misses +X by over three pixels" } }
+    lens
+}
+
+pub fn solve_view(args: [str]) -> str fails { Err } {
+    if args.len() != 8 { fail Err { msg: "solve width,height x1 x2 y1 y2 reference metres (each segment x,y,x,y)" } }
+    let size = picks(args[1], 2)?
+    let x = vanishing(picks(args[2], 4)?, picks(args[3], 4)?)?
+    let y = vanishing(picks(args[4], 4)?, picks(args[5], 4)?)?
+    let r = picks(args[6], 4)?
+    let c = matched_camera(v2(size[0], size[1]), x, y, v2(r[0], r[1]), v2(r[2], r[3]), pick_number(args[7])?)?
+    "view solved pw=${c.w} ph=${c.h} f=${c.f} at=${show3(c.at)} right=${show3(c.right)} up=${show3(c.up)} ahead=${show3(c.ahead)} focus=${c.focus}"
+}
