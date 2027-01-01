@@ -1,0 +1,95 @@
+namespace place
+
+// Colours are compared at a few named points of the photograph. This says what stands at each, what its light has to be multiplied by,
+// and what a planned change would make of it: worked out before a picture is made, not after.
+//   points.txt, one a line: <name> <px,py> [is=<part of its piece/stuff>] [want=r,g,b]     without want: the photograph's own colour there
+
+pub struct Point { pub name: str, pub at: V2, pub is: str, pub want: str }
+pub fn read_points(text: str) -> Vec<Point> fails { Err } {
+    let out: Vec<Point> = []
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for w in line.split("#")[0].trim().replace("\t", " ").split(" ") { if w != "" { words.push(w.clone()) } }
+        if words.len() == 0 { continue }
+        let q = if words.len() > 1 { words[1].split(",") } else { [] }
+        if q.len() != 2 { fail Err { msg: "a point is <name> <px,py> [is=] [want=], not: $line" } }
+        for i in 2..words.len() { if !words[i].starts_with("is=") && !words[i].starts_with("want=") { fail Err { msg: "points do not know ${words[i]}, a name is one word: $line" } } }
+        out.push(Point { name: words[0].clone(), at: v2(exact(q[0])?, exact(q[1])?), is: has(words, "is"), want: has(words, "want") })
+    }
+    out
+}
+fn exact(s: str) -> f32 fails { Err } { (std.num.parse_f64(s.trim()) catch { _ => fail Err { msg: "not a number: $s" } }).to_f32() }
+/// `r,g,b` or one number for all three.
+pub fn three(s: str) -> Vec3 fails { Err } {
+    let q = s.split(",")
+    if q.len() == 1 { let k = exact(q[0])?; return v3(k, k, k) }
+    if q.len() != 3 { fail Err { msg: "wants r,g,b, not $s" } }
+    v3(exact(q[0])?, exact(q[1])?, exact(q[2])?)
+}
+
+/// The middle colour of the 5 x 5 pixels of the photograph round `q`, channel by channel; a picture of another size is asked in the same place.
+pub fn colour_at(i: Image, q: V2, pw: f32) -> Vec3 {
+    let k = num(i.w) / pw
+    let r = most(2.5 * k, 0.5)
+    let x0 = clamp(q.x * k - r, 0.0, num(i.w - 1)).to_u64()
+    let y0 = clamp(q.y * k - r, 0.0, num(i.h - 1)).to_u64()
+    let x1 = std.num.min((q.x * k + r).to_u64() + 1, i.w)
+    let y1 = std.num.min((q.y * k + r).to_u64() + 1, i.h)
+    let c: [f32; 3] = [0.0; 3]
+    for n in 0..3 {
+        let all: Vec<u8> = []
+        for y in y0..y1 { for x in x0..x1 { all.push(i.data[(y * i.w + x) * 3 + n]) } }
+        all.sort()
+        c[n] = all[all.len() / 2].to_f32()
+    }
+    v3(c[0], c[1], c[2])
+}
+
+/// The commonest name, and how often it is there.
+pub fn most_of(names: [str]) -> (str, u64) {
+    let best = ""
+    let top: u64 = 0
+    for a in names { let n: u64 = 0; for b in names { if a == b { n += 1 } }; if n > top { top = n; best = a.clone() } }
+    (best, top)
+}
+/// A thing at a point: what has to change (`by`), and whether the point can be trusted.
+pub struct Sample { pub name: str, pub thing: str, pub want: Vec3, pub now: Vec3, pub by: Vec3, pub bad: str }
+pub fn sample(name: str, thing: str, want: Vec3, now: Vec3, t: Tone, bad: str) -> Sample {
+    let a = undevelop(want, t)
+    let b = undevelop(now, t)
+    // near white the curve is flat: one level there is a great deal of light
+    let hot = most(most(want.x, most(want.y, want.z)), most(now.x, most(now.y, now.z))) > 250.0
+    Sample { name: name.clone(), thing: thing.clone(), want, now, by: v3(a.x / b.x, a.y / b.y, a.z / b.z), bad: if bad == "" && hot { "BURNT OUT" } else { bad.clone() } }
+}
+/// The one factor most of the good points ask for: the exposure. 0 when fewer than three points can be trusted.
+pub fn shared_by(all: [Sample]) -> f32 {
+    let k: Vec<f32> = []
+    for s in all { if s.bad == "" { k.push(lum(s.by)) } }
+    if k.len() < 3 { return 0.0 }
+    k.sort_by({ a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+    let m = k.len() / 2
+    if k.len() % 2 == 1 { k[m] } else { (k[m - 1] + k[m]) * 0.5 }
+}
+/// What `now` becomes when its light is multiplied by `by`. Light bounced off other changed things is not in it.
+pub fn expected(now: Vec3, by: Vec3, t: Tone) -> Vec3 {
+    let c = undevelop(now, t)
+    let one = Film { w: 1, h: 1, light: [times(c, by)], base: [], n: [], far: [], unsure: [] }
+    let i = develop(one, Tone { contrast: t.contrast, sat: t.sat, lift: t.lift })
+    v3(i.data[0].to_f32(), i.data[1].to_f32(), i.data[2].to_f32())
+}
+/// A cross at the point and its number beside it, on a white ground.
+pub fn mark_point(mut i: Image, x: f32, y: f32, n: u64) {
+    if i.w < 60 || i.h < 40 { return }
+    let cx = clamp(x, 8.0, num(i.w - 9)).to_u64()
+    let cy = clamp(y, 8.0, num(i.h - 9)).to_u64()
+    for k in 0..17 { for w in 0..3 { for at in [(cy + w - 1) * i.w + cx + k - 8, (cy + k - 8) * i.w + cx + w - 1] {
+        i.data[at * 3] = 230
+        i.data[at * 3 + 1] = 20
+        i.data[at * 3 + 2] = 20
+    } } }
+    let bx = std.num.min(cx + 11, i.w - 40)
+    let by = std.num.min(cy, i.h - 22)
+    let wide: u64 = if n < 10 { 13 } else if n < 100 { 25 } else { 37 }
+    for v in 0..19 { for u in 0..wide { for c in 0..3 { i.data[((by + v) * i.w + bx + u) * 3 + c] = 255 } } }
+    put_number(mut i, n, bx + 2, by + 2, 3)
+}

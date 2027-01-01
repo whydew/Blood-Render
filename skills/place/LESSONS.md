@@ -6,12 +6,16 @@ Met a new fault while building a place? Add a row: what you see, the cause, what
 
 ## The three that cost most
 
-1. **Ask the engine what each sample point stands on.** Colours were compared at 18 points of the picture, named by eye. Six names were wrong: "right wall" was a column, "end wall" a plaque, "soffit" the moulding beside it, and three ceiling paints were mixed up. Corrections went to the wrong things for three rounds. One command names them all, in 5 seconds for this hall:
-   ```bash
-   ./place.exe metres scene.txt hall 435,200 255,215 230,330
-   # 435,200 > 5.194,-11.818,2.857  column#6/column_marble
+1. **Ask the engine what each sample point stands on.** Colours were compared at 18 points of the picture, named by eye. Six names were wrong: "right wall" was a column, "end wall" a plaque, "soffit" the moulding beside it, and three ceiling paints were mixed up. Corrections went to the wrong things for three rounds. Put the points in a file as soon as the pieces stand, each with the name you believe:
    ```
-   Do it once, as soon as the pieces stand, and mark the points on a copy of the picture. `metres` names what stands there in **your model**. Compare that with the picture: at the third point the picture is blue floor and the model white stone. That is a bad point too close to an edge, or a fault of shape. Cure it before any light or paint.
+   right_wall 435,200 is=wall_right
+   floor_front 160,405 is=floor
+   ```
+   ```bash
+   ./place.exe points scene.txt hall points.txt mark=points.png
+   # 1 right_wall 435.0,200.0 column#6/column_marble  NOT wall_right: wanted 193,193,217
+   ```
+   It names what fills most of the 5 x 5 pixels there in **your model**, and says EDGE where other stuff comes in. Look at `points.png` too: where the picture shows blue floor and the model has white stone, the point is too close to an edge or a shape is wrong. Cure that before any light or paint.
 2. **Try lamps with `mix`, not with new pictures.** Light adds up, so one film for each lamp gives every balance of them without tracing again. On the example room a mix took 0.08 s and a new picture 5.7 s, and they differ by less than 1 of 255 on average. `help` did not list the command, so a worker wrote a poorer one.
    ```bash
    # key.txt and sky.txt: copies of the scene. One uses a light file with only the lamp and `tone all sky=0,0,0`, the other one with only the sky
@@ -21,7 +25,14 @@ Met a new fault while building a place? Add a row: what you see, the cause, what
    ```
    - Lamps and sky only. A new paint changes the bounced light, so the films must be shot again.
    - A material that glows by itself is in every film and would count twice. Put `gain all <stuff>!=0,0,0` into all the copies but one.
-3. **Work the colours out before each round in Unreal.** Undo the tone curve on the measured colour and on the wanted one: their ratio is the factor for exposure, lamp or paint. Round 3 went in on forecasts and came out far too bright: the lamps were rearranged and the floor paint raised at the same time, for a light expected to be dimmer than it was (white floor 233, wanted 224). Round 4 was calculated from round 3's own picture. In red and green all forecasts but one came true within 4 levels; blue was up to 14 off. A forecast is not yet a match: this one already said that two columns would stay 13 and 19 levels off.
+3. **Work the colours out before each round in Unreal.** `points` undoes the tone curve on the measured colour and on the wanted one: their ratio is the factor for exposure, lamp or paint. Give it the last picture, then the change you plan:
+   ```bash
+   ./place.exe points scene.txt hall points.txt now=round3.png
+   # SHARED: half the good points want more than x 0.72, half less. That is the exposure
+   ./place.exe points scene.txt hall points.txt now=round3.png light=0.70 column_marble=0.92
+   # 1 floor_front .. now 233,233,234 .. expect 221,221,222, still off -3,-3,-2
+   ```
+   Round 3 went in on guesses and came out far too bright. Run afterwards on that picture, the command gives x 0.72 in 9 seconds; the crew settled on 0.70. Two later rounds were forecast from the picture before each and held against what Unreal drew, at all 18 points: where only paint changed, off by 0.5 of 255 on average and 3 at most. Where a lamp changed too, red and green were off by 0.8 on average and 5 at most, blue by 4.8 and 12: a changed lamp is not in the forecast unless you put it in `light=`, and that counts for every point. A forecast is not yet a match: it also says what will stay off.
 
 ## Light and colour
 
@@ -59,8 +70,6 @@ Met a new fault while building a place? Add a row: what you see, the cause, what
 
 ## Still missing in the engine
 
-- **A forecast command.** Lesson 3 was done with a throwaway script. It should take a list of points with the measured and the wanted colour, and print the factor for each and the colours to expect. It only holds if Unreal uses the same tone curve as `develop` in [scene.blood](engine/scene.blood).
-- **A points file.** Names and pixels kept beside the scene, so that `metres`, `grid` and the forecast all read the same ones.
 - **One lamp alone.** `shot` has no option for it, so films for `mix` need a scene and a light file for each lamp.
 - **Several views in one run.** Small gain: about 5 s a picture on this hall, most of it felt in quick drafts.
 
