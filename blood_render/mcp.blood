@@ -1,0 +1,175 @@
+namespace blood_render
+
+// The Model Context Protocol over standard input and output, one JSON message a line, so that an agent can run
+// blood_render and Place and see the pictures in the same answer. Written from the protocol's own description.
+
+const MCP_VERSIONS: [str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+const MOST_PICTURE: u64 = 3700000       // bytes; clients refuse pictures over 5 MB once they are written as text
+
+const MCP_TOOLS: str = """
+    [{"name":"commands","description":"Every command of blood_render (people, animals, hair, clothes, Unreal import) with its options, project fields and presets as JSON, or the help of place (rooms, props, cars, path-traced scenes). Call this before run.","inputSchema":{"type":"object","properties":{"program":{"type":"string","enum":["blood_render","place"],"default":"blood_render"}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"run","description":"Run one blood_render or place command and wait for it. Gives back what it printed, its exit code and the pictures named in show. Commands can overwrite the files they are told to write. Pictures take seconds to minutes.","inputSchema":{"type":"object","properties":{"program":{"type":"string","enum":["blood_render","place"],"default":"blood_render"},"args":{"type":"array","items":{"type":"string"},"minItems":1,"description":"The command and its arguments, one each, without shell quoting: [\\"render\\",\\"hero.json\\",\\"--view\\",\\"head\\",\\"--out\\",\\"head.png\\"]"},"folder":{"type":"string","description":"Folder that relative paths start from. Without it, the folder the server was started in."},"show":{"type":"array","items":{"type":"string"},"description":"PNG or JPEG files to return once the command has worked, such as the one it wrote."}},"required":["args"],"additionalProperties":false}}]
+    """
+
+priv fn mcp_error(id: str, code: i64, says: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(says)}}}" }
+priv fn mcp_result(id: str, body: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}" }
+priv fn mcp_text(says: str) -> str { "{\"type\":\"text\",\"text\":${std.json.encode(says)}}" }
+priv fn mcp_content(parts: Vec<str>, bad: bool) -> str { "{\"content\":[${std.text.join(parts, ",")}],\"isError\":$bad}" }
+
+/// A text of `n`, or `or_else` when it is left out.
+priv fn mcp_word(n: std.json.DocNode, key: str, or_else: str) -> str fails { Err } {
+    let .Some(v) = n.get(key) else { return or_else.clone() }
+    v.as_str() ?? fail Err { msg: "$key must be a text" }
+}
+
+priv fn mcp_words(n: std.json.DocNode, key: str) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    let .Some(v) = n.get(key) else { return out }
+    if !v.is_array() { fail Err { msg: "$key must be a list of texts" } }
+    for i in 0..v.len() {
+        let .Some(w) = v.at(i) else { break }
+        out.push(w.as_str() ?? fail Err { msg: "$key must be a list of texts" })
+    }
+    out
+}
+
+/// This program, or Place beside it in the repository. `BLOOD_PLACE` names another place.exe.
+priv fn mcp_program(name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Err } {
+    let own = std.sys.Process.self_path()?
+    if name == "blood_render" { return own }
+    if name != "place" { fail Err { msg: "program is blood_render or place, not $name" } }
+    let given = std.sys.Env.var("BLOOD_PLACE") ?? ""
+    if given != "" { return given }
+    // Windows gives its own path with backslashes, where `std.path` sees no folders
+    let beside = std.path.join(std.path.parent(own.replace("\\", "/")) ?? ".", "../skills/place/place.exe")
+    if !(std.sys.Fs.exists(beside) ?? false) { fail Err { msg: "place.exe is not built: run `bash build.sh` in skills/place, or name it in BLOOD_PLACE" } }
+    beside
+}
+
+/// `path` as seen from `folder`; `C:/a.png` and `/a.png` stay as they are.
+priv fn mcp_from(folder: str, path: str) -> str {
+    let p = path.replace("\\", "/")
+    if folder == "" || p.starts_with("/") || (p.len() > 1 && p.byte(1) == ':') { p } else { std.path.join(folder.replace("\\", "/"), p) }
+}
+
+/// What a command printed and how it ended, as (text, worked).
+priv fn mcp_child(program: str, args: Vec<str>, folder: str) -> (str, bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    if folder != "" { std.sys.in_dir(mut c, folder) }
+    // its input is empty, so a command that asks for more ends instead of reading the client's messages
+    let r = std.sys.Process.run_status(c)?
+    let worked = r.status == std.sys.Exit.Code { code: 0 }
+    let end = match r.status { .Code { code } => "exit code $code", .Signal { number } => "stopped by signal $number", .Unknown => "ended, nobody knows how" }
+    ("${r.stdout}${r.stderr}[$end]", worked)
+}
+
+priv fn mcp_picture(path: str) -> str needs { std.sys.Fs } {
+    let low = std.text.ascii_lower_str(path)
+    let kind = if low.ends_with(".png") { "image/png" } else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "image/jpeg" } else { return mcp_text("$path is not a PNG or JPEG") }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return mcp_text("cannot read $path") }
+    if raw.len() > MOST_PICTURE { return mcp_text("$path is too large to send (${raw.len() / 1000} kB): write it smaller, or open the file") }
+    "{\"type\":\"image\",\"data\":\"${std.enc.base64_str(raw.view_of(), .Standard)}\",\"mimeType\":\"$kind\"}"
+}
+
+priv fn mcp_call(name: str, n: std.json.DocNode) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Err } {
+    let of = mcp_word(n, "program", "blood_render")?
+    if name == "commands" {
+        if of == "blood_render" { return mcp_content([mcp_text(schema_json())], false) }
+        let r = mcp_child(mcp_program(of)?, ["help"], "")?
+        return mcp_content([mcp_text(r.0)], !r.1)
+    }
+    let args = mcp_words(n, "args")?
+    if args.len() == 0 { fail Err { msg: "args needs at least the command" } }
+    let folder = mcp_word(n, "folder", "")?
+    let show = mcp_words(n, "show")?
+    let r = mcp_child(mcp_program(of)?, args, folder)?
+    let parts: Vec<str> = [mcp_text(r.0)]
+    // after a failure the file on disk is an older picture
+    if r.1 { for s in show { parts.push(mcp_picture(mcp_from(folder, s))) } }
+    mcp_content(parts, !r.1)
+}
+
+/// The answer to one message, or `.None` if it wants none.
+pub fn mcp_answer(message: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let doc = std.json.Doc.parse(message) catch { std.json.Bad { .. } => return .Some(mcp_error("null", -32700, "not JSON")) }
+    let root = doc.root()
+    let method = if root.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    let id = ""
+    if root.get("id") is .Some(v) {
+        if v.is_str() || v.is_number() { id = v.encode() } else { return .Some(mcp_error("null", -32600, "id must be a text or a number")) }
+    }
+    if method == "" { return .Some(mcp_error(if id == "" { "null" } else { id }, -32600, "not a request")) }
+    if id == "" { return .None }
+    match method {
+        "ping" => .Some(mcp_result(id, "{}"))
+        "initialize" => {
+            let used = MCP_VERSIONS[3].clone()
+            if root.get("params") is .Some(p) && p.get("protocolVersion") is .Some(v) {
+                for known in MCP_VERSIONS { if known == (v.as_str() ?? "") { used = known.clone() } }
+            }
+            .Some(mcp_result(id, "{\"protocolVersion\":\"$used\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"blood-render\",\"version\":\"0.1.0\"},\"instructions\":\"Makes and renders people, animals, rooms and props. Call commands first, then run. Name the picture a command writes in show to see it.\"}"))
+        }
+        "tools/list" => .Some(mcp_result(id, "{\"tools\":${MCP_TOOLS.trim()}}"))
+        "tools/call" => {
+            let .Some(p) = root.get("params") else { return .Some(mcp_error(id, -32602, "params are missing")) }
+            let name = if p.get("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+            if name != "commands" && name != "run" { return .Some(mcp_error(id, -32602, "unknown tool: $name")) }
+            let body = mcp_call(name, p.get("arguments") ?? p) catch {
+                Err { msg } => mcp_content([mcp_text(msg)], true)
+                std.sys.IoError { path, kind } => mcp_content([mcp_text("cannot use $path: $kind")], true)
+            }
+            .Some(mcp_result(id, body))
+        }
+        _ => .Some(mcp_error(id, -32601, "unknown method: $method"))
+    }
+}
+
+/// Answer messages until the client closes the input.
+pub fn mcp_serve() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let reader = std.io.StdinLineReader.new(.{})
+    while true {
+        let line = reader.next_line() catch {
+            std.io.TooLong { .. } => return
+            std.Malformed { .. } => { std.sys.Stdio.write_out("${mcp_error("null", -32700, "not UTF-8")}\n")?; continue }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let .Some(said) = line else { return }
+        if said.trim() == "" { continue }
+        if mcp_answer(said) is .Some(reply) { std.sys.Stdio.write_out("$reply\n")? }
+    }
+}
+
+test "mcp: a client connects, lists two tools, and mistakes get the protocol's own codes" {
+    provide { std.sys.Host } {
+        let hello = mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}") ?? ""
+        assert(hello.contains("\"id\":\"a\"") && hello.contains("\"protocolVersion\":\"2025-06-18\""))
+        let newer = mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}") ?? ""
+        assert(newer.contains("\"protocolVersion\":\"2025-11-25\""))
+        assert(mcp_answer("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none())
+        let list = std.json.Doc.parse(mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") ?? "")?
+        let .Some(result) = list.root().get("result") else { assert(false); return }
+        let .Some(tools) = result.get("tools") else { assert(false); return }
+        assert(tools.len() == 2)
+        assert((mcp_answer("{oops") ?? "").contains("-32700"))
+        assert((mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}") ?? "").contains("-32601"))
+        assert((mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}") ?? "").contains("-32602"))
+    }
+}
+
+test "mcp: a picture is looked for from the folder, unless its path is whole" {
+    assert(mcp_from("C:\\out", "a.png") == "C:/out/a.png")
+    assert(mcp_from("C:/out", "D:\\b\\a.png") == "D:/b/a.png")
+    assert(mcp_from("/out", "/b/a.png") == "/b/a.png")
+    assert(mcp_from("", "a.png") == "a.png")
+}
+
+test "mcp: the schema comes back whole, and bad arguments are the tool's error, not a crash" {
+    provide { std.sys.Host } {
+        let got = mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"commands\",\"arguments\":{}}}") ?? ""
+        assert(got.contains("blood_render.api/v1") && got.contains("\"isError\":false"))
+        for args in ["{}", "{\"args\":[]}", "{\"args\":[1]}", "{\"args\":\"help\"}", "{\"args\":[\"help\"],\"program\":\"cmd\"}"] {
+            let bad = mcp_answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":$args}}") ?? ""
+            assert(bad.contains("\"isError\":true"))
+        }
+    }
+}
