@@ -1,0 +1,91 @@
+namespace place
+
+// Scene adapter for the Box3D and AVBD solver in settle.blood.
+priv fn settle_index(s: str, count: u64) -> u64 fails { Err } {
+    let i = std.num.parse_u64(s) ?? 0
+    if i == 0 || i > count { fail Err { msg: "piece index $s is outside 1..$count" } }
+    i-1
+}
+
+priv fn settle_number(s: str) -> f32 fails { Err } {
+    let n = (std.num.parse_f64(s) catch { _ => fail Err { msg: "expected a number, got $s" } }).to_f32()
+    if !(n.abs() < 1e30) { fail Err { msg: "expected a finite number, got $s" } }
+    n
+}
+
+priv fn settle_vec(s: str) -> Vec3 fails { Err } {
+    let a = s.split(",")
+    if a.len() != 3 { fail Err { msg: "hinge vectors need three coordinates" } }
+    v3(settle_number(a[0])?,settle_number(a[1])?,settle_number(a[2])?)
+}
+
+priv fn settle_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Err { msg: "$path is not text" }, _ => ? }
+}
+
+pub fn settle_cli(args: [str]) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    if args.len() < 3 { fail Err { msg: "settle in.txt out.txt [seconds=5] [friction=0.6] [fixed=1,2] [hinge=1,2:x,y,z:dx,dy,dz]" } }
+    let scene = read_scene(args[1])?
+    let raw = settle_text(args[1])?
+    let lines: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = line.replace("\t"," ").trim()
+        if !trimmed.starts_with("use ") { lines.push(line.clone()); continue }
+        let said = trimmed[4..].clone()
+        let cut = said.split(" #")
+        let name = cut[0].trim()
+        let rooted = name.starts_with("/") || (name.len() > 1 && name.byte(1) == ':')
+        let file = if rooted { name.clone() } else { std.path.join(std.path.parent(args[1]) ?? ".",name) }
+        let content = settle_text(file)?
+        for part in content.lines() { lines.push(part.clone()) }
+    }
+    let count = scene.items.len()
+    if count == 0 { fail Err { msg: "settle needs a scene with pieces" } }
+    let fixed: Vec<bool> = Vec.filled(count,false)
+    let specs: Vec<str> = []
+    let seconds: f32 = 5.0
+    let friction: f32 = 0.6
+    for opt in args[3..] {
+        if opt.starts_with("seconds=") { seconds = settle_number(opt[8..])? }
+        else if opt.starts_with("friction=") { friction = settle_number(opt[9..])? }
+        else if opt.starts_with("fixed=") { let list = opt[6..].clone(); for s in list.split(",") { fixed[settle_index(s,count)?] = true } }
+        else if opt.starts_with("hinge=") { specs.push(opt[6..].clone()) }
+        else { fail Err { msg: "unknown settle option $opt" } }
+    }
+    if seconds < SETTLE_DT || seconds > 60.0 || friction < 0.0 || friction > 4.0 {
+        fail Err { msg: "settle needs seconds in 1/120..60 and friction in 0..4" }
+    }
+    let bodies: Vec<SettleBody> = []
+    for i in 0..count {
+        let item = scene.items[i]
+        let file = here(item.file)?
+        if file == "" { fail Err { msg: "missing collision geometry for ${item.file}" } }
+        bodies.push(settle_body(load_piece(file)?.solid,item.put,fixed[i])?)
+    }
+    let hinges: Vec<SettleHinge> = []
+    for s in specs {
+        let q = s.split(":")
+        if q.len() != 3 { fail Err { msg: "hinge expects a,b:x,y,z:dx,dy,dz" } }
+        let ids = q[0].split(",")
+        if ids.len() != 2 { fail Err { msg: "hinge expects two piece indices" } }
+        hinges.push(settle_hinge(bodies,settle_index(ids[0],count)?,settle_index(ids[1],count)?,settle_vec(q[1])?,settle_vec(q[2])?)?)
+    }
+    settle_run(mut bodies,hinges,(seconds/SETTLE_DT).round().to_u64(),friction)
+    let out = ""
+    let i: u64 = 0
+    for line in lines {
+        let words: Vec<str> = []
+        for w in line.trim().replace("\t"," ").split(" ") {
+            if w.starts_with("#") { break }
+            if w != "" { words.push(w.clone()) }
+        }
+        if words.len() < 2 || words[0] != "piece" { out.push("$line\n"); continue }
+        if fixed[i] { out.push("$line\n"); i += 1; continue }
+        let p = settle_put(bodies[i])
+        out.push("piece ${words[1]}")
+        for word in words[2..] { if !word.starts_with("at=") && !word.starts_with("turn=") { out.push(" $word") } }
+        out.push(" at=${p.at.x},${p.at.y},${p.at.z} turn=${p.turn.x},${p.turn.y},${p.turn.z}\n")
+        i += 1
+    }
+    std.sys.write_text(args[2],out)?
+}

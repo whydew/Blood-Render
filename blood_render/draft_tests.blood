@@ -1,0 +1,126 @@
+namespace blood_render
+
+// What the garments of draft.blood must measure, and that they can be worn.
+
+priv fn test_tape(more: f32) -> Tape {
+    Tape {
+        neck: 0.36 * more, chest: 0.98 * more, waist: 0.82 * more, hips: 1.01 * more, biceps: 0.30 * more, shoulder: 0.19, slope: 0.35,
+        top: 1.47, armpit: 1.27, waist_z: 1.06, hips_z: 0.87, arm: v3(0.18, 0.0, 1.41), droop: 0.8, front: 0.13 * more, back: -0.12 * more,
+    }
+}
+
+/// Length of edge `e` of a panel, and the widest it is.
+priv fn test_edge(p: Panel, e: u64) -> f32 { v_len(v_sub(p.at[p.ends[e].0], p.at[p.ends[e].1])) }
+priv fn test_wide(p: Panel) -> f32 {
+    let lo: f32 = 1e9
+    let hi: f32 = -1e9
+    for q in p.at { lo = std.f32.min(lo, q.x); hi = std.f32.max(hi, q.x) }
+    hi - lo
+}
+
+test "a tee and a skirt are cut to the measures and their seams fit" {
+    for more in [0.9f32, 1.0f32, 1.25f32] {
+        let t = test_tape(more)
+        for name in ["tee", "skirt"] {
+            let d = if name == "tee" { draft_tee(t) } else { draft_skirt(t) }
+            let all: [f32; 2] = [0.0, 0.0]
+            for s in d.seams {
+                let a = test_edge(d.panels[s[0]], s[1])
+                let b = test_edge(d.panels[s[2]], s[3])
+                if (a / b - 1.0).abs() >= 0.05 { let _ = dbg("$name $more panels ${s[0]} ${s[2]} edges ${s[1]} ${s[3]}: $a $b") }
+                assert (a / b - 1.0).abs() < 0.05
+                all[0] += a
+                all[1] += b
+            }
+            assert (all[0] / all[1] - 1.0).abs() < 0.005
+            let s = draft(name, t)?
+            assert cloth_crossings(weave(s.start.len(), s.tris, s.flat, WEAVE_BEND), draft_ease(weave(s.start.len(), s.tris, s.flat, WEAVE_BEND), s.start)) == 0
+        }
+        // 18% more than the hips at the hem, 12% more than the chest under the arms
+        let tee = draft_tee(t).panels
+        assert tee.len() == 6
+        assert (2.0 * test_wide(tee[0]) / (t.hips * 1.18) - 1.0).abs() < 1e-3
+        let under: f32 = 0.0
+        let hem = tee[0].at[0].y
+        for p in tee[0].at { if (p.y - (t.armpit - t.top + 0.045 * (t.waist_z - t.armpit))).abs() < 0.004 { under = std.f32.max(under, p.x) } }
+        assert (4.0 * under / (t.chest * 1.12) - 1.0).abs() < 0.02
+        assert (-hem / (t.top - t.hips_z) - 1.15).abs() < 1e-3
+        // the sleeve: 5% more than the arm, less what the cap had to give
+        let sleeve = test_wide(tee[2]) + test_wide(tee[3])
+        assert sleeve > t.biceps * 1.05 * 0.85 && sleeve < t.biceps * 1.05 * 1.15
+        // the skirt is half a circle whose inner edge is the band
+        let skirt = draft_skirt(t).panels
+        let round = 0.5 * (t.hips + t.waist)
+        assert (test_wide(skirt[2]) * 2.0 - round).abs() < 1e-4
+        let n = draft_edges(round * 0.5)
+        let waist: f32 = 0.0
+        for e in 0..n { waist += 2.0 * test_edge(skirt[0], e) }
+        assert (waist / round - 1.0).abs() < 2e-3
+        assert (test_edge(skirt[0], n) + 0.04 * t.waist_z - 0.5 * (t.waist_z + t.hips_z) * 0.5).abs() < 1e-4
+    }
+}
+
+/// A round limb between two balls, `flat` times as deep as wide.
+priv fn test_limb(mut pos: Vec<Vec3>, mut tris: Vec<Tri>, a: Vec3, b: Vec3, ra: f32, rb: f32, flat: f32) {
+    let axis = v_norm(v_sub(b, a))
+    let u = v_norm(v_cross(axis, v3(0.0, 1.0, 0.0)))
+    let v = v_cross(u, axis)
+    let base = pos.len().to_u32()
+    for i in 0..=16 {
+        let h = (i.to_f32() / 16.0 - 0.5) * PI
+        let low = i <= 8
+        for turn in 0..(if i == 8 { 2u64 } else { 1u64 }) {
+            let end = low && turn == 0
+            for k in 0..24 {
+                let g = k.to_f32() * PI / 12.0
+                let r = if end { ra } else { rb }
+                let d = v_add(v_scale(axis, r * h.sin()), v_scale(v_add(v_scale(u, g.cos()), v_scale(v, g.sin())), r * h.cos()))
+                pos.push(v_add(if end { a } else { b }, v3(d.x, d.y * flat, d.z)))
+            }
+        }
+    }
+    for i in 0u32..17u32 { for k in 0u32..24u32 {
+        let p = base + i * 24 + k
+        let q = base + i * 24 + (k + 1) % 24
+        tris.push(Tri { a: p, b: p + 24, c: q, mat: 0 })
+        tris.push(Tri { a: q, b: p + 24, c: q + 24, mat: 0 })
+    } }
+}
+
+test "a worn tee and skirt stay on, outside the body and never through themselves" {
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    test_limb(mut pos, mut tris, v3(0.0, 0.0, 0.80), v3(0.0, 0.0, 1.22), 0.185, 0.15, 0.7)
+    test_limb(mut pos, mut tris, v3(-0.15, 0.0, 1.38), v3(0.15, 0.0, 1.38), 0.055, 0.055, 1.0)
+    test_limb(mut pos, mut tris, v3(0.0, 0.0, 1.35), v3(0.0, 0.0, 1.60), 0.055, 0.055, 1.0)
+    for s in [1.0f32, -1.0f32] { test_limb(mut pos, mut tris, v3(s * 0.18, 0.0, 1.39), v3(s * 0.53, 0.0, 1.03), 0.045, 0.035, 1.0) }
+    let skin = nearby(pos, tris, 0.03)
+    // the way the limbs face: out
+    for h in [v3(0.0, -0.3, 1.0), v3(0.0, 0.0, 1.9)] { let .Some(q) = nearest_spot(skin, h, 1.0) else { assert false; continue }; let a = pos[q.tri.a.to_u64()]; assert v_dot(v_cross(v_sub(pos[q.tri.b.to_u64()], a), v_sub(pos[q.tri.c.to_u64()], a)), v_sub(h, q.p)) > 0.0 }
+    let t = test_tape(1.0)
+    t.chest = 0.90
+    t.waist = 0.80
+    t.hips = 0.97
+    t.arm = v3(0.18, 0.0, 1.39)
+    t.front = 0.13
+    t.back = -0.13
+    t.top = 1.45
+    for name in ["tee", "skirt"] {
+        let s = draft(name, t)?
+        let w = weave(s.start.len(), s.tris, s.flat, WEAVE_BEND)
+        let x = provide { std.tasks.PoolTasks } { hang_on(s, skin, 0.6)? }
+        assert cloth_crossings(w, x) == 0
+        let top: f32 = 0.0
+        let low: f32 = 9.0
+        let near: f32 = 1.0
+        for p in x {
+            top = std.f32.max(top, p.z)
+            low = std.f32.min(low, p.z)
+            let on = skin_plane(skin, p)
+            if on.2 { near = std.f32.min(near, v_dot(v_sub(p, on.0), on.1)) }
+        }
+        let _ = dbg("$name top $top low $low nearest $near")
+        assert near > 0.003
+        if name == "tee" { assert top > 1.42 && top < 1.47 && low > 0.66 && low < 0.87 } else { assert top > 0.90 && top < 1.10 && low > 0.45 && low < 0.65 }
+    }
+}

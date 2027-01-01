@@ -11,6 +11,7 @@ namespace blood_render
 const SEW_STEP: f32 = 0.017         // metres between points of the cloth
 const SEW_SLIP: f32 = 0.1           // of its way that cloth on the body still goes
 const SEW_PULL: u64 = 260           // steps that draw the seams together
+const SEW_LIFT: f32 = 0.055         // shoulder seams are drawn 3.5 cm under the skin; start over it and come down
 
 @derive(std.Json)
 priv struct GcEdge {
@@ -145,6 +146,7 @@ priv struct Panel {
     at: Vec<Vec3>                   // flat, metres
     ends: Vec<(u64, u64)>
     bows: Vec<Option<std.json.Value>>
+    bend: Option<Vec3>              // for `draft_bent`; a pattern file has flat panels
     turn: Vec3                      // radians
     move_to: Vec3                   // x to the wearer's left, y up, z forward, as GarmentCode has it
 }
@@ -346,6 +348,7 @@ pub struct Sewn {
     pub start: Vec<Vec3>
     pub uv: Vec<(f32, f32)>
     pub tris: Vec<Tri>
+    flat: Vec<[(f32, f32); 3]>      // each triangle as it was cut, for drape.blood
     joined: Vec<Pair>
     folds: Vec<Pair>
     pub top: f32                    // its top, to tell trousers and skirts from the rest
@@ -362,7 +365,7 @@ pub fn sew_pattern(text: str, to: Sizes) -> Sewn fails { Err } {
     for n in names {
         let g = file.pattern.panels.lookup(n) ?? continue
         if g.translation.len() != 3 || g.rotation.len() != 3 || g.edges.len() < 3 { fail Err { msg: "the panel $n is not complete" } }
-        let p = Panel { name: n.clone(), at: [], ends: [], bows: [], turn: v_scale(v3(g.rotation[0], g.rotation[1], g.rotation[2]), PI / 180.0), move_to: v_scale(v3(g.translation[0], g.translation[1], g.translation[2]), 0.01) }
+        let p = Panel { name: n.clone(), at: [], ends: [], bows: [], bend: .None, turn: v_scale(v3(g.rotation[0], g.rotation[1], g.rotation[2]), PI / 180.0), move_to: v_scale(v3(g.translation[0], g.translation[1], g.translation[2]), 0.01) }
         for v in g.vertices { if v.len() != 2 { fail Err { msg: "the panel $n is not flat" } }; p.at.push(v3(v[0] * 0.01, v[1] * 0.01, 0.0)) }
         for e in g.edges {
             if e.endpoints.len() != 2 || e.endpoints[0] >= p.at.len() || e.endpoints[1] >= p.at.len() { fail Err { msg: "an edge of the panel $n has no end" } }
@@ -374,15 +377,8 @@ pub fn sew_pattern(text: str, to: Sizes) -> Sewn fails { Err } {
         panels.push(p)
     }
 
-    // both sides of a seam get as many points as the longer one needs
     let seams: Vec<[u64; 4]> = []
     let flip: Vec<bool> = []
-    let counts: Vec<Vec<u64>> = []
-    for p in panels {
-        let c: Vec<u64> = []
-        for i in 0..p.ends.len() { c.push(along_edge(p.at[p.ends[i].0], p.at[p.ends[i].1], p.bows[i], 0)?.len() - 1) }
-        counts.push(c)
-    }
     for s in file.pattern.stitches {
         let one: [u64; 4] = [0, 0, 0, 0]
         for k in 0..2 {
@@ -392,11 +388,25 @@ pub fn sew_pattern(text: str, to: Sizes) -> Sewn fails { Err } {
             one[k * 2 + 1] = json_whole(side, "edge", 0)
             if one[k * 2 + 1] >= panels[one[k * 2]].ends.len() { fail Err { msg: "a seam of the pattern names an edge that is not there" } }
         }
+        seams.push(one)
+        flip.push(s.at_view(2) is .None)
+    }
+    sew_panels(panels, seams, flip, to.mid)?
+}
+
+/// Cut panels and sew them. A seam is panel, edge, panel, edge; `flip` where its edges run against each other.
+priv fn sew_panels(panels: [Panel], seams: [[u64; 4]], flip: [bool], mid: f32) -> Sewn fails { Err } {
+    // both sides of a seam get as many points as the longer one needs
+    let counts: Vec<Vec<u64>> = []
+    for p in panels {
+        let c: Vec<u64> = []
+        for i in 0..p.ends.len() { c.push(along_edge(p.at[p.ends[i].0], p.at[p.ends[i].1], p.bows[i], 0)?.len() - 1) }
+        counts.push(c)
+    }
+    for one in seams {
         let most = std.num.max(counts[one[0]][one[1]], counts[one[2]][one[3]])
         counts[one[0]][one[1]] = most
         counts[one[2]][one[3]] = most
-        seams.push(one)
-        flip.push(s.at_view(2) is .None)
     }
 
     let flat: Vec<Vec3> = []
@@ -428,11 +438,11 @@ pub fn sew_pattern(text: str, to: Sizes) -> Sewn fails { Err } {
         let face = rot_xyz(v3(0.0, 0.0, 1.0), p.turn)
         for i in 0..filled.0.len() {
             let f = filled.0[ring_back(i, n, clock)]
-            let w = v_add(rot_xyz(f, p.turn), p.move_to)
+            let w = v_add(rot_xyz(if p.bend is .Some(q) { draft_bent(f, q) } else { f }, p.turn), p.move_to)
             flat.push(f)
-            place.push(v3(-w.x, w.z, w.y + 0.055))        // shoulder seams are drawn 3.5 cm under the skin; start over it and come down
+            place.push(v3(-w.x, w.z, w.y + SEW_LIFT))
         }
-        let out = face.x * p.move_to.x + face.z * (p.move_to.z - to.mid) >= 0.0
+        let out = if p.bend is .Some(q) { q.z > 0.0 } else { face.x * p.move_to.x + face.z * (p.move_to.z - mid) >= 0.0 }
         for t in filled.1 {
             let a = (base + ring_back(t[0].to_u64(), n, clock)).to_u32()
             let b = (base + ring_back(t[1].to_u64(), n, clock)).to_u32()
@@ -455,7 +465,7 @@ pub fn sew_pattern(text: str, to: Sizes) -> Sewn fails { Err } {
         }
     }
     let id: Vec<u32> = Vec.filled(flat.len(), 0)
-    let out = Sewn { start: [], uv: [], tris: [], joined: [], folds: [], top: 0.0 }
+    let out = Sewn { start: [], uv: [], tris: [], flat: [], joined: [], folds: [], top: 0.0 }
     let many: Vec<f32> = []
     let new: Map<u64, u32> = Map.new<u64, u32>()
     for i in 0..flat.len() {
@@ -475,6 +485,7 @@ pub fn sew_pattern(text: str, to: Sizes) -> Sewn fails { Err } {
         let g = [id[t[0].to_u64()], id[t[1].to_u64()], id[t[2].to_u64()]]
         if g[0] == g[1] || g[1] == g[2] || g[0] == g[2] { continue }
         out.tris.push(Tri { a: g[0], b: g[1], c: g[2], mat: 0 })
+        out.flat.push([(flat[t[0].to_u64()].x, flat[t[0].to_u64()].y), (flat[t[1].to_u64()].x, flat[t[1].to_u64()].y), (flat[t[2].to_u64()].x, flat[t[2].to_u64()].y)])
         for e in 0..3 {
             let turn = g[e] > g[(e + 1) % 3]
             let a = if turn { (e + 1) % 3 } else { e }
@@ -537,13 +548,15 @@ pub fn put_on(s: Sewn, skin: Nearby, seconds: f32) -> Vec<Vec3> {
     at
 }
 
-/// Dress a rigged person in a pattern. The cloth joins the mesh and follows the bones of the skin under it; a bodysuit under it turns dark.
+/// Dress a rigged person in a pattern: the text of a pattern file, or `tee` or `skirt` cut to their measures. The cloth joins the mesh and follows the bones of the skin under it; a bodysuit under it turns dark.
 pub fn wear(mut m: Mesh, mut rig: Rig, pattern: str, dressed: bool) needs { std.tasks.Tasks } fails { Err } {
     let to = sizes_of(m, rig)?
-    let s = sew_pattern(pattern, to)?
+    let own_cut = is_draft(pattern)
+    let s = if own_cut { draft(pattern, tape_of(m, rig, dressed)?)? } else { sew_pattern(pattern, to)? }
     if !dressed { for i in 0..m.tris.len() { if m.tris[i].mat == MAT_SHIRT { m.tris[i].mat = MAT_SHOES } } }
     let mat = if s.top < to.heights[4] { MAT_TROUSERS } else { MAT_SHIRT }
-    let at = put_on(s, nearby(m.pos, m.tris, 0.03), 1.5)
+    let skin = nearby(m.pos, m.tris, 0.03)
+    let at = if own_cut { hang_on(s, skin, 1.5)? } else { put_on(s, skin, 1.5) }
     let base = m.pos.len()
     let own: u32 = 1000
     let nrm: Vec<Vec3> = Vec.filled(at.len(), v3(0.0, 0.0, 0.0))

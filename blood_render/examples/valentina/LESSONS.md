@@ -21,6 +21,8 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 | Armhole clean at rest, scalloped with the arm up | Its edge was smoothed while hidden in a fold | Smooth it with the arm raised, then set it back | `valentina_hold.blood` |
 | Studs and buckles shear | Each point follows its own bones | One set of weights for each loose piece | `as_pieces` in `valentina_hold.blood` |
 
+| A drafted tee sleeve twists when sewn into the armhole | The cap sampler reused a forward cursor when sampling backwards | Sample in ascending arc length and reverse the resulting point order | `draft_even` in `draft.blood` |
+
 ## Soft-body motion
 
 | What you see | Cause | Fix | Where |

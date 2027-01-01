@@ -14,6 +14,7 @@ const HELP: str = """
     place kit panel|facade|roof|elbow|courtyard|stairs|cabinet|bench out.pm width,depth,height [x,z,width,height ... | wing]    panel openings or roof wing, metres
     place boolean difference|union|intersection a.pm b.pm out.pm    closed convex inputs
     place collision in.pm folder [tolerance|hulls]    boxes or one convex hull per connected component
+    place settle in.txt out.txt [seconds=5] [friction=0.6] [fixed=1,2] [hinge=1,2:x,y,z:dx,dy,dz]
     place solve width,height x1 x2 y1 y2 reference metres    segments are x,y,x,y toward +X or +Y, reference from origin toward +X
     place pbr in.pm material out.pm <folder|color.jpg|material.mtlx> [tile=width,height] [metal=0..1] [rough=0..1]
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
@@ -113,6 +114,7 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
             }
             say("${parts.len()} hulls")?
         }
+        "settle" => { place.settle_cli(a)? }
         "solve" => { say(place.solve_view(a)?)?; return }
         "pbr" => { place.pbr_cli(a)? }
         "stage" => {
