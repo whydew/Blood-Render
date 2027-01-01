@@ -1,6 +1,6 @@
 # 71 ports
 
-Branch t3/port-71-repos, stacked on t3/find-renderer-repos-additions (PR #21). Ten packages for Codex Sol, medium effort, each in its own checkout. This thread merges, checks and opens the PR.
+Branch t3/port-71-repos, stacked on t3/find-renderer-repos-additions (PR #21). Ten packages, described in PACKAGES.md, each in its own checkout. Claude Opus 5.6 on the Wilsonart account, as Matt asked. Five Codex agents were stopped before they wrote anything. This thread merges, checks and opens the PR.
 
 | Wave | Package | Repos | State |
 |---|---|---|---|
