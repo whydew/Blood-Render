@@ -78,6 +78,7 @@ pub struct Shot {
     pub fade_y: f32      // everything ends here (0: never)
     pub fill: f32        // light coming back from the paper into the shadows
     pub floor_y: f32     // soft shadow under the feet (0: none)
+    pub quick: bool = false     // a preview: finer grain and a cheaper blur under the skin (studio_quick.blood)
 }
 
 @derive(Copy)
@@ -411,6 +412,7 @@ priv struct Stage {
     lash: Vec<Vec3>
     hair_lit: Vec<Vec3>
     lash_lit: Vec<Vec3>
+    quick: bool
 }
 
 priv fn ggx(n: Vec3, v: Vec3, l: Vec3, ndl: f32, ndv: f32, rough: f32, f0: f32) -> f32 {
@@ -530,8 +532,8 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
         let ndl = v_dot(n, l.dir)
         let g = v_dot(ng, l.dir)
         if ndl < -0.22 || g < -0.25 { continue }
-        let jx = rnd(seed, i.to_u32() * 2 + 300) * 2.4 - 1.2
-        let jy = rnd(seed, i.to_u32() * 2 + 301) * 2.4 - 1.2
+        let jx = (if st.quick { blue_at(seed & 65535, seed >> 16, i * 2) } else { rnd(seed, i.to_u32() * 2 + 300) }) * 2.4 - 1.2
+        let jy = (if st.quick { blue_at(seed & 65535, seed >> 16, i * 2 + 1) } else { rnd(seed, i.to_u32() * 2 + 301) }) * 2.4 - 1.2
         let vis = lit(l, st, i, o, jx, jy, 0.10 + 0.12 * (1.0 - unit01(g)), 2.6)
         // a lamp that only grazes hard things would speckle them
         if t.kind == SURF_METAL || t.kind == SURF_RUBBER { vis = vis * sstep(0.04, 0.32, g) }
@@ -1290,7 +1292,7 @@ pub fn shoot_under(mut img: Image, s: Studio, mut lamps: Lamps, sh: Shot, k: f32
     let tracer: Option<Tracer> = if paths > 0 { .Some(make_tracer(s, shown)) } else { .None }
     let verts: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
     for q in s.surf.verts { verts.push(q.p) }
-    let st = Stage { v, lamps: std.mem.replace(mut lamps, no_lamps()), fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [] }
+    let st = Stage { v, lamps: std.mem.replace(mut lamps, no_lamps()), fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [], quick: sh.quick }
     let ww = w * ss
     let keep = std.f32.max(0.42, std.f32.min(1.0, v.s * 0.0115))
     let acc: Vec<Acc> = Vec.filled(w * h, empty_acc())
@@ -1397,7 +1399,7 @@ pub fn shoot_under(mut img: Image, s: Studio, mut lamps: Lamps, sh: Shot, k: f32
         irr.push(Vec4 { x: a.irr.x / c, y: a.irr.y / c, z: a.irr.z / c, w: if a.skin > 0.0 { a.z / c } else { 1e9 } })
     }
     let px = sh.px_cm * k
-    let soft = spread(irr, w, h, px)
+    let soft = if sh.quick { spread_quick(irr, w, h, px) } else { spread(irr, w, h, px) }
 
     for y in 0..h {
         for x in 0..w {
