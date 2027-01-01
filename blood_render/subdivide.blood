@@ -1,0 +1,255 @@
+namespace blood_render
+
+// Smooth surfaces from coarse cages of quads and other polygons: Catmull-Clark with creases of any sharpness.
+//
+// Ported from OpenSubdiv, github.com/PixarAnimationStudios/OpenSubdiv at 86b1a46 (opensubdiv/sdc/scheme.h,
+// catmarkScheme.h, crease.cpp), Tomorrow Open Source Technology License 1.0, Copyright 2014 DreamWorks Animation LLC.
+// Kept: the masks for faces, edges and points, sharpness that falls by one a level with a blend where it runs out, borders
+// and corners held as creases, and the places on the finished surface (limit masks).
+// Changed: a sharpness still above zero at the last level counts as endless for the limit. Picture coordinates are split
+// evenly. Left out: Loop and bilinear schemes, sharp single points, Chaikin creases, tangents, patches for the GPU.
+
+const ENDLESS: f32 = 1e9
+
+/// Edges of a cage and what lies beside them.
+priv struct Cage {
+    ends: Vec<(u32, u32)>
+    sharp: Vec<f32>
+    faces: Vec<u32>         // how many use each edge
+    mid: Vec<Vec3>          // sum of the middles of those faces
+    edge: Vec<u32>          // corner by corner: the edge to the next corner
+    face: Vec<Vec3>         // middles of faces
+}
+
+priv fn cage_of(m: PolyMesh) -> Cage {
+    let c = Cage { ends: [], sharp: [], faces: [], mid: [], edge: [], face: [] }
+    let seen: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+    for f in 0..m.mat.len() {
+        let a = m.first[f].to_u64()
+        let b = m.first[f + 1].to_u64()
+        let sum = v3(0.0, 0.0, 0.0)
+        for k in a..b { sum = v_add(sum, m.pos[m.v[k].to_u64()]) }
+        sum = v_scale(sum, 1.0 / (b - a).to_f32())
+        c.face.push(sum)
+        for k in a..b {
+            let p = m.v[k]
+            let q = m.v[if k + 1 == b { a } else { k + 1 }]
+            let key = (std.num.min(p, q), std.num.max(p, q))
+            let e = seen.lookup(key) ?? NO_HALF
+            if e == NO_HALF {
+                e = c.ends.len().to_u32()
+                seen.insert(key, e)
+                c.ends.push(key)
+                c.sharp.push(0.0)
+                c.faces.push(0)
+                c.mid.push(v3(0.0, 0.0, 0.0))
+            }
+            c.faces[e.to_u64()] += 1
+            c.mid[e.to_u64()] = v_add(c.mid[e.to_u64()], sum)
+            c.edge.push(e)
+        }
+    }
+    for s in m.crease {
+        let hit = seen.lookup((std.num.min(s.0, s.1), std.num.max(s.0, s.1)))
+        if hit is .Some(e) { c.sharp[e.to_u64()] = std.f32.max(c.sharp[e.to_u64()], s.2) }
+    }
+    for e in 0..c.ends.len() { if c.faces[e] != 2 { c.sharp[e] = ENDLESS } }
+    c
+}
+
+/// What lies round each point.
+priv struct Hub { edges: u32, ends: Vec3, faces: u32, mids: Vec3, sharp: u32, line: Vec3, sharp_after: u32, line_after: Vec3, fades: u32, fade: f32 }
+
+priv fn hubs_of(m: PolyMesh, c: Cage) -> Vec<Hub> {
+    let none = v3(0.0, 0.0, 0.0)
+    let h: Vec<Hub> = []
+    for _ in m.pos { h.push(Hub { edges: 0, ends: none, faces: 0, mids: none, sharp: 0, line: none, sharp_after: 0, line_after: none, fades: 0, fade: 0.0 }) }
+    for e in 0..c.ends.len() {
+        for w in [c.ends[e], (c.ends[e].1, c.ends[e].0)] {
+            let i = w.0.to_u64()
+            let q = m.pos[w.1.to_u64()]
+            h[i].edges += 1
+            h[i].ends = v_add(h[i].ends, q)
+            if c.sharp[e] > 0.0 { h[i].sharp += 1; h[i].line = v_add(h[i].line, q) }
+            if c.sharp[e] > 1.0 { h[i].sharp_after += 1; h[i].line_after = v_add(h[i].line_after, q) }
+            else if c.sharp[e] > 0.0 { h[i].fades += 1; h[i].fade += c.sharp[e] }
+        }
+    }
+    h
+}
+
+/// A point by the rule for this many sharp edges: none or one smooth, two a crease, more a corner.
+priv fn hub_point(p: Vec3, h: Hub, sharp: u32, line: Vec3) -> Vec3 {
+    if sharp > 2 || h.edges < 3 || h.faces < 2 { return p }
+    if sharp == 2 { return v_add(v_scale(p, 0.75), v_scale(line, 0.125)) }
+    let n = h.edges.to_f32()
+    v_add(v_scale(p, (n - 2.0) / n), v_scale(v_add(h.ends, h.mids), 1.0 / (n * n)))
+}
+
+/// One step: every face of n corners becomes n quads. Points keep their numbers, then come edges, then faces.
+priv fn subdivide_once(m: PolyMesh) -> PolyMesh {
+    let c = cage_of(m)
+    let hubs = hubs_of(m, c)
+    for f in 0..m.mat.len() { for k in m.first[f].to_u64()..m.first[f + 1].to_u64() { let i = m.v[k].to_u64(); hubs[i].faces += 1; hubs[i].mids = v_add(hubs[i].mids, c.face[f]) } }
+    let out = empty_poly()
+    for n in m.names { out.names.push(n.clone()) }
+    for i in 0..m.pos.len() {
+        let h = hubs[i]
+        let p = hub_point(m.pos[i], h, h.sharp, h.line)
+        if h.fades > 0 && std.num.max(h.sharp, 1) != std.num.max(h.sharp_after, 1) {
+            // the rule changes within this step
+            p = v_mix(hub_point(m.pos[i], h, h.sharp_after, h.line_after), p, std.f32.min(1.0, h.fade / h.fades.to_f32()))
+        }
+        out.pos.push(p)
+    }
+    for e in 0..c.ends.len() {
+        let sum = v_add(m.pos[c.ends[e].0.to_u64()], m.pos[c.ends[e].1.to_u64()])
+        let hard = v_scale(sum, 0.5)
+        out.pos.push(if c.sharp[e] >= 1.0 { hard } else { v_mix(v_scale(v_add(sum, c.mid[e]), 0.25), hard, c.sharp[e]) })
+        let s = if c.sharp[e] >= ENDLESS { ENDLESS } else { c.sharp[e] - 1.0 }
+        if s > 0.0 { for p in [c.ends[e].0, c.ends[e].1] { out.crease.push((p, (m.pos.len() + e).to_u32(), s)) } }
+    }
+    for p in c.face { out.pos.push(p) }
+    let edges = m.pos.len().to_u32()
+    let faces = edges + c.ends.len().to_u32()
+    for f in 0..m.mat.len() {
+        let a = m.first[f].to_u64()
+        let b = m.first[f + 1].to_u64()
+        let mid: (f32, f32) = (0.0, 0.0)
+        if m.uv.len() > 0 { for k in a..b { mid = (mid.0 + m.uv[k].0 / (b - a).to_f32(), mid.1 + m.uv[k].1 / (b - a).to_f32()) } }
+        for k in a..b {
+            let back = if k == a { b - 1 } else { k - 1 }
+            let on = if k + 1 == b { a } else { k + 1 }
+            for p in [m.v[k], edges + c.edge[k], faces + f.to_u32(), edges + c.edge[back]] { out.v.push(p) }
+            out.first.push(out.v.len().to_u32())
+            out.mat.push(m.mat[f])
+            if m.uv.len() > 0 {
+                let u = m.uv[k]
+                out.uv.push(u)
+                out.uv.push(((u.0 + m.uv[on].0) * 0.5, (u.1 + m.uv[on].1) * 0.5))
+                out.uv.push(mid)
+                out.uv.push(((u.0 + m.uv[back].0) * 0.5, (u.1 + m.uv[back].1) * 0.5))
+            }
+        }
+    }
+    out
+}
+
+/// Move the points of a cage of quads to where endless subdivision would bring them.
+priv fn to_limit(mut m: PolyMesh) {
+    let c = cage_of(m)
+    let hubs = hubs_of(m, c)
+    let far: Vec<Vec3> = Vec.filled(m.pos.len(), v3(0.0, 0.0, 0.0))
+    for k in 0..m.v.len() {
+        let i = m.v[k].to_u64()
+        hubs[i].faces += 1
+        far[i] = v_add(far[i], m.pos[m.v[k / 4 * 4 + (k + 2) % 4].to_u64()])
+    }
+    for i in 0..m.pos.len() {
+        let h = hubs[i]
+        if h.sharp > 2 || h.edges < 3 || h.faces < 2 { continue }
+        if h.sharp == 2 { m.pos[i] = v_add(v_scale(m.pos[i], 2.0 / 3.0), v_scale(h.line, 1.0 / 6.0)); continue }
+        let n = h.edges.to_f32()
+        let w = 1.0 / (n * (n + 5.0))
+        m.pos[i] = v_add(v_scale(m.pos[i], n / (n + 5.0)), v_add(v_scale(h.ends, 4.0 * w), v_scale(far[i], w)))
+    }
+}
+
+/// The smooth surface of a cage, in quads on the surface itself. Creases come from `m.crease`; borders stay as curves.
+pub fn subdivided(m: PolyMesh, levels: u64) -> PolyMesh {
+    if levels == 0 { return m.clone() }
+    let out = subdivide_once(m)
+    for _ in 1..levels { out = subdivide_once(out) }
+    to_limit(mut out)
+    out.crease.clear()
+    out
+}
+
+/// Mark the edges of a cage that turn by more than `turn` degrees.
+pub fn crease_sharp(mut m: PolyMesh, turn: f32, sharp: f32) {
+    let first: Map<(u32, u32), Vec3> = Map.new<(u32, u32), Vec3>()
+    let least = (turn * std.f32.PI / 180.0).cos()
+    for f in 0..m.mat.len() {
+        let a = m.first[f].to_u64()
+        let b = m.first[f + 1].to_u64()
+        let n = v_norm(poly_area2([m.pos[m.v[k].to_u64()] for k in a..b]))
+        for k in a..b {
+            let p = m.v[k]
+            let q = m.v[if k + 1 == b { a } else { k + 1 }]
+            let key = (std.num.min(p, q), std.num.max(p, q))
+            let hit = first.lookup(key)
+            if hit is .Some(o) { if v_dot(n, o) < least { m.crease.push((p, q, sharp)) } } else { first.insert(key, n) }
+        }
+    }
+}
+
+// ---- Tests ----
+
+priv fn test_cube() -> PolyMesh {
+    parse_poly("v -1 -1 -1\nv 1 -1 -1\nv -1 1 -1\nv 1 1 -1\nv -1 -1 1\nv 1 -1 1\nv -1 1 1\nv 1 1 1\nf 1 3 4 2\nf 5 6 8 7\nf 1 2 6 5\nf 3 7 8 4\nf 1 5 7 3\nf 2 4 8 6\n") catch { Err { .. } => empty_poly() }
+}
+
+priv fn is_near(a: Vec3, x: f32, y: f32, z: f32) -> bool { v_len(v_sub(a, v3(x, y, z))) < 1e-5 }
+
+test "a cube comes to the known places on its smooth surface, the same from every level" {
+    let cube = test_cube()
+    let one = subdivide_once(cube)
+    assert one.pos.len() == 26 && one.mat.len() == 24
+    // by hand: 1/3 + 2/9, and a quarter of two ends and two faces
+    assert is_near(one.pos[7], 5.0 / 9.0, 5.0 / 9.0, 5.0 / 9.0)
+    for levels in 1u64..4 {
+        let m = subdivided(cube, levels)
+        let c = topo_count(poly_topo(m))
+        assert c.borders == 0 && c.euler == 2 && m.mat.len() == 6u64 << (levels * 2)
+        // a corner, the middle of an edge and the middle of a face keep their numbers once they are there
+        assert is_near(m.pos[7], 0.5, 0.5, 0.5)
+        let edge = false
+        let face = false
+        for p in m.pos { if is_near(p, 0.0, 79.0 / 129.6, 79.0 / 129.6) { edge = true }; if is_near(p, 0.0, 0.0, 68.0 / 81.0) { face = true } }
+        assert edge && face
+    }
+}
+
+test "creases: hard, running out, and half a step" {
+    // every edge hard: still the cube
+    let hard = test_cube()
+    crease_sharp(mut hard, 30.0, 10.0)
+    assert hard.crease.len() == 12
+    let m = subdivided(hard, 3)
+    for p in m.pos { assert (std.f32.max(p.x.abs(), std.f32.max(p.y.abs(), p.z.abs())) - 1.0).abs() < 1e-6 }
+    // the rims of top and bottom hard: flat lids, and rims on the curve through a square
+    let drum = test_cube()
+    for e in [(0u32, 1u32), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4)] { drum.crease.push((e.0, e.1, 10.0)) }
+    let d = subdivided(drum, 3)
+    assert is_near(d.pos[7], 2.0 / 3.0, 2.0 / 3.0, 1.0)
+    let top: u64 = 0
+    for p in d.pos { if (p.z - 1.0).abs() < 1e-6 { top += 1 } }
+    assert top == 81
+    // sharpness of a half lies half way between the two rules
+    let half = test_cube()
+    crease_sharp(mut half, 30.0, 0.5)
+    let h = subdivide_once(half)
+    assert is_near(h.pos[7], 7.0 / 9.0, 7.0 / 9.0, 7.0 / 9.0) && h.crease.len() == 0
+    let found = false
+    for p in h.pos { if is_near(p, 0.0, 0.875, 0.875) { found = true } }
+    assert found
+    // sharpness one: one hard step, then smooth
+    let once = test_cube()
+    crease_sharp(mut once, 30.0, 1.0)
+    let o = subdivide_once(once)
+    assert is_near(o.pos[7], 1.0, 1.0, 1.0) && o.crease.len() == 0
+}
+
+test "an open sheet of mixed faces keeps its corners and straight borders, and its picture" {
+    let m = parse_poly("v 0 0 0\nv 1 0 0\nv 2 0 0\nv 0 1 0\nv 1 1 1\nv 2 1 0\nvt 0 0\nvt .5 0\nvt 1 0\nvt 0 1\nvt .5 1\nvt 1 1\nf 1/1 2/2 5/5 4/4\nf 2/2 3/3 6/6\nf 2/2 6/6 5/5\n")?
+    let s = subdivided(m, 2)
+    let t = poly_topo(s)
+    let c = topo_count(t)
+    assert c.borders == 1 && c.euler == 1 && topo_fault(t) == "" && s.mat.len() == 40 && s.uv.len() == 160
+    assert is_near(s.pos[0], 0.0, 0.0, 0.0) && is_near(s.pos[2], 2.0, 0.0, 0.0) && is_near(s.pos[1], 1.0, 0.0, 0.0)
+    for k in 0..s.v.len() { if s.pos[s.v[k].to_u64()].y == 0.0 { assert s.uv[k].1 == 0.0 } }
+    // the picture is covered once
+    let area: f32 = 0.0
+    for f in 0..s.mat.len() { for k in 0..4 { let a = s.uv[f * 4 + k]; let b = s.uv[f * 4 + (k + 1) % 4]; area += (a.0 * b.1 - a.1 * b.0) * 0.5 } }
+    assert (area - 1.0).abs() < 1e-5
+}

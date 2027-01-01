@@ -1,0 +1,674 @@
+namespace blood_render
+
+// Who is next to whom on a triangle mesh, and the three edits that keep that true: split, flip and fold an edge.
+//
+// Half-edges: triangle t has the half-edges 3t, 3t+1 and 3t+2. Half-edge h runs from point v[h] to v[topo_next(h)], with
+// its triangle on the left (counter-clockwise seen from outside). opp[h] is the half-edge of the neighbour that runs the
+// other way, or NO_HALF on a border. So h / 3 is the triangle, and no other links are stored.
+//
+// Walk a mesh like this:
+//     let t = topo_of(m.pos, m.tris)
+//     let near: Vec<u32> = []
+//     let open = topo_near(t, point, mut near)     // neighbours in order; `open` when the point lies on a border
+//
+// The rules for folding and flipping are those of pmp-library, github.com/pmp-library/pmp-library at 2e24fdd
+// (src/pmp/surface_mesh.cpp, MIT licence, Copyright (C) 2011-2026 the Polygon Mesh Processing Library developers,
+// Copyright (C) 2001-2005 by Computer Graphics Group, RWTH Aachen). Changed: triangles only, in flat lists; points where
+// several sheets touch, which pmp-library refuses, are given one copy for each sheet.
+
+pub const NO_HALF: u32 = 0xffffffff
+
+pub struct Topo {
+    pub pos: Vec<Vec3>
+    pub v: Vec<u32>         // three points a triangle; all NO_HALF when the triangle is gone
+    pub opp: Vec<u32>       // the half-edge running the other way, NO_HALF on a border
+    pub out: Vec<u32>       // a half-edge that leaves each point, NO_HALF for a point without triangles
+    pub mat: Vec<u32>       // one a triangle
+    pub from: Vec<u32>      // the input point each point came from, NO_HALF for points added later
+}
+
+@inline
+pub fn topo_next(h: u32) -> u32 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+
+@inline
+pub fn topo_prev(h: u32) -> u32 { if h % 3 == 0 { h + 2 } else { h - 1 } }
+
+/// The point half-edge `h` runs to.
+@inline
+pub fn topo_to(t: Topo, h: u32) -> u32 { t.v[topo_next(h).to_u64()] }
+
+pub fn topo_gone(t: Topo, tri: u64) -> bool { t.v[tri * 3] == NO_HALF }
+
+priv fn topo_join(mut t: Topo, a: u32, b: u32) {
+    if a != NO_HALF { t.opp[a.to_u64()] = b }
+    if b != NO_HALF { t.opp[b.to_u64()] = a }
+}
+
+/// Neighbourhood of a mesh. Triangles with a repeated point are left out. An edge used more than once in one direction
+/// (three sheets on one edge, or a triangle turned over) becomes a border of each of its triangles.
+pub fn topo_of(pos: [Vec3], tris: [Tri]) -> Topo {
+    let t = Topo { pos: pos.to_vec(), v: Vec.with_capacity(tris.len() * 3), opp: [], out: Vec.filled(pos.len(), NO_HALF), mat: [], from: [] }
+    for i in 0..pos.len() { t.from.push(i.to_u32()) }
+    for f in tris {
+        if f.a == f.b || f.b == f.c || f.c == f.a { continue }
+        t.v.push(f.a)
+        t.v.push(f.b)
+        t.v.push(f.c)
+        t.mat.push(f.mat)
+    }
+    t.opp = Vec.filled(t.v.len(), NO_HALF)
+    let seen: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+    let many: Vec<bool> = Vec.filled(t.v.len(), false)
+    for i in 0..t.v.len() {
+        let h = i.to_u32()
+        let key = (t.v[i], topo_to(t, h))
+        let hit = seen.lookup(key)
+        if hit is .Some(g) { many[i] = true; many[g.to_u64()] = true } else { seen.insert(key, h) }
+    }
+    for i in 0..t.v.len() {
+        let h = i.to_u32()
+        if many[i] { continue }
+        let hit = seen.lookup((topo_to(t, h), t.v[i]))
+        if hit is .Some(g) && !many[g.to_u64()] { t.opp[i] = g }
+    }
+    // one point for every sheet
+    let done: Vec<bool> = Vec.filled(t.v.len(), false)
+    let ring: Vec<u32> = []
+    for i in 0..t.v.len() {
+        if done[i] { continue }
+        let p = t.v[i].to_u64()
+        let _ = topo_ring_from(t, i.to_u32(), mut ring)
+        let name = p.to_u32()
+        if t.out[p] != NO_HALF {
+            name = t.pos.len().to_u32()
+            t.pos.push(t.pos[p])
+            t.from.push(t.from[p])
+            t.out.push(NO_HALF)
+        }
+        t.out[name.to_u64()] = ring[0]
+        for h in ring { done[h.to_u64()] = true; t.v[h.to_u64()] = name }
+    }
+    t
+}
+
+/// The half-edges that leave the start of `h`, counter-clockwise. True when the point lies on a border; the first of them
+/// is then the border edge that leaves the point.
+priv fn topo_ring_from(t: Topo, h: u32, mut ring: Vec<u32>) -> bool {
+    ring.clear()
+    let first = h
+    let open = false
+    while true {
+        let o = t.opp[first.to_u64()]
+        if o == NO_HALF { open = true; break }
+        first = topo_next(o)
+        if first == h { break }
+    }
+    let at = first
+    while true {
+        ring.push(at)
+        let o = t.opp[topo_prev(at).to_u64()]
+        if o == NO_HALF || o == first { break }
+        at = o
+    }
+    open
+}
+
+/// The half-edges that leave point `p`, counter-clockwise. True when `p` lies on a border (or has no triangles); the first
+/// half-edge is then the border edge that leaves it.
+pub fn topo_ring(t: Topo, p: u32, mut ring: Vec<u32>) -> bool {
+    let h = t.out[p.to_u64()]
+    if h == NO_HALF { ring.clear(); return true }
+    topo_ring_from(t, h, mut ring)
+}
+
+/// The points next to `p`, counter-clockwise, each once. True when `p` lies on a border.
+pub fn topo_near(t: Topo, p: u32, mut near: Vec<u32>) -> bool {
+    let open = topo_ring(t, p, mut near)
+    let last = NO_HALF
+    for i in 0..near.len() {
+        if i + 1 == near.len() && open { last = t.v[topo_prev(near[i]).to_u64()] }
+        near[i] = topo_to(t, near[i])
+    }
+    if last != NO_HALF { near.push(last) }
+    open
+}
+
+pub fn topo_on_border(t: Topo, p: u32) -> bool {
+    let h = t.out[p.to_u64()]
+    if h == NO_HALF { return true }
+    let at = h
+    while true {
+        let o = t.opp[at.to_u64()]
+        if o == NO_HALF { return true }
+        at = topo_next(o)
+        if at == h { return false }
+    }
+    false
+}
+
+/// Does an edge join `a` and `b`, whichever way it runs?
+pub fn topo_joined(t: Topo, a: u32, b: u32) -> bool {
+    let h = t.out[a.to_u64()]
+    if h == NO_HALF { return false }
+    let at = h
+    // clockwise, then the rest counter-clockwise when a border was in the way
+    while true {
+        if topo_to(t, at) == b || t.v[topo_prev(at).to_u64()] == b { return true }
+        let o = t.opp[at.to_u64()]
+        if o == NO_HALF { break }
+        at = topo_next(o)
+        if at == h { return false }
+    }
+    at = h
+    while true {
+        let o = t.opp[topo_prev(at).to_u64()]
+        if o == NO_HALF { return false }
+        at = o
+        if t.v[topo_prev(at).to_u64()] == b { return true }
+    }
+    false
+}
+
+/// The half-edge from `a` to `b`, or NO_HALF.
+pub fn topo_find(t: Topo, a: u32, b: u32) -> u32 {
+    let h = t.out[a.to_u64()]
+    if h == NO_HALF { return NO_HALF }
+    let at = h
+    while true {
+        if topo_to(t, at) == b { return at }
+        let o = t.opp[at.to_u64()]
+        if o == NO_HALF { break }
+        at = topo_next(o)
+        if at == h { return NO_HALF }
+    }
+    at = h
+    while true {
+        let o = t.opp[topo_prev(at).to_u64()]
+        if o == NO_HALF { return NO_HALF }
+        at = o
+        if topo_to(t, at) == b { return at }
+    }
+    NO_HALF
+}
+
+/// Cut the edge of `h` at place `p`. Both triangles beside it become two. Gives the new point.
+/// The edge from the start of `h` to the new point keeps the number `h`.
+pub fn topo_split(mut t: Topo, h: u32, p: Vec3) -> u32 {
+    let m = t.pos.len().to_u32()
+    t.pos.push(p)
+    t.from.push(NO_HALF)
+    let o = t.opp[h.to_u64()]
+    let far = topo_split_half(mut t, h, m)          // the half from m on to the end of h
+    t.out.push(far)
+    if o != NO_HALF {
+        let back = topo_split_half(mut t, o, m)     // the half from m back to the start of h
+        topo_join(mut t, h, back)
+        topo_join(mut t, o, far)
+    }
+    m
+}
+
+/// Triangle (a, b, c) with `h` from a to b becomes (a, m, c), and (m, b, c) is added. Gives the new half-edge m to b.
+priv fn topo_split_half(mut t: Topo, h: u32, m: u32) -> u32 {
+    let n = topo_next(h)
+    let b = t.v[n.to_u64()]
+    let c = t.v[topo_prev(h).to_u64()]
+    let new = t.v.len().to_u32()
+    for x in [m, b, c] { t.v.push(x); t.opp.push(NO_HALF) }
+    t.mat.push(t.mat[(h / 3).to_u64()])
+    topo_join(mut t, new + 1, t.opp[n.to_u64()])
+    t.v[n.to_u64()] = m
+    topo_join(mut t, n, new + 2)
+    if t.out[b.to_u64()] == n { t.out[b.to_u64()] = new + 1 }
+    new
+}
+
+/// May the edge of `h` be turned to join the two far corners? Not on a border, and not when those are joined already.
+pub fn topo_may_flip(t: Topo, h: u32) -> bool {
+    let o = t.opp[h.to_u64()]
+    if o == NO_HALF { return false }
+    let c = t.v[topo_prev(h).to_u64()]
+    let d = t.v[topo_prev(o).to_u64()]
+    c != d && !topo_joined(t, c, d)
+}
+
+/// Turn the edge of `h` in its two triangles: (a, b, c) and (b, a, d) become (c, d, b) and (d, c, a).
+/// `h` then runs from c to d.
+pub fn topo_flip(mut t: Topo, h: u32) {
+    let o = t.opp[h.to_u64()]
+    let hn = topo_next(h)
+    let hp = topo_prev(h)
+    let on = topo_next(o)
+    let op = topo_prev(o)
+    let a = t.v[h.to_u64()]
+    let b = t.v[o.to_u64()]
+    let c = t.v[hp.to_u64()]
+    let d = t.v[op.to_u64()]
+    let bc = t.opp[hn.to_u64()]
+    let ca = t.opp[hp.to_u64()]
+    let ad = t.opp[on.to_u64()]
+    let db = t.opp[op.to_u64()]
+    // h: c d b, o: d c a
+    t.v[h.to_u64()] = c
+    t.v[hn.to_u64()] = d
+    t.v[hp.to_u64()] = b
+    t.v[o.to_u64()] = d
+    t.v[on.to_u64()] = c
+    t.v[op.to_u64()] = a
+    topo_join(mut t, hn, db)
+    topo_join(mut t, hp, bc)
+    topo_join(mut t, on, ca)
+    topo_join(mut t, op, ad)
+    t.out[a.to_u64()] = op
+    t.out[b.to_u64()] = hp
+    t.out[c.to_u64()] = h
+    t.out[d.to_u64()] = o
+}
+
+/// May the start of `h` be folded onto its end without tearing the surface or gluing sheets together?
+/// `near` is scratch space.
+pub fn topo_may_fold(t: Topo, h: u32, mut near: Vec<u32>) -> bool {
+    let a = t.v[h.to_u64()]
+    let b = topo_to(t, h)
+    let o = t.opp[h.to_u64()]
+    let l = t.v[topo_prev(h).to_u64()]
+    let r = NO_HALF
+    // a triangle that hangs on by this edge alone
+    if t.opp[topo_next(h).to_u64()] == NO_HALF && t.opp[topo_prev(h).to_u64()] == NO_HALF { return false }
+    if o != NO_HALF {
+        r = t.v[topo_prev(o).to_u64()]
+        if t.opp[topo_next(o).to_u64()] == NO_HALF && t.opp[topo_prev(o).to_u64()] == NO_HALF { return false }
+    }
+    if l == r { return false }
+    let open = topo_near(t, a, mut near)
+    if open && o != NO_HALF && topo_on_border(t, b) { return false }
+    for x in near { if x != b && x != l && x != r && topo_joined(t, x, b) { return false } }
+    true
+}
+
+/// Fold the start of `h` onto its end; the two triangles beside the edge go. Ask `topo_may_fold` first.
+/// The start is left without triangles. `ring` is scratch space.
+pub fn topo_fold(mut t: Topo, h: u32, mut ring: Vec<u32>) {
+    let a = t.v[h.to_u64()]
+    let b = topo_to(t, h)
+    let o = t.opp[h.to_u64()]
+    let _ = topo_ring(t, a, mut ring)
+    for x in ring { t.v[x.to_u64()] = b }
+    for e in [h, o] {
+        if e == NO_HALF { continue }
+        let n = topo_next(e)
+        let p = topo_prev(e)
+        let far = t.v[p.to_u64()]
+        let x = t.opp[n.to_u64()]
+        let y = t.opp[p.to_u64()]
+        topo_join(mut t, x, y)
+        // x leaves `far` and y leaves `b`; where one is missing the other's triangle still has such a half-edge
+        t.out[far.to_u64()] = if x == NO_HALF { topo_next(y) } else { x }
+        t.out[b.to_u64()] = if y == NO_HALF { topo_next(x) } else { y }
+    }
+    for e in [h, o] {
+        if e == NO_HALF { continue }
+        for k in [e, topo_next(e), topo_prev(e)] { t.v[k.to_u64()] = NO_HALF; t.opp[k.to_u64()] = NO_HALF }
+    }
+    t.out[a.to_u64()] = NO_HALF
+}
+
+/// Put triangles into a border: `border` holds its half-edges, and `tris` must run against them. All points exist already.
+pub fn topo_patch(mut t: Topo, tris: [(u32, u32, u32)], mat: u32, border: [u32]) {
+    let edge: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+    for h in border { edge.insert((t.v[h.to_u64()], topo_to(t, h)), h) }
+    for f in tris {
+        let h = t.v.len().to_u32()
+        for p in [f.0, f.1, f.2] { t.v.push(p); t.opp.push(NO_HALF) }
+        t.mat.push(mat)
+        for k in [h, h + 1, h + 2] {
+            let a = t.v[k.to_u64()]
+            let b = topo_to(t, k)
+            if t.out[a.to_u64()] == NO_HALF { t.out[a.to_u64()] = k }
+            let hit = edge.lookup((b, a))
+            if hit is .Some(o) { topo_join(mut t, k, o) }
+            edge.insert((a, b), k)
+        }
+    }
+}
+
+/// Number of triangles left.
+pub fn topo_size(t: Topo) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.mat.len() { if !topo_gone(t, i) { n += 1 } }
+    n
+}
+
+/// Drop what is gone: triangles, and points without triangles.
+pub fn topo_pack(mut t: Topo) {
+    let name: Vec<u32> = Vec.filled(t.pos.len(), NO_HALF)
+    let pos: Vec<Vec3> = []
+    let from: Vec<u32> = []
+    let v: Vec<u32> = []
+    let mat: Vec<u32> = []
+    let half: Vec<u32> = Vec.filled(t.v.len(), NO_HALF)
+    for i in 0..t.pos.len() {
+        if t.out[i] == NO_HALF { continue }
+        name[i] = pos.len().to_u32()
+        pos.push(t.pos[i])
+        from.push(t.from[i])
+    }
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        for k in 0..3 { half[f * 3 + k] = v.len().to_u32(); v.push(name[t.v[f * 3 + k].to_u64()]) }
+        mat.push(t.mat[f])
+    }
+    let opp: Vec<u32> = Vec.filled(v.len(), NO_HALF)
+    let out: Vec<u32> = Vec.filled(pos.len(), NO_HALF)
+    for h in 0..t.v.len() {
+        if half[h] == NO_HALF { continue }
+        let o = t.opp[h]
+        if o != NO_HALF { opp[half[h].to_u64()] = half[o.to_u64()] }
+        out[name[t.v[h].to_u64()].to_u64()] = half[h]
+    }
+    t.pos = pos
+    t.from = from
+    t.v = v
+    t.mat = mat
+    t.opp = opp
+    t.out = out
+}
+
+/// The triangles, for use with `t.pos`.
+pub fn topo_tris(t: Topo) -> Vec<Tri> {
+    let out: Vec<Tri> = []
+    for f in 0..t.mat.len() {
+        if !topo_gone(t, f) { out.push(Tri { a: t.v[f * 3], b: t.v[f * 3 + 1], c: t.v[f * 3 + 2], mat: t.mat[f] }) }
+    }
+    out
+}
+
+/// A mesh with even normals and no picture coordinates.
+pub fn topo_mesh(move t: Topo) -> Mesh {
+    topo_pack(mut t)
+    let n = t.pos.len()
+    let m = Mesh { tris: topo_tris(t), pos: t.pos.clone(), nrm: Vec.filled(n, v3(0.0, 0.0, 1.0)), uv: Vec.filled(n, (0.5, 0.5)) }
+    recompute_normals(mut m)
+    m
+}
+
+/// Twice the area times the normal of triangle `f`.
+pub fn topo_area2(t: Topo, f: u64) -> Vec3 {
+    let a = t.pos[t.v[f * 3].to_u64()]
+    v_cross(v_sub(t.pos[t.v[f * 3 + 1].to_u64()], a), v_sub(t.pos[t.v[f * 3 + 2].to_u64()], a))
+}
+
+/// Normals of all points, weighted by area.
+pub fn topo_normals(t: Topo) -> Vec<Vec3> {
+    let out: Vec<Vec3> = Vec.filled(t.pos.len(), v3(0.0, 0.0, 0.0))
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        let n = topo_area2(t, f)
+        for k in 0..3 { let i = t.v[f * 3 + k].to_u64(); out[i] = v_add(out[i], n) }
+    }
+    // v_norm takes anything this small for zero, and areas of fine meshes are smaller
+    for i in 0..out.len() {
+        let n = out[i]
+        let l = std.f32.max(n.x.abs(), std.f32.max(n.y.abs(), n.z.abs()))
+        if l > 0.0 { out[i] = v_norm(v_scale(n, 1.0 / l)) }
+    }
+    out
+}
+
+/// The borders, each as the half-edges along it in order.
+pub fn topo_borders(t: Topo) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let done: Vec<bool> = Vec.filled(t.v.len(), false)
+    let ring: Vec<u32> = []
+    for i in 0..t.v.len() {
+        if done[i] || t.v[i] == NO_HALF || t.opp[i] != NO_HALF { continue }
+        let loop_of: Vec<u32> = []
+        let h = i.to_u32()
+        while !done[h.to_u64()] {
+            done[h.to_u64()] = true
+            loop_of.push(h)
+            let _ = topo_ring(t, topo_to(t, h), mut ring)
+            h = ring[0]
+        }
+        out.push(loop_of)
+    }
+    out
+}
+
+/// The part every triangle belongs to (parts are joined by edges), and how many there are. Triangles gone: NO_HALF.
+pub fn topo_parts(t: Topo) -> (Vec<u32>, u64) {
+    let part: Vec<u32> = Vec.filled(t.mat.len(), NO_HALF)
+    let n: u64 = 0
+    let todo: Vec<u32> = []
+    for i in 0..t.mat.len() {
+        if part[i] != NO_HALF || topo_gone(t, i) { continue }
+        part[i] = n.to_u32()
+        todo.push(i.to_u32())
+        while todo.len() > 0 {
+            let f = todo[todo.len() - 1].to_u64()
+            todo.truncate(todo.len() - 1)
+            for k in 0..3 {
+                let o = t.opp[f * 3 + k]
+                if o == NO_HALF || part[(o / 3).to_u64()] != NO_HALF { continue }
+                part[(o / 3).to_u64()] = n.to_u32()
+                todo.push(o / 3)
+            }
+        }
+        n += 1
+    }
+    (part, n)
+}
+
+/// What a mesh is made of. `euler` is points - edges + triangles: 2 for each closed part without handles, less 2 for each
+/// handle and less 1 for each border.
+@derive(Copy)
+pub struct TopoCount { pub points: u64, pub edges: u64, pub tris: u64, pub borders: u64, pub parts: u64, pub euler: i64 }
+
+pub fn topo_count(t: Topo) -> TopoCount {
+    let points: u64 = 0
+    for h in t.out { if h != NO_HALF { points += 1 } }
+    let edges: u64 = 0
+    for i in 0..t.v.len() { if t.v[i] != NO_HALF && (t.opp[i] == NO_HALF || t.opp[i].to_u64() > i) { edges += 1 } }
+    let tris = topo_size(t)
+    TopoCount { points, edges, tris, borders: topo_borders(t).len(), parts: topo_parts(t).1, euler: points.to_i64() - edges.to_i64() + tris.to_i64() }
+}
+
+/// Volume inside, for closed meshes that face outwards.
+pub fn topo_volume(t: Topo) -> f64 {
+    let sum: f64 = 0.0
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        sum += v_dot(topo_area2(t, f), t.pos[t.v[f * 3].to_u64()]).to_f64()
+    }
+    sum / 6.0
+}
+
+/// Every link checked against every other: "" or what is wrong. For tests.
+pub fn topo_fault(t: Topo) -> str {
+    for i in 0..t.v.len() {
+        let h = i.to_u32()
+        if t.v[i] == NO_HALF { continue }
+        if t.v[i] == topo_to(t, h) { return "half-edge $h goes nowhere" }
+        let o = t.opp[i]
+        if o != NO_HALF {
+            if t.opp[o.to_u64()] != h { return "half-edge $h is not the opposite of its opposite" }
+            if t.v[o.to_u64()] != topo_to(t, h) || topo_to(t, o) != t.v[i] { return "half-edges $h and $o join different points" }
+        }
+    }
+    let used: Vec<u32> = Vec.filled(t.pos.len(), 0)
+    for x in t.v { if x != NO_HALF { used[x.to_u64()] += 1 } }
+    let ring: Vec<u32> = []
+    for p in 0..t.pos.len() {
+        let h = t.out[p]
+        if h == NO_HALF { if used[p] != 0 { return "point $p lost its triangles" }; continue }
+        if t.v[h.to_u64()] != p.to_u32() { return "point $p starts at a half-edge of another" }
+        let _ = topo_ring(t, p.to_u32(), mut ring)
+        if ring.len() != used[p].to_u64() { return "point $p has ${used[p]} triangles and ${ring.len()} in its ring" }
+    }
+    ""
+}
+
+/// Points nearer than `tol` become one (the first of them). Gives the triangles with the new numbers.
+pub fn weld_points(pos: [Vec3], tris: [Tri], tol: f32) -> (Vec<Vec3>, Vec<Tri>, Vec<u32>) {
+    let cell = std.f32.max(tol * 4.0, 1e-9).to_f64()
+    let reach = tol.to_f64()
+    let boxes: Map<(i64, i64, i64), Vec<u32>> = Map.new<(i64, i64, i64), Vec<u32>>()
+    let out: Vec<Vec3> = []
+    let name: Vec<u32> = Vec.with_capacity(pos.len())
+    let at: fn(f64, f64) -> i64 = { x, c => (x / c).floor().to_i64() }
+    for p in pos {
+        let x = p.x.to_f64()
+        let y = p.y.to_f64()
+        let z = p.z.to_f64()
+        let hit = NO_HALF
+        for i in at(x - reach, cell)..=at(x + reach, cell) { for j in at(y - reach, cell)..=at(y + reach, cell) { for k in at(z - reach, cell)..=at(z + reach, cell) {
+            if hit != NO_HALF { continue }
+            let found = boxes.get_view((i, j, k))
+            if found is .Some(list) { for q in list { if hit == NO_HALF && v_len(v_sub(out[q.to_u64()], p)) <= tol { hit = q } } }
+        } } }
+        if hit == NO_HALF {
+            hit = out.len().to_u32()
+            out.push(p)
+            let key = (at(x, cell), at(y, cell), at(z, cell))
+            let list = boxes.remove(key) ?? []
+            list.push(hit)
+            boxes.insert(key, list)
+        }
+        name.push(hit)
+    }
+    let t: Vec<Tri> = []
+    for f in tris {
+        let g = Tri { a: name[f.a.to_u64()], b: name[f.b.to_u64()], c: name[f.c.to_u64()], mat: f.mat }
+        if g.a != g.b && g.b != g.c && g.c != g.a { t.push(g) }
+    }
+    (out, t, name)
+}
+
+// Shapes the mesh tests share.
+
+/// A box from `lo` to `hi`, closed, outwards.
+priv fn topo_test_box(mut pos: Vec<Vec3>, mut tris: Vec<Tri>, lo: Vec3, hi: Vec3) {
+    let n = pos.len().to_u32()
+    for i in 0..8u32 { pos.push(v3(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z })) }
+    for q in [(0u32, 2u32, 3u32, 1u32), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)] {
+        tris.push(Tri { a: n + q.0, b: n + q.1, c: n + q.2, mat: 0 })
+        tris.push(Tri { a: n + q.0, b: n + q.2, c: n + q.3, mat: 0 })
+    }
+}
+
+/// An L-shaped block, closed, outwards: 2 x 2 x 1 without the quarter where x > 1 and z > 1... seen from the front.
+priv fn topo_test_ell() -> (Vec<Vec3>, Vec<Tri>) {
+    let pos: Vec<Vec3> = []
+    let ring: [(f32, f32); 6] = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)]
+    for y in [0.0f32, 1.0] { for p in ring { pos.push(v3(p.0, y, p.1)) } }
+    let tris: Vec<Tri> = []
+    for c in [(0u32, 1u32, 2u32), (0, 2, 3), (0, 3, 4), (0, 4, 5)] {
+        tris.push(Tri { a: c.0, b: c.1, c: c.2, mat: 0 })
+        tris.push(Tri { a: c.0 + 6, b: c.2 + 6, c: c.1 + 6, mat: 0 })
+    }
+    for i in 0..6u32 {
+        let j = (i + 1) % 6
+        tris.push(Tri { a: i, b: i + 6, c: j + 6, mat: 0 })
+        tris.push(Tri { a: i, b: j + 6, c: j, mat: 0 })
+    }
+    (pos, tris)
+}
+
+/// A ring of `n` by `m` quads round the z axis.
+priv fn topo_test_torus(big: f32, small: f32, n: u32, m: u32) -> (Vec<Vec3>, Vec<Tri>) {
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    for i in 0..n { for j in 0..m {
+        let a = 6.2831853 * i.to_f32() / n.to_f32()
+        let b = 6.2831853 * j.to_f32() / m.to_f32()
+        let r = big + small * b.cos()
+        pos.push(v3(r * a.cos(), r * a.sin(), small * b.sin()))
+        let p = i * m + j
+        let q = ((i + 1) % n) * m + j
+        let p1 = i * m + (j + 1) % m
+        let q1 = ((i + 1) % n) * m + (j + 1) % m
+        tris.push(Tri { a: p, b: q, c: q1, mat: 0 })
+        tris.push(Tri { a: p, b: q1, c: p1, mat: 0 })
+    } }
+    (pos, tris)
+}
+
+/// A flat sheet of `n` by `n` squares, one unit wide, facing up.
+priv fn topo_test_sheet(n: u32) -> (Vec<Vec3>, Vec<Tri>) {
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    for y in 0..=n { for x in 0..=n { pos.push(v3(x.to_f32() / n.to_f32(), y.to_f32() / n.to_f32(), 0.0)) } }
+    for y in 0..n { for x in 0..n {
+        let a = y * (n + 1) + x
+        tris.push(Tri { a, b: a + 1, c: a + n + 2, mat: 0 })
+        tris.push(Tri { a, b: a + n + 2, c: a + n + 1, mat: 0 })
+    } }
+    (pos, tris)
+}
+
+test "topo counts a block, a ring, a sheet and loose parts" {
+    let e = topo_test_ell()
+    let t = topo_of(e.0, e.1)
+    assert topo_fault(t) == ""
+    let c = topo_count(t)
+    assert c.euler == 2 && c.borders == 0 && c.parts == 1 && (topo_volume(t) - 3.0).abs() < 1e-5
+    let r = topo_test_torus(1.0, 0.3, 24, 12)
+    let d = topo_count(topo_of(r.0, r.1))
+    assert d.euler == 0 && d.borders == 0
+    let s = topo_test_sheet(4)
+    let u = topo_of(s.0, s.1)
+    let f = topo_count(u)
+    assert f.euler == 1 && f.borders == 1 && topo_borders(u)[0].len() == 16
+    topo_test_box(mut e.0, mut e.1, v3(5.0, 0.0, 0.0), v3(6.0, 1.0, 1.0))
+    let g = topo_count(topo_of(e.0, e.1))
+    assert g.parts == 2 && g.euler == 4
+}
+
+test "topo gives touching sheets a point each and keeps three sheets on an edge apart" {
+    // two triangles that share one corner
+    let pos: Vec<Vec3> = [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(-1.0, 0.0, 0.0), v3(0.0, -1.0, 0.0)]
+    let t = topo_of(pos, [Tri { a: 0, b: 1, c: 2, mat: 0 }, Tri { a: 0, b: 3, c: 4, mat: 0 }])
+    assert topo_fault(t) == "" && t.pos.len() == 6 && t.from[5] == 0 && topo_count(t).parts == 2
+    // a fin on the edge between two triangles
+    let fin = topo_of(pos, [Tri { a: 0, b: 1, c: 2, mat: 0 }, Tri { a: 1, b: 0, c: 4, mat: 0 }, Tri { a: 0, b: 1, c: 3, mat: 0 }])
+    assert topo_fault(fin) == "" && topo_count(fin).tris == 3
+}
+
+test "topo edits at random keep every link, the volume of a block and its one surface" {
+    let e = topo_test_ell()
+    let t = topo_of(e.0, e.1)
+    let s = topo_test_sheet(5)
+    let u = topo_of(s.0, s.1)
+    let seed: u32 = 7
+    let near: Vec<u32> = []
+    for step in 0..3000 {
+        seed = (seed.to_u64() * 1103515245 % 4294967296 + 12345).to_u32() & 0x7fffffff
+        let h = ((seed >> 8).to_u64() % t.v.len()).to_u32()
+        if t.v[h.to_u64()] != NO_HALF {
+            // cutting an edge never changes the shape
+            if step % 3 == 0 || topo_size(t) < 60 { let _ = topo_split(mut t, h, v_scale(v_add(t.pos[t.v[h.to_u64()].to_u64()], t.pos[topo_to(t, h).to_u64()]), 0.5)) }
+            else if step % 3 == 1 { if topo_may_flip(t, h) { topo_flip(mut t, h) } }
+            else if topo_may_fold(t, h, mut near) { topo_fold(mut t, h, mut near) }
+        }
+        let g = ((seed >> 8).to_u64() % u.v.len()).to_u32()
+        if u.v[g.to_u64()] != NO_HALF {
+            if step % 3 == 0 || topo_size(u) < 20 { let _ = topo_split(mut u, g, u.pos[u.v[g.to_u64()].to_u64()]) }
+            else if step % 3 == 1 { if topo_may_flip(u, g) { topo_flip(mut u, g) } }
+            else if topo_may_fold(u, g, mut near) { topo_fold(mut u, g, mut near) }
+        }
+        if step % 50 == 0 { assert topo_fault(t) == "" && topo_fault(u) == "" }
+    }
+    topo_pack(mut t)
+    topo_pack(mut u)
+    assert topo_fault(t) == "" && topo_fault(u) == ""
+    let a = topo_count(t)
+    let b = topo_count(u)
+    assert a.euler == 2 && a.borders == 0 && a.parts == 1
+    assert b.euler == 1 && b.borders == 1 && b.parts == 1
+}
+
+test "welding joins points a hair apart and across box edges" {
+    let pos: Vec<Vec3> = [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(1.0000005, 0.0, 0.0), v3(1.0, 1.0, 0.0), v3(-0.0000004, 1.0, 0.0)]
+    let w = weld_points(pos, [Tri { a: 0, b: 1, c: 2, mat: 0 }, Tri { a: 3, b: 4, c: 5, mat: 3 }], 1e-6)
+    assert w.0.len() == 4 && w.1.len() == 2 && topo_count(topo_of(w.0, w.1)).edges == 5 && w.1[1].mat == 3
+}
