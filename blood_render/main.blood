@@ -856,6 +856,41 @@ pub fn main() -> u8 {
                 return 0
             }
 
+            if cmd == "tracks" {
+                let use = "usage: tracks check <in.csv> [frames a second, 30] | tracks steady <in.csv> <rules.txt> <out.csv> | tracks demo <out.csv>"
+                if args.len() < 3 { fail blood_render.Err { msg: use } }
+                if args[1] == "demo" {
+                    std.sys.write_text(args[2], blood_render.show_tracks(blood_render.demo_tracks()))?
+                    return 0
+                }
+                let t = blood_render.parse_tracks(blood_render.obj_text(args[2])?)?
+                if args[1] == "check" {
+                    let fps = if args.len() > 3 { std.num.parse_f64(args[3]) catch { _ => fail blood_render.Err { msg: use } } } else { 30.0 }
+                    std.sys.Stdio.write_out(blood_render.show_trembles(blood_render.trembles(t, fps)?))?
+                } else if args[1] == "steady" && args.len() == 5 {
+                    let did = blood_render.steady_tracks(mut t, blood_render.parse_grips(blood_render.obj_text(args[3])?)?)?
+                    std.sys.write_text(args[4], blood_render.show_tracks(t))?
+                    std.sys.Stdio.write_out("held steady: ${std.text.join(did, " ")} -> ${args[4]}\n")?
+                } else { fail blood_render.Err { msg: use } }
+                return 0
+            }
+
+            if cmd == "skin-detail" {
+                if args.len() == 3 && args[1] == "pores" { blood_render.write_png(args[2], blood_render.pore_tile())?; return 0 }
+                if args.len() == 3 && args[1] == "mask" { blood_render.write_png(args[2], blood_render.skin_mask())?; return 0 }
+                if args.len() != 4 || args[1] != "ink" { fail blood_render.Err { msg: "usage: skin-detail pores <out.png> | skin-detail mask <out.png> | skin-detail ink <roots.txt, u v a line> <out.png>" } }
+                let roots: Vec<(f64, f64)> = []
+                for line in blood_render.obj_text(args[2])?.lines() {
+                    let w = blood_render.split_ws(line)
+                    if w.len() == 0 { continue }
+                    if w.len() != 2 { fail blood_render.Err { msg: "a root is written u v, not '$line'" } }
+                    let wrong = blood_render.Err { msg: "a root is two numbers, not '$line'" }
+                    roots.push((std.num.parse_f64(w[0]) catch { _ => fail wrong }, std.num.parse_f64(w[1]) catch { _ => fail wrong }))
+                }
+                blood_render.write_png(args[3], blood_render.brow_ink(roots))?
+                return 0
+            }
+
             if cmd == "measure" {
                 if args.len() < 2 { fail blood_render.Err { msg: "usage: measure <who|file> [--json]" } }
                 let as_json = args.len() >= 3 && args[2] == "--json"
