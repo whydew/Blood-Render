@@ -6,9 +6,16 @@ For a character who says what someone says in a film or recording. From one minu
 
 1. **The speaker's own lips in the picture, where his face reads well.** Track landmarks, take the gap between the inner lips divided by the size of the face, and set "shut" from the lowest readings within about 4 s, because it drifts as he turns.
 2. **The sound** for which mouth shape it is, and for all of it where the face is in profile, hidden or too small.
-3. **When they disagree, trust the picture if the face is well seen.** Closures guessed from noisy sound kept one man's lips shut while the film showed them open, and he seemed to mumble. That is the cause; the cure was still waiting to be judged in pictures.
+3. **When they disagree, trust the picture if the face is well seen.** Closures guessed from noisy sound kept one man's lips shut while the film showed them open, and he seemed to mumble. With the picture in charge his mouth opened in those places; that was checked in stills only.
 
-Noisy sound is the weak link: a lip-sync tool that works from sound heard too little in 18 of 34 lines. Those fell back on the times of whole words.
+For the sound, start with **Epic's own voice solver**, which comes with MetaHuman in Unreal. It was the largest single gain, for the GNM head as well. Match with the actors' lips from sound alone, 1 is perfect:
+
+| | Rhubarb, and word times where it failed | Epic's solver |
+|---|---|---|
+| First man, a GNM head | .47 | .60 |
+| Second man, a MetaHuman, often in profile | .15 | .56 |
+
+Rhubarb heard too little in 18 of the 34 lines. Those fell back on the times of whole words.
 
 ## Judge the timing before you build on it
 
@@ -33,10 +40,21 @@ A word that starts with m, b or p starts with shut lips. So the film can judge a
 | GNM's larger face reader | Followed the small one by .85 to .95 on three weak lines, no better on any |
 | Bodies read at the film's full frame rate, not 10 a second | In a 2 s trial, about as much added shake as added movement. The minute would have taken over two hours |
 
-## Not tried yet
+## Bodies: RGB MoCap
 
-[RGB MoCap](https://github.com/toyxyz/toyxyz_RGBMocap) with [ExMR](https://github.com/twehrbein/ExMR) reads body and fingers of several people from one film. Know before you start:
+[RGB MoCap](https://github.com/toyxyz/toyxyz_RGBMocap) with FlowHMR, on 5 s of the same film with a nearly still camera, against SAM 3D Body at 10 pictures a second. The judge is how the film's own pixels move round both wrists, 88 steps for each man:
 
-- It took about 54 GB with the ExMR models, and still needs the SMPL-X and MANO files, which the owner must register for.
-- Its own code is MIT; ExMR's terms are educational, research and nonprofit, and SMPL-X and MANO have their own. Ask the owner before anything commercial.
-- Its installer fetches Blender, and its FBX export uses it. Its BVH writer does not. Blood Render does not read `.bvh` motion yet (`bvh.blood` is about rays).
+| | Follows the movement, 1 is perfect | Size of the movement, 1 is full |
+|---|---|---|
+| First man, SAM smoothed over .1 s | .90 | .70 |
+| First man, FlowHMR | .93 | .67 |
+| Second man, busy hands, SAM smoothed over .1 s | .69 | .68 |
+| Second man, busy hands, FlowHMR | .81 | .51 |
+
+It follows better and trembles less, but makes busy hands smaller, and its fingers stood open where he made fists. Not enough to change a film that works; worth a try where trembling is the trouble. It took 5 to 8 minutes a man on a card with 8 GB.
+
+- **It runs without SMPL-X:** `--model flowhmr --body-model soma_x --camera static`. A moving camera needs one more file from Meta, on request. Its other model, ExMR, does need SMPL-X.
+- **It takes one person unless told otherwise.** Look at the people it found, then name them with `--person`.
+- **Blender:** the installer fetches it. With that step taken out, this route still wrote `.bvh` and `.fbx` files. Other FBX exports do call Blender.
+- **Licences:** its own code is MIT, the FlowHMR weights are for non-commercial use, and the finger refinement needs MANO, which the owner must register for.
+- Blood Render does not read `.bvh` motion yet (`bvh.blood` is about rays).
