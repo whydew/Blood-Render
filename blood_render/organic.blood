@@ -193,7 +193,11 @@ const LEG_LOW: f32 = 2.8
 /// Skin, bones and weights from one description. `surface` is the number of grid cells to 0.72 m.
 priv fn animal_fuse(kind: str, size: AnimalSize) -> Fused {
     let step = 0.72 / size.surface.to_f32()
-    let b = animal_body(kind, size, 0.95 * step)
+    body_fuse(animal_body(kind, size, 0.95 * step), step)
+}
+
+/// The same for any body, on a grid of `step` metres.
+priv fn body_fuse(b: Body, step: f32) -> Fused {
     let f = body_field(b, step)
     let (pos, tris) = net_surface(f)
     let t = topo_of(pos, tris)
