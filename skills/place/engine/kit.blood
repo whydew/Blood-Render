@@ -4,6 +4,7 @@ namespace place
 pub fn kit_piece(kind: str, size: str, extra: [str]) -> Piece fails { Err } {
     let d = picks(size, 3)?
     for n in d { if n <= 0.0 { fail Err { msg: "expected positive width,depth,height" } } }
+    if kind == "paving" || kind == "stonewall" { return stone_kit(kind, d, extra)? }
     let wings = kind == "elbow" || kind == "courtyard"
     if wings && extra.len() != 1 { fail Err { msg: "provide a wing width after the roof dimensions" } }
     if !wings && kind != "panel" && extra.len() > 0 { fail Err { msg: "only panel accepts opening rectangles" } }
@@ -31,7 +32,7 @@ pub fn kit_piece(kind: str, size: str, extra: [str]) -> Piece fails { Err } {
         let count = most(1.0, (d[2] / 0.18).ceil())
         if count > 1024.0 { fail Err { msg: "too many steps" } }
         p.solid = stairs(count.to_u64(), d[0] / count, d[2] / count, d[1], m)
-    } else { fail Err { msg: "expected panel, facade, roof, elbow, courtyard, stairs, cabinet or bench" } }
+    } else { fail Err { msg: "expected panel, facade, roof, elbow, courtyard, stairs, cabinet, bench, paving or stonewall" } }
     p
 }
 
@@ -50,9 +51,7 @@ test "kit keeps a through-opening in the collision mesh and a separate cut mater
 pub fn boolean_piece(mut a: Piece, mut b: Piece, op: str) fails { Err } {
     let base = a.stuffs.len().to_u32()
     for i in 0..b.solid.mat.len() { b.solid.mat[i] += base }
-    let .Some(out) = solid_boolean(a.solid, b.solid, op) else {
-        fail Err { msg: "unsupported boolean, expected two closed convex operands and a manifold result" }
-    }
+    let out = solid_combine(a.solid, b.solid, op)?
     if out.tri.len() == 0 { fail Err { msg: "empty boolean result" } }
     a.solid = move out
     for s in b.stuffs { a.stuffs.push(s.clone()) }
