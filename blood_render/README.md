@@ -339,6 +339,12 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `reel.blood` | Read and sample exported animation tracks |
 | `track.blood` | Pose and face controls from landmarks |
 | `mesh_tool.blood` | OBJ mesh commands and options |
+| `flow.blood` | Heat distance, parallel transport and coat guides for `mesh distance` and `mesh comb` |
+| `quads.blood` | Remesh to a target face count or edge length with `mesh quads` |
+| `skills/place/engine/materialx.blood` | Bake supported Matter Library graphs with `pbr` |
+| `skills/place/engine/grow.blood` | Extend a material sample with matching seams across its maps |
+| `skills/place/engine/pattern.blood` | Tileable noise, cells, cracks and weave |
+| `skills/place/engine/spectral.blood` | Wavelength-dependent transmission for dispersive glass |
 | `topo.blood` | Mesh adjacency and boundaries |
 | `remesh.blood` | Even out triangles, smooth and fill holes |
 | `field.blood` | Signed distance grids and surface fusion |

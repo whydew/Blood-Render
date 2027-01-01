@@ -8,6 +8,8 @@ Each package links to its upstream revisions, command examples, tests and remain
 
 | Package | Where to start |
 |---|---|
+| [Surface flow](../maintenance/2026-12-31/ports71/flow.md) | Run `mesh quads` on a fused body, `mesh distance` for bands along its surface or `mesh comb` for coat guides. |
+| [Materials](../maintenance/2026-12-31/ports71/materials.md) | Bake a Matter Library graph with `pbr`, extend its maps with `grow` or make a tile with `pattern`. |
 | [Meshes](../maintenance/2026-12-31/ports71/meshes.md) | Use `mesh fill` for holes or `mesh fuse` for overlapping shells. Remove fur before fusing. |
 | [Props](../maintenance/2026-12-31/ports71/props.md) | Cut a concave solid with `boolean`, then bend it with `deform` or split it with `fracture`. |
 | [Outdoors](../maintenance/2026-12-31/ports71/outdoors.md) | Build terrain first so grass and plants can follow its height and avoid streams. |
