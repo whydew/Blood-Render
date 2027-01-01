@@ -347,7 +347,7 @@ priv fn passes(w: World, o: Vec3, d: Vec3, far: f32, from: u32) -> Vec3 {
         let h = hit_wall(w.walls, at, d, go, skip)
         if h.far >= BVH_FAR { return left }
         let s = w.surf[w.mat[h.id.to_u64()].to_u64()]
-        if s.glass <= 0.0 { return v3(0.0, 0.0, 0.0) }
+        if s.glass <= 0.0 || s.glass > 1.0 { return v3(0.0, 0.0, 0.0) }     // a stone bends it: `path` finds the lamp through it
         left = times(left, scale(s.color, 0.92))
         at = add(at, scale(d, h.far))
         go -= h.far
@@ -385,6 +385,15 @@ priv fn lamp_odds(w: World, i: u64, d: Vec3, t: f32) -> f32 {
 
 pub struct Look { light: Vec3, base: Vec3, n: Vec3, far: f32 }
 
+/// Does a ray along `d` come out of the solid at this triangle?
+priv fn leaves(w: World, id: u32, d: Vec3) -> bool {
+    let t = w.tri[id.to_u64()]
+    let a = w.pos[t[0].to_u64()]
+    dot(cross(sub(w.pos[t[1].to_u64()], a), sub(w.pos[t[2].to_u64()], a)), d) > 0.0
+}
+/// What `far` metres of a stone let through, `c` being what 5 mm do.
+priv fn tinted(c: Vec3, far: f32) -> Vec3 { let k = far / 0.005; v3(powf(c.x, k), powf(c.y, k), powf(c.z, k)) }
+
 /// One path. `most_one` cuts off the rare bright ones after the first bounce.
 priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces: u64, most_one: f32) -> Look {
     let sum = v3(0.0, 0.0, 0.0)
@@ -400,6 +409,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
     let panes: u64 = 0
     let way: f32 = 0.0
     let wide = spread
+    let inside = NO             // the stone the path is in
     while true {
         let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
         let lens = deep == 0
@@ -418,7 +428,31 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             break
         }
         way += h.far
+        if inside != NO { left = times(left, tinted(w.surf[inside.to_u64()].color, h.far)) }
         let s = spot_of(w, h, o, d, way * wide)
+        if s.s.glass > 1.0 {
+            // a solid stone: bent by Snell, mirrored by Fresnel, all of it where it can't get out
+            panes += 1
+            if panes > 64 { break }
+            if !seen { seen = true; first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: s.flat, far: way } }
+            let out = leaves(w, h.id, d)
+            let eta = if out { s.s.glass } else { 1.0 / s.s.glass }
+            let c = least(1.0, dot(s.flat, d).abs())
+            let k = 1.0 - eta * eta * (1.0 - c * c)
+            let through = k.max(0.0).sqrt()
+            let a = (eta * c - through) / (eta * c + through)
+            let b = (c - eta * through) / (c + eta * through)
+            if k <= 0.0 || roll(mut dice) < 0.5 * (a * a + b * b) { d = norm(add(d, scale(s.flat, 2.0 * c))) } else {
+                d = norm(add(scale(d, eta), scale(s.flat, eta * c - through)))
+                inside = if out { NO } else { w.mat[h.id.to_u64()] }
+            }
+            if deep == 0 { deep = 1 }       // no longer straight from the lens
+            odds = 1e6
+            mirrored = true
+            o = s.p
+            skip = s.id
+            continue
+        }
         if s.s.glass > 0.0 {
             // a thin pane: mostly straight on, now and then mirrored
             let c = dot(s.n, d).abs()

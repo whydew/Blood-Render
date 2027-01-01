@@ -1,0 +1,28 @@
+namespace place.stones
+
+/// Cut stones in gold collets on slate: bash build.sh example/stones.blood example/out/stones.pm, then shot example/stones.txt stones.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let p = place.new_piece("stones")
+        let gold = p.stuff(place.Stuff { name: "gold", color: place.v3(1.0, 0.71, 0.29), rough: 0.18, metal: 1.0 })
+        let slate = p.stuff(place.Stuff { name: "slate", color: place.rgb(92.0, 94.0, 100.0), rough: 0.55 })
+        // the thickness of each stone goes with it, so that a small one is as red as a big one
+        let diamond = p.stuff(place.gem("diamond", .diamond, 0.006))
+        let ruby = p.stuff(place.gem("ruby", .ruby, 0.006))
+        let emerald = p.stuff(place.gem("emerald", .emerald, 0.006))
+        let sapphire = p.stuff(place.gem("sapphire", .sapphire, 0.008))
+        let amethyst = p.stuff(place.gem("amethyst", .amethyst, 0.009))
+        p.solid.join(place.block(place.v3(-0.3, -0.2, -0.02), place.v3(0.3, 0.3, 0.0), 0.001, 0, slate), place.Put {})
+        let up = place.v3(0.0, 1.0, 0.0)
+        // leaning a little towards the lens, as on a cushion
+        let out = place.v3(0.0, -0.30, 1.0)
+        p.solid.seat(place.set_brilliant(0.0050, 0.0050, diamond, gold), place.v3(-0.026, 0.0, 0.0013), out, up)
+        p.solid.seat(place.set_brilliant(0.0050, 0.0064, ruby, gold), place.v3(-0.0125, 0.0, 0.0017), out, up)
+        p.solid.seat(place.set_step(0.0062, 0.0048, emerald, gold), place.v3(0.0025, 0.0, 0.0013), out, up)
+        p.solid.seat(place.set_step(0.0056, 0.0072, sapphire, gold), place.v3(0.0185, 0.0, 0.0019), out, up)
+        p.solid.seat(place.set_brilliant(0.0072, 0.0072, amethyst, gold), place.v3(-0.019, 0.0165, 0.0019), out, up)
+        // one loose, on its side: the whole cut
+        p.solid.join(place.brilliant(0.0066, 0.0066, diamond), place.Put { at: place.v3(0.007, 0.019, 0.00497), turn: place.v3(139.25, 0.0, 12.0) })
+        try { place.save_piece(std.os.args()[0], p)?; 0 } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot write $path"); 1 } }
+    }
+}

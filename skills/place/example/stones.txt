@@ -1,0 +1,8 @@
+# Stones show what stands round them: give them a dark room with a few bright windows, and let most of it stay dark.
+view stones photo= w=1000 pw=1000 ph=640 f=3050 cx=500 cy=320 at=-0.0035,-0.135,0.146 right=1,0,0 up=0,0.7071,0.7071 ahead=0,0.7071,-0.7071 bounces=8
+piece example/out/stones.pm
+lamp all at=-0.35,-0.25,0.45 u=0.10,-0.08,0 v=-0.06,-0.08,-0.08 power=14,13.4,12.5
+lamp all at=0.45,0.05,0.35 u=0,-0.10,0 v=-0.06,0,0.08 power=9,9.4,10
+lamp all at=0,0.45,0.40 u=-0.25,0,0 v=0,0.03,-0.03 power=10,10,10
+lamp all at=0.12,-0.45,0.60 u=0.012,0,0 v=0,-0.012,-0.009 power=300,295,285
+tone all exposure=1.0 contrast=1.2 sky=.07,.075,.085 back=.02,.02,.02

@@ -38,7 +38,7 @@ pub fn on_plane(c: Lens, q: V2, w: Put, axis: u64, at: f32) -> Option<Vec3> {
     if t <= 0.0 { .None } else { .Some(add(o, scale(d, t))) }
 }
 
-/// What the lens has at `q`: which stuff of the world, and where. Panes are looked through.
+/// What the lens has at `q`: which stuff of the world, and where. Panes are looked through, stones are not.
 pub fn thing_at(w: World, c: Lens, q: V2) -> Option<(u32, Vec3)> {
     let d = norm(c.way(q))
     let o = c.at
@@ -48,7 +48,8 @@ pub fn thing_at(w: World, c: Lens, q: V2) -> Option<(u32, Vec3)> {
         if h.far >= BVH_FAR { return .None }
         let m = w.mat[h.id.to_u64()]
         o = add(o, scale(d, h.far))
-        if w.surf[m.to_u64()].glass <= 0.0 { return .Some((m, o)) }
+        let glass = w.surf[m.to_u64()].glass
+        if glass <= 0.0 || glass > 1.0 { return .Some((m, o)) }
         skip = h.id
     }
     .None

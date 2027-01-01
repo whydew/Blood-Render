@@ -14,7 +14,7 @@ pub struct Stuff {
     pub coat_rough: f32 = 0.1
     pub sheen: f32 = 0.0                    // cloth: pale at grazing angles
     pub through: f32 = 0.0                  // share of the scattered light that goes out at the back: leaves, thin cloth
-    pub glass: f32 = 0.0                    // 1: a thin pane, `color` is its tint
+    pub glass: f32 = 0.0                    // 1: a thin pane, `color` is its tint. Over 1: a solid stone, this its refractive index, `color` what 5 mm let through (gems.blood)
     pub emit: Vec3 = v3(0.0, 0.0, 0.0)      // light it gives, times the picture
     pub picture: str = ""                   // colour, jpg or png, full path
     pub bump: str = ""                      // normal map, OpenGL form (green up)

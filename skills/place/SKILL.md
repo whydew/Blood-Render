@@ -1,6 +1,6 @@
 ---
 name: place
-description: Build a room, a place or a prop in Blood and hold it against a photograph, without Blender or Unreal. Path-traced pictures, shapes from code, hung cloth, outlines and colour numbers over the photograph, pixels to metres, clash check between pieces, export to glb and Unreal. Use when asked to model, light, render or check a room, furniture or a scene made of several pieces. For people, use blood_render.
+description: Build a room, a place or a prop in Blood and hold it against a photograph, without Blender or Unreal. Path-traced pictures, shapes from code, hung cloth, cut gemstones, outlines and colour numbers over the photograph, pixels to metres, clash check between pieces, export to glb and Unreal. Use when asked to model, light, render or check a room, furniture, jewellery or a scene made of several pieces. For people, use blood_render.
 ---
 
 # Place
@@ -42,6 +42,25 @@ The numbers find faults, they do not judge. A contrast change once cut a chair's
 
 With several builders: one owner for each piece and one for the light. Hand in with `share`, which refuses broken parts and another owner's piece, and checks the new piece for clashes.
 
+## Cut stones
+
+[engine/gems.blood](engine/gems.blood) cuts stones from facets, and the renderer bends and mirrors light inside them. See them: [example/stones.blood](example/stones.blood).
+
+```bash
+bash build.sh example/stones.blood example/out/stones.pm
+./place.exe shot example/stones.txt stones example/out/stones.png looks=128
+```
+
+1. **Stuff:** `p.stuff(gem("ruby", .ruby, 0.006))`. The last number is how thick this stone is, in metres: it keeps a 2 mm and a 20 mm ruby equally red. Give each size its own stuff. Kinds: diamond, sapphire, ruby, emerald, amethyst, garnet, topaz, aquamarine, citrine, crystal.
+2. **Cut:** `brilliant(a, b, mat)` is round, or oval when `a` and `b` differ; `step_cut` is the emerald cut. `a` and `b` are half widths. Another cut: list its planes with `facet(turn, lean, point)` and hand them to `ground`.
+3. **Setting:** `set_brilliant` and `set_step` stand the stone in a collet. `solid.seat(stone, at, out, up)` puts it on a curved surface.
+4. **Light:** a stone shows what stands round it. Use a dark room with two or three bright windows and one small strong lamp for the sparks. In even light a diamond goes flat and grey.
+5. **Too dark:** raise `deep` in `gem`, or tip the stone so that it mirrors a lamp instead of the dark. Look from the side it will be seen from: a large stone with nothing bright behind it shows the dark behind it.
+
+Any closed shape can be solid glass: set `glass` to its refractive index (water 1.33, glass 1.5) and `color` to what 5 mm let through. 1 is still a thin pane. The stone must be closed, with its faces outward; don't let it share a face with another stone.
+
+Not there: fire (colours spread apart), stars and silk inside a stone, frosted stones. In glb and Unreal a stone is still a thin tinted pane.
+
 ## Learned
 
 - `noise` and `fbm` run from -1 to 1, not 0 to 1.
@@ -50,6 +69,7 @@ With several builders: one owner for each piece and one for the light. Hand in w
 - Try a colour with a `gain` line before rebuilding a piece.
 - Textures over about 1000 px: `make_big_picture`, which uses all cores.
 - Sawtooth shadows on cloth in low light: finer net or softer folds.
+- Polished metal mirrors what it stands on: a gold globe on dark velvet has a black lower half. Put something pale under it or in front of it.
 - A stored closure can't use anything from outside itself; make it a `fn`.
 
 ## Work on the engine

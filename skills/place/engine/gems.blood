@@ -1,0 +1,184 @@
+namespace place
+
+// Cut stones: what they are made of, how they are cut, and how they sit in metal.
+// A cut is given as its facets, each a plane, and the stone is what all of them leave standing. So the edges always close.
+// Every stone has its girdle (the widest line) at z = 0 and its table up. Sizes are half widths, in metres.
+
+/// Stones by name: each has its refractive index and its colour.
+pub enum Gem { diamond, sapphire, ruby, emerald, amethyst, garnet, topaz, aquamarine, citrine, crystal }
+
+/// The stuff of a stone. `deep` is how thick this stone is: its colour then comes out the same in a 2 mm stone and a 20 mm one.
+pub fn gem(name: str, kind: Gem, deep: f32) -> Stuff {
+    let q: (f32, Vec3) = match kind {
+        .diamond => (2.42, v3(0.98, 0.98, 0.97)),
+        .sapphire => (1.77, v3(0.05, 0.13, 0.62)),
+        .ruby => (1.77, v3(0.64, 0.02, 0.05)),
+        .emerald => (1.58, v3(0.07, 0.52, 0.22)),
+        .amethyst => (1.55, v3(0.46, 0.17, 0.66)),
+        .garnet => (1.76, v3(0.42, 0.02, 0.03)),
+        .topaz => (1.62, v3(0.88, 0.52, 0.14)),
+        .aquamarine => (1.58, v3(0.50, 0.80, 0.86)),
+        .citrine => (1.55, v3(0.90, 0.66, 0.16)),
+        .crystal => (1.55, v3(0.97, 0.97, 0.97)),
+    }
+    let k = 0.005 / most(1e-5, deep)
+    Stuff { name: name.clone(), color: v3(powf(q.1.x, k), powf(q.1.y, k), powf(q.1.z, k)), glass: q.0 }
+}
+
+/// A plane that cuts: what lies further than `far` along `n` is ground away.
+@derive(Copy)
+pub struct Facet { pub n: Vec3, pub far: f32 }
+
+/// The facet through `p` that leans outwards `turn` degrees round the stone, `lean` degrees from flat: 0 is the table, 90 the girdle, 180 straight down.
+pub fn facet(turn: f32, lean: f32, p: Vec3) -> Facet {
+    let n = v3(deg(lean).sin() * deg(turn).cos(), deg(lean).sin() * deg(turn).sin(), deg(lean).cos())
+    Facet { n, far: dot(n, p) }
+}
+
+/// The stone these facets leave. Give sizes near 1 and scale with `Put`. It must be shut in on all sides, and no facet given twice.
+pub fn ground(all: [Facet], mat: u32) -> Solid {
+    let s = new_solid()
+    let corners: Vec<Vec3> = []
+    for i in 0..all.len() {
+        let f = all[i]
+        let a = norm(cross(if f.n.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }, f.n))
+        let b = cross(f.n, a)
+        let mid = scale(f.n, f.far)
+        let big: f32 = 8.0
+        let line: Vec<Vec3> = [add(mid, add(scale(a, -big), scale(b, -big))), add(mid, add(scale(a, big), scale(b, -big))), add(mid, add(scale(a, big), scale(b, big))), add(mid, add(scale(a, -big), scale(b, big)))]
+        for j in 0..all.len() { if j != i && line.len() > 2 { line = trimmed(line, all[j]) } }
+        // neighbours reach one corner by different sums: the first one's place holds for all
+        let way: Vec<Vec3> = []
+        for q in line {
+            let c = q
+            let known = false
+            for k in corners { if !known && length(sub(k, q)) < 3e-4 { c = k; known = true } }
+            if !known { corners.push(c) }
+            if way.len() == 0 || (length(sub(c, way[way.len() - 1])) > 1e-6 && length(sub(c, way[0])) > 1e-6) { way.push(c) }
+        }
+        if way.len() < 3 { continue }
+        let from = s.pos.len().to_u32()
+        for q in way { let k = s.point(q, v2(dot(q, a), dot(q, b))); s.nrm[k.to_u64()] = f.n }
+        for k in 2..way.len() { s.face(from, from + k.to_u32() - 1, from + k.to_u32(), mat) }
+    }
+    s
+}
+priv fn trimmed(line: [Vec3], f: Facet) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in 0..line.len() {
+        let p = line[i]
+        let q = line[(i + 1) % line.len()]
+        let a = dot(f.n, p) - f.far
+        let b = dot(f.n, q) - f.far
+        if a <= 0.0 { out.push(p) }
+        if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) { out.push(mix3(p, q, a / (a - b))) }
+    }
+    out
+}
+
+const GIRDLE: f32 = 0.02        // half the height of the girdle, for a stone of half width 1
+
+priv fn rim(t: f32, r: f32, z: f32) -> Vec3 { v3(r * deg(t).cos(), r * deg(t).sin(), z) }
+/// Brilliant cut, 57 facets and a round girdle: table 53%, crown 34.5, pavilion 40.75 degrees. `a`, `b`: half width and half height; not equal: an oval.
+pub fn brilliant(a: f32, b: f32, mat: u32) -> Solid {
+    let all: Vec<Facet> = []
+    let top = GIRDLE + 0.47 * deg(34.5).tan()
+    all.push(facet(0.0, 0.0, v3(0.0, 0.0, top)))
+    for i in 0..8 {
+        let t = 45.0 * num(i)
+        all.push(facet(t, 34.5, rim(t, 1.0, GIRDLE)))                                   // bezel
+        all.push(facet(t + 22.5, 22.0, rim(t + 22.5, 0.53 * deg(22.5).cos(), top)))     // star
+        all.push(facet(t, 180.0 - 40.75, rim(t, 1.0, -GIRDLE)))                         // pavilion main
+        for h in [-11.25f32, 11.25] {
+            all.push(facet(t + h, 37.8, rim(t + h, 1.0, GIRDLE)))                       // upper half
+            all.push(facet(t + h, 180.0 - 41.15, rim(t + h, 1.0, -GIRDLE)))             // lower half
+        }
+    }
+    for i in 0..64 { let t = 5.625 * num(i); all.push(facet(t, 90.0, rim(t, 1.0, 0.0))) }
+    sized(ground(all, mat), a, b)
+}
+
+/// Step cut, also called emerald cut: long flat facets in three tiers above and three below, corners cut off.
+pub fn step_cut(a: f32, b: f32, mat: u32) -> Solid {
+    let m = least(a, b)
+    let all: Vec<Facet> = [facet(0.0, 0.0, v3(0.0, 0.0, 0.31))]
+    let line = step_line(a / m, b / m)
+    let above: [V2; 4] = [v2(0.0, 0.03), v2(0.12, 0.16), v2(0.26, 0.25), v2(0.40, 0.31)]        // (in from the edge, height)
+    let below: [V2; 4] = [v2(0.0, -0.03), v2(0.25, -0.42), v2(0.55, -0.72), v2(1.0, -0.98)]
+    for i in 0..8 {
+        let p = line[i]
+        let q = line[(i + 1) % 8]
+        let n = norm(v3(q.y - p.y, p.x - q.x, 0.0))
+        let far = n.x * p.x + n.y * p.y
+        all.push(Facet { n, far })
+        for tier in [above, below] { for k in 0..3 {
+            let e = tier[k]
+            let g = tier[k + 1]
+            let up = if g.y > e.y { 1.0 } else { -1.0 }
+            let f = norm(add(scale(n, (g.y - e.y).abs()), v3(0.0, 0.0, up * (g.x - e.x))))
+            all.push(Facet { n: f, far: dot(f, add(scale(n, far - e.x), v3(0.0, 0.0, e.y))) })
+        } }
+    }
+    sized(ground(all, mat), m, m)
+}
+priv fn sized(s: Solid, a: f32, b: f32) -> Solid {
+    let out = new_solid()
+    out.join(s, Put { size: v3(a, b, least(a, b)) })
+    out
+}
+
+/// The outline of a brilliant, and of a step cut: for `collet`, or a setting of your own.
+pub fn round_line(a: f32, b: f32) -> Vec<V2> {
+    let o: Vec<V2> = []
+    for i in 0..48 { let t = num(i) / 48.0 * TAU; o.push(v2(a * t.cos(), b * t.sin())) }
+    o
+}
+pub fn step_line(a: f32, b: f32) -> Vec<V2> {
+    let k = 0.38 * least(a, b)
+    [v2(a, k - b), v2(a, b - k), v2(a - k, b), v2(k - a, b), v2(-a, b - k), v2(-a, k - b), v2(k - a, -b), v2(a - k, -b)]
+}
+
+/// A collet: a wall of metal round a stone, from z = 0 up to its girdle at `high`, with a lip rolled over the edge.
+pub fn collet(line: [V2], high: f32, thick: f32, metal: u32) -> Solid {
+    let s = new_solid()
+    let n = line.len()
+    // (out from the stone's edge, height), from the outside foot over the lip and down the inside
+    let way: [V2; 7] = [v2(1.0, 0.0), v2(1.0, high), v2(0.7, high + thick * 0.7), v2(0.1, high + thick * 0.9), v2(-0.35, high + thick * 0.7), v2(0.1, high - thick * 0.1), v2(0.1, 0.0)]
+    for i in 0..n {
+        let p = line[(i + n - 1) % n]
+        let q = line[i]
+        let r = line[(i + 1) % n]
+        let a = norm(v3(q.y - p.y, p.x - q.x, 0.0))
+        let b = norm(v3(r.y - q.y, q.x - r.x, 0.0))
+        let c = norm(add(a, b))
+        let far = thick / most(0.4, dot(c, a))
+        for w in way { s.point(v3(q.x + c.x * far * w.x, q.y + c.y * far * w.x, w.y), v2(num(i) * thick, w.y)) }
+    }
+    for i in 0..n { for k in 0..6 {
+        let a = (i * 7 + k).to_u32()
+        let b = (((i + 1) % n) * 7 + k).to_u32()
+        s.quad(a, b, b + 1, a + 1, metal)
+    } }
+    s.smooth(40.0)
+    s
+}
+
+/// A stone in its collet, standing on z = 0 and ready to be put on a ring, a crown or a cover.
+pub fn set_brilliant(a: f32, b: f32, stone: u32, metal: u32) -> Solid { set_in(brilliant(a, b, stone), round_line(a, b), least(a, b) * 0.92, least(a, b), metal) }
+pub fn set_step(a: f32, b: f32, stone: u32, metal: u32) -> Solid { set_in(step_cut(a, b, stone), step_line(a, b), least(a, b) * 1.02, least(a, b), metal) }
+priv fn set_in(stone: Solid, line: [V2], high: f32, m: f32, metal: u32) -> Solid {
+    let s = collet(line, high, clamp(m * 0.1, 0.0002, 0.0008), metal)
+    s.join(stone, Put { at: v3(0.0, 0.0, high) })
+    s
+}
+
+priv fn along_axes(x: Vec3, y: Vec3, z: Vec3, q: Vec3) -> Vec3 { add(scale(x, q.x), add(scale(y, q.y), scale(z, q.z))) }
+/// Join `b` standing on a surface: its z runs along `out`, its y as near to `up` as it can.
+pub fn Solid.seat(mut s: Solid, b: Solid, at: Vec3, out: Vec3, up: Vec3) {
+    let z = norm(out)
+    let x = norm(cross(up, z))
+    let y = cross(z, x)
+    let from = s.pos.len()
+    s.join(b, Put {})
+    for i in from..s.pos.len() { s.pos[i] = add(at, along_axes(x, y, z, s.pos[i])); s.nrm[i] = along_axes(x, y, z, s.nrm[i]) }
+}
