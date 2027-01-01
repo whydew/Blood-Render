@@ -46,6 +46,7 @@ pub struct Surface {
     pic: u32
     bump: u32
     rpic: u32
+    mpic: u32 = NO
     open: u32 = NO      // place in `opens`, NO for an ordinary stuff
 }
 
@@ -150,9 +151,10 @@ pub fn World.place(mut w: World, p: Piece, put: Put, gain: Map<str, Vec3>, mut k
         let pic = w.picture(s.picture, mut known)?
         let bump = w.picture(s.bump, mut known)?
         let rpic = w.picture(s.rough_picture, mut known)?
+        let mpic = w.picture(s.metal_picture, mut known)?
         w.names.push("${p.name}/${s.name}")
         let open = w.open_in(s)
-        w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, open })
+        w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
     }
     let base = w.pos.len().to_u32()
     let inv = v3(1.0 / put.size.x, 1.0 / put.size.y, 1.0 / put.size.z)
@@ -242,6 +244,7 @@ priv fn spot_of(w: World, hit: RayHit, o: Vec3, d: Vec3, cone: f32) -> Spot {
     }
     let rough = s.rough
     if s.rpic != NO { let p = w.pics[s.rpic.to_u64()]; rough *= pic_at(p, w.lut, false, u, v, look * num(p.w * p.h).sqrt()).x }
+    if s.mpic != NO { let p = w.pics[s.mpic.to_u64()]; s.metal *= pic_at(p, w.lut, false, u, v, look * num(p.w * p.h).sqrt()).x }
     if s.bump != NO && s.bump_much > 0.0 {
         let p = w.pics[s.bump.to_u64()]
         let c = pic_at(p, w.lut, false, u, v, look * num(p.w * p.h).sqrt())
