@@ -1,0 +1,406 @@
+// Mouth cues straight from a recording of speech.
+//
+// hecomi/uLipSync at 0605879, MIT, Copyright (c) 2021 hecomi: Assets/uLipSync/Runtime/Core/Algorithm.cs (low pass,
+// down to 16 kHz, pre-emphasis, Hamming window, spectrum, 30 mel bands, decibels, cosine transform) and LipSyncJob.cs
+// (twelve coefficients held against stored phonemes, each scaled by its spread; the nearest wins; volume gate).
+// Changed: nobody has to calibrate. The stored phonemes are vowels made here from published formants for a man, a
+// woman and a child, and a hiss for S. Works on a whole file, votes over neighbouring frames and gives the cues that
+// Rhubarb gives. Left out: the live microphone, the Unity components, the other two ways to compare.
+namespace blood_render
+
+priv const LIPS_RATE: f32 = 16000.0
+priv const LIPS_WINDOW: u64 = 1024
+priv const LIPS_BANDS: u64 = 30
+priv const LIPS_COEFS: u64 = 12
+priv const LIPS_HOP: f32 = 0.01
+
+/// Mono samples and their rate from a WAV of 8, 16, 24 or 32 bits or floats, any number of channels.
+pub fn lips_wav(b: [u8]) -> (Vec<f32>, f32) fails { Err } {
+    let bad = "not a WAV file that can be read (PCM of 8 to 32 bits, or 32-bit float)"
+    if b.len() < 12 || read_u32_le(b, 0) != 0x46464952 || read_u32_le(b, 8) != 0x45564157 { fail Err { msg: bad } }
+    let at: u64 = 12
+    let kind: u32 = 0
+    let chans: u64 = 0
+    let rate: f32 = 0.0
+    let bits: u64 = 0
+    while at + 8 <= b.len() {
+        let id = read_u32_le(b, at)
+        let size = read_u32_le(b, at + 4).to_u64()
+        at += 8
+        if id == 0x20746D66 {
+            if size < 16 || at + size > b.len() { fail Err { msg: bad } }
+            kind = read_u16_le(b, at)
+            chans = read_u16_le(b, at + 2).to_u64()
+            rate = read_u32_le(b, at + 4).to_f32()
+            bits = read_u16_le(b, at + 14).to_u64()
+            if kind == 0xFFFE && size >= 26 { kind = read_u16_le(b, at + 24) }
+        } else if id == 0x61746164 {
+            let each = bits / 8
+            if chans == 0 || chans > 32 || !((kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (kind == 3 && bits == 32)) { fail Err { msg: bad } }
+            if rate < 16000.0 || rate > 400000.0 { fail Err { msg: "a recording needs at least 16000 samples a second, this one has $rate" } }
+            // programs that write to a pipe leave the size open
+            let n = std.num.min(size, b.len() - at) / (each * chans)
+            if n.to_f32() / rate > 1800.0 { fail Err { msg: "recordings of up to 30 minutes, please" } }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let sum: f32 = 0.0
+                for c in 0..chans {
+                    let o = at + (i * chans + c) * each
+                    if kind == 3 { let x = read_f32_le(b, o); if x.abs() < 100.0 { sum += x }; continue }
+                    if bits == 8 { sum += (b[o].to_f32() - 128.0) / 128.0; continue }
+                    // the sample's highest bit decides its sign
+                    let v: i64 = 0
+                    for k in 0..each { v += b[o + k].to_i64() << (8 * k).to_i64() }
+                    let one: i64 = 1
+                    let top = one << (bits - 1).to_i64()
+                    if v >= top { v -= top * 2 }
+                    sum += (v.to_f64() / top.to_f64()).to_f32()
+                }
+                out.push(sum / chans.to_f32())
+            }
+            if out.len() == 0 { fail Err { msg: "the WAV has no samples" } }
+            return (out, rate)
+        }
+        at += size + size % 2
+    }
+    fail Err { msg: bad }
+}
+
+// Down to 16 kHz with everything above 7.2 kHz taken out first.
+priv fn lips_down(x: [f32], rate: f32) -> Vec<f32> {
+    let step = rate / LIPS_RATE
+    if step < 1.0001 { return x.to_vec() }
+    let cut = 0.45 / step
+    let half = (16.0 * step).to_i64()
+    let out: Vec<f32> = []
+    for i in 0..(x.len().to_f32() / step).to_u64() {
+        let c = i.to_f64() * step.to_f64()
+        let mid = c.to_i64()
+        let sum: f32 = 0.0
+        let all: f32 = 0.0
+        for k in (mid - half)..=(mid + half) {
+            if k < 0 || k >= x.len().to_i64() { continue }
+            let d = (k.to_f64() - c).to_f32()
+            let a = 6.2831853 * cut * d
+            let w = (if a.abs() < 0.0001 { 1.0 } else { a.sin() / a }) * (0.54 + 0.46 * (3.1415927 * d / (half.to_f32() + 1.0)).cos())
+            sum += w * x[k.to_u64()]
+            all += w
+        }
+        out.push(sum / all)
+    }
+    out
+}
+
+priv fn lips_spectrum(mut re: Vec<f32>) -> Vec<f32> {
+    let n = re.len()
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        while j & bit != 0 { j ^= bit; bit /= 2 }
+        j |= bit
+        if i < j { let t = re[i]; re[i] = re[j]; re[j] = t }
+    }
+    let len: u64 = 2
+    while len <= n {
+        for k in 0..(len / 2) {
+            let a = -6.2831853 * k.to_f32() / len.to_f32()
+            let c = a.cos()
+            let s = a.sin()
+            let i = k
+            while i < n {
+                let h = i + len / 2
+                let x = re[h] * c - im[h] * s
+                let y = re[h] * s + im[h] * c
+                re[h] = re[i] - x; im[h] = im[i] - y
+                re[i] += x; im[i] += y
+                i += len
+            }
+        }
+        len *= 2
+    }
+    let out: Vec<f32> = []
+    for i in 0..(n / 2) { out.push((re[i] * re[i] + im[i] * im[i]).sqrt()) }
+    out
+}
+
+// Twelve numbers for the shape of the spectrum in the window round sample `mid`, whatever its loudness.
+priv fn lips_cepstrum(x: [f32], mid: u64) -> Vec<f32> {
+    let w: Vec<f32> = []
+    let peak: f32 = 0.0
+    for i in 0..LIPS_WINDOW {
+        let k = mid.to_i64() + i.to_i64() - (LIPS_WINDOW / 2).to_i64()
+        let now = if k >= 0 && k < x.len().to_i64() { x[k.to_u64()] } else { 0.0 }
+        let old = if k >= 1 && k <= x.len().to_i64() { x[(k - 1).to_u64()] } else { 0.0 }
+        let v = (now - 0.97 * old) * (0.54 - 0.46 * (6.2831853 * i.to_f32() / (LIPS_WINDOW - 1).to_f32()).cos())
+        w.push(v)
+        peak = std.f32.max(peak, v.abs())
+    }
+    if peak > 1e-9 { for i in 0..w.len() { w[i] /= peak } }
+    let s = lips_spectrum(mut w)
+    let df = LIPS_RATE / LIPS_WINDOW.to_f32()
+    let step = 1127.0 * (LIPS_RATE * 0.5 / 700.0 + 1.0).ln() / (LIPS_BANDS + 1).to_f32()
+    let band: Vec<f32> = []
+    for n in 0..LIPS_BANDS {
+        let a = 700.0 * ((step * n.to_f32() / 1127.0).exp() - 1.0)
+        let c = 700.0 * ((step * (n + 1).to_f32() / 1127.0).exp() - 1.0)
+        let e = 700.0 * ((step * (n + 2).to_f32() / 1127.0).exp() - 1.0)
+        let sum: f32 = 0.0
+        for i in (a / df).ceil().to_u64()..=std.num.min((e / df).to_u64(), s.len() - 1) {
+            let f = df * i.to_f32()
+            sum += std.f32.max(0.0, if f < c { (f - a) / (c - a) } else { (e - f) / (e - c) }) / ((e - a) * 0.5) * s[i]
+        }
+        band.push(10.0 * std.f32.max(sum, 1e-9).log10())
+    }
+    let out: Vec<f32> = []
+    for i in 1..=LIPS_COEFS {
+        let sum: f32 = 0.0
+        for j in 0..LIPS_BANDS { sum += band[j] * ((j.to_f32() + 0.5) * i.to_f32() * 3.1415927 / LIPS_BANDS.to_f32()).cos() }
+        out.push(sum)
+    }
+    out
+}
+
+// Formants of a man's vowels in Hz: Peterson and Barney 1952 for A I U E, O between their two o sounds.
+priv fn lips_formants(vowel: str) -> [f32; 3] {
+    if vowel == "A" { [730.0, 1090.0, 2440.0] }
+    else if vowel == "I" { [270.0, 2290.0, 3010.0] }
+    else if vowel == "U" { [300.0, 870.0, 2240.0] }
+    else if vowel == "E" { [530.0, 1840.0, 2480.0] }
+    else { [480.0, 850.0, 2410.0] }
+}
+
+// A vowel said at `pitch` Hz by a head whose formants lie `tract` times as high as a man's; S is a hiss.
+priv fn lips_say(sound: str, pitch: f32, tract: f32, rate: f32, seconds: f32, seed: u32) -> Vec<f32> {
+    let n = (seconds * rate).to_u64()
+    let out: Vec<f32> = []
+    let phase: f32 = 0.0
+    let tilt: f32 = 0.0
+    for i in 0..n {
+        let noise = rnd(i, seed) - 0.5
+        if sound == "S" { out.push(noise); continue }
+        // a pulse train that falls 6 dB an octave once the lips have added theirs, a voice that wavers a little
+        phase += pitch * (1.0 + 0.02 * (i.to_f32() / rate * 31.0).sin()) / rate
+        let pulse: f32 = 0.0
+        if phase >= 1.0 { phase -= 1.0; pulse = 1.0 }
+        tilt = tilt * (-6.2831853 * 100.0 / rate).exp() + pulse
+        out.push(tilt + noise * 0.004)
+    }
+    let f = lips_formants(sound)
+    let poles: Vec<(f32, f32)> = if sound == "S" { [(6500.0, 1800.0)] } else { [(f[0] * tract, 70.0), (f[1] * tract, 90.0), (f[2] * tract, 130.0), (3500.0 * tract, 250.0), (4500.0 * tract, 300.0)] }
+    for p in poles {
+        if p.0 > rate * 0.48 { continue }
+        let r = (-3.1415927 * p.1 / rate).exp()
+        let b = 2.0 * r * (6.2831853 * p.0 / rate).cos()
+        let c = -r * r
+        let gain = 1.0 - b - c
+        let y1: f32 = 0.0
+        let y2: f32 = 0.0
+        for i in 0..n { let y = gain * out[i] + b * y1 + c * y2; out[i] = y; y2 = y1; y1 = y }
+    }
+    // a hiss has nothing low in it
+    if sound == "S" { let old: f32 = 0.0; for i in 0..n { let v = out[i]; out[i] = v - 0.95 * old; old = v } }
+    let peak: f32 = 1e-9
+    for v in out { peak = std.f32.max(peak, v.abs()) }
+    for i in 0..n { out[i] *= 0.5 / peak }
+    out
+}
+
+priv struct LipsBook {
+    sounds: Vec<str>        // several entries may be the same sound in another voice
+    coefs: Vec<Vec<f32>>
+    spread: Vec<f32>
+}
+
+priv fn lips_book() -> LipsBook {
+    let out = LipsBook { sounds: [], coefs: [], spread: [] }
+    for v in [(110.0f32, 1.0f32), (150.0, 1.08), (210.0, 1.17), (280.0, 1.32)] { for s in ["A", "I", "U", "E", "O", "S"] {
+        out.sounds.push(s.clone())
+        out.coefs.push(lips_cepstrum(lips_say(s, v.0, v.1, LIPS_RATE, 0.12, 5), 1000))
+    } }
+    for i in 0..LIPS_COEFS {
+        let mean: f32 = 0.0
+        for c in out.coefs { mean += c[i] / out.coefs.len().to_f32() }
+        let sum: f32 = 0.0
+        for c in out.coefs { sum += (c[i] - mean) * (c[i] - mean) }
+        out.spread.push((sum / out.coefs.len().to_f32()).sqrt())
+    }
+    out
+}
+
+priv const LIPS_SOUNDS: str = "AIUEOS"
+
+// The score of each of the six sounds at one moment; they add up to one.
+priv fn lips_score(book: LipsBook, c: [f32]) -> [f32; 6] {
+    let out: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0..book.coefs.len() {
+        let sum: f32 = 0.0
+        for i in 0..LIPS_COEFS { let d = (c[i] - book.coefs[k][i]) / book.spread[i]; sum += d * d }
+        out[k % 6] = std.f32.max(out[k % 6], (-(sum / LIPS_COEFS.to_f32()).sqrt() * 2.3025851).exp())
+    }
+    let all: f32 = 1e-20
+    for v in out { all += v }
+    for k in 0..6 { out[k] /= all }
+    out
+}
+
+/// What the mouth does when: (end in seconds, sound), from 0, one of A I U E O S, `.` for lips closed in the middle of
+/// speech and `-` for silence.
+pub fn lips_sounds(samples: [f32], rate: f32) -> Vec<(f32, str)> {
+    let x = lips_down(samples, rate)
+    let book = lips_book()
+    let hop = (LIPS_HOP * LIPS_RATE).to_u64()
+    let n = x.len() / hop + 1
+    let loud: Vec<f32> = []
+    for f in 0..n {
+        // 20 ms, so that a short closure is not drowned by the vowels beside it
+        let a = if f * hop > 160 { f * hop - 160 } else { 0 }
+        let b = std.num.min(x.len(), f * hop + 160)
+        let sum: f32 = 0.0
+        for i in a..b { sum += x[i] * x[i] }
+        loud.push(if b > a { (sum / (b - a).to_f32()).sqrt() } else { 0.0 })
+    }
+    let sorted = loud.clone()
+    sorted.sort()
+    let gate = std.f32.max(0.0015, 0.06 * sorted[sorted.len() * 95 / 100])
+    let score: Vec<[f32; 6]> = []
+    for f in 0..n { score.push(if loud[f] < gate { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] } else { lips_score(book, lips_cepstrum(x, f * hop)) }) }
+    let said: Vec<u64> = []
+    for f in 0..n {
+        if loud[f] < gate { said.push(6); continue }
+        let sum: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for g in (if f > 3 { f - 3 } else { 0 })..std.num.min(n, f + 4) { for k in 0..6 { sum[k] += score[g][k] } }
+        let best: u64 = 0
+        for k in 1..6 { if sum[k] > sum[best] { best = k } }
+        said.push(best)
+    }
+    // runs; one too short for a mouth to follow joins the one before it
+    let runs: Vec<(u64, u64)> = []       // end frame, sound
+    for f in 0..n {
+        let m = runs.len()
+        if m > 0 && runs[m - 1].1 == said[f] { runs[m - 1].0 = f + 1; continue }
+        if m > 1 && runs[m - 1].0 - runs[m - 2].0 < 5 {
+            let _ = runs.pop() ?? (0, 0)
+            runs[m - 2].0 = f
+            if runs[m - 2].1 == said[f] { runs[m - 2].0 = f + 1; continue }
+        }
+        runs.push((f + 1, said[f]))
+    }
+    let out: Vec<(f32, str)> = []
+    let end = samples.len().to_f32() / rate
+    for i in 0..runs.len() {
+        let from = if i == 0 { 0 } else { runs[i - 1].0 }
+        let s = runs[i].1
+        let name = if s < 6 { LIPS_SOUNDS[s..(s + 1)].clone() } else if i > 0 && i + 1 < runs.len() && runs[i].0 - from < 14 { "." } else { "-" }
+        let to = if i + 1 == runs.len() { end } else { std.f32.min(end, runs[i].0.to_f32() * LIPS_HOP - LIPS_HOP * 0.5) }
+        if out.len() == 0 || to > out[out.len() - 1].0 + 0.001 { out.push((to, name)) }
+    }
+    out
+}
+
+/// The same as Rhubarb's JSON.
+pub fn lips_cues(samples: [f32], rate: f32) -> str {
+    let cues: Vec<str> = []
+    let from: f32 = 0.0
+    for s in lips_sounds(samples, rate) {
+        let c = if s.1 == "A" { "D" } else if s.1 == "I" || s.1 == "S" { "B" } else if s.1 == "U" { "F" } else if s.1 == "E" { "C" } else if s.1 == "O" { "E" } else if s.1 == "." { "A" } else { "X" }
+        cues.push("    { \"start\": $from, \"end\": ${s.0}, \"value\": \"$c\" }")
+        from = s.0
+    }
+    "{\n  \"metadata\": { \"duration\": $from },\n  \"mouthCues\": [\n${std.text.join(cues, ",\n")}\n  ]\n}\n"
+}
+
+pub fn lips_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Err, std.sys.IoError } {
+    if args.len() != 3 || !args[1].lower().ends_with(".wav") || !args[2].lower().ends_with(".json") { fail Err { msg: "usage: lips line.wav cues.json" } }
+    let (x, rate) = lips_wav(std.sys.Fs.read(args[1])?)?
+    let cues = lips_cues(x, rate)
+    std.sys.write_text(args[2], cues)?
+    std.sys.Stdio.write_out("${args[2]}: ${cues.split("\"value\"").len() - 1} cues, ${x.len().to_f32() / rate} s\n")?
+}
+
+// A WAV of 16 bits.
+priv fn lips_file(x: [f32], rate: u32, chans: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(44 + x.len() * 2 * chans.to_u64())
+    let size = (x.len() * 2 * chans.to_u64()).to_u32()
+    b.push_str("RIFF"); b.push_u32_le(36 + size); b.push_str("WAVEfmt "); b.push_u32_le(16)
+    b.push_u16_le(1); b.push_u16_le(chans); b.push_u32_le(rate); b.push_u32_le(rate * chans.to_u32() * 2); b.push_u16_le(chans * 2); b.push_u16_le(16)
+    b.push_str("data"); b.push_u32_le(size)
+    for v in x {
+        let i = (v * 32767.0).to_i64()
+        let u = (if i < 0 { i + 65536 } else { i }).to_u32()
+        for _ in 0..chans { b.push_byte((u & 255).to_u8()); b.push_byte((u >> 8).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Shape `k` of two in a clip at a moment.
+priv fn lips_at(c: Clip, t: f32, k: u64) -> f32 { c.weights[(t / c.seconds * (c.weights.len() / 2 - 1).to_f32()).to_u64() * 2 + k] }
+
+priv fn lips_refused(b: [u8]) -> bool {
+    let _ = lips_wav(b) catch { Err { .. } => return true }
+    false
+}
+
+test "lips: vowels of other voices, pitches and sample rates are told apart" {
+    let right: u64 = 0
+    let all: u64 = 0
+    // none of these voices is one of the stored ones
+    for v in [(95.0f32, 0.96f32, 16000u32, 1u16), (130.0, 1.04, 44100, 2), (185.0, 1.12, 48000, 1), (240.0, 1.24, 22050, 2)] { for s in ["A", "I", "U", "E", "O", "S"] {
+        let (x, rate) = lips_wav(lips_file(lips_say(s, v.0, v.1, v.2.to_f32(), 0.5, 99), v.2, v.3))?
+        assert rate == v.2.to_f32() && (x.len().to_f32() / rate - 0.5).abs() < 0.001
+        let long: f32 = 0.0
+        let from: f32 = 0.0
+        for c in lips_sounds(x, rate) { if c.1 == s { long += c.0 - from }; from = c.0 }
+        all += 1
+        if long > 0.4 { right += 1 }
+    } }
+    assert all == 24 && right >= 23
+}
+
+test "lips: a word with pauses gives its cues at the right times, also when quiet, and the clip moves the jaw" {
+    let quiet: Vec<f32> = Vec.filled(4800, 0.0)
+    let closed: Vec<f32> = Vec.filled(1280, 0.0)
+    let x = quiet.clone()
+    for p in [("A", 0.3f32), ("", 0.0), ("I", 0.3), ("S", 0.2), ("U", 0.3)] {
+        if p.0 == "" { for v in closed { x.push(v) } } else { for v in lips_say(p.0, 140.0, 1.05, 16000.0, p.1, 3) { x.push(v) } }
+    }
+    for v in quiet { x.push(v) }
+    for loud in [1.0f32, 0.05] {
+        let y = x.clone()
+        for i in 0..y.len() { y[i] *= loud }
+        let got = lips_sounds(y, 16000.0)
+        let want = [(0.3f32, "-"), (0.6, "A"), (0.68, "."), (0.98, "I"), (1.18, "S"), (1.48, "U"), (1.78, "-")]
+        assert got.len() == want.len()
+        for i in 0..want.len() { assert got[i].1 == want[i].1 && (got[i].0 - want[i].0).abs() < 0.035 }
+        let shapes: Vec<Morph> = [Morph { name: "jawOpen", at: [], by: [] }, Morph { name: "mouthPucker", at: [], by: [] }]
+        let clip = speech_clip(lips_cues(y, 16000.0), shapes)?
+        assert lips_at(clip, 0.45, 0) > 0.8 && lips_at(clip, 0.15, 0) < 0.01 && lips_at(clip, 0.64, 0) < 0.2 && lips_at(clip, 1.3, 1) > 0.75 && lips_at(clip, 0.8, 1) < 0.01
+    }
+}
+
+test "lips: silence, noise floors and broken files" {
+    let none: Vec<f32> = Vec.filled(16000, 0.0)
+    for s in lips_sounds(none, 16000.0) { assert s.1 == "-" }
+    let soft: Vec<f32> = []
+    for i in 0..16000 { soft.push((rnd(i, 4) - 0.5) * 0.002) }
+    for s in lips_sounds(soft, 16000.0) { assert s.1 == "-" }
+    let good = lips_file([0.5, -0.5, 1.0, -1.0], 16000, 1)
+    let (x, _) = lips_wav(good)?
+    assert x.len() == 4 && (x[1] + 0.5).abs() < 0.001 && x[3] < -0.99
+    assert lips_refused([]) && lips_refused(good[0..30]) && lips_refused(good[0..44]) && lips_refused(lips_file([0.1], 8000, 1))
+    let mp3 = good.clone()
+    mp3[20] = 85
+    assert lips_refused(mp3)
+    // a file cut short gives what is there
+    assert lips_wav(good[0..48])?.0.len() == 2
+}
+
+test "lips: a WAV takes the place of a cue file" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("test_run/lips")?
+        std.sys.Fs.write("test_run/lips/a.wav", lips_file(lips_say("A", 120.0, 1.0, 24000.0, 0.6, 1), 24000, 1))?
+        let shapes: Vec<Morph> = [Morph { name: "jawOpen", at: [], by: [] }, Morph { name: "mouthPucker", at: [], by: [] }]
+        let clips = load_speech("test_run/lips/a.wav", shapes)?
+        assert clips.len() == 1 && (clips[0].seconds - 0.6).abs() < 0.01 && lips_at(clips[0], 0.3, 0) > 0.8
+    }
+}

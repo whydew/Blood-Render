@@ -71,6 +71,10 @@ priv fn speech_clip(raw: str, shapes: [Morph]) -> Clip fails { Err } {
 
 priv fn load_speech(path: str, shapes: [Morph]) -> Vec<Clip> needs { std.sys.Fs } fails { Err, std.sys.IoError } {
     if path == "" { return [] }
+    if path.lower().ends_with(".wav") {
+        let (x, rate) = lips_wav(std.sys.Fs.read(path)?)?
+        return [speech_clip(lips_cues(x,rate),shapes)?]
+    }
     let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
         std.Malformed { .. } => fail Err { msg: "invalid UTF-8 $path" }

@@ -33,12 +33,13 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
     std.sys.Stdio.write_out("  studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]\n")?
     std.sys.Stdio.write_out("  pack-faces <FaceXModel-dir> <faces.bin>\n")?
-    std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin [--cues rhubarb.json]] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]\n")?
+    std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin [--cues rhubarb.json|line.wav]] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]\n")?
     std.sys.Stdio.write_out("  bra list | info <preset> [--json] | score --cut X --body B --side S --strap T --hard H | render <preset> [--out bra.png] [--size 512]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json] | validate file.gltf | validate --samples Models\n")?
     std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..96 (fox)] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
     std.sys.Stdio.write_out("  motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\n  flip reference.png test.png heatmap.png\n")?
+    std.sys.Stdio.write_out("  act in.gltf out.gltf [--over Clip] [--seconds N] [--name Act] [--speech line.wav|cues.json] [--alive SEED] [--look X,Y,Z] [--track points.json] [--hold BONE=X,Y,Z[,FROM,TO]]... [--bend TIP=X,Y,Z[,FROM,TO]]... [--keys MM]\n  clip-sheet file.gltf Clip out.png [--count 1..24 | --times S,S,...] [--yaw DEGREES] [--on body|head] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]] [--size PX]\n  lips line.wav cues.json\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
     std.sys.Stdio.write_out("  edit <file.json>   (interactive REPL session)\n")?
 }
@@ -307,6 +308,9 @@ pub fn main() -> u8 {
             let cmd = args[0]
             if cmd == "fauna" { blood_render.fauna_cli(args.view_of())?; return 0 }
             if cmd == "motion" { blood_render.motion_cli(args.view_of())?; return 0 }
+            if cmd == "lips" { blood_render.lips_cli(args.view_of())?; return 0 }
+            if cmd == "act" { blood_render.act_cli(args.view_of())?; return 0 }
+            if cmd == "clip-sheet" { blood_render.clip_sheet_cli(args.view_of())?; return 0 }
             if cmd == "flip" { blood_render.flip_cli(args.view_of())?; return 0 }
             if cmd == "validate" && args.len() >= 2 && (args[1].ends_with(".gltf") || args[1] == "--samples") {
                 blood_render.validate_cli(args.view_of())?
@@ -1127,7 +1131,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "carry" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin [--cues rhubarb.json]] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin [--cues rhubarb.json|line.wav]] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]" } }
                 let who = ""
                 let given = ""
                 let out = "out"
