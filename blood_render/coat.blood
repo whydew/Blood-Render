@@ -107,12 +107,11 @@ priv fn crowd_down(mut heap: Vec<u32>, mut at: Vec<u32>, w: [f32], len: u64, fro
     }
 }
 
-/// Which way the coat lies at a place on the skin. `side` from -0.5 to 0.5 is a hair's own share of disorder.
-/// The one place to change when a smooth field of directions takes over.
-priv fn coat_flow(p: Vec3, normal: Vec3, side: f32) -> Vec3 {
-    let _ = p
-    let flow = v3(-1.0, side * 0.4, -0.35)
-    v_sub(flow, v_scale(normal, v_dot(flow, normal)))
+/// Both strands and shells use the skin in their own coordinate system.
+priv fn animal_comb(m: Mesh) -> CoatField {
+    let nose = m.pos[0]
+    for p in m.pos { if p.x > nose.x { nose = p } }
+    coat_field(m.pos, m.tris, nose, [])
 }
 
 priv fn coat_held(h: [Held; 3], w: [f32; 3], bones: u64) -> Held {
@@ -134,6 +133,7 @@ priv fn coat_grow(f: Fused, n: u64, mask: Image) -> Coat {
         sums.push(total)
     }
     if n == 0 || total <= 0.0 { return out }
+    let field = animal_comb(m)
     // four times as many as wanted to choose from
     let tries: Vec<(u32, f32, f32)> = []
     let pts: Vec<Vec3> = []
@@ -169,7 +169,8 @@ priv fn coat_grow(f: Fused, n: u64, mask: Image) -> Coat {
             long = long * mask.data[px + 1].to_f32() / 128.0
             angle = (mask.data[px + 2].to_f32() - 128.0) * 0.024543693
         }
-        let way = v_norm(coat_flow(pts[i], nrm, rnd(i, 907) - 0.5))
+        let way = coat_at(field, pts[i], nrm)
+        angle += (rnd(i, 907) - 0.5) * 0.4
         let comb = v_add(v_scale(way, angle.cos()), v_scale(v_cross(nrm, way), angle.sin()))
         let p = pts[i]
         out.pts.push(p)
@@ -396,6 +397,8 @@ priv fn coat_shells(f: Fused, step: f32, scale: f32) -> (Animal, u64, u64, Vec<u
     }
     let furry: [bool] = [f.fur[t.a.to_u64()] > 0.0 && f.fur[t.b.to_u64()] > 0.0 && f.fur[t.c.to_u64()] > 0.0 for t in m.tris]
     let made: Map<(u32, i32, i32, i32), u32> = Map.new<(u32, i32, i32, i32), u32>()
+    let field = animal_comb(m)
+    let ways = [coat_at(field, m.pos[i], m.nrm[i]) for i in 0..m.pos.len()]
     for layer in 0..SHELLS {
         let high = layer.to_f32() / SHELLS.to_f32()
         made.clear()
@@ -417,7 +420,7 @@ priv fn coat_shells(f: Fused, step: f32, scale: f32) -> (Animal, u64, u64, Vec<u
                 if made.lookup(key) is .Some(old) { got[c] = old; continue }
                 let q = ids[c].to_u64()
                 let long = 0.03 * scale * f.fur[q]
-                let comb = coat_flow(m.pos[q], m.nrm[q], 0.0)
+                let comb = ways[q]
                 let e = flat(m.pos[q], axis)
                 let u = ((layer % 4 * side + 1).to_f32() + (e.0 / tile - cu) * px.to_f32()) / w.to_f32()
                 let v = ((layer / 4 * side + 1).to_f32() + (e.1 / tile - cv) * px.to_f32()) / h.to_f32()

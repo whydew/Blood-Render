@@ -430,6 +430,7 @@ pub fn bend_ways(t: Topo, g: Tangents) -> Vec<(f64, f64)> {
 
 /// Which way hair lies, everywhere on a body.
 pub struct CoatField {
+    reach: f32
     pub skin: Topo          // the surface the directions belong to
     pub way: Vec<Vec3>      // one a point, unit length
     near: Nearby
@@ -444,7 +445,7 @@ pub fn coat_field(pos: [Vec3], tris: [Tri], nose: Vec3, strokes: [(Vec3, Vec3)])
     let t = coat_skin(pos, tris)
     let near = flow_near(t)
     let n = t.pos.len()
-    if t.mat.len() == 0 { return CoatField { skin: t, way: [], near } }
+    if t.mat.len() == 0 { return CoatField { skin: t, way: [], near, reach: 0.0 } }
     // every part starts where it is nearest to the nose
     let part = topo_parts(t)
     let start: Vec<(f32, u32)> = Vec.filled(part.1, (std.f32.INFINITY, 0))
@@ -513,15 +514,13 @@ pub fn coat_field(pos: [Vec3], tris: [Tri], nose: Vec3, strokes: [(Vec3, Vec3)])
             delta[i] = 0.0
         }
     }
-    CoatField { way: [way_of(g, i, a[i]) for i in 0..n], skin: t, near }
+    CoatField { way: [way_of(g, i, a[i]) for i in 0..n], skin: t, near, reach: size.to_f32() * 0.05 }
 }
 
 /// The way a hair lies that grows at `p` where the skin faces `normal`: unit length, at right angles to `normal`.
 pub fn coat_at(c: CoatField, p: Vec3, normal: Vec3) -> Vec3 {
     let n = v_norm(normal)
-    let b = topo_bounds(c.skin)
-    let size = v_len(v_sub(b.1, b.0))
-    let hit = nearest_facing(c.near, p, size * 0.05, n, 0.2) ?? (nearest_spot(c.near, p, 1e9) ?? { return n_side(n) })
+    let hit = nearest_facing(c.near, p, c.reach, n, 0.2) ?? (nearest_spot(c.near, p, 1e9) ?? { return n_side(n) })
     let e = [(hit.tri.a, hit.w.x), (hit.tri.b, hit.w.y), (hit.tri.c, hit.w.z)]
     let sum = v3(0.0, 0.0, 0.0)
     let best = 0u64
