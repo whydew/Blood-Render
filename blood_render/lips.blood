@@ -374,7 +374,7 @@ test "lips: a word with pauses gives its cues at the right times, also when quie
         for i in 0..want.len() { assert got[i].1 == want[i].1 && (got[i].0 - want[i].0).abs() < 0.035 }
         let shapes: Vec<Morph> = [Morph { name: "jawOpen", at: [], by: [] }, Morph { name: "mouthPucker", at: [], by: [] }]
         let clip = speech_clip(lips_cues(y, 16000.0), shapes)?
-        assert lips_at(clip, 0.45, 0) > 0.8 && lips_at(clip, 0.15, 0) < 0.01 && lips_at(clip, 0.64, 0) < 0.2 && lips_at(clip, 1.3, 1) > 0.75 && lips_at(clip, 0.8, 1) < 0.01
+        assert (lips_at(clip, 0.45, 0) - 0.42).abs() < 0.01 && lips_at(clip, 0.15, 0) < 0.01 && lips_at(clip, 0.64, 0) < 0.2 && lips_at(clip, 1.3, 1) > 0.75 && lips_at(clip, 0.8, 1) < 0.01
     }
 }
 
@@ -401,6 +401,6 @@ test "lips: a WAV takes the place of a cue file" {
         std.sys.Fs.write("test_run/lips/a.wav", lips_file(lips_say("A", 120.0, 1.0, 24000.0, 0.6, 1), 24000, 1))?
         let shapes: Vec<Morph> = [Morph { name: "jawOpen", at: [], by: [] }, Morph { name: "mouthPucker", at: [], by: [] }]
         let clips = load_speech("test_run/lips/a.wav", shapes)?
-        assert clips.len() == 1 && (clips[0].seconds - 0.6).abs() < 0.01 && lips_at(clips[0], 0.3, 0) > 0.8
+        assert clips.len() == 1 && (clips[0].seconds - 0.6).abs() < 0.01 && (lips_at(clips[0], 0.3, 0) - 0.42).abs() < 0.01
     }
 }

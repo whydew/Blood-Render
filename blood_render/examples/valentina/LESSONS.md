@@ -8,6 +8,7 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 
 | What you see | Cause | Fix | Where |
 |---|---|---|---|
+| Vowels look like yawns and the lower lip rises toward the nose on closed sounds | Speech drives the full face shapes too far | Keep the widest vowel at 42% jaw opening and lip closure at 10% on the fitted Maya test | `mouth_weight` in `speech.blood` |
 | A captured walk floats towards its end and feet stop planting | The capture's floor is not level, ankles creep up by 5 to 9 cm | Measure foot height from the lowest foot within half a second, not from the lowest of the clip | `floor_level` in `perform.blood` |
 | The toe of a swinging foot goes 5 cm into the next step | Only the ankle was kept clear of the ground | Test heel, ball and toe | `sunk` in `perform.blood` |
 | Captured arms cross the body or the person walks backwards | Captures rest in a T-pose and face +Z with their left at +X. Blood rests with arms down, facing +Y with its left at -X | Carry world turns over from limb direction to limb direction, and turn the axes when the left leg is at +X | `capture_clip` in `perform_bvh.blood` |

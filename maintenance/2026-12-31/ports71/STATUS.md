@@ -17,7 +17,8 @@ Branch t3/port-71-repos, stacked on t3/find-renderer-repos-additions (PR #21). T
 
 ## To do at integration
 
-- Speech opens the mouth too far: `mouth_weight` in `speech.blood` gives cue D 0.85 of `jawOpen`, close to a full yawn, and the chin bulges. Lower the jaw weights, adjust the tests in `act.blood`/`speech.blood`, render a speaking head again.
+- Resumed the five Wilsonart checkouts after the account limit. The old PC lacks Blood, so the Windows toolchain runs the checks.
+- Reduced speech jaw and closure weights. All 134 renderer tests pass uncached. Fitted Maya before and after in `assets/pr/t3/port-71-repos/speech.jpg` (D to A, 0.2, 0.7 and 0.9 s).
 - Join the coat direction from `flow` to the animals.
-- README Modules rows: outdoors (see outdoors.md), eight from meshes.md, nine from animation.md, and later packages.
-- Sunlit scenes: look at bright dots with the new samples against the old program at equal looks; relative squared error there rose from 25 to 88-199.
+- README modules listed for wave one. Add wave two as it lands.
+- Compared garden at 420 px, 16 looks, clean=0 in `assets/pr/t3/port-71-repos/sun.jpg` (old left). Both noisy in shadow, no obvious new clusters of bright dots. The linear error outliers in rendering.md remain unresolved.

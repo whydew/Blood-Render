@@ -249,7 +249,7 @@ test "act: a walking person looks, blinks, speaks and holds on, and the feet sta
             assert turn_yaw(world[BONE_HEAD]) > 0.02
             if t < 0.6 { jaw = std.f32.max(jaw, b.2[0]) }
         }
-        assert jaw > 0.8
+        assert jaw > 0.41 && jaw < 0.43
         // standing, a hand on a rail for a while; then everything is thinned and still passes
         act_cli(["act", "$dir/out.gltf", "$dir/rail.gltf", "--name", "Rail", "--seconds", "2", "--hold", "hand_r=0.35,0.35,1.05,0.5,1.5"])?
         let q = reel_open("$dir/rail.gltf")?

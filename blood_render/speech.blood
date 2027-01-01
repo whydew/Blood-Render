@@ -4,12 +4,12 @@ namespace blood_render
 priv fn mouth_weight(shape: str, cue: str) -> f32 {
     if cue == "X" { return 0.0 }
     if shape == "jawOpen" {
-        if cue == "D" { return 0.85 }
-        if cue == "C" { return 0.52 }
-        if cue == "E" || cue == "H" { return 0.32 }
-        if cue == "B" || cue == "F" || cue == "G" { return 0.12 }
+        if cue == "D" { return 0.42 }
+        if cue == "C" { return 0.28 }
+        if cue == "E" || cue == "H" { return 0.18 }
+        if cue == "B" || cue == "F" || cue == "G" { return 0.07 }
     }
-    if shape == "mouthClose" && cue == "A" { return 0.65 }
+    if shape == "mouthClose" && cue == "A" { return 0.10 }
     if shape.starts_with("mouthStretch") && cue == "B" { return 0.45 }
     if shape == "mouthFunnel" && cue == "E" { return 0.7 }
     if shape == "mouthPucker" && cue == "F" { return 0.8 }
@@ -88,6 +88,7 @@ test "glTF loops, strides, held poses and Rhubarb weights round trip" {
     let m = Mesh { pos: [zero,v3(1.0,0.0,0.0),v3(0.0,1.0,0.0)], nrm: Vec.filled(3,v3(0.0,0.0,1.0)), uv: Vec.filled(3,(0.0,0.0)), tris: [Tri { a: 0, b: 1, c: 2, mat: 0 }] }
     let mats: Vec<GltfMaterial> = [GltfMaterial { name: "face", r: 1.0, g: 1.0, b: 1.0, rough: 0.5, color: "", normal: "", metal: false, cut: false }]
     let shapes: Vec<Morph> = [Morph { name: "jawOpen", at: [0], by: [v3(0.0,0.0,-1.0)] }, Morph { name: "mouthPucker", at: [], by: [] }]
+    assert mouth_weight("mouthClose","A") == 0.10 && mouth_weight("jawOpen","A") == 0.0
     let speech = speech_clip("{\"mouthCues\":[{\"start\":0,\"end\":0.5,\"value\":\"D\"},{\"start\":0.5,\"end\":1,\"value\":\"F\"}]}",shapes)?
     let clips: Vec<Clip> = [speech]
     for name in ["Idle","Stride","Sit"] {
@@ -104,7 +105,7 @@ test "glTF loops, strides, held poses and Rhubarb weights round trip" {
         assert (motion_pose(path,"Stride",0.999,1.0)?.0.pos[0].x-0.999).abs() < 0.0001
         assert (motion_pose(path,"Stride",1.0,1.0)?.0.pos[0].x-1.0).abs() < 0.0001
         assert (motion_pose(path,"Sit",1.0,1.0)?.0.pos[0].z+0.4).abs() < 0.0001
-        assert (motion_pose(path,"Speech",0.5,1.0)?.0.pos[0].z+0.485).abs() < 0.001
-        assert (motion_pose(path,"Speech",1.0,1.0)?.0.pos[0].z+0.12).abs() < 0.001
+        assert (motion_pose(path,"Speech",0.5,1.0)?.0.pos[0].z+0.245).abs() < 0.001
+        assert (motion_pose(path,"Speech",1.0,1.0)?.0.pos[0].z+0.07).abs() < 0.001
     }
 }

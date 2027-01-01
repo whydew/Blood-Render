@@ -329,6 +329,39 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | File | Purpose |
 |---|---|
 | `main.blood` | The commands |
+| `act.blood` | Add gestures, gaze, speech and IK targets to glTF clips |
+| `chain.blood` | Joint limits and chain bending |
+| `clipsheet.blood` | Pose strips with bones and contact marks |
+| `ik.blood` | Whole-body inverse kinematics |
+| `keys.blood` | Reduce animation keys within a motion tolerance |
+| `life.blood` | Blinks, glances and idle gestures |
+| `lips.blood` | Speech cues from WAV audio |
+| `reel.blood` | Read and sample exported animation tracks |
+| `track.blood` | Pose and face controls from landmarks |
+| `mesh_tool.blood` | OBJ mesh commands and options |
+| `topo.blood` | Mesh adjacency and boundaries |
+| `remesh.blood` | Even out triangles, smooth and fill holes |
+| `field.blood` | Signed distance grids and surface fusion |
+| `poisson.blood` | Reconstruct surfaces from oriented points |
+| `subdivide.blood` | Catmull-Clark subdivision with creases |
+| `levels.blood` | Progressive mesh detail levels |
+| `delaunay.blood` | Triangulate points and outlines with holes |
+| `even.blood` | Stratified rendering samples |
+| `panels.blood` | Rectangular studio lights |
+| `studio_quick.blood` | Skin blur and noise masks for small previews |
+| `skills/place/engine/atmosphere.blood` | Sky, sunlight and aerial haze |
+| `skills/place/engine/erosion.blood` | Terrain erosion and stream paths |
+| `skills/place/engine/noise.blood` | Terrain noise and fractals |
+| `skills/place/engine/flora.blood` | Branching plants |
+| `skills/place/engine/meadow.blood` | Grass and wind |
+| `skills/place/engine/water.blood` | Pond and ocean waves |
+| `skills/place/engine/deform.blood` | Bend, twist, taper and bulge |
+| `skills/place/engine/fasteners.blood` | Metric hardware and gears |
+| `skills/place/engine/fracture.blood` | Closed fragments with coloured interiors |
+| `skills/place/engine/solids_split.blood` | Boolean cuts on concave solids |
+| `skills/place/engine/voronoi.blood` | Stone paving and walls |
+| `skills/place/engine/openpbr.blood` | Coat, fuzz, metal and glass |
+| `skills/place/engine/even.blood` | Sampling for the Place path tracer |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
 | `fauna_motion.blood` | Gaits, turns, flight, swimming, crawling and springy tails and ears |
 | `perform_bvh.blood` | BVH motion capture onto the 17-bone person |
