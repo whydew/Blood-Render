@@ -308,6 +308,7 @@ pub fn main() -> u8 {
             if cmd == "fauna" { blood_render.fauna_cli(args.view_of())?; return 0 }
             if cmd == "motion" { blood_render.motion_cli(args.view_of())?; return 0 }
             if cmd == "flip" { blood_render.flip_cli(args.view_of())?; return 0 }
+            if cmd == "mesh" { blood_render.mesh_cli(args.view_of())?; return 0 }
             if cmd == "validate" && args.len() >= 2 && (args[1].ends_with(".gltf") || args[1] == "--samples") {
                 blood_render.validate_cli(args.view_of())?
                 return 0

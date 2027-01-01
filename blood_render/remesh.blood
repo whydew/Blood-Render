@@ -1,0 +1,979 @@
+namespace blood_render
+
+// Even triangles, closed holes and smooth surfaces.
+//
+// Ported from pmp-library, github.com/pmp-library/pmp-library at 2e24fdd (src/pmp/algorithms/remeshing.cpp,
+// hole_filling.cpp, fairing.cpp, smoothing.cpp), MIT licence, Copyright (C) 2011-2026 the Polygon Mesh Processing Library
+// developers, Copyright (C) 2001-2005 by Computer Graphics Group, RWTH Aachen.
+// Changed: conjugate gradients in place of Eigen's factorisation. Long edges are cut longest first. Points on borders and sharp lines slide along them and
+// are put back on the original line, corners of a border stay, folds that turn a triangle over are refused, and a point is
+// put back on the side of the surface it faces, so thin parts keep their two sides. Left out: edge lengths that follow
+// curvature, and a selection of points to work on.
+
+// ---- Differences between neighbours ----
+
+/// Cotangent weights between neighbouring points: how much a value spreads along every edge. Point i owns the entries
+/// first[i] .. first[i + 1] of `to` and `w`; a neighbour comes twice, once for each triangle beside the edge.
+pub struct Cotans {
+    pub first: Vec<u32>
+    pub to: Vec<u32>
+    pub w: Vec<f64>
+    pub mass: Vec<f64>      // a third of the area round each point
+}
+
+pub fn cotan_weights(t: Topo) -> Cotans {
+    let n = t.pos.len()
+    let first: Vec<u32> = Vec.filled(n + 1, 0)
+    for h in 0..t.v.len() {
+        if t.v[h] == NO_HALF { continue }
+        first[t.v[h].to_u64() + 1] += 1
+        first[topo_to(t, h.to_u32()).to_u64() + 1] += 1
+    }
+    for i in 1..=n { first[i] += first[i - 1] }
+    let at = first.clone()
+    let s = Cotans { to: Vec.filled(first[n].to_u64(), 0), w: Vec.filled(first[n].to_u64(), 0.0), mass: Vec.filled(n, 0.0), first }
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        let area = len64(topo_area2(t, f)) * 0.5
+        for k in 0..3 {
+            let h = (f * 3 + k).to_u32()
+            let a = t.v[h.to_u64()]
+            let b = topo_to(t, h)
+            let c = t.pos[t.v[topo_prev(h).to_u64()].to_u64()]
+            let along = dot64(v_sub(t.pos[a.to_u64()], c), v_sub(t.pos[b.to_u64()], c))
+            // needles would otherwise swamp everything else
+            let w = std.f64.clamp(0.25 * along / std.f64.max(area, 1e-300), -50.0, 50.0)
+            for e in [(a, b), (b, a)] {
+                let i = e.0.to_u64()
+                s.to[at[i].to_u64()] = e.1
+                s.w[at[i].to_u64()] = w
+                at[i] += 1
+            }
+            s.mass[a.to_u64()] += area / 3.0
+        }
+    }
+    s
+}
+
+priv fn dot64(a: Vec3, b: Vec3) -> f64 { a.x.to_f64() * b.x.to_f64() + a.y.to_f64() * b.y.to_f64() + a.z.to_f64() * b.z.to_f64() }
+priv fn len64(a: Vec3) -> f64 { dot64(a, a).sqrt() }
+
+/// How far the value at every point is from its neighbours': sum of w (x[i] - x[j]). Zero or more when summed with x.
+pub fn cotan_apply(s: Cotans, x: [f64], mut out: Vec<f64>) {
+    for i in 0..s.mass.len() {
+        let sum: f64 = 0.0
+        for q in s.first[i]..s.first[i + 1] { sum += s.w[q.to_u64()] * (x[i] - x[s.to[q.to_u64()].to_u64()]) }
+        out[i] = sum
+    }
+}
+
+/// Solve A x = b for an A that is symmetric and never negative, given as a function, from the `x` handed in.
+/// `scale` is about the diagonal of A. Rows where `free` is false are left alone: A must ignore them.
+/// Gives the number of rounds. Conjugate gradients.
+pub fn solve_even(b: [f64], scale: [f64], free: [bool], mut x: Vec<f64>, most: u64, close: f64, a: ([f64], mut Vec<f64>) -> ()) -> u64 {
+    let n = b.len()
+    let r: Vec<f64> = Vec.filled(n, 0.0)
+    a(x, mut r)
+    let p: Vec<f64> = Vec.filled(n, 0.0)
+    let z: Vec<f64> = Vec.filled(n, 0.0)
+    let q: Vec<f64> = Vec.filled(n, 0.0)
+    let rz: f64 = 0.0
+    let size: f64 = 0.0
+    for i in 0..n {
+        if !free[i] { r[i] = 0.0; continue }
+        r[i] = b[i] - r[i]
+        z[i] = r[i] / scale[i]
+        p[i] = z[i]
+        rz += r[i] * z[i]
+        size += b[i] * b[i] / scale[i]
+    }
+    let goal = close * close * std.f64.max(size, rz)
+    for round in 0..most {
+        if rz <= goal || rz <= 1e-300 { return round }
+        a(p, mut q)
+        let pq: f64 = 0.0
+        for i in 0..n { if free[i] { pq += p[i] * q[i] } }
+        if pq <= 0.0 { return round }
+        let step = rz / pq
+        let next: f64 = 0.0
+        for i in 0..n {
+            if !free[i] { continue }
+            x[i] += step * p[i]
+            r[i] -= step * q[i]
+            z[i] = r[i] / scale[i]
+            next += r[i] * z[i]
+        }
+        for i in 0..n { if free[i] { p[i] = z[i] + next / rz * p[i] } }
+        rz = next
+    }
+    most
+}
+
+priv fn axis64(p: Vec3, k: u64) -> f64 { (if k == 0 { p.x } else if k == 1 { p.y } else { p.z }).to_f64() }
+
+// ---- Smoothing ----
+
+/// Smooth away bumps smaller than about `over` (in the unit of the points). Borders stay. Each closed part keeps its
+/// middle and its area. The implicit smoothing of pmp-library: one large step that cannot overshoot.
+pub fn smooth_surface(mut t: Topo, over: f32) {
+    if t.mat.len() == 0 || over <= 0.0 { return }
+    let s = cotan_weights(t)
+    let n = t.pos.len()
+    let before = part_sizes(t)
+    let step = over.to_f64() * over.to_f64()
+    let free: Vec<bool> = Vec.with_capacity(n)
+    let scale: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        free.push(t.out[i] != NO_HALF && !topo_on_border(t, i.to_u32()))
+        let d = s.mass[i]
+        for q in s.first[i]..s.first[i + 1] { d += step * std.f64.max(0.0, s.w[q.to_u64()]) }
+        scale.push(std.f64.max(d, 1e-300))
+    }
+    let was = t.pos.clone()
+    let put: Vec<Vec<f64>> = []
+    for k in 0..3 {
+        // solve for the change, which is zero where points are held
+        let x: Vec<f64> = [axis64(p, k) for p in was]
+        let b: Vec<f64> = Vec.filled(n, 0.0)
+        cotan_apply(s, x, mut b)
+        for i in 0..n { b[i] = -step * b[i] }
+        let d: Vec<f64> = Vec.filled(n, 0.0)
+        let _ = solve_even(b, scale, free, mut d, 2000, 1e-7, { y, mut out =>
+            cotan_apply(s, y, mut out)
+            for i in 0..n { out[i] = s.mass[i] * y[i] + step * out[i] }
+        })
+        for i in 0..n { d[i] += x[i] }
+        put.push(d)
+    }
+    for i in 0..n { if free[i] { t.pos[i] = v3(put[0][i].to_f32(), put[1][i].to_f32(), put[2][i].to_f32()) } }
+    let after = part_sizes(t)
+    let moved: Vec<bool> = Vec.filled(n, false)
+    for h in 0..t.v.len() {
+        if t.v[h] == NO_HALF { continue }
+        let i = t.v[h].to_u64()
+        let g = before.part[h / 3].to_u64()
+        if moved[i] || before.open[g] || after.area[g] <= 0.0 { continue }
+        moved[i] = true
+        let grow = (before.area[g] / after.area[g]).sqrt().to_f32()
+        t.pos[i] = v_add(before.mid[g], v_scale(v_sub(t.pos[i], after.mid[g]), grow))
+    }
+}
+
+priv struct PartSizes { part: Vec<u32>, area: Vec<f64>, mid: Vec<Vec3>, open: Vec<bool> }
+
+priv fn part_sizes(t: Topo) -> PartSizes {
+    let p = topo_parts(t)
+    let s = PartSizes { part: p.0, area: Vec.filled(p.1, 0.0), mid: [], open: Vec.filled(p.1, false) }
+    let sum: Vec<f64> = Vec.filled(p.1 * 3, 0.0)
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        let g = s.part[f].to_u64()
+        let a = len64(topo_area2(t, f)) * 0.5
+        s.area[g] += a
+        for k in 0..3 {
+            if t.opp[f * 3 + k] == NO_HALF { s.open[g] = true }
+            for x in 0..3 { sum[g * 3 + x] += a / 3.0 * axis64(t.pos[t.v[f * 3 + k].to_u64()], x) }
+        }
+    }
+    for g in 0..p.1 {
+        let w = 1.0 / std.f64.max(s.area[g], 1e-300)
+        s.mid.push(v3((sum[g * 3] * w).to_f32(), (sum[g * 3 + 1] * w).to_f32(), (sum[g * 3 + 2] * w).to_f32()))
+    }
+    s
+}
+
+// ---- Even triangles ----
+
+const LINE_FREE: u8 = 0
+const LINE_ON: u8 = 1       // on a border or a sharp line
+const LINE_FIXED: u8 = 2    // where lines meet, end or turn a corner
+
+/// A mesh being made even.
+priv struct Even {
+    t: Topo
+    sharp: Vec<bool>        // per half-edge; the same on both sides. Borders count as sharp without being marked
+    hold: Vec<u8>           // per point, LINE_*
+    nrm: Vec<Vec3>          // per point
+    was: Option<Was>        // where points must lie. Without it marked edges are not cut either (the edges round a hole)
+    from: u64               // half-edges before this one are left alone
+}
+
+/// The surface a mesh came from.
+priv struct Was {
+    nrm: Vec<Vec3>          // three a triangle, even within what sharp lines bound
+    near: Nearby            // its triangles carry their own number as material
+    lines: Option<Nearby>   // its borders and sharp lines, as triangles without width
+    reach: f32
+}
+
+priv fn even_line(e: Even, h: u32) -> bool { e.sharp[h.to_u64()] || e.t.opp[h.to_u64()] == NO_HALF }
+
+/// Half-edges whose two triangles turn by more than `turn` degrees or differ in material.
+pub fn sharp_halves(t: Topo, turn: f32) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(t.v.len(), false)
+    let least = (turn * 0.017453293).cos().to_f64()
+    for h in 0..t.v.len() {
+        let o = t.opp[h]
+        if t.v[h] == NO_HALF || o == NO_HALF { continue }
+        let f = h / 3
+        let g = (o / 3).to_u64()
+        if t.mat[f] != t.mat[g] { out[h] = true; continue }
+        let a = topo_area2(t, f)
+        let b = topo_area2(t, g)
+        let l = len64(a) * len64(b)
+        if l > 0.0 && dot64(a, b) < least * l { out[h] = true }
+    }
+    out
+}
+
+priv fn even_of(move t: Topo, edge: f32, turn: f32) -> Even {
+    let sharp = sharp_halves(t, turn)
+    let hold: Vec<u8> = Vec.filled(t.pos.len(), LINE_FREE)
+    let ring: Vec<u32> = []
+    let segs: Vec<Tri> = []
+    for i in 0..t.pos.len() {
+        let open = topo_ring(t, i.to_u32(), mut ring)
+        let ends: Vec<u32> = []
+        for h in ring { if sharp[h.to_u64()] || t.opp[h.to_u64()] == NO_HALF { ends.push(topo_to(t, h)) } }
+        if open && ring.len() > 0 { ends.push(t.v[topo_prev(ring[ring.len() - 1]).to_u64()]) }
+        for b in ends { if b > i.to_u32() { segs.push(Tri { a: i.to_u32(), b, c: b, mat: 0 }) } }
+        if ends.len() == 0 { continue }
+        hold[i] = LINE_FIXED
+        if ends.len() == 2 {
+            let x = v_norm(v_scale(v_sub(t.pos[ends[0].to_u64()], t.pos[i]), 1.0 / edge))
+            let y = v_norm(v_scale(v_sub(t.pos[ends[1].to_u64()], t.pos[i]), 1.0 / edge))
+            // a line that turns by less than 45 degrees runs on
+            if v_dot(x, y) < -0.7071 { hold[i] = LINE_ON }
+        }
+    }
+    let corner: Vec<Vec3> = Vec.filled(t.v.len(), v3(0.0, 0.0, 0.0))
+    let numbered: Vec<Tri> = []
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        numbered.push(Tri { a: t.v[f * 3], b: t.v[f * 3 + 1], c: t.v[f * 3 + 2], mat: f.to_u32() })
+        for k in 0..3 { corner[f * 3 + k] = corner_normal(t, sharp, (f * 3 + k).to_u32()) }
+    }
+    let nrm = topo_normals(t)
+    let b = topo_bounds(t)
+    let reach = v_len(v_sub(b.1, b.0))
+    let was = Was { nrm: corner, near: nearby(t.pos, numbered, edge), lines: if segs.len() > 0 { .Some(nearby(t.pos, segs, edge)) } else { .None }, reach }
+    Even { sharp, hold, was: .Some(was), nrm, t, from: 0 }
+}
+
+/// Normal at the start of `h`, from the triangles round it up to the next sharp lines.
+priv fn corner_normal(t: Topo, sharp: [bool], h: u32) -> Vec3 {
+    let sum = topo_area2(t, (h / 3).to_u64())
+    let at = h
+    while true {
+        let o = t.opp[at.to_u64()]
+        if o == NO_HALF || sharp[at.to_u64()] { break }
+        at = topo_next(o)
+        if at == h { break }
+        sum = v_add(sum, topo_area2(t, (at / 3).to_u64()))
+    }
+    if at != h || t.opp[h.to_u64()] == NO_HALF || sharp[h.to_u64()] {
+        at = h
+        while true {
+            let p = topo_prev(at)
+            let o = t.opp[p.to_u64()]
+            if o == NO_HALF || sharp[p.to_u64()] || o == h { break }
+            at = o
+            sum = v_add(sum, topo_area2(t, (at / 3).to_u64()))
+        }
+    }
+    let l = len64(sum).to_f32()
+    if l > 0.0 { v_scale(sum, 1.0 / l) } else { sum }
+}
+
+priv fn topo_bounds(t: Topo) -> (Vec3, Vec3) {
+    let lo = v3(1e30, 1e30, 1e30)
+    let hi = v3(-1e30, -1e30, -1e30)
+    for i in 0..t.pos.len() {
+        if t.out[i] == NO_HALF { continue }
+        let p = t.pos[i]
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    }
+    (lo, hi)
+}
+
+/// Put a point back on the input surface (on its line, for a point on one).
+priv fn even_settle(mut e: Even, i: u64) {
+    let .Some(was) = e.was else { return }
+    let p = e.t.pos[i]
+    if e.hold[i] == LINE_FIXED { return }
+    if e.hold[i] == LINE_ON {
+        if was.lines is .Some(l) { let s = nearest_spot(l, p, was.reach); if s is .Some(q) { e.t.pos[i] = q.p } }
+        return
+    }
+    // the side it faces comes first: the other side of an ear may be nearer
+    let spot = nearest_facing(was.near, p, was.reach * 0.05, e.nrm[i], 0.2) ?? (nearest_spot(was.near, p, was.reach) ?? { return })
+    e.t.pos[i] = spot.p
+    let c = spot.tri.mat.to_u64() * 3
+    let n = v_add(v_scale(was.nrm[c], spot.w.x), v_add(v_scale(was.nrm[c + 1], spot.w.y), v_scale(was.nrm[c + 2], spot.w.z)))
+    if v_len(n) > 1e-4 { e.nrm[i] = v_norm(n) }
+}
+
+priv fn even_length(t: Topo, h: u32) -> f32 { v_len(v_sub(t.pos[t.v[h.to_u64()].to_u64()], t.pos[topo_to(t, h).to_u64()])) }
+
+priv fn even_split(mut e: Even, most: f32) {
+    let inside_only = e.was is .None
+    // the longest edge first: in any other order large triangles end in splinters
+    for _ in 0..40 {
+        let any = false
+        let long: Vec<(f32, u32)> = []
+        for i in e.from..e.t.v.len() {
+            let h = i.to_u32()
+            let o = e.t.opp[i]
+            if e.t.v[i] == NO_HALF || (o < h && o.to_u64() >= e.from) || (inside_only && e.sharp[i]) { continue }
+            let l = even_length(e.t, h)
+            if l > most { long.push((l, h)) }
+        }
+        long.sort_by_key({ f => f.0.to_bits() ^ 0xffffffff })
+        // those much shorter than the longest may look different once the longest are cut
+        let worth = if long.len() > 0 { long[0].0 * 0.7 } else { 0.0 }
+        for f in long {
+            let h = f.1
+            let i = h.to_u64()
+            let o = e.t.opp[i]
+            if f.0 < worth { any = true; break }
+            if even_length(e.t, h) <= most { continue }
+            let a = e.t.v[i].to_u64()
+            let b = topo_to(e.t, h).to_u64()
+            let line = even_line(e, h)
+            let mark = e.sharp[i]
+            let size = e.t.v.len()
+            let m = topo_split(mut e.t, h, v_scale(v_add(e.t.pos[a], e.t.pos[b]), 0.5)).to_u64()
+            e.hold.push(if line { LINE_ON } else { LINE_FREE })
+            e.nrm.push(v_norm(v_add(e.nrm[a], e.nrm[b])))
+            while e.sharp.len() < e.t.v.len() { e.sharp.push(false) }
+            // the new triangles took the edge after `h` and the edge after its opposite with them
+            for g in [(h, size.to_u32()), (o, size.to_u32() + 3)] {
+                if g.0 == NO_HALF { continue }
+                e.sharp[g.0.to_u64()] = mark
+                e.sharp[g.1.to_u64()] = mark
+                let n = topo_next(g.0).to_u64()
+                e.sharp[(g.1 + 1).to_u64()] = e.sharp[n]
+                e.sharp[n] = false
+            }
+            even_settle(mut e, m)
+            any = true
+        }
+        if !any { break }
+    }
+}
+
+/// Would folding the start of `h` onto its end turn a triangle over or make an edge longer than `most`?
+priv fn even_folds_badly(t: Topo, h: u32, ring: [u32], most: f32) -> bool {
+    let a = t.v[h.to_u64()]
+    let b = topo_to(t, h)
+    let q = t.pos[b.to_u64()]
+    for x in ring {
+        let c = topo_to(t, x)
+        let d = t.v[topo_prev(x).to_u64()]
+        let pc = t.pos[c.to_u64()]
+        let pd = t.pos[d.to_u64()]
+        if c != b && v_len(v_sub(pc, q)) > most { return true }
+        if d != b && v_len(v_sub(pd, q)) > most { return true }
+        if c == b || d == b { continue }
+        let p = t.pos[a.to_u64()]
+        if dot64(v_cross(v_sub(pc, p), v_sub(pd, p)), v_cross(v_sub(pc, q), v_sub(pd, q))) < 0.0 { return true }
+    }
+    false
+}
+
+priv fn even_may_fold(e: Even, h: u32) -> bool {
+    let a = e.hold[e.t.v[h.to_u64()].to_u64()]
+    if a == LINE_FIXED { return false }
+    if a == LINE_ON {
+        // along its line only, and not round the tip of a triangle that two lines bound
+        if !even_line(e, h) { return false }
+        let o = e.t.opp[h.to_u64()]
+        if even_line(e, topo_prev(h)) || (o != NO_HALF && even_line(e, topo_next(o))) { return false }
+    }
+    true
+}
+
+priv fn even_fold(mut e: Even, least: f32, most: f32) {
+    let ring: Vec<u32> = []
+    for _ in 0..10 {
+        let any = false
+        for i in e.from..e.t.v.len() {
+            if e.t.v[i] == NO_HALF { continue }
+            let h = i.to_u32()
+            let o = e.t.opp[i]
+            if (o < h && o.to_u64() >= e.from) || even_length(e.t, h) >= least { continue }
+            // towards the point with more neighbours first; a border edge has one side only
+            let ways: [u32; 2] = [h, o]
+            let na = topo_valence(e.t, e.t.v[i])
+            let nb = topo_valence(e.t, topo_to(e.t, h))
+            if o != NO_HALF && na > nb { ways = [o, h] }
+            for w in ways {
+                if w == NO_HALF || !even_may_fold(e, w) || !topo_may_fold(e.t, w, mut ring) { continue }
+                let _ = topo_ring(e.t, e.t.v[w.to_u64()], mut ring)
+                if even_folds_badly(e.t, w, ring, most) { continue }
+                even_fold_one(mut e, w, mut ring)
+                any = true
+                break
+            }
+        }
+        if !any { break }
+    }
+}
+
+priv fn even_fold_one(mut e: Even, w: u32, mut ring: Vec<u32>) {
+    // the two edges beside each vanishing triangle become one
+    for g in [w, e.t.opp[w.to_u64()]] {
+        if g == NO_HALF { continue }
+        let x = e.t.opp[topo_next(g).to_u64()]
+        let y = e.t.opp[topo_prev(g).to_u64()]
+        let mark = (x != NO_HALF && e.sharp[x.to_u64()]) || (y != NO_HALF && e.sharp[y.to_u64()])
+        if x != NO_HALF && y != NO_HALF { e.sharp[x.to_u64()] = mark; e.sharp[y.to_u64()] = mark }
+        else if x != NO_HALF { e.sharp[x.to_u64()] = false }
+        else if y != NO_HALF { e.sharp[y.to_u64()] = false }
+    }
+    topo_fold(mut e.t, w, mut ring)
+}
+
+/// Number of points next to `p`.
+pub fn topo_valence(t: Topo, p: u32) -> i64 {
+    let h = t.out[p.to_u64()]
+    if h == NO_HALF { return 0 }
+    let n: i64 = 1
+    let at = h
+    while true {
+        let o = t.opp[at.to_u64()]
+        if o == NO_HALF { break }
+        at = topo_next(o)
+        if at == h { return n }
+        n += 1
+    }
+    at = h
+    while true {
+        n += 1
+        let o = t.opp[topo_prev(at).to_u64()]
+        if o == NO_HALF { return n }
+        at = o
+    }
+    n
+}
+
+/// Would the pair of triangles beside `h` still face the same way with the edge turned?
+priv fn flip_keeps_side(t: Topo, h: u32) -> bool {
+    let o = t.opp[h.to_u64()]
+    let old = v_add(topo_area2(t, (h / 3).to_u64()), topo_area2(t, (o / 3).to_u64()))
+    let a = t.pos[t.v[h.to_u64()].to_u64()]
+    let b = t.pos[t.v[o.to_u64()].to_u64()]
+    let c = t.pos[t.v[topo_prev(h).to_u64()].to_u64()]
+    let d = t.pos[t.v[topo_prev(o).to_u64()].to_u64()]
+    dot64(v_cross(v_sub(d, c), v_sub(b, c)), old) > 0.0 && dot64(v_cross(v_sub(c, d), v_sub(a, d)), old) > 0.0
+}
+
+/// Turn the edge of `h`. The marks of the four edges round it move with them.
+priv fn even_flip_one(mut e: Even, h: u32) {
+    let hn = e.sharp[topo_next(h).to_u64()]
+    let hp = e.sharp[topo_prev(h).to_u64()]
+    let o = e.t.opp[h.to_u64()]
+    let on = e.sharp[topo_next(o).to_u64()]
+    let op = e.sharp[topo_prev(o).to_u64()]
+    topo_flip(mut e.t, h)
+    // see topo_flip: each half-edge took over the place of another
+    e.sharp[topo_next(h).to_u64()] = op
+    e.sharp[topo_prev(h).to_u64()] = hn
+    e.sharp[topo_next(o).to_u64()] = hp
+    e.sharp[topo_prev(o).to_u64()] = on
+}
+
+/// Flip edges where that brings the numbers of neighbours nearer to six (four on a border).
+priv fn even_flip(mut e: Even) {
+    for _ in 0..10 {
+        let any = false
+        for i in e.from..e.t.v.len() {
+            let h = i.to_u32()
+            let o = e.t.opp[i]
+            if e.t.v[i] == NO_HALF || o == NO_HALF || o < h || e.sharp[i] { continue }
+            let before: i64 = 0
+            let after: i64 = 0
+            let p = [e.t.v[i], e.t.v[o.to_u64()], e.t.v[topo_prev(h).to_u64()], e.t.v[topo_prev(o).to_u64()]]
+            for k in 0..4 {
+                let off = topo_valence(e.t, p[k]) - (if topo_on_border(e.t, p[k]) { 4 } else { 6 })
+                let new = if k < 2 { off - 1 } else { off + 1 }
+                before += off * off
+                after += new * new
+            }
+            if after >= before || !topo_may_flip(e.t, h) || !flip_keeps_side(e.t, h) { continue }
+            even_flip_one(mut e, h)
+            any = true
+        }
+        if !any { break }
+    }
+}
+
+/// Flip edges opposite an angle of more than 170 degrees.
+priv fn even_caps(mut e: Even) {
+    for i in e.from..e.t.v.len() {
+        let h = i.to_u32()
+        let o = e.t.opp[i]
+        if e.t.v[i] == NO_HALF || o == NO_HALF || o < h || e.sharp[i] || !topo_may_flip(e.t, h) { continue }
+        let a = e.t.pos[e.t.v[i].to_u64()]
+        let b = e.t.pos[e.t.v[o.to_u64()].to_u64()]
+        let least: f64 = 1.0
+        for g in [h, o] {
+            let c = e.t.pos[e.t.v[topo_prev(g).to_u64()].to_u64()]
+            let l = len64(v_sub(a, c)) * len64(v_sub(b, c))
+            if l > 0.0 { least = std.f64.min(least, dot64(v_sub(a, c), v_sub(b, c)) / l) }
+        }
+        if least < -0.9848 && flip_keeps_side(e.t, h) { even_flip_one(mut e, h) }
+    }
+}
+
+/// Where the triangles round a point would be smallest together, or the middle of its neighbours by area when that is
+/// undecided or far off.
+priv fn even_place(t: Topo, ring: [u32]) -> Vec3 {
+    let p = t.pos[t.v[ring[0].to_u64()].to_u64()]
+    let m: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]     // xx yy zz xy xz yz
+    let b: [f64; 3] = [0.0, 0.0, 0.0]
+    let far: f64 = 0.0
+    let mid: [f64; 3] = [0.0, 0.0, 0.0]
+    let all: f64 = 0.0
+    for h in ring {
+        let c = v_sub(t.pos[topo_to(t, h).to_u64()], p)
+        let d = v_sub(t.pos[t.v[topo_prev(h).to_u64()].to_u64()], p)
+        let e = v_sub(d, c)
+        let l = len64(e)
+        far = std.f64.max(far, len64(c))
+        let area = len64(v_cross(c, d))
+        all += area
+        for k in 0..3 { mid[k] += area * (axis64(c, k) + axis64(d, k)) / 3.0 }
+        if l <= 0.0 { continue }
+        let x = e.x.to_f64()
+        let y = e.y.to_f64()
+        let z = e.z.to_f64()
+        let row = [(y * y + z * z) / l, (x * x + z * z) / l, (x * x + y * y) / l, -x * y / l, -x * z / l, -y * z / l]
+        for k in 0..6 { m[k] += row[k] }
+        let cx = c.x.to_f64()
+        let cy = c.y.to_f64()
+        let cz = c.z.to_f64()
+        b[0] += row[0] * cx + row[3] * cy + row[4] * cz
+        b[1] += row[3] * cx + row[1] * cy + row[5] * cz
+        b[2] += row[4] * cx + row[5] * cy + row[2] * cz
+    }
+    let c0 = m[1] * m[2] - m[5] * m[5]
+    let c1 = m[4] * m[5] - m[3] * m[2]
+    let c2 = m[3] * m[5] - m[4] * m[1]
+    let det = m[0] * c0 + m[3] * c1 + m[4] * c2
+    let size = m[0] + m[1] + m[2]
+    if det > 1e-6 * size * size * size {
+        let x = (c0 * b[0] + c1 * b[1] + c2 * b[2]) / det
+        let y = (c1 * b[0] + (m[0] * m[2] - m[4] * m[4]) * b[1] + (m[3] * m[4] - m[0] * m[5]) * b[2]) / det
+        let z = (c2 * b[0] + (m[3] * m[4] - m[0] * m[5]) * b[1] + (m[0] * m[1] - m[3] * m[3]) * b[2]) / det
+        if x * x + y * y + z * z < far * far { return v_add(p, v3(x.to_f32(), y.to_f32(), z.to_f32())) }
+    }
+    if all <= 0.0 { return p }
+    v_add(p, v3((mid[0] / all).to_f32(), (mid[1] / all).to_f32(), (mid[2] / all).to_f32()))
+}
+
+/// Slide points within the surface (or along their line) to where triangles are even, then put them back on it.
+priv fn even_slide(mut e: Even, edge: f32) {
+    let n = e.t.pos.len()
+    let ring: Vec<u32> = []
+    for i in 0..n { if e.t.out[i] != NO_HALF { even_settle(mut e, i) } }
+    for _ in 0..5 {
+        let to = e.t.pos.clone()
+        for i in 0..n {
+            if e.t.out[i] == NO_HALF || e.hold[i] == LINE_FIXED { continue }
+            let open = topo_ring(e.t, i.to_u32(), mut ring)
+            let p = e.t.pos[i]
+            if e.hold[i] == LINE_ON {
+                let ends: Vec<Vec3> = []
+                for h in ring { if even_line(e, h) { ends.push(e.t.pos[topo_to(e.t, h).to_u64()]) } }
+                if open { ends.push(e.t.pos[e.t.v[topo_prev(ring[ring.len() - 1]).to_u64()].to_u64()]) }
+                if ends.len() != 2 { continue }
+                let a = v_sub(ends[0], p)
+                let b = v_sub(ends[1], p)
+                let along = v_norm(v_sub(v_scale(a, 1.0 / edge), v_scale(b, 1.0 / edge)))
+                // half way to the middle between the two, along the line
+                to[i] = v_add(p, v_scale(along, 0.25 * v_dot(v_add(a, b), along)))
+                continue
+            }
+            if open { continue }
+            let d = v_sub(even_place(e.t, ring), p)
+            to[i] = v_add(p, v_sub(d, v_scale(e.nrm[i], v_dot(d, e.nrm[i]))))
+        }
+        e.t.pos = to
+        e.nrm = topo_normals(e.t)
+    }
+    for i in 0..n { if e.t.out[i] != NO_HALF { even_settle(mut e, i) } }
+}
+
+/// The same surface in triangles whose edges are all about `edge` long (the unit of the points). Borders, edges that turn
+/// by more than `turn` degrees and edges between materials stay where they are.
+pub fn remesh_even(move t: Topo, edge: f32, turn: f32) -> Topo {
+    if t.mat.len() == 0 || edge <= 0.0 { return t }
+    let e = even_of(t, edge, turn)
+    for _ in 0..10 {
+        even_split(mut e, edge * 4.0 / 3.0)
+        e.nrm = topo_normals(e.t)
+        even_fold(mut e, edge * 0.8, edge * 4.0 / 3.0)
+        even_flip(mut e)
+        even_slide(mut e, edge)
+    }
+    even_caps(mut e)
+    let done = e.t
+    topo_pack(mut done)
+    done
+}
+
+// ---- Holes ----
+
+/// Close every border of at most `most` edges with triangles as large as those round it, bent to carry on the surface.
+/// Gives the number closed and the number left open.
+pub fn fill_holes(mut t: Topo, most: u64) -> (u64, u64) {
+    let done: u64 = 0
+    let left: u64 = 0
+    for border in topo_borders(t) {
+        if border.len() > most || border.len() < 3 || !fill_hole(mut t, border) { left += 1 } else { done += 1 }
+    }
+    (done, left)
+}
+
+/// How bad a triangulation is: its sharpest fold, then its area.
+@derive(Copy)
+priv struct HoleBend { turn: f64, area: f64 }
+
+priv const NO_BEND: f64 = 1e300
+
+priv fn unit_cross(a: Vec3, b: Vec3, c: Vec3) -> (f64, f64, f64, f64) {
+    let n = v_cross(v_sub(b, a), v_sub(c, a))
+    let l = len64(n)
+    let k = if l > 0.0 { 1.0 / l } else { 0.0 }
+    (n.x.to_f64() * k, n.y.to_f64() * k, n.z.to_f64() * k, l)
+}
+
+/// Close one border. False, with nothing changed, when every way to close it would use an edge that exists already.
+pub fn fill_hole(mut t: Topo, border: [u32]) -> bool {
+    let n = border.len()
+    let p: Vec<u32> = [t.v[h.to_u64()] for h in border]
+    let q: Vec<Vec3> = [t.pos[i.to_u64()] for i in p]
+    // the faces outside, along the edges i to i + 1
+    let round: Vec<(f64, f64, f64, f64)> = []
+    for h in border { let c = topo_area2(t, (h / 3).to_u64()); let l = std.f64.max(len64(c), 1e-300); round.push((c.x.to_f64() / l, c.y.to_f64() / l, c.z.to_f64() / l, l)) }
+    let taken: Vec<bool> = Vec.filled(n * n, false)
+    for i in 0..n { for k in (i + 2)..n {
+        if (i == 0 && k == n - 1) || !topo_joined(t, p[i], p[k]) { continue }
+        taken[i * n + k] = true
+    } }
+    // best way to close every run of points i..k, from short runs to long ones
+    let best: Vec<HoleBend> = Vec.filled(n * n, HoleBend { turn: 0.0, area: 0.0 })
+    let split: Vec<u32> = Vec.filled(n * n, 0)
+    let face: Vec<(f64, f64, f64, f64)> = Vec.filled(n * n, (0.0, 0.0, 0.0, 0.0))
+    for i in 0..n { face[i * n + (i + 1) % n] = round[i] }
+    let turn: fn((f64, f64, f64, f64), (f64, f64, f64, f64)) -> f64 = { a, b => 1.0 - a.0 * b.0 - a.1 * b.1 - a.2 * b.2 }
+    for run in 2..n {
+        for i in 0..(n - run) {
+            let k = i + run
+            let b = HoleBend { turn: NO_BEND, area: NO_BEND }
+            if !taken[i * n + k] { for m in (i + 1)..k {
+                let x = best[i * n + m]
+                let y = best[m * n + k]
+                if x.turn >= NO_BEND || y.turn >= NO_BEND { continue }
+                let worst = std.f64.max(x.turn, y.turn)
+                if worst > b.turn { continue }
+                let f = unit_cross(q[k], q[m], q[i])
+                worst = std.f64.max(worst, std.f64.max(turn(f, face[i * n + m]), turn(f, face[m * n + k])))
+                if i == 0 && k == n - 1 { worst = std.f64.max(worst, turn(f, round[n - 1])) }
+                let area = x.area + y.area + f.3 * f.3
+                if worst < b.turn || (worst == b.turn && area < b.area) {
+                    b = HoleBend { turn: worst, area }
+                    split[i * n + k] = m.to_u32()
+                    face[i * n + k] = f
+                }
+            } }
+            best[i * n + k] = b
+        }
+    }
+    if best[n - 1].turn >= NO_BEND { return false }
+    let tris: Vec<(u32, u32, u32)> = []
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while todo.len() > 0 {
+        let r = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if r.1 - r.0 < 2 { continue }
+        let m = split[r.0 * n + r.1].to_u64()
+        tris.push((p[r.1], p[m], p[r.0]))
+        todo.push((r.0, m))
+        todo.push((m, r.1))
+    }
+    let first = t.v.len()
+    let old = t.pos.len()
+    topo_patch(mut t, tris, t.mat[(border[0] / 3).to_u64()], border)
+
+    // even triangles inside, as long as the edges round the hole
+    let long: f32 = 0.0
+    for i in 0..n { long += v_len(v_sub(q[i], q[(i + 1) % n])) }
+    long = long / n.to_f32()
+    let sharp: Vec<bool> = Vec.filled(t.v.len(), false)
+    for h in border { sharp[h.to_u64()] = true; sharp[t.opp[h.to_u64()].to_u64()] = true }
+    let e = Even { sharp, hold: Vec.filled(old, LINE_FIXED), nrm: Vec.filled(old, v3(0.0, 0.0, 1.0)), was: .None, from: first, t: std.mem.replace(mut t, Topo { pos: [], v: [], opp: [], out: [], mat: [], from: [] }) }
+    for _ in 0..10 {
+        even_split(mut e, long * 1.5)
+        even_fold(mut e, long * 0.7, long * 1.5)
+        even_flip(mut e)
+        for _ in 0..50 { even_relax(mut e.t, old) }
+    }
+    even_caps(mut e)
+    t = e.t
+    if t.pos.len() > old { bend_on(mut t, old) }
+    true
+}
+
+/// Every point from `old` on to the middle of its neighbours.
+priv fn even_relax(mut t: Topo, old: u64) {
+    let near: Vec<u32> = []
+    for i in old..t.pos.len() {
+        if t.out[i] == NO_HALF { continue }
+        let _ = topo_near(t, i.to_u32(), mut near)
+        let sum = v3(0.0, 0.0, 0.0)
+        for j in near { sum = v_add(sum, v_sub(t.pos[j.to_u64()], t.pos[i])) }
+        t.pos[i] = v_add(t.pos[i], v_scale(sum, 1.0 / near.len().to_f32()))
+    }
+}
+
+/// Place the points from `old` on so that the surface bends as evenly as it can, carrying on from the triangles round them.
+priv fn bend_on(mut t: Topo, old: u64) {
+    // a copy of the patch with two rings round it is all that matters
+    let want: Vec<bool> = Vec.filled(t.pos.len(), false)
+    let near: Vec<u32> = []
+    for i in old..t.pos.len() {
+        if t.out[i] == NO_HALF { continue }
+        want[i] = true
+        let _ = topo_near(t, i.to_u32(), mut near)
+        for j in near { want[j.to_u64()] = true }
+    }
+    let name: Map<u32, u32> = Map.new<u32, u32>()
+    let pos: Vec<Vec3> = []
+    let back: Vec<u64> = []
+    let tris: Vec<Tri> = []
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        let c = [t.v[f * 3], t.v[f * 3 + 1], t.v[f * 3 + 2]]
+        if !want[c[0].to_u64()] && !want[c[1].to_u64()] && !want[c[2].to_u64()] { continue }
+        let d: [u32; 3] = [0, 0, 0]
+        for k in 0..3 {
+            let hit = name.lookup(c[k])
+            if hit is .Some(x) { d[k] = x } else { d[k] = pos.len().to_u32(); name.insert(c[k], d[k]); pos.push(t.pos[c[k].to_u64()]); back.push(c[k].to_u64()) }
+        }
+        tris.push(Tri { a: d[0], b: d[1], c: d[2], mat: 0 })
+    }
+    // where the cut-out touches itself the copy has more points than the patch
+    let sub = topo_of(pos, tris)
+    let n = sub.pos.len()
+    let s = cotan_weights(sub)
+    let home: Vec<u64> = [back[i.to_u64()] for i in sub.from]
+    let free: Vec<bool> = [i >= old for i in home]
+    let bend: fn(Cotans, [f64], mut Vec<f64>, mut Vec<f64>) -> () = { s, x, mut mid, mut out =>
+        cotan_apply(s, x, mut mid)
+        for i in 0..mid.len() { mid[i] = mid[i] / std.f64.max(s.mass[i], 1e-300) }
+        cotan_apply(s, mid, mut out)
+    }
+    let scale: Vec<f64> = []
+    for i in 0..n {
+        let sum: f64 = 0.0
+        let d: f64 = 0.0
+        for a in s.first[i]..s.first[i + 1] {
+            let w = s.w[a.to_u64()]
+            sum += w
+            d += w * w / std.f64.max(s.mass[s.to[a.to_u64()].to_u64()], 1e-300)
+        }
+        scale.push(std.f64.max(d + sum * sum / std.f64.max(s.mass[i], 1e-300), 1e-300))
+    }
+    for k in 0..3 {
+        let x: Vec<f64> = [axis64(p, k) for p in sub.pos]
+        let mid: Vec<f64> = Vec.filled(n, 0.0)
+        let b: Vec<f64> = Vec.filled(n, 0.0)
+        bend(s, x, mut mid, mut b)
+        for i in 0..n { b[i] = -b[i] }
+        let d: Vec<f64> = Vec.filled(n, 0.0)
+        let _ = solve_even(b, scale, free, mut d, 4000, 1e-6, { y, mut out => bend(s, y, mut mid, mut out) })
+        for i in 0..n {
+            if !free[i] { continue }
+            let p = t.pos[home[i]]
+            let v = (x[i] + d[i]).to_f32()
+            t.pos[home[i]] = if k == 0 { v3(v, p.y, p.z) } else if k == 1 { v3(p.x, v, p.z) } else { v3(p.x, p.y, v) }
+        }
+    }
+}
+
+// ---- Tests ----
+
+/// Share of edges between 0.6 and 1.5 of `edge`, and the furthest any point of `t` is from the surface `was`.
+priv fn even_score(t: Topo, was: Topo, edge: f32) -> (f32, f32) {
+    let good: f32 = 0.0
+    let all: f32 = 0.0
+    for h in 0..t.v.len() {
+        if t.opp[h] != NO_HALF && t.opp[h].to_u64() < h { continue }
+        let l = even_length(t, h.to_u32()) / edge
+        all += 1.0
+        if l > 0.6 && l < 1.5 { good += 1.0 }
+    }
+    (good / all, topo_far(t, was))
+}
+
+/// The furthest the points and triangle middles of `a` are from the surface `b`.
+pub fn topo_far(a: Topo, b: Topo) -> f32 {
+    let box = topo_bounds(b)
+    let size = v_len(v_sub(box.1, box.0))
+    let near = nearby(b.pos, topo_tris(b), size / 60.0)
+    let far: f32 = 0.0
+    let at: Vec<Vec3> = []
+    for i in 0..a.pos.len() { if a.out[i] != NO_HALF { at.push(a.pos[i]) } }
+    for f in topo_tris(a) { at.push(v_scale(v_add(a.pos[f.a.to_u64()], v_add(a.pos[f.b.to_u64()], a.pos[f.c.to_u64()])), 1.0 / 3.0)) }
+    for p in at {
+        let s = nearest_spot(near, p, size * 2.0)
+        far = std.f32.max(far, if s is .Some(q) { q.far } else { size * 2.0 })
+    }
+    far
+}
+
+test "remeshing a block keeps its edges, corners and volume" {
+    let b = topo_test_ell()
+    topo_test_box(mut b.0, mut b.1, v3(4.0, 0.0, 0.0), v3(5.0, 1.5, 0.7))
+    let was = topo_of(b.0, b.1)
+    let t = remesh_even(topo_of(b.0, b.1), 0.15, 40.0)
+    assert topo_fault(t) == ""
+    let c = topo_count(t)
+    assert c.borders == 0 && c.parts == 2 && c.euler == 4
+    let s = even_score(t, was, 0.15)
+    assert s.0 > 0.97 && s.1 < 1e-5 && topo_far(was, t) < 1e-5
+    assert (topo_volume(t) - 4.05).abs() < 1e-4
+}
+
+test "remeshing a ring evens out long triangles and keeps its handle" {
+    let b = topo_test_torus(1.0, 0.35, 90, 14)
+    let was = topo_of(b.0, b.1)
+    let t = remesh_even(topo_of(b.0, b.1), 0.1, 60.0)
+    let c = topo_count(t)
+    assert topo_fault(t) == "" && c.borders == 0 && c.euler == 0
+    let s = even_score(t, was, 0.1)
+    assert s.0 > 0.98 && s.1 < 0.01 && (topo_volume(t) / topo_volume(was) - 1.0).abs() < 0.01
+    let six: u64 = 0
+    for p in 0..t.pos.len() { if topo_valence(t, p.to_u32()) >= 5 && topo_valence(t, p.to_u32()) <= 7 { six += 1 } }
+    assert six.to_f32() / t.pos.len().to_f32() > 0.98
+}
+
+test "remeshing a thin plate never joins or swaps its sides, coarse or fine" {
+    for edge in [0.3f32, 0.05] {
+        let pos: Vec<Vec3> = []
+        let tris: Vec<Tri> = []
+        topo_test_box(mut pos, mut tris, v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.01))
+        let t = remesh_even(topo_of(pos, tris), edge, 40.0)
+        let c = topo_count(t)
+        assert topo_fault(t) == "" && c.euler == 2 && c.borders == 0 && (topo_volume(t) - 0.01).abs() < 1e-5
+    }
+}
+
+test "remeshing a sheet keeps its outline and the line between two materials" {
+    let b = topo_test_sheet(4)
+    for i in 0..b.1.len() { if (i / 2) % 4 < 2 { b.1[i] = Tri { mat: 3, ..b.1[i] } } }
+    let t = remesh_even(topo_of(b.0, b.1), 0.07, 40.0)
+    let c = topo_count(t)
+    assert topo_fault(t) == "" && c.borders == 1 && c.euler == 1
+    let area: [f32; 2] = [0.0, 0.0]
+    for f in 0..t.mat.len() { let n = topo_area2(t, f); assert n.z > 0.0; area[if t.mat[f] == 3 { 0 } else { 1 }] += n.z * 0.5 }
+    assert (area[0] - 0.5).abs() < 1e-4 && (area[1] - 0.5).abs() < 1e-4
+    assert even_score(t, topo_of(b.0, b.1), 0.07).0 > 0.95
+}
+
+/// A ball as a cut-up block, without the triangles whose middle is above `top` or below `low`.
+priv fn even_test_ball(top: f32, low: f32, edge: f32) -> Topo {
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    topo_test_box(mut pos, mut tris, v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0))
+    let t = topo_of(pos, tris)
+    for _ in 0..4 {
+        let m = topo_tris(t)
+        let p = t.pos.clone()
+        let mid: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+        let out: Vec<Tri> = []
+        for f in m {
+            let c = [f.a, f.b, f.c]
+            let d: [u32; 3] = [0, 0, 0]
+            for k in 0..3 {
+                let key = (std.num.min(c[k], c[(k + 1) % 3]), std.num.max(c[k], c[(k + 1) % 3]))
+                let hit = mid.lookup(key)
+                if hit is .Some(x) { d[k] = x } else { d[k] = p.len().to_u32(); mid.insert(key, d[k]); p.push(v_scale(v_add(p[key.0.to_u64()], p[key.1.to_u64()]), 0.5)) }
+            }
+            for g in [(c[0], d[0], d[2]), (d[0], c[1], d[1]), (d[2], d[1], c[2]), (d[0], d[1], d[2])] { out.push(Tri { a: g.0, b: g.1, c: g.2, mat: 0 }) }
+        }
+        t = topo_of(p, out)
+    }
+    for i in 0..t.pos.len() { t.pos[i] = v_norm(t.pos[i]) }
+    t = remesh_even(t, edge, 180.0)
+    let keep: Vec<Tri> = []
+    for f in topo_tris(t) {
+        let z = (t.pos[f.a.to_u64()].z + t.pos[f.b.to_u64()].z + t.pos[f.c.to_u64()].z) / 3.0
+        if z < top && z > low { keep.push(f) }
+    }
+    topo_of(t.pos, keep)
+}
+
+test "filling the two holes of a cut ball closes it and carries on its curve" {
+    let t = even_test_ball(0.85, -0.9, 0.1)
+    topo_pack(mut t)
+    let old = t.pos.len()
+    assert topo_count(t).euler == 0 && topo_count(t).borders == 2
+    let was = topo_tris(t)
+    assert fill_holes(mut t, 1000) == (2, 0)
+    let c = topo_count(t)
+    assert topo_fault(t) == "" && c.borders == 0 && c.euler == 2
+    // what was there is untouched, and the caps bulge like the ball instead of lying flat
+    for i in 0..was.len() { assert t.v[i * 3] == was[i].a && t.v[i * 3 + 1] == was[i].b }
+    let low: f32 = 9.0
+    let high: f32 = 0.0
+    for i in old..t.pos.len() { if t.out[i] != NO_HALF { let r = v_len(t.pos[i]); low = std.f32.min(low, r); high = std.f32.max(high, r) } }
+    assert low > 0.96 && high < 1.04
+}
+
+test "holes larger than asked stay, and a bent hole in a block closes" {
+    let t = even_test_ball(0.85, -0.9, 0.2)
+    let sizes = [b.len() for b in topo_borders(t)]
+    let small = std.num.min(sizes[0], sizes[1])
+    assert sizes[0] != sizes[1] && fill_holes(mut t, small) == (1, 1) && topo_count(t).borders == 1
+    // an L-shaped block without the two triangles of its inner step
+    let b = topo_test_ell()
+    let tris: Vec<Tri> = []
+    for f in b.1 { if !(f.a % 6 >= 2 && f.a % 6 <= 4 && f.b % 6 >= 2 && f.b % 6 <= 4 && f.c % 6 >= 2 && f.c % 6 <= 4 && (f.a >= 6) != (f.b >= 6)) { tris.push(f) } }
+    let u = topo_of(b.0, tris)
+    assert topo_count(u).borders >= 1
+    let _ = fill_holes(mut u, 100)
+    assert topo_fault(u) == "" && topo_count(u).borders == 0 && topo_count(u).euler == 2
+}
+
+test "smoothing takes the bumps off a ball and keeps its size, and leaves a border alone" {
+    let t = even_test_ball(2.0, -2.0, 0.12)
+    let seed: u32 = 1
+    for i in 0..t.pos.len() {
+        seed = ((seed.to_u64() * 48271) % 2147483647).to_u32()
+        t.pos[i] = v_scale(t.pos[i], 0.97 + 0.06 * (seed % 1000).to_f32() / 1000.0)
+    }
+    let rough: fn(Topo) -> f32 = { t =>
+        let mean: f32 = 0.0
+        for p in t.pos { mean += v_len(p) }
+        mean = mean / t.pos.len().to_f32()
+        let off: f32 = 0.0
+        for p in t.pos { off += (v_len(p) - mean) * (v_len(p) - mean) }
+        (off / t.pos.len().to_f32()).sqrt()
+    }
+    let before = rough(t)
+    smooth_surface(mut t, 0.25)
+    assert rough(t) < before * 0.3
+    let mean: f32 = 0.0
+    for p in t.pos { mean += v_len(p) }
+    assert (mean / t.pos.len().to_f32() - 1.0).abs() < 0.03
+    let b = topo_test_sheet(6)
+    b.0[24] = v3(b.0[24].x, b.0[24].y, 0.2)
+    let s = topo_of(b.0, b.1)
+    smooth_surface(mut s, 0.5)
+    assert s.pos[24].z < 0.05 && s.pos[24].z > -0.01
+    for i in 0..7 { assert s.pos[i].x == b.0[i].x && s.pos[i].z == 0.0 }
+}

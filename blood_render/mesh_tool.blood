@@ -1,0 +1,206 @@
+namespace blood_render
+
+// The `mesh` command: reads an OBJ, works on its surface, writes an OBJ. Lengths are given in millimetres; files are in metres.
+
+/// A surface of polygons as an OBJ holds it. Unlike `Mesh` it keeps quads, the picture coordinates of each corner, the
+/// names of materials, and edges marked sharp.
+pub struct PolyMesh {
+    pub pos: Vec<Vec3>
+    pub nrm: Vec<Vec3>                  // as many as points, or none
+    pub first: Vec<u32>                 // where the corners of each face start, and one more for the end
+    pub v: Vec<u32>                     // points, corner by corner
+    pub uv: Vec<(f32, f32)>             // corner by corner, or none
+    pub mat: Vec<u32>                   // one a face: place in `names`
+    pub names: Vec<str>
+    pub crease: Vec<(u32, u32, f32)>    // edges and how sharp they are
+    pub lines: Vec<Vec<u32>>            // OBJ lines, as points in order
+}
+
+pub fn empty_poly() -> PolyMesh { PolyMesh { pos: [], nrm: [], first: [0], v: [], uv: [], mat: [], names: [], crease: [], lines: [] } }
+
+/// Read an OBJ. Creases are the lines "t crease 2/1/0 a b sharpness" that OpenSubdiv writes (points counted from 0).
+pub fn read_poly(path: str) -> PolyMesh needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 in OBJ: $path" }
+    }
+    parse_poly(text)?
+}
+
+pub fn parse_poly(text: str) -> PolyMesh fails { Err } {
+    let m = empty_poly()
+    let uvs: Vec<(f32, f32)> = []
+    let nrms: Vec<Vec3> = []
+    let own_nrm: Vec<i64> = []
+    let with_uv = true
+    let mat: u32 = 0
+    for line in text.split("\n") {
+        let c = split_ws(line)
+        if c.len() < 2 { continue }
+        let key = c[0]
+        if key == "v" || key == "vn" || key == "vt" {
+            let x: [f32; 3] = [0.0, 0.0, 0.0]
+            for k in 0..(if key == "vt" { 2u64 } else { 3u64 }) {
+                let value = if k + 1 < c.len() { parse_f32_or(c[k + 1], std.f32.NAN) } else { std.f32.NAN }
+                if value != value { fail Err { msg: "bad number in OBJ line: ${line.trim()}" } }
+                x[k] = value
+            }
+            if key == "v" { m.pos.push(v3(x[0], x[1], x[2])); own_nrm.push(-1) }
+            else if key == "vn" { nrms.push(v3(x[0], x[1], x[2])) }
+            else { uvs.push((x[0], x[1])) }
+        } else if key == "usemtl" {
+            let hit = m.names.len()
+            for i in 0..m.names.len() { if m.names[i] == c[1] { hit = i } }
+            if hit == m.names.len() { m.names.push(c[1].clone()) }
+            mat = hit.to_u32()
+        } else if key == "f" || key == "l" {
+            let idx: Vec<u32> = []
+            for k in 1..c.len() {
+                let part = c[k].split("/")
+                let i = parse_obj_index(part[0], m.pos.len().to_i64())
+                if i < 0 || i >= m.pos.len().to_i64() { fail Err { msg: "OBJ line names a point that is not there: ${line.trim()}" } }
+                idx.push(i.to_u32())
+                if key == "l" { continue }
+                let u = if part.len() > 1 { parse_obj_index(part[1], uvs.len().to_i64()) } else { -1 }
+                if u >= 0 && u < uvs.len().to_i64() { m.uv.push(uvs[u.to_u64()]) } else { with_uv = false; m.uv.push((0.0, 0.0)) }
+                let n = if part.len() > 2 { parse_obj_index(part[2], nrms.len().to_i64()) } else { -1 }
+                if n >= 0 && n < nrms.len().to_i64() { own_nrm[i.to_u64()] = n }
+            }
+            if key == "l" { m.lines.push(idx); continue }
+            if idx.len() < 3 { fail Err { msg: "OBJ face with fewer than three points: ${line.trim()}" } }
+            if m.names.len() == 0 { m.names.push("surface") }
+            for i in idx { m.v.push(i) }
+            m.first.push(m.v.len().to_u32())
+            m.mat.push(mat)
+        } else if key == "t" && c.len() >= 6 && c[1] == "crease" {
+            let a = parse_u64_or(c[3], std.u64.MAX)
+            let b = parse_u64_or(c[4], std.u64.MAX)
+            if a >= m.pos.len() || b >= m.pos.len() { fail Err { msg: "crease names a point that is not there: ${line.trim()}" } }
+            m.crease.push((a.to_u32(), b.to_u32(), parse_f32_or(c[5], 0.0)))
+        }
+    }
+    if m.pos.len() == 0 { fail Err { msg: "the OBJ has no points" } }
+    if !with_uv { m.uv.clear() }
+    // normals count when every point has one: through its faces, or in step when there are no faces
+    if m.v.len() == 0 && nrms.len() == m.pos.len() { m.nrm = nrms }
+    else if m.v.len() > 0 && nrms.len() > 0 {
+        let all = true
+        for n in own_nrm { if n < 0 { all = false } }
+        if all { m.nrm = [nrms[n.to_u64()] for n in own_nrm] }
+    }
+    m
+}
+
+/// Write an OBJ. Picture coordinates that repeat are written once.
+pub fn write_poly(path: str, m: PolyMesh) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(m.pos.len() * 40 + m.v.len() * 12)
+    out.push_str("# Generated by blood_render mesh, Z up, metres\n")
+    for p in m.pos { out.push_str("v ${p.x} ${p.y} ${p.z}\n") }
+    let uv_of: Vec<u64> = []
+    let seen: Map<(u32, u32), u64> = Map.new<(u32, u32), u64>()
+    for u in m.uv {
+        let key = (u.0.to_bits(), u.1.to_bits())
+        let hit = seen.lookup(key)
+        if hit is .Some(i) { uv_of.push(i) } else {
+            seen.insert(key, seen.len() + 1)
+            uv_of.push(seen.len())
+            out.push_str("vt ${u.0} ${u.1}\n")
+        }
+    }
+    let last = NO_HALF
+    for f in 0..m.mat.len() {
+        if m.mat[f] != last { last = m.mat[f]; if last.to_u64() < m.names.len() { out.push_str("usemtl ${m.names[last.to_u64()]}\n") } }
+        out.push_str("f")
+        for c in m.first[f].to_u64()..m.first[f + 1].to_u64() {
+            if uv_of.len() > 0 { out.push_str(" ${m.v[c] + 1}/${uv_of[c]}") } else { out.push_str(" ${m.v[c] + 1}") }
+        }
+        out.push_str("\n")
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// The same surface in triangles, with points a hair apart joined, ready for the tools on `Topo`.
+pub fn poly_topo(m: PolyMesh) -> Topo {
+    let tris: Vec<Tri> = []
+    for f in 0..m.mat.len() {
+        let a = m.first[f].to_u64()
+        let n = m.first[f + 1].to_u64() - a
+        for c in poly_cut([m.pos[m.v[a + k].to_u64()] for k in 0..n]) { tris.push(Tri { a: m.v[a + c.0.to_u64()], b: m.v[a + c.1.to_u64()], c: m.v[a + c.2.to_u64()], mat: m.mat[f] }) }
+    }
+    let lo = m.pos[0]
+    let hi = lo
+    for p in m.pos {
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    }
+    let w = weld_points(m.pos, tris, v_len(v_sub(hi, lo)) * 1e-6)
+    topo_of(w.0, w.1)
+}
+
+/// Cut one polygon into triangles of its corners.
+priv fn poly_cut(p: [Vec3]) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    for k in 1..(p.len().to_u32() - 1) { out.push((0, k, k + 1)) }
+    out
+}
+
+pub fn topo_poly(move t: Topo, names: [str]) -> PolyMesh {
+    topo_pack(mut t)
+    let m = empty_poly()
+    for n in names { m.names.push(n.clone()) }
+    for f in 0..t.mat.len() { m.first.push((f * 3 + 3).to_u32()) }
+    m.pos = t.pos.clone()
+    m.v = t.v.clone()
+    m.mat = t.mat.clone()
+    m
+}
+
+priv fn mesh_says(t: Topo) -> str {
+    let c = topo_count(t)
+    let closed = if c.borders == 0 { "closed" } else { "${c.borders} borders" }
+    "${c.tris} triangles, ${c.points} points, ${c.parts} parts, $closed, euler ${c.euler}"
+}
+
+priv const MESH_USE: str = "usage: mesh even in.obj out.obj [--edge MM] [--sharp DEGREES] | mesh fill in.obj out.obj [--most EDGES] | mesh smooth in.obj out.obj [--over MM]"
+
+pub fn mesh_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
+    if args.len() < 4 || args.len() % 2 != 0 { fail Err { msg: MESH_USE } }
+    let verb = args[1]
+    let given: Map<str, str> = Map.new<str, str>()
+    let i: u64 = 4
+    while i < args.len() { given.insert(args[i].clone(), args[i + 1].clone()); i += 2 }
+    let m = read_poly(args[2])?
+    let out = args[3]
+    if verb == "even" || verb == "fill" || verb == "smooth" {
+        let t = poly_topo(m)
+        if t.mat.len() == 0 { fail Err { msg: "${args[2]} has no faces" } }
+        std.sys.Stdio.write_out("in:  ${mesh_says(t)}\n")?
+        let long: f32 = 0.0
+        for h in 0..t.v.len() { long += even_length(t, h.to_u32()) / t.v.len().to_f32() }
+        let note = ""
+        if verb == "even" {
+            let edge = mesh_number(mut given, "--edge", long * 1000.0)? * 0.001
+            t = remesh_even(t, edge, mesh_number(mut given, "--sharp", 50.0)?)
+        } else if verb == "fill" {
+            let n = fill_holes(mut t, mesh_number(mut given, "--most", 1000.0)?.to_u64())
+            note = ", ${n.0} holes closed, ${n.1} left"
+        } else { smooth_surface(mut t, mesh_number(mut given, "--over", long * 2000.0)? * 0.001) }
+        mesh_all_used(given)?
+        std.sys.Stdio.write_out("out: ${mesh_says(t)}$note\n")?
+        write_poly(out, topo_poly(t, m.names))?
+        return
+    }
+    fail Err { msg: MESH_USE }
+}
+
+priv fn mesh_number(mut given: Map<str, str>, key: str, other: f32) -> f32 fails { Err } {
+    let .Some(text) = given.remove(key) else { return other }
+    let x = parse_f32_or(text, -1.0)
+    if !(x > 0.0) { fail Err { msg: "$key needs a number above 0, not $text" } }
+    x
+}
+
+priv fn mesh_all_used(given: Map<str, str>) fails { Err } {
+    for k in given.keys_view() { fail Err { msg: "unknown option $k. $MESH_USE" } }
+}
