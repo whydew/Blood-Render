@@ -1,0 +1,170 @@
+namespace place
+
+// Nothing real has a perfectly sharp edge: a worn or planed one catches light in a thin line. Close to an edge the
+// normal is taken from both sides of it, as if it were rounded; the shape itself stays as it is.
+//
+// Ported from Cycles' svm/bevel.h in Bloodclay (Apache-2.0 licence, Copyright 2011-2022 Blender Foundation): the disk with
+// a cubic falloff, one of three axes, each hit weighed by all three. Changes: the triangles in reach are collected first,
+// so places without an edge send no probes and many probes cost one search; the 24 probes of a look are spread evenly;
+// the back of a thin board and inner corners do not count.
+
+pub const EDGE: f32 = 0.002             // metres, what a scene gets that says nothing
+const EDGE_NEAR: u64 = 32
+const EDGE_PROBES: u64 = 24
+
+/// How round the edges of a piece are: never more than a two hundredth of its largest side, so that a ring stays crisp.
+pub fn edge_for(pos: [Vec3], most_round: f32) -> f32 {
+    if pos.len() == 0 || most_round <= 0.0 { return 0.0 }
+    let lo = pos[0]
+    let hi = pos[0]
+    for p in pos { lo = v_least(lo, p); hi = v_most(hi, p) }
+    let e = sub(hi, lo)
+    least(most_round, most(e.x, most(e.y, e.z)) * 0.005)
+}
+
+/// The triangles of `walls` that come within `r` of `p`, as places in its own order: how many, and the first `EDGE_NEAR`.
+fn near_walls(w: Walls, p: Vec3, r: f32, mut out: [u32; 32]) -> u64 {
+    if w.a.len() == 0 { return 0 }
+    let stack: [u32; 64] = [0; 64]
+    let up: u64 = 1
+    let found: u64 = 0
+    while up > 0 {
+        up -= 1
+        let n = w.tree.nodes[stack[up].to_u64()]
+        if p.x + r < n.lo.x || p.y + r < n.lo.y || p.z + r < n.lo.z || p.x - r > n.hi.x || p.y - r > n.hi.y || p.z - r > n.hi.z { continue }
+        if n.count == 0 {
+            if up + 2 <= 64 { stack[up] = n.first; stack[up + 1] = n.first + 1; up += 2 }
+            continue
+        }
+        for i in n.first.to_u64()..(n.first + n.count).to_u64() {
+            let q = sub(nearest_on(sub(p, w.a[i]), w.ab[i], w.ac[i]), sub(p, w.a[i]))
+            if dot(q, q) > r * r { continue }
+            if found < EDGE_NEAR { out[found] = i.to_u32() }
+            found += 1
+        }
+    }
+    found
+}
+
+/// The place of the triangle 0, `ab`, `ac` nearest to `p` (Ericson, Real-Time Collision Detection, 5.1.5).
+fn nearest_on(p: Vec3, ab: Vec3, ac: Vec3) -> Vec3 {
+    let d1 = dot(ab, p)
+    let d2 = dot(ac, p)
+    if d1 <= 0.0 && d2 <= 0.0 { return v3(0.0, 0.0, 0.0) }
+    let bp = sub(p, ab)
+    let d3 = dot(ab, bp)
+    let d4 = dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return ab }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return scale(ab, d1 / most(d1 - d3, 1e-30)) }
+    let cp = sub(p, ac)
+    let d5 = dot(ab, cp)
+    let d6 = dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return ac }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return scale(ac, d2 / most(d2 - d6, 1e-30)) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 { return add(ab, scale(sub(ac, ab), (d4 - d3) / most((d4 - d3) + (d5 - d6), 1e-30))) }
+    let q = 1.0 / most(va + vb + vc, 1e-30)
+    add(scale(ab, vb * q), scale(ac, vc * q))
+}
+
+/// How thick the falloff is at `x` of the radius.
+@inline
+priv fn cubic(x: f32) -> f32 { let f = sat(1.0 - x); f * f * f }
+/// Where, 0..1 of the radius, a share `xi` of the falloff lies inside.
+fn cubic_at(xi: f32) -> f32 {
+    let x: f32 = 0.25
+    for _ in 0..10 {
+        let x2 = x * x
+        let f = 10.0 * x2 - 20.0 * x2 * x + 15.0 * x2 * x2 - 4.0 * x2 * x2 * x - xi
+        let nx = 1.0 - x
+        let slope = 20.0 * x * nx * nx * nx
+        if f.abs() < 1e-5 || slope == 0.0 { break }
+        x = sat(x - f / slope)
+    }
+    x
+}
+
+/// The normal at `p` with the edges of its piece rounded by `r`. `n` is the normal there without that, `flat` the
+/// triangle's own, both towards the eye. `picks` are two chances, 0..1.
+fn soft_normal(w: World, p: Vec3, id: u32, n: Vec3, flat: Vec3, r: f32, picks: [f32; 2]) -> Vec3 {
+    let near: [u32; 32] = [0; 32]
+    let many = near_walls(w.walls, p, r, mut near)
+    // more than that and the piece has round edges of its own
+    if many < 2 || many > EDGE_NEAR { return n }
+    let piece = w.surf[w.mat[id.to_u64()].to_u64()].piece
+    let own = w.tri[id.to_u64()]
+    let side: f32 = if dot(add(w.nrm[own[0].to_u64()], add(w.nrm[own[1].to_u64()], w.nrm[own[2].to_u64()])), flat) < 0.0 { -1.0 } else { 1.0 }
+    // keep this piece's, but not the back of a thin board
+    let normals: [Vec3; 32] = [flat; 32]
+    let kept: u64 = 0
+    let bent = false
+    for i in 0..many {
+        let k = near[i].to_u64()
+        let j = w.walls.tree.order[k].to_u64()
+        if w.surf[w.mat[j].to_u64()].piece != piece { continue }
+        let t = w.tri[j]
+        let out = scale(add(w.nrm[t[0].to_u64()], add(w.nrm[t[1].to_u64()], w.nrm[t[2].to_u64()])), side)
+        let m = norm(cross(w.walls.ab[k], w.walls.ac[k]))
+        if dot(m, out) < 0.0 { m = scale(m, -1.0) }
+        let c = dot(m, flat)
+        if c < -0.7 { continue }
+        // a side that stands up from this one is an inner corner: those gather shadow, not light
+        let to = sub(add(w.walls.a[k], scale(add(w.walls.ab[k], w.walls.ac[k]), 0.33333333)), p)
+        if c < 0.94 && dot(to, flat) > 0.02 * length(to) { continue }
+        if c < 0.94 { bent = true }
+        near[kept] = near[i]
+        normals[kept] = m
+        kept += 1
+    }
+    if !bent { return n }
+    let e = axes(flat)
+    let sum = v3(0.0, 0.0, 0.0)
+    for probe in 0..EDGE_PROBES {
+        // half the probes go down the normal, a quarter along each side, and each of these three is spread over its own disk
+        let pick = num(probe % 4) * 0.25
+        let ring = num(if pick < 0.5 { (probe / 4) * 2 + probe % 4 } else { probe / 4 })
+        let turn = part1(picks[0] + ring * 0.61803399 + pick) * TAU
+        let far = cubic_at((ring + picks[1]) / num(if pick < 0.5 { EDGE_PROBES / 2 } else { EDGE_PROBES / 4 }))
+        let z = if pick < 0.5 { flat } else if pick < 0.75 { e.0 } else { e.1 }
+        let x = if pick < 0.5 { e.0 } else if pick < 0.75 { e.1 } else { flat }
+        let y = if pick < 0.5 { e.1 } else if pick < 0.75 { flat } else { e.0 }
+        let high = (1.0 - far * far).sqrt() * r
+        let o = add(add(p, scale(z, high)), add(scale(x, far * r * turn.cos()), scale(y, far * r * turn.sin())))
+        let d = scale(z, -1.0)
+        for i in 0..kept {
+            let k = near[i].to_u64()
+            let e1 = w.walls.ab[k]
+            let e2 = w.walls.ac[k]
+            let h = cross(d, e2)
+            let det = dot(e1, h)
+            if det.abs() < 1e-16 { continue }
+            let f = 1.0 / det
+            let a = sub(o, w.walls.a[k])
+            let u = f * dot(a, h)
+            if u < 0.0 || u > 1.0 { continue }
+            let q = cross(a, e1)
+            let v = f * dot(d, q)
+            if v < 0.0 || u + v > 1.0 { continue }
+            let t = f * dot(e2, q)
+            if t < 0.0 || t > 2.0 * high { continue }
+            let m = normals[i]
+            let pn = 0.5 * dot(flat, m).abs()
+            let pt = 0.25 * dot(e.0, m).abs()
+            let pb = 0.25 * dot(e.1, m).abs()
+            // what this axis would give over the squares of all three, and the falloff by the true distance
+            let own_axis = if pick < 0.5 { pn } else if pick < 0.75 { pt } else { pb }
+            let weight = own_axis / most(pn * pn + pt * pt + pb * pb, 1e-12)
+            let away = length(sub(add(o, scale(d, t)), p)) / r
+            weight *= cubic(away) / most(cubic(far), 1e-6)
+            let c = w.tri[w.walls.tree.order[k].to_u64()]
+            let smooth = scale(add(add(scale(w.nrm[c[0].to_u64()], 1.0 - u - v), scale(w.nrm[c[1].to_u64()], u)), scale(w.nrm[c[2].to_u64()], v)), side)
+            sum = add(sum, scale(norm(smooth), weight))
+        }
+    }
+    let far = length(sum)
+    if far > 1e-4 { scale(sum, 1.0 / far) } else { n }
+}
+@inline
+priv fn part1(x: f32) -> f32 { x - x.floor() }

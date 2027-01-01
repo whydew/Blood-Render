@@ -50,6 +50,8 @@ pub struct Surface {
     rpic: u32
     mpic: u32 = NO
     open: u32 = NO      // place in `opens`, NO for an ordinary stuff
+    edge: f32 = 0.0     // how round the edges look, metres (soften.blood)
+    piece: u32 = 0      // stuffs of one piece share it
 }
 
 /// Pictures in light, with smaller and smaller copies for far away.
@@ -68,6 +70,7 @@ pub struct World {
     pub lamps: Vec<Lamp>
     pub day: Daylight = Daylight {}
     pub air: Air = Air {}
+    pub edge: f32 = 0.0     // the most an edge is softened, metres; set it before pieces come in
     around: Around
     pub sky: Vec3           // light from everywhere outside
     pub back: Vec3          // what the lens sees where there is nothing
@@ -147,6 +150,9 @@ pub fn World.picture(mut w: World, path: str, mut known: Map<str, u32>) -> u32 n
 /// Put a piece into the world. `gain` is times its colours, by the name of the stuff.
 pub fn World.place(mut w: World, p: Piece, put: Put, gain: Map<str, Vec3>, mut known: Map<str, u32>) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
     let from = w.surf.len().to_u32()
+    let placed: Vec<Vec3> = Vec.with_capacity(p.solid.pos.len())
+    for q in p.solid.pos { placed.push(put.of(q)) }
+    let edge = edge_for(placed, w.edge)
     for s in p.stuffs {
         let g = v3(1.0, 1.0, 1.0)
         if gain.get_view(s.name) is .Some(x) { g = v3(x.x, x.y, x.z) }
@@ -158,11 +164,11 @@ pub fn World.place(mut w: World, p: Piece, put: Put, gain: Map<str, Vec3>, mut k
         let mpic = w.picture(s.metal_picture, mut known)?
         w.names.push("${p.name}/${s.name}")
         let open = w.open_in(s)
-        w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, flake: sat(s.flake), put, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
+        w.surf.push(Surface { edge: if s.seen_through() { 0.0 } else { edge }, piece: from, color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, flake: sat(s.flake), put, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
     }
     let base = w.pos.len().to_u32()
     let inv = v3(1.0 / put.size.x, 1.0 / put.size.y, 1.0 / put.size.z)
-    for q in p.solid.pos { w.pos.push(put.of(q)) }
+    for q in placed { w.pos.push(q) }
     for q in p.solid.nrm { w.nrm.push(norm(turned(times(q, inv), put.turn))) }
     for q in p.solid.uv { w.uv.push(q) }
     for q in p.solid.tint { w.tint.push(q) }
@@ -197,11 +203,13 @@ priv fn spread_roll(mut d: Dice, e: EvenDraw, deep: u64, dim: u32) -> f32 {
     if deep < EVEN_DEEP { even_read(e, dim) } else { roll(mut d) }
 }
 const EVEN_DEEP: u64 = 4
+const EDGE_GROUP: u32 = 1000    // far from the groups a path takes for its ways
 
 @derive(Copy)
 priv struct Spot {
     p: Vec3
     polish: Vec3
+    smooth: Vec3        // between the corners' normals, before any picture bends it
     flat: Vec3          // the triangle's own normal, towards the ray
     n: Vec3
     base: Vec3
@@ -213,10 +221,14 @@ priv struct Spot {
 }
 
 @inline
-priv fn axes(n: Vec3) -> (Vec3, Vec3) {
+fn axes(n: Vec3) -> (Vec3, Vec3) {
     let a = norm(cross(if n.x.abs() > 0.7 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }, n))
     (a, cross(n, a))
 }
+
+/// A normal that looks away from the eye is bent back.
+@inline
+priv fn to_eye(n: Vec3, d: Vec3) -> Vec3 { let nd = dot(n, d); if nd > -0.02 { norm(sub(n, scale(d, nd + 0.02))) } else { n } }
 
 /// Everything about the place a ray met. `cone` is how wide the look is there, metres.
 priv fn spot_of(w: World, hit: RayHit, o: Vec3, d: Vec3, cone: f32) -> Spot {
@@ -233,6 +245,7 @@ priv fn spot_of(w: World, hit: RayHit, o: Vec3, d: Vec3, cone: f32) -> Spot {
     let front = dot(flat, d) < 0.0
     if !front { flat = scale(flat, -1.0) }
     if dot(n, flat) < 0.0 { n = scale(n, -1.0) }
+    let smooth = n
     let u = (w.uv[i0].x * a + w.uv[i1].x * hit.b + w.uv[i2].x * hit.c) * s.tu
     let v = (w.uv[i0].y * a + w.uv[i1].y * hit.b + w.uv[i2].y * hit.c) * s.tv
     let base = times(s.color, add(add(scale(w.tint[i0], a), scale(w.tint[i1], hit.b)), scale(w.tint[i2], hit.c)))
@@ -271,9 +284,7 @@ priv fn spot_of(w: World, hit: RayHit, o: Vec3, d: Vec3, cone: f32) -> Spot {
             n = m
         }
     }
-    // a normal that looks away from the eye is bent back
-    let nd = dot(n, d)
-    if nd > -0.02 { n = norm(sub(n, scale(d, nd + 0.02))) }
+    n = to_eye(n, d)
     let p = add(o, scale(d, hit.far))
     let polish = n
     if s.flake > 0.0 && s.open == NO {
@@ -289,7 +300,7 @@ priv fn spot_of(w: World, hit: RayHit, o: Vec3, d: Vec3, cone: f32) -> Spot {
             if dot(m, d) < -0.01 { polish = m }
         }
     }
-    Spot { p, polish, flat, n, base: v3(least(base.x, 0.97), least(base.y, 0.97), least(base.z, 0.97)), emit, rough: clamp(rough, 0.03, 1.0), s, id: hit.id, front }
+    Spot { p, polish, smooth, flat, n, base: v3(least(base.x, 0.97), least(base.y, 0.97), least(base.z, 0.97)), emit, rough: clamp(rough, 0.03, 1.0), s, id: hit.id, front }
 }
 
 @inline
@@ -520,6 +531,12 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         let s = spot_of(w, h, o, d, way * wide)
         if guide && lens && panes == 0 && (s.s.glass > 0.0 || s.s.coat > 0.0 || s.rough < 0.25) {
             reflection = reflected(w, s, d)
+        }
+        // only where it can be seen: straight, or in a mirror, and not from so far that an edge is lost in a pixel
+        if s.s.edge > 0.0 && wide < 0.02 && way * wide < s.s.edge * 8.0 {
+            let e = even_group(dice.look, EDGE_GROUP + deep.to_u32(), dice.seed)
+            let by = sub(soft_normal(w, s.p, s.id, s.smooth, s.flat, s.s.edge, [even_read(e, 0), even_read(e, 1)]), s.smooth)
+            if dot(by, by) > 1e-10 { s.n = to_eye(norm(add(s.n, by)), d); s.polish = to_eye(norm(add(s.polish, by)), d) }
         }
         if s.s.glass > 0.0 {
             // Split the first two panes on the straight path. Reflected paths never split.

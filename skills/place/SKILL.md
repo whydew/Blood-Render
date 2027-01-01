@@ -103,6 +103,7 @@ Building a whole room, or taking one into Unreal: read [the lessons from a marbl
 - Polished metal mirrors what it stands on: a gold globe on dark velvet has a black lower half. Put something pale under it or in front of it.
 - Polished things need something to mirror: judge them under `around`, never under a plain grey `sky`.
 - Scene line `around <view or all> file=<x.hdr> [turn=] [power=1] [seen=1]`: light, mirrors and background from a picture. `flake` on a stuff: metallic flakes under its coat.
+- Hard outward edges catch light as if rounded by 2 mm, less on small pieces (at most 1/200 of the longest side). `edge=0.006` on the `view` line, or after `look`, makes them softer, `edge=0` sharp. Only the light changes, not the outline, and it costs 5 to 12% more time. Model the rounding yourself where the outline shows it: `block` has a radius.
 - A stored closure can't use anything from outside itself; make it a `fn`.
 
 ## Work on the engine

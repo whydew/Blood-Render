@@ -1,5 +1,10 @@
 # Status
 
+## 2027-01-01: soft edges in Place
+
+- Hard outward edges catch light as if rounded (`skills/place/engine/soften.blood`, `edge=` in a scene's view line). Checked: 150 tests, a stair, a gear and a car.
+- Next: people with skin and hair in Place, then choosing among many lamps.
+
 ## 2027-01-01: people of ue5-human-kit in the studio
 
 - `studio` photographs a finished person from another tool (`people.blood`). ue5-human-kit uses it to show a person in seconds, before Unreal.

@@ -92,16 +92,16 @@ priv fn grey(move from: place.Piece) -> place.Piece {
 priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 priv fn make(dir: str, car: str) needs { std.sys.Fs } fails { place.Err, std.sys.IoError } {
     place.save_piece("$dir/box.pm", box_piece())?
-    std.sys.Fs.write("$dir/box.txt", text("view v ${lens(place.v3(0.0, -4.4, 1.0), place.v3(0.0, 0.0, 1.0), 640, 480, 800.0)}\npiece $dir/box.pm\nlamp all at=0,0,1.99 u=0.3,0,0 v=0,-0.3,0 power=15,13,10\n"))?
+    std.sys.Fs.write("$dir/box.txt", text("view v edge=0 ${lens(place.v3(0.0, -4.4, 1.0), place.v3(0.0, 0.0, 1.0), 640, 480, 800.0)}\npiece $dir/box.pm\nlamp all at=0,0,1.99 u=0.3,0,0 v=0,-0.3,0 power=15,13,10\n"))?
     place.save_piece("$dir/metal.pm", metal_piece())?
     std.sys.Fs.write("$dir/sky.hdr", sky())?
-    std.sys.Fs.write("$dir/metal.txt", text("view v ${lens(place.v3(0.0, -6.5, 2.0), place.v3(0.0, 0.0, 0.45), 640, 480, 740.0)}\npiece $dir/metal.pm\naround all file=$dir/sky.hdr\n"))?
+    std.sys.Fs.write("$dir/metal.txt", text("view v edge=0 ${lens(place.v3(0.0, -6.5, 2.0), place.v3(0.0, 0.0, 0.45), 640, 480, 740.0)}\npiece $dir/metal.pm\naround all file=$dir/sky.hdr\n"))?
     if car != "" {
         let p = grey(place.load_piece(car)?)
         let g = p.stuff(stuff("ground", place.v3(0.3, 0.3, 0.3)))
         lay(mut p, place.v3(-20.0, -20.0, -0.1), place.v3(20.0, 20.0, -0.001), 0.0, place.v3(0.0, 0.0, 0.0), g)
         place.save_piece("$dir/car.pm", p)?
-        std.sys.Fs.write("$dir/car.txt", text("view v ${lens(place.v3(6.0, 4.5, 2.2), place.v3(0.0, 0.0, 0.6), 640, 480, 850.0)} sky=0.4,0.45,0.5\npiece $dir/car.pm\nlamp all at=2,3,5 u=1.5,0,0 v=0,-1.5,0 power=8,7.5,7\n"))?
+        std.sys.Fs.write("$dir/car.txt", text("view v edge=0 ${lens(place.v3(6.0, 4.5, 2.2), place.v3(0.0, 0.0, 0.6), 640, 480, 850.0)} sky=0.4,0.45,0.5\npiece $dir/car.pm\nlamp all at=2,3,5 u=1.5,0,0 v=0,-1.5,0 power=8,7.5,7\n"))?
     }
 }
 

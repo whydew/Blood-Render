@@ -1,0 +1,99 @@
+namespace place
+
+priv fn two_boxes(edge: f32) -> World needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError, Err } {
+    let w = new_world()
+    w.edge = edge
+    let known: Map<str, u32> = Map.new()
+    let none: Map<str, Vec3> = Map.new()
+    for x in [0.0f32, 1.001] {
+        let p = new_piece("box")
+        let m = p.stuff(Stuff { name: "a" })
+        p.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, m), Put {})
+        w.place(p, Put { at: v3(x, 0.0, 0.0) }, none, mut known)?
+    }
+    w.ready()
+    w
+}
+/// The normal of the lid at x, half way back, the middle of many looks, and how far one look strays from it.
+priv fn lid(w: World, x: f32, y: f32) -> (Vec3, f32) {
+    let hit = hit_wall(w.walls, v3(x, y, 2.0), v3(0.0, 0.0, -1.0), BVH_FAR, NO)
+    let up = v3(0.0, 0.0, 1.0)
+    let sum = v3(0.0, 0.0, 0.0)
+    let all: Vec<Vec3> = []
+    for i in 0..256 {
+        let e = even_group(i.to_u32(), 5, 77)
+        let n = soft_normal(w, v3(x, y, 1.0), hit.id, up, up, 0.002, [even_read(e, 0), even_read(e, 1)])
+        all.push(n)
+        sum = add(sum, n)
+    }
+    let m = norm(sum)
+    let off: f32 = 0.0
+    for n in all { off += length(sub(n, m)) / 256.0 }
+    (m, off)
+}
+
+test "an edge looks round within its radius, and nowhere else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = two_boxes(0.002)?
+        let last: f32 = 1.0
+        for far in [0.00002f32, 0.0005, 0.001, 0.0015] {
+            let n = lid(w, far, 0.5)
+            assert n.0.x < 0.0 && -n.0.x < last && n.0.y.abs() < 0.03 && n.1 < 0.3
+            last = -n.0.x
+        }
+        // right at the edge the two sides count alike
+        let e = lid(w, 0.00002, 0.5).0
+        assert (e.x + 0.7071).abs() < 0.04
+        // a corner leans to all three sides
+        let c = lid(w, 0.00002, 0.00002).0
+        assert (c.x - c.y).abs() < 0.05 && (c.z + c.x).abs() < 0.08
+        for far in [0.0021f32, 0.1, 0.5] { let n = lid(w, far, 0.5); assert n.0.z == 1.0 && n.1 == 0.0 }
+        // the other box, a millimetre off, changes nothing: both edges of the gap are as round as the free ones
+        let a = lid(w, 0.9995, 0.5).0
+        let b = lid(w, 0.0005, 0.5).0
+        assert (a.x + b.x).abs() < 0.03
+    }
+}
+
+test "an inner corner stays sharp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = new_world()
+        w.edge = 0.002
+        let p = new_piece("step")
+        let m = p.stuff(Stuff { name: "a" })
+        p.solid.join(block(v3(0.0, 0.0, 0.0), v3(2.0, 1.0, 1.0), 0.0, 0, m), Put {})
+        p.solid.join(block(v3(1.0, 0.0, 1.0), v3(2.0, 1.0, 2.0), 0.0, 0, m), Put {})
+        let known: Map<str, u32> = Map.new()
+        let none: Map<str, Vec3> = Map.new()
+        w.place(p, Put {}, none, mut known)?
+        w.ready()
+        assert lid(w, 0.9995, 0.5).0.z > 0.999
+        assert lid(w, 0.0005, 0.5).0.x < -0.2
+    }
+}
+
+test "a small piece gets a smaller edge, clear stones and edge 0 none" {
+    let ring = [v3(0.0, 0.0, 0.0), v3(0.02, 0.02, 0.005)]
+    assert (edge_for(ring, 0.002) - 0.0001).abs() < 1e-8
+    assert edge_for([v3(0.0, 0.0, 0.0), v3(3.0, 1.0, 1.0)], 0.002) == 0.002
+    assert edge_for(ring, 0.0) == 0.0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = two_boxes(0.002)?
+        assert w.surf[0].edge == 0.002 && w.surf[0].piece != w.surf[1].piece
+        let p = new_piece("stone")
+        let _ = p.stuff(gem("ruby", .ruby, 0.006))
+        p.solid.join(block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, 0), Put {})
+        let known: Map<str, u32> = Map.new()
+        let none: Map<str, Vec3> = Map.new()
+        w.place(p, Put {}, none, mut known)?
+        assert w.surf[2].edge == 0.0
+    }
+}
+
+test "the nearest place of a triangle: its face, its sides, its corners" {
+    let ab = v3(1.0, 0.0, 0.0)
+    let ac = v3(0.0, 1.0, 0.0)
+    for q in [(v3(0.2, 0.3, 2.0), v3(0.2, 0.3, 0.0)), (v3(0.5, -1.0, 0.0), v3(0.5, 0.0, 0.0)), (v3(-1.0, 0.4, 0.5), v3(0.0, 0.4, 0.0)), (v3(1.0, 1.0, 1.0), v3(0.5, 0.5, 0.0)), (v3(3.0, -1.0, 0.0), ab), (v3(-1.0, 4.0, 0.0), ac), (v3(-1.0, -1.0, 1.0), v3(0.0, 0.0, 0.0))] {
+        assert length(sub(nearest_on(q.0, ab, ac), q.1)) < 1e-6
+    }
+}
