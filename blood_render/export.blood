@@ -279,7 +279,7 @@ priv fn slot(name: str, r: f32, g: f32, b: f32, rough: f32, stem: str, color: bo
 /// Write `<who>.gltf`, `.bin` and pictures into `out`, then read the file back and check it.
 /// `<who>_lod1` and `_lod2` are lighter copies for further away, with the same pictures and bones.
 /// `faces` is a pack made by `pack-faces`; "" leaves the face without expressions.
-pub fn export_character(dir: str, who: str, look: PersonLook, out: str, size: u64, faces: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+pub fn export_character(dir: str, who: str, look: PersonLook, out: str, size: u64, faces: str, cues: str, bvh: str, ground: str) -> Vec<MeasureResult> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let got = load_studio(dir, who, look, true, true)?
     let s = got.0
     let m = whole_mesh(s, got.1.o)
@@ -316,17 +316,21 @@ pub fn export_character(dir: str, who: str, look: PersonLook, out: str, size: u6
     write_png_rgba(std.path.join(out, "${who}_hair_c.png"), 1024, 1024, paint_hair_card(look.card, 1024, 1024))?
 
     let face: (Vec<Morph>, str) = if faces == "" { ([], "") } else { face_shapes(load_faces(faces)?, mut m) }
+    let clips = load_speech(cues, face.0)?
+    let act = load_performance(bvh, ground, rig)?
+    for c in act.0 { clips.push(c.clone()) }
     let path = std.path.join(out, "$who.gltf")
-    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, face.0, [])?
+    write_gltf_with(path, "$who.bin", std.path.join(out, "$who.bin"), who, mats, m, rig, face.0, clips)?
 
     let near = lighter(m, rig, s, got.1.o, 50, 8, 0.95, 0.40, true)
     let far = lighter(m, rig, s, got.1.o, 130, 5, 1.55, 0.12, false)
-    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, face.0, [])?
+    write_gltf_with(std.path.join(out, "${who}_lod1.gltf"), "${who}_lod1.bin", std.path.join(out, "${who}_lod1.bin"), who, mats, near.0, near.1, face.0, clips)?
     write_gltf_with(std.path.join(out, "${who}_lod2.gltf"), "${who}_lod2.bin", std.path.join(out, "${who}_lod2.bin"), who, mats, far.0, far.1, [], [])?
 
     let c = make_preset(who, who)
     c.height_m = tall
     let checks = measure_all(c, m, rig, 400000)
+    if bvh != "" { checks.push(MeasureResult { what: "capture", ok: true, says: act.1.clone() }) }
     checks.push(walk_check(m, rig, 0.03))
     checks.push(clothes_check(m, rig, "${worn.1} points of cloth hold on to the skin behind them, ${worn.2} filled in between; "))
     if faces != "" { checks.push(face_check(m, face.0, face.1)) }

@@ -1,0 +1,564 @@
+namespace blood_render
+
+// Procedural attachment layout adapted conceptually from Infinigen's tiger_genome
+// and duck_genome (Princeton, BSD-3-Clause), src/infinigen/assets/objects/creatures.
+// Independent primitives, no Blender assets or source. +X forward, Z up, metres.
+@derive(Copy)
+priv struct AnimalSize {
+    scale: f32
+    spine: f32
+    legs: f32
+    muzzle: f32
+    tail: f32
+    coat: u64
+    cards: bool = false
+    surface: u64 = 0
+}
+
+priv struct Animal {
+    mesh: Mesh
+    rig: Rig
+}
+
+priv fn animal_joint(mut a: Animal, name: str, parent: i32, p: Vec3) -> u64 {
+    a.rig.names.push(name.clone())
+    a.rig.bones.push(Bone { parent, rest: p })
+    a.rig.bones.len() - 1
+}
+
+priv fn animal_bind(mut a: Animal, j: u64) {
+    while a.rig.held.len() < a.mesh.pos.len() { a.rig.held.push(held_by(j, 1.0, 0, 0.0)) }
+}
+
+priv fn oval(mut a: Animal, j: u64, p: Vec3, x: f32, y: f32, z: f32, mat: u32) {
+    add_ellipsoid(mut a.mesh, p, x, y, z, 12, 20, mat, false, 1.0)
+    animal_bind(mut a, j)
+}
+
+priv fn limb(mut a: Animal, j: u64, p: Vec3, q: Vec3, r: f32, s: f32, mat: u32) {
+    let first = a.mesh.pos.len().to_u32()
+    add_tube(mut a.mesh, p, q, r, r, s, s, 3, 12, mat)
+    // Ends can become visible when adjacent bones rotate apart.
+    for end in 0..2 {
+        let base = if end == 0 { first } else { first + 36 }
+        let pivot = a.mesh.pos.len().to_u32()
+        a.mesh.pos.push(if end == 0 { p } else { q })
+        a.mesh.nrm.push(v3(0.0, 0.0, 1.0))
+        a.mesh.uv.push((0.5, 0.5))
+        for k in 0..12 {
+            let u = base + k.to_u32()
+            let v = base + ((k + 1) % 12).to_u32()
+            a.mesh.tris.push(if end == 0 { Tri { a: pivot, b: v, c: u, mat } } else { Tri { a: pivot, b: u, c: v, mat } })
+        }
+    }
+    animal_bind(mut a, j)
+}
+
+// World-space form of the cosine-law bend and pole-plane construction from
+// github.com/guillaumeblanc/ozz-animation, src/animation/runtime/ik_two_bone_job.cc
+// (MIT). Returns joint and reachable end. No SIMD, softening or twist.
+pub fn fauna_ik(start: Vec3, target: Vec3, pole: Vec3, upper: f32, lower: f32) -> (Vec3, Vec3) {
+    let line = v_sub(target, start)
+    let axis = v_norm(line)
+    let d = std.f32.max(0.000001, std.f32.min(upper + lower, std.f32.max((upper - lower).abs(), v_len(line))))
+    let x = (upper * upper - lower * lower + d * d) / (2.0 * d)
+    let y = std.f32.max(0.0, upper * upper - x * x).sqrt()
+    let side = v_sub(pole, v_scale(axis, v_dot(pole, axis)))
+    if v_len(side) < 0.000001 {
+        side = v_cross(axis, if axis.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) })
+    }
+    (v_add(start, v_add(v_scale(axis, x), v_scale(v_norm(side), y))), v_add(start, v_scale(axis, d)))
+}
+
+// Sample by triangle area, then uniform barycentrics on the skin only.
+priv fn animal_coat(mut a: Animal, n: u64, mask: Image, cards: bool, start: u64, span: f32, parts: [FoxPart]) {
+    if n == 0 { return }
+    let strands = Strands { k: 2, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+    let areas: Vec<f32> = []
+    let total: f32 = 0.0
+    for t in a.mesh.tris[start..] {
+        let p = a.mesh.pos[t.a.to_u64()]
+        total += v_len(v_cross(v_sub(a.mesh.pos[t.b.to_u64()], p), v_sub(a.mesh.pos[t.c.to_u64()], p)))
+        areas.push(total)
+    }
+    let idx: u64 = 0
+    for i in 0..n {
+        let sample = total * (i.to_f32() + 0.5) / n.to_f32()
+        while idx + 1 < areas.len() && areas[idx] < sample { idx += 1 }
+        let t = a.mesh.tris[start + idx]
+        let p = a.mesh.pos[t.a.to_u64()]
+        let b = v_sub(a.mesh.pos[t.b.to_u64()], p)
+        let c = v_sub(a.mesh.pos[t.c.to_u64()], p)
+        let u = (((i * 7919 + 587) % 10007).to_f32() / 10007.0).sqrt()
+        let v = ((i * 5333 + 209) % 9973).to_f32() / 9973.0
+        let root = v_add(p, v_add(v_scale(b, u * (1.0 - v)), v_scale(c, u * v)))
+        let normal = v_norm(v_cross(b, c))
+        let guard = i % 5 == 0
+        let length: f32 = 1.0
+        let angle: f32 = 0.0
+        if mask.w != 0 {
+            // Interpolate in the same triangle, unwrapping the UV seam at +X.
+            let uv0 = a.mesh.uv[t.a.to_u64()]
+            let uv1 = a.mesh.uv[t.b.to_u64()]
+            let uv2 = a.mesh.uv[t.c.to_u64()]
+            let du = uv1.0 - uv0.0
+            let dv = uv2.0 - uv0.0
+            let lon = uv0.0 + u * ((du - (du + 0.5).floor()) * (1.0 - v) + (dv - (dv + 0.5).floor()) * v)
+            let lat = uv0.1 * (1.0 - u) + u * (uv1.1 * (1.0 - v) + uv2.1 * v)
+            let ix = ((lon - lon.floor()) * mask.w.to_f32()).to_u64() % mask.w
+            let iy = std.num.min(mask.h - 1, (lat * mask.h.to_f32()).to_u64())
+            let at = (iy * mask.w + ix) * 3
+            if (i * 173 + 63) % 255 >= mask.data[at].to_u64() || mask.data[at + 1] == 0 { continue }
+            length = mask.data[at + 1].to_f32() / 128.0
+            angle = (mask.data[at + 2].to_f32() - 128.0) * 0.024543693
+        }
+        let flow = v3(-1.0, (v - 0.5) * 0.4, -0.35)
+        let tangent = v_sub(flow, v_scale(normal, v_dot(flow, normal)))
+        let comb = v_add(v_scale(tangent, angle.cos()), v_scale(v_cross(normal, tangent), angle.sin()))
+        let dir = v_norm(v_add(normal, v_scale(comb, if guard { 1.7 } else { 0.8 })))
+        let tip = v_add(root, v_scale(dir, (if guard { 0.045 } else { 0.022 }) * (0.8 + 0.4 * u) * length))
+        if cards {
+            // GroomLab's card builder takes centimetres and emits metres.
+            strands.pts.push(v_scale(root, 100.0))
+            strands.pts.push(v_scale(tip, 100.0))
+            strands.tone.push(strands.root)
+            strands.wide.push(0.32)
+            continue
+        }
+        add_tube(mut a.mesh, root, tip, 0.0016, 0.0016, 0.00015, 0.00015, 1, 3, if guard { 1 } else { 0 })
+        if parts.len() > 0 {
+            let held = fox_bind(root, a.rig.bones[0].rest, span, parts)
+            while a.rig.held.len() < a.mesh.pos.len() { a.rig.held.push(held) }
+        }
+    }
+    if cards && strands.tone.len() > 0 {
+        let groups = clumps(strands, 4)
+        add_cards(mut a.mesh, strands, groups, v_scale(a.rig.bones[0].rest, 100.0), 2, 0.48, 1, 0)
+        if parts.len() > 0 {
+            for g in groups {
+                let held = fox_bind(v_scale(strands.pts[g[0].to_u64() * 2], 0.01), a.rig.bones[0].rest, span, parts)
+                for _ in 0..4 { a.rig.held.push(held) }
+            }
+        }
+    }
+    animal_bind(mut a, 0)
+}
+
+priv fn animal_legs(mut a: Animal, count: u64, x: f32, h: f32, spread: f32, thin: bool, fused: bool) {
+    for pair in 0..count {
+        let front = pair == 0
+        let dx = if count == 1 { -0.04 } else { x * (1.0 - 2.0 * pair.to_f32() / (count - 1).to_f32()) }
+        for side in 0..2 {
+            let sign: f32 = if side == 0 { -1.0 } else { 1.0 }
+            let tag = "${pair}_${side}"
+            let hip = v3(dx, sign * (if spread > 0.14 { 0.066 } else { spread }), h)
+            let ankle = v3(dx, sign * spread, 0.043)
+            let pole = if spread > 0.14 { v3(0.0, sign, 0.6) } else { v3(if front { -1.0 } else { 1.0 }, 0.0, 0.0) }
+            let length = v_len(v_sub(ankle, hip))
+            let (bend, end) = fauna_ik(hip, ankle, pole, length * 0.54, length * 0.53)
+            let thigh = animal_joint(mut a, "upper_$tag", 0, hip)
+            let shin = animal_joint(mut a, "lower_$tag", thigh.to_i32(), bend)
+            let paw = animal_joint(mut a, "foot_$tag", shin.to_i32(), end)
+            let radius: f32 = if thin { 0.013 } else { 0.047 }
+            if !fused { limb(mut a, thigh, hip, bend, radius * 1.4, radius, 0) }
+            oval(mut a, shin, bend, radius, radius, radius, 0)
+            limb(mut a, shin, bend, end, radius, radius * 0.65, 2)
+            oval(mut a, paw, v_add(end, v3(0.021, 0.0, -0.016)), 0.059, radius, 0.027, 2)
+        }
+    }
+}
+
+priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
+    let a = Animal { mesh: empty_mesh(), rig: Rig { names: [], bones: [], held: [] } }
+    let bird = kind == "bird"
+    let fish = kind == "fish"
+    let bug = kind == "beetle"
+    let low = kind == "lizard"
+    let deer = kind == "deer"
+    let mammal = deer || kind == "fox"
+    let x = size.spine * (if mammal || low { 0.36 } else { 0.23 })
+    let h = if fish { 0.24 } else { 0.14 + size.legs * (if deer { 0.48 } else if mammal { 0.25 } else if bird { 0.13 } else { 0.035 }) }
+    let center = v3(0.0, 0.0, h)
+    let root = animal_joint(mut a, "spine", -1, center)
+    let fused = kind == "fox" && size.surface > 0
+    if !fused {
+        let torso = a.mesh.pos.len()
+        oval(mut a, root, center, x, if fish { 0.085 } else { 0.13 }, if low || bug { 0.088 } else { 0.145 }, 0)
+        if fish {
+            let back = animal_joint(mut a, "back", 0, v3(-0.24*x,0.0,h))
+            let loin = animal_joint(mut a, "loin", back.to_i32(), v3(-0.52*x,0.0,h))
+            fauna_weights(mut a,torso,root,back,loin,center,v3(-0.8*x,0.0,0.0))
+        }
+        animal_coat(mut a, size.coat, mask, size.cards, 0, x, [])
+    }
+    let n = v3(x * 0.68, 0.0, h + 0.025)
+    let head = v3(x + (if mammal || bird { 0.06 } else { 0.0 }), 0.0, h + (if deer { 0.35 } else if bird || mammal { 0.19 } else { 0.0 }))
+    let neck = animal_joint(mut a, "neck", 0, n)
+    let skull = animal_joint(mut a, "head", neck.to_i32(), head)
+    if !fused { limb(mut a, neck, n, head, 0.098, 0.062, 0) }
+    oval(mut a, skull, head, 0.105, 0.088, 0.095, 0)
+    let snout = v_add(head, v3(0.08 + size.muzzle * 0.095, 0.0, -0.028))
+    if !bug && !fish {
+        limb(mut a, skull, head, snout, 0.075, if bird { 0.004 } else { 0.031 }, 3)
+        if !bird { oval(mut a, skull, snout, 0.022, 0.032, 0.025, 2) }
+    }
+    for side in 0..2 {
+        let sign: f32 = if side == 0 { -1.0 } else { 1.0 }
+        oval(mut a, skull, v_add(head, v3(0.06, 0.069 * sign, 0.018)), 0.019, 0.014, 0.019, 2)
+        if mammal || bug {
+            let start = v_add(head, v3(-0.015, 0.044 * sign, 0.058))
+            let end = v_add(start, v3(if bug { 0.12 } else { -0.04 }, sign * 0.05, 0.11))
+            let id = animal_joint(mut a, if bug { "antenna_$side" } else { "ear_$side" }, skull.to_i32(), start)
+            limb(mut a, id, start, end, if bug { 0.006 } else { 0.045 }, 0.004, 1)
+        }
+        if bird || fish || bug {
+            let pivot = v3(0.045, sign * 0.075, h + 0.04)
+            let id = animal_joint(mut a, if fish { "fin_$side" } else { "wing_$side" }, 0, pivot)
+            let width: f32 = if bird { 0.34 } else { 0.085 }
+            let first = a.mesh.pos.len()
+            oval(mut a, id, v3(-0.035, sign * (width + 0.052), h + 0.04), 0.154, width, 0.028, 1)
+            if bird {
+                let span = v3(0.0,sign*0.65,0.0)
+                let elbow = animal_joint(mut a, "elbow_$side", id.to_i32(), v_add(pivot,v_scale(span,0.33)))
+                let wrist = animal_joint(mut a, "wrist_$side", elbow.to_i32(), v_add(pivot,v_scale(span,0.66)))
+                fauna_weights(mut a,first,id,elbow,wrist,pivot,span)
+            }
+        }
+    }
+    if !fish { animal_legs(mut a, if bug { 3 } else if bird { 1 } else { 2 }, x * 0.65, h, if low || bug { 0.25 } else { 0.092 }, bird || bug, fused) }
+    if fused {
+        let parts = fox_parts(a.rig)
+        let start = a.mesh.tris.len()
+        fox_surface(mut a, x, size.surface, parts)
+        animal_coat(mut a, size.coat, mask, size.cards, start, x, parts)
+    }
+    if !bug {
+        let p = v3(-x * 0.8, 0.0, h + 0.02)
+        let length = size.tail * (if low { 0.54 } else if deer { 0.13 } else { 0.32 })
+        let q = v_add(p, v3(-length * 0.55, 0.0, if mammal { -0.074 } else { 0.0 }))
+        let tip = v_add(q, v3(-length * 0.45, 0.0, if bird { 0.08 } else { 0.0 }))
+        let tail = animal_joint(mut a, "tail", if fish { 2 } else { 0 }, p)
+        let end = animal_joint(mut a, "tail_tip", tail.to_i32(), q)
+        limb(mut a, tail, p, q, 0.07, 0.05, 0)
+        oval(mut a, tail, q, 0.051, 0.051, 0.051, 0)
+        limb(mut a, end, q, tip, 0.05, 0.005, 3)
+        if fish { oval(mut a, end, tip, 0.059, 0.013, 0.125, 1) }
+    }
+    let s = size.scale * (if bug { 0.08 } else if low { 0.42 } else if deer { 1.5 } else { 1.0 })
+    for i in 0..a.mesh.pos.len() { a.mesh.pos[i] = v_scale(a.mesh.pos[i], s) }
+    for i in 0..a.rig.bones.len() { a.rig.bones[i].rest = v_scale(a.rig.bones[i].rest, s) }
+    recompute_normals(mut a.mesh)
+    a
+}
+
+priv fn fauna_idle(rig: Rig) -> Clip {
+    let c = Clip { name: "Idle", seconds: 2.0, turns: [], root: [], first: .None }
+    for i in 0..16 {
+        let row: Vec<Quat> = []
+        let wave = (i.to_f32() * 0.39269908).sin()
+        for name in rig.names {
+            let half = wave * (if name == "tail" || name == "tail_tip" { 0.18 } else if name == "head" { 0.045 } else { 0.0 })
+            let flap = wave * (if name == "wing_0" { -0.23 } else if name == "wing_1" { 0.23 } else { 0.0 })
+            row.push(Quat { x: flap.sin(), y: 0.0, z: half.sin(), w: (half + flap).cos() })
+        }
+        c.turns.push(move row)
+        c.root.push(rig.bones[0].rest)
+    }
+    c
+}
+
+priv fn animal_palette(kind: str) -> Vec<GltfMaterial> {
+    let base = if kind == "deer" { v3(144.0, 93.0, 55.0) } else if kind == "bird" { v3(114.0, 177.0, 191.0) }
+        else if kind == "beetle" { v3(27.0, 81.0, 65.0) } else if kind == "fish" { v3(230.0, 142.0, 31.0) }
+        else if kind == "lizard" { v3(93.0, 133.0, 61.0) } else { v3(190.0, 84.0, 25.0) }
+    let accent = if kind == "bird" || kind == "fish" || kind == "beetle" { v3(34.0, 76.0, 92.0) } else { v_scale(base, 0.65) }
+    let mats: Vec<GltfMaterial> = []
+    let lin = srgb_table()
+    for col in [base, accent, v3(29.0, 22.0, 18.0), v3(242.0, 207.0, 151.0)] {
+        let r = col.x.to_u64()
+        let g = col.y.to_u64()
+        let b = col.z.to_u64()
+        mats.push(GltfMaterial { name: "rgb_${r}_${g}_${b}", r: lin[r], g: lin[g], b: lin[b], rough: 0.68, color: "", normal: "", metal: false, cut: false })
+    }
+    mats
+}
+
+// Place reads sRGB material names directly, without a separate MTL.
+priv fn fauna_obj(path: str, m: Mesh, mats: [GltfMaterial]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(m.pos.len() * 64)
+    for p in m.pos { out.push_str("v ${p.x} ${p.y} ${p.z}\n") }
+    let last: u32 = 999
+    for t in m.tris {
+        if last != t.mat {
+            last = t.mat
+            out.push_str("usemtl ${mats[last.to_u64()].name}\n")
+        }
+        out.push_str("f ${t.a + 1} ${t.b + 1} ${t.c + 1}\n")
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn animal_size(n: u64) -> AnimalSize {
+    AnimalSize { scale: 1.0, spine: 1.0, legs: 1.0, muzzle: 1.0, tail: 1.0, coat: n }
+}
+
+pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
+    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface 24..96 (fox)] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
+    let kind = args[1]
+    if kind != "fox" && kind != "deer" && kind != "bird" && kind != "fish" && kind != "lizard" && kind != "beetle" { fail Err { msg: "unknown animal $kind" } }
+    let size = animal_size(if kind == "fox" || kind == "deer" { 1200 } else { 0 })
+    let mask = Image { w: 0, h: 0, data: [] }
+    let observations: Vec<(u64,Mesh)> = []
+    let preview: u64 = 32
+    let motion = ""
+    let grade: f32 = 0.0
+    let i: u64 = 3
+    while i < args.len() {
+        let key = args[i]
+        let value = args[i + 1]
+        i += 2
+        if key == "--motion-frame" { motion = value.clone(); continue }
+        if key == "--grade" {
+            grade = parse_f32_or(value,1.0)
+            if kind == "bird" || kind == "fish" || !(grade >= -0.05 && grade <= 0.05) { fail Err { msg: "--grade needs -0.05..0.05 on a land animal" } }
+            continue
+        }
+        if key == "--coat-map" { mask = read_png(value)?; continue }
+        if key == "--walk-frame" || key == "--walk-fit" {
+            let pair = value.split("=")
+            let frame = parse_u64_or(pair[0],32)
+            if kind != "fox" || frame >= 32 || pair.len() != (if key == "--walk-fit" { 2 } else { 1 }) {
+                fail Err { msg: "fox expects --walk-frame 0..31 or --walk-fit frame=pose.obj" }
+            }
+            if key == "--walk-frame" { preview = frame }
+            else { observations.push((frame,load_obj(pair[1],0)?)) }
+            continue
+        }
+        if key == "--surface" {
+            size.surface = parse_u64_or(value, 97)
+            if kind != "fox" || size.surface < 24 || size.surface > 96 { fail Err { msg: "--surface requires fox and a resolution of 24..96" } }
+            continue
+        }
+        if key == "--coat-style" {
+            if value != "cards" && value != "strands" { fail Err { msg: "expected cards or strands" } }
+            size.cards = value == "cards"
+            continue
+        }
+        if key == "--coat" {
+            size.coat = parse_u64_or(value, 20001)
+            if size.coat > 20000 { fail Err { msg: "--coat needs 0..20000 hairs" } }
+            continue
+        }
+        let v = parse_f32_or(value, 0.0)
+        if !(v >= 0.5 && v <= 2.0) { fail Err { msg: "$key needs a multiplier in 0.5..2" } }
+        if key == "--scale" { size.scale = v }
+        else if key == "--tail" { size.tail = v }
+        else if key == "--legs" { size.legs = v }
+        else if key == "--spine" { size.spine = v }
+        else if key == "--muzzle" { size.muzzle = v }
+        else { fail Err { msg: "unknown fauna option $key" } }
+    }
+    let a = animal_build(kind, size, mask)
+    let mats = animal_palette(kind)
+    let path = "${args[2]}/$kind"
+    let clips: Vec<Clip> = [fauna_idle(a.rig)]
+    if kind == "fox" || kind == "deer" { clips.push(fauna_walk(a.rig)) }
+    fauna_moves(mut clips,a.rig,kind,grade)
+    if observations.len() > 0 {
+        if size.surface == 0 { fail Err { msg: "walk fitting needs --surface" } }
+        fit_walk(mut a,clips[1],observations)?
+    }
+    if motion != "" {
+        let parts = motion.split("=")
+        let found = false
+        if parts.len() == 2 {
+            let frame = parse_u64_or(parts[1],999)
+            for c in clips {
+                if c.name == parts[0] && frame < c.turns.len() {
+                    let posed = walk_frame(a,c,frame)
+                    fauna_obj("$path-${c.name}-$frame.obj",posed,mats)?
+                    found = true
+                }
+            }
+        }
+        if !found { fail Err { msg: "unknown clip or frame, expected --motion-frame ClipName=N (zero-based)" } }
+    }
+    if preview < 32 {
+        let posed = walk_frame(a,clips[1],preview)
+        fauna_obj("$path-walk-$preview.obj",posed,mats)?
+    }
+    write_gltf_with("$path.gltf", "$kind.bin", "$path.bin", kind, mats, a.mesh, a.rig, [], clips)?
+    fauna_obj("$path.obj", a.mesh, mats)?
+    std.sys.Stdio.write_out("$path.gltf and $path.obj: ${a.rig.bones.len()} joints, ${a.mesh.tris.len()} triangles\n")?
+}
+
+test "fauna pole plane and unreachable target preserve both bone lengths" {
+    let start = v3(0.0, 0.0, 0.0)
+    let (k, e) = fauna_ik(start, v3(0.0, 0.0, -1.0), v3(1.0, 0.0, 0.0), 0.6, 0.7)
+    assert k.x > 0.0 && (v_len(k) - 0.6).abs() < 0.00001
+    assert (v_len(v_sub(e, k)) - 0.7).abs() < 0.00001
+    let (bend, end) = fauna_ik(start, v3(0.0, 3.0, 0.0), start, 0.5, 0.75)
+    assert (end.y - 1.25).abs() < 0.00001 && (bend.y - 0.5).abs() < 0.00001
+}
+
+test "fauna layouts keep skin weights and grounded feet" {
+    let mask = make_image(1, 1, 255, 128, 128)
+    for kind in ["fox", "deer", "bird", "fish", "lizard", "beetle"] {
+        let a = animal_build(kind, animal_size(0), mask)
+        let (lo, hi) = mesh_bounds(a.mesh)
+        if kind != "fish" { assert lo.z.abs() < 0.0001 }
+        assert hi.z > lo.z
+        assert a.rig.held.len() == a.mesh.pos.len()
+        for held in a.rig.held { assert held.b[0].to_u64() < a.rig.bones.len() && held.b[1].to_u64() < a.rig.bones.len() && (held.w[0]+held.w[1]-1.0).abs() < 0.00001 }
+        for j in 0..a.rig.bones.len() { assert a.rig.bones[j].parent < j.to_i32() }
+        let clip = fauna_idle(a.rig)
+        assert clip.turns[0].len() == a.rig.bones.len()
+    }
+    let fox = animal_build("fox", animal_size(0), mask)
+    let furry = animal_build("fox", animal_size(50), mask)
+    assert furry.mesh.tris.len() == fox.mesh.tris.len() + 300
+    assert furry.mesh.pos.len() == furry.rig.held.len()
+    let lod = animal_size(50)
+    lod.cards = true
+    let cards = animal_build("fox", lod, mask)
+    assert cards.mesh.tris.len() > fox.mesh.tris.len() && cards.mesh.tris.len() < furry.mesh.tris.len()
+    assert cards.mesh.pos.len() == cards.rig.held.len()
+    let bare = animal_build("fox", animal_size(50), make_image(1, 1, 0, 128, 128))
+    assert bare.mesh.tris.len() == fox.mesh.tris.len()
+}
+
+// In-place four-beat walk. Every paw has 5/8 of a cycle on the ground,
+// travelling at constant speed relative to the hips. Swing clears the floor.
+// The upper and lower angles are world-space until converted to local deltas.
+priv fn animal_angle(rest: Vec3, posed: Vec3) -> f32 {
+    std.f32.atan2(v_cross(rest, posed).y, v_dot(rest, posed))
+}
+
+priv fn fauna_walk(rig: Rig) -> Clip {
+    let c = Clip { name: "Walk", seconds: 1.0, turns: [], root: [], first: .None }
+    for i in 0..32 {
+        let row: Vec<Quat> = Vec.filled(rig.bones.len(), Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 })
+        for j in 0..rig.names.len() {
+            let name = rig.names[j]
+            let phase: u64 = if name == "upper_0_0" { 0 } else if name == "upper_1_0" { 8 }
+                else if name == "upper_0_1" { 16 } else if name == "upper_1_1" { 24 } else { continue }
+            let hip = rig.bones[j].rest
+            let knee = rig.bones[j + 1].rest
+            let paw = rig.bones[j + 2].rest
+            let t = ((i + phase) % 32).to_f32()
+            let swing = std.f32.max(0.0, (t - 20.0) / 12.0)
+            let step = if t < 20.0 { 0.5 - t / 20.0 } else { swing * swing * (3.0 - 2.0 * swing) - 0.5 }
+            let h = hip.z - paw.z
+            let goal = v_add(paw, v3(0.46 * h * step, 0.0, 0.18 * h * (3.14159265 * swing).sin()))
+            let upper = v_sub(knee, hip)
+            let lower = v_sub(paw, knee)
+            let (joint, end) = fauna_ik(hip, goal, v3(upper.x, 0.0, 0.0), v_len(upper), v_len(lower))
+            let a = animal_angle(upper, v_sub(joint, hip))
+            let b = animal_angle(lower, v_sub(end, joint))
+            row[j] = euler_quat(v3(0.0, a, 0.0))
+            row[j + 1] = euler_quat(v3(0.0, b - a, 0.0))
+            row[j + 2] = euler_quat(v3(0.0, -b, 0.0))
+        }
+        c.turns.push(move row)
+        c.root.push(rig.bones[0].rest)
+    }
+    c
+}
+
+priv fn fauna_rotate(q: Quat, p: Vec3) -> Vec3 {
+    let v = q_mul(q_mul(q, Quat { x: p.x, y: p.y, z: p.z, w: 0.0 }), q_back(q))
+    v3(v.x, v.y, v.z)
+}
+
+test "fauna walk holds stance height and speed and clears paws in swing" {
+    for kind in ["fox", "deer"] {
+        let a = animal_build(kind, animal_size(0), make_image(1, 1, 0, 0, 0))
+        let c = fauna_walk(a.rig)
+        for j in 0..a.rig.names.len() {
+            if a.rig.names[j] != "upper_0_0" { continue }
+            let hip = a.rig.bones[j].rest
+            let knee = a.rig.bones[j + 1].rest
+            let paw = a.rig.bones[j + 2].rest
+            for i in 0..32 {
+                let q = c.turns[i][j]
+                let r = q_mul(q, c.turns[i][j + 1])
+                let p = v_add(hip, v_add(fauna_rotate(q, v_sub(knee, hip)), fauna_rotate(r, v_sub(paw, knee))))
+                if i <= 20 {
+                    assert (p.z - paw.z).abs() < 0.00001
+                    assert (p.x - paw.x - (hip.z - paw.z) * 0.46 * (0.5 - i.to_f32() / 20.0)).abs() < 0.00001
+                } else { assert p.z > paw.z }
+            }
+        }
+    }
+}
+
+// Rotate about rest pivots from child to root. Walk has no root translation.
+priv fn walk_point(r: Rig, turns: [Quat], bone: u32, p: Vec3) -> Vec3 {
+    let j = bone.to_i32()
+    let q = p
+    while j >= 0 {
+        let b = r.bones[j.to_u64()]
+        q = v_add(b.rest,fauna_rotate(turns[j.to_u64()],v_sub(q,b.rest)))
+        j = b.parent
+    }
+    q
+}
+
+priv fn walk_frame(a: Animal, clip: Clip, frame: u64) -> Mesh {
+    let mesh = a.mesh.clone()
+    for i in 0..mesh.pos.len() {
+        let h = a.rig.held[i]
+        let p = a.mesh.pos[i]
+        mesh.pos[i] = v_add(v_sub(clip.root[frame],a.rig.bones[0].rest),v_mix(walk_point(a.rig,clip.turns[frame],h.b[0],p),walk_point(a.rig,clip.turns[frame],h.b[1],p),h.w[1]))
+    }
+    mesh
+}
+
+priv fn fit_walk(mut a: Animal, clip: Clip, observations: [(u64,Mesh)]) fails { Err } {
+    let bad = "walk target needs the same vertex and triangle order as --walk-frame"
+    for obs in observations {
+        if obs.1.pos.len() != a.mesh.pos.len() || obs.1.tris.len() != a.mesh.tris.len() { fail Err { msg: bad } }
+        for i in 0..a.mesh.tris.len() {
+            let u = a.mesh.tris[i]
+            let v = obs.1.tris[i]
+            if u.a != v.a || u.b != v.b || u.c != v.c { fail Err { msg: bad } }
+        }
+    }
+    let rows: Vec<(Vec3,Vec3,Vec3)> = []
+    for i in 0..a.mesh.pos.len() {
+        let h = a.rig.held[i]
+        if h.w[0] == 0.0 || h.w[1] == 0.0 { continue }
+        rows.clear()
+        let p = a.mesh.pos[i]
+        for obs in observations {
+            rows.push((walk_point(a.rig,clip.turns[obs.0],h.b[0],p),walk_point(a.rig,clip.turns[obs.0],h.b[1],p),obs.1.pos[i]))
+        }
+        a.rig.held[i] = fit_bone_pair(h.b[0].to_u64(),h.b[1].to_u64(),h.w[1],rows)
+    }
+}
+
+test "walk corrections recover weights on an unseen frame" {
+    let size = animal_size(0)
+    size.surface = 24
+    let a = animal_build("fox",size,make_image(1,1,0,128,128))
+    let clip = fauna_walk(a.rig)
+    let original = walk_frame(a,clip,12)
+    for i in 0..a.rig.held.len() {
+        let h = a.rig.held[i]
+        if h.w[0] > 0.0 && h.w[1] > 0.0 && a.rig.names[h.b[1].to_u64()].starts_with("upper_") {
+            a.rig.held[i] = held_by(0,0.25,h.b[1].to_u64(),0.75)
+        }
+    }
+    let target = walk_frame(a,clip,12)
+    let examples: Vec<(u64,Mesh)> = [(0,walk_frame(a,clip,0)),(8,walk_frame(a,clip,8))]
+    let b = animal_build("fox",size,make_image(1,1,0,128,128))
+    fit_walk(mut b,clip,examples)?
+    let got = walk_frame(b,clip,12)
+    let change: f32 = 0.0
+    for i in 0..target.pos.len() {
+        change = std.f32.max(change,v_len(v_sub(target.pos[i],original.pos[i])))
+        assert v_len(v_sub(target.pos[i],got.pos[i])) < 0.0001
+    }
+    assert change > 0.001
+}

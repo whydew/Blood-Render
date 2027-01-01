@@ -6,7 +6,7 @@ namespace blood_render
 // the skin until it comes out again, half of the steps steered back to the surface), closure/bssrdf.h (how far it goes for
 // a colour) and closure/bsdf_principled_hair_chiang.h (one hair, lit and passed on). Changes: skin scatters alike in all
 // directions and thin parts are not steered to their far side; skin seen by way of something else is plain; lamps
-// are the studio's, found by chance only, as they are wide, and so is the dimmer shine of its hair.
+// are the studio's. Diffuse cloth samples the key explicitly as well as bouncing.
 
 const WALK_STEPS: u64 = 256
 const PATH_STEPS: u64 = 40
@@ -253,6 +253,45 @@ priv fn through_hair(x: Vec3, v: Vec3, h: f32, dark: Vec3, rough: f32, rough_rou
     (l, if pdf > 1e-9 { v_scale(sum, 1.0 / pdf) } else { v3(0.0, 0.0, 0.0) })
 }
 
+// PathIntegrator MIS adapted from mmp/pbrt-v4 src/pbrt/cpu/integrators.cpp
+// Copyright (c) 1998-2020 Matt Pharr, Wenzel Jakob and Greg Humphreys.
+// Apache-2.0. One conditional sample of each distribution on diffuse cloth.
+// Approximate soft_box(sharp=7) with a normalized cos^7 lobe. PDFs below
+// both omit 1/pi. Evaluate the actual full environment on both paths.
+priv fn key_pdf(c: f32) -> f32 {
+    if c <= 0.0 { return 0.0 }
+    let c2 = c * c
+    4.0 * c2 * c2 * c2 * c
+}
+
+priv fn power_weight(a: f32, b: f32) -> f32 {
+    if a <= 0.0 { return 0.0 }
+    a * a / (a * a + b * b)
+}
+
+priv fn path_wall(t: Tracer, s: Studio, from: Vec3, d: Vec3, initial: u32) -> RayHit {
+    let skip = initial
+    let far: f32 = 0.0
+    let wall = RayHit { far: BVH_FAR, id: NONE, b: 0.0, c: 0.0 }
+    let o = from
+    for _ in 0..4 {
+        let w = hit_wall(t.all, o, d, BVH_FAR, skip)
+        if w.far == BVH_FAR { break }
+        let r = s.surf.tris[t.all_id[w.id.to_u64()].to_u64()]
+        let face = s.surf.verts[r.a.to_u64()].n
+        if r.kind == SURF_SKIN && v_dot(face, d) > 0.0 {
+            // the inside of skin: cloth has sunk into it a little here
+            o = v_add(o, v_scale(d, w.far))
+            far += w.far
+            skip = w.id
+            continue
+        }
+        wall = RayHit { far: far + w.far, ..w }
+        break
+    }
+    wall
+}
+
 /// What reaches the eye from a place the camera sees: `hit` on the figure (`id` is a triangle), or on a hair (`strand` is its point).
 /// `known` is the light of every point of the hair where the studio has worked it out already; then paths end there.
 /// `turn` (0..1) shares the paths of one place out between shine and colour.
@@ -286,6 +325,7 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
         let skip = NONE
         let d = eye
         let least: f32 = 0.0
+        let sky_weight: f32 = 1.0
         if on_hair {
             let f = fiber(tone, HAIR_ROUGH, HAIR_ROUGH_ROUND, HAIR_SHINE)
             let g = through_hair(hair_t, eye, std.f32.max(-0.999, std.f32.min(0.999, c)), f.dark, HAIR_ROUGH, HAIR_ROUGH_ROUND, mut dice)
@@ -340,31 +380,28 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
                 }
                 if !walked { left = v_mul(left, l.alb) }
                 d = toward(n, roll(mut dice).sqrt(), roll(mut dice))
+                if tri.kind == SURF_CLOTH {
+                    let key = v_norm(v_add(v_add(v_scale(v.r, -0.50), v_scale(v.u, 0.52)), v_scale(v.d, 0.69)))
+                    let cosine = roll(mut dice).sqrt().sqrt().sqrt()
+                    let wi = toward(key, cosine, roll(mut dice))
+                    let pl = key_pdf(cosine)
+                    let pb = v_dot(n, wi)
+                    if pl > 0.0 && pb > 0.0 && v_dot(ng, wi) > 0.0 {
+                        if path_wall(t, s, from, wi, skip).far == BVH_FAR && hit_thread(t.hair, from, wi, 0.0, BVH_FAR).far == BVH_FAR {
+                            let light = studio_light(v_dot(wi, v.r), v_dot(wi, v.u), v_dot(wi, v.d))
+                            got = v_add(got, v_scale(v_mul(left, light), t.sky * pb * pl / (pl * pl + pb * pb)))
+                        }
+                    }
+                    sky_weight = power_weight(v_dot(n, d), key_pdf(v_dot(key, d)))
+                }
                 if v_dot(ng, d) <= 0.0 { break }
             }
         }
         // what lies that way?
-        let far: f32 = 0.0
-        let wall = RayHit { far: BVH_FAR, id: NONE, b: 0.0, c: 0.0 }
-        let o = from
-        for _ in 0..4 {
-            let w = hit_wall(t.all, o, d, BVH_FAR, skip)
-            if w.far == BVH_FAR { break }
-            let r = s.surf.tris[t.all_id[w.id.to_u64()].to_u64()]
-            let face = s.surf.verts[r.a.to_u64()].n
-            if r.kind == SURF_SKIN && v_dot(face, d) > 0.0 {
-                // the inside of skin: cloth has sunk into it a little here
-                o = v_add(o, v_scale(d, w.far))
-                far += w.far
-                skip = w.id
-                continue
-            }
-            wall = RayHit { far: far + w.far, ..w }
-            break
-        }
+        let wall = path_wall(t, s, from, d, skip)
         let h = hit_thread(t.hair, from, d, least, wall.far)
         if h.far == BVH_FAR && wall.far == BVH_FAR {
-            let l = v_scale(studio_light(v_dot(d, v.r), v_dot(d, v.u), v_dot(d, v.d)), t.sky)
+            let l = v_scale(studio_light(v_dot(d, v.r), v_dot(d, v.u), v_dot(d, v.d)), t.sky * sky_weight)
             let add = v_mul(left, l)
             let top = std.f32.max(add.x, std.f32.max(add.y, add.z))
             got = v_add(got, if top > BRIGHTEST { v_scale(add, BRIGHTEST / top) } else { add })
@@ -424,4 +461,20 @@ test "light in skin comes back in the colour asked for, and a hair keeps none" {
         // but for the shine the studio takes away
         assert m.x > 0.9 && m.x < 1.0 && m.y < m.x && m.z < m.y
     }
+}
+
+test "cloth MIS conserves a uniform environment and key pdf integrates to one" {
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    for i in 0..4096 {
+        let u = (i.to_f32() + 0.5) / 4096.0
+        norm += 2.0 * key_pdf(u)
+        let c = u.sqrt()
+        let l = c.sqrt().sqrt()
+        let p = key_pdf(l)
+        sum += power_weight(c, key_pdf(c)) + l * p / (p * p + l * l)
+    }
+    assert (sum / 4096.0 - 1.0).abs() < 0.001
+    assert (norm / 4096.0 - 1.0).abs() < 0.001
+    assert power_weight(0.4, key_pdf(-0.1)) == 1.0
 }

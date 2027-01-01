@@ -468,6 +468,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
         }
     }
     for l in sc.lamps { if l.view == "all" || l.view == v.name { w.lamps.push(l.lamp) } }
+    w.day = v.day
     w.sky = v.sky
     w.back = v.back
     if jobs.len() == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }

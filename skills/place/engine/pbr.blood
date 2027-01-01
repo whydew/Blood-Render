@@ -1,0 +1,174 @@
+namespace place
+
+// Place consumes OpenGL normals and separate red-channel roughness maps.
+// Match the complete basename so downloads at different resolutions never mix.
+priv fn pbr_image(s: str) -> bool {
+    s.ends_with(".jpg") || s.ends_with(".jpeg") || s.ends_with(".png")
+}
+
+priv fn pbr_dir(path: str) -> str {
+    let words = path.split("/")
+    if words.len() == 1 { return "." }
+    let dirs: Vec<str> = []
+    for part in words[0..(words.len() - 1)] { dirs.push(part.clone()) }
+    std.text.join(dirs, "/")
+}
+
+priv fn pbr_set(name: str, source: str) -> Stuff needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let file = pbr_image(source)
+    let dir = if file { pbr_dir(source) } else { source.clone() }
+    let entries = std.sys.Fs.list(dir)?
+    let base = ""
+    let ambient = false
+    for e in entries {
+        if !pbr_image(e.name) || (file && stem_of(source) != e.name) { continue }
+        if e.name.contains("_Color.") || e.name.contains("_diff_") || e.name.contains("_basecolor_") {
+            if base != "" { fail Err { msg: "multiple PBR sets in $dir; select a color file" } }
+            base = e.name.clone()
+            ambient = base.contains("_Color.")
+        }
+    }
+    if base == "" { fail Err { msg: "expected a Poly Haven _diff_ or ambientCG _Color PNG/JPEG in $source" } }
+    let key = base.replace(".jpg", "").replace(".jpeg", "").replace(".png", "")
+    let marker = if ambient { "_Color" } else if key.contains("_basecolor_") { "_basecolor_" } else { "_diff_" }
+    let rough = key.replace(marker, if ambient { "_Roughness" } else { "_rough_" })
+    let normal = key.replace(marker, if ambient { "_NormalGL" } else { "_nor_gl_" })
+    let s = Stuff { name: name.clone(), color: v3(1.0, 1.0, 1.0), picture: "$dir/$base" }
+    for e in entries {
+        if !pbr_image(e.name) { continue }
+        if e.name.starts_with("$rough.") { s.rough_picture = "$dir/${e.name}"; s.rough = 1.0 }
+        if e.name.starts_with("$normal.") { s.bump = "$dir/${e.name}" }
+    }
+    s
+}
+
+priv fn pbr_unit(word: str) -> f32 fails { Err } {
+    let n = pick_number(word.trim())?
+    if n < 0.0 || n > 1.0 { fail Err { msg: "expected a value in 0..1, got $word" } }
+    n
+}
+
+// Read the MaterialX serialization used by Matter Library. Only the primary
+// channels are representable on Stuff. Never substitute grime or overlay maps.
+priv fn mx_attr(tag: str, key: str) -> str {
+    let parts = tag.split(" $key=\"")
+    if parts.len() < 2 { return "" }
+    parts[1].split("\"")[0].replace("&amp;", "&")
+}
+
+priv fn mx_rgb(value: str) -> Vec3 fails { Err } {
+    let v = value.split(",")
+    if v.len() != 3 { fail Err { msg: "invalid MaterialX color: $value" } }
+    v3(pick_number(v[0].trim())?, pick_number(v[1].trim())?, pick_number(v[2].trim())?)
+}
+
+priv fn mx_material(name: str, dir: str, xml: str) -> Stuff fails { Err } {
+    let s = Stuff { name: name.clone(), color: v3(1.0, 1.0, 1.0) }
+    let tint = s.color
+    let ior: f32 = 1.5
+    let weight: f32 = 1.0
+    let node = ""
+    let surface = false
+    let found = false
+    let inputs: Map<str, str> = Map.new()
+    let files: Map<str, str> = Map.new()
+    for raw in xml.split("<") {
+        let tag = raw.split(">")[0].replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        let key = mx_attr(tag, "name")
+        if tag.starts_with("open_pbr_surface ") {
+            if found { fail Err { msg: "select one OpenPBR surface per MaterialX file" } }
+            surface = true
+            found = true
+        }
+        if tag.starts_with("/open_pbr_surface") { surface = false }
+        if tag.starts_with("image ") || tag.starts_with("tiledimage ") || tag.starts_with("constant ") { node = key.clone() }
+        if tag.starts_with("/") { node = "" }
+        if !tag.starts_with("input ") { continue }
+        let v = mx_attr(tag, "value")
+        if mx_attr(tag, "type") == "filename" {
+            if key != "file" { inputs.insert(key.clone(), v.clone()); continue }
+            let link = mx_attr(tag, "interfacename")
+            let path = if link == "" { v.clone() } else { inputs.get(link) ?? "" }
+            if path != "" { files.insert(node.clone(), "$dir/$path") }
+            continue
+        }
+        if v == "" {
+            if surface {
+                let link = mx_attr(tag, "nodename")
+                if link != "" {
+                    let path = files.get(link) ?? ""
+                    if path == "" { fail Err { msg: "unsupported MaterialX node $link" } }
+                    if key == "base_color" { s.picture = path.clone() }
+                    if key == "specular_roughness" { s.rough_picture = path.clone() }
+                    if key == "geometry_normal" { s.bump = path.clone() }
+                }
+            }
+            continue
+        }
+        if key == "meters_per_tile" {
+            let t = pick_number(v)?
+            if t <= 0.0 { fail Err { msg: "invalid meters_per_tile" } }
+            s.tile = v2(t, t)
+        }
+        if key == "base_color_tint" { tint = mx_rgb(v)? }
+        if key == "value" && node == "base_color_const" { s.color = mx_rgb(v)? }
+        if key == "value" && node == "roughness_const" { s.rough = pbr_unit(v)? }
+        if !surface { continue }
+        if key == "base_color" { s.color = mx_rgb(v)? }
+        if key == "base_metalness" { s.metal = pbr_unit(v)? }
+        if key == "specular_roughness" { s.rough = pbr_unit(v)? }
+        if key == "specular_ior" { ior = pick_number(v)?; if ior < 1.0 { fail Err { msg: "invalid specular IOR" } } }
+        if key == "specular_weight" { weight = pbr_unit(v)? }
+        if key == "coat_weight" { s.coat = pbr_unit(v)? }
+        if key == "coat_roughness" { s.coat_rough = pbr_unit(v)? }
+        if key == "fuzz_weight" { s.sheen = pbr_unit(v)? }
+        if key == "transmission_weight" { s.glass = pbr_unit(v)? }
+    }
+    if !found || surface { fail Err { msg: "expected a complete MaterialX open_pbr_surface" } }
+    let f = (ior - 1.0) / (ior + 1.0)
+    s.spec = least(1.0, weight * f * f / 0.08)
+    s.color = times(s.color, tint)
+    s.picture = files.get("base_color_tex") ?? files.get("base_color_map_tex") ?? s.picture
+    s.bump = files.get("normal_tex") ?? files.get("normal_map_tex") ?? s.bump
+    s.rough_picture = files.get("roughness_tex") ?? files.get("roughness_map_tex") ?? s.rough_picture
+    if s.rough_picture != "" { s.rough = 1.0 }
+    s
+}
+
+fn pbr_apply(a: [str]) -> Stuff needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    if a.len() < 5 || !a[3].ends_with(".pm") { fail Err { msg: "pbr in.pm material out.pm folder|color.jpg|material.mtlx [tile=w,h] [metal=n] [rough=n]" } }
+    let p = load_piece(a[1])?
+    let k: u64 = 0
+    while k < p.stuffs.len() && p.stuffs[k].name != a[2] { k += 1 }
+    if k == p.stuffs.len() { fail Err { msg: "no such material: ${a[2]}" } }
+    let source = a[4].replace("\\", "/")
+    let s = if source.ends_with(".mtlx") {
+        let xml = std.sys.Fs.read_text(source) catch { std.Malformed { .. } => fail Err { msg: "invalid MaterialX text" }, _ => ? }
+        mx_material(a[2], pbr_dir(source), xml)?
+    } else { pbr_set(a[2], source)? }
+    for arg in a[5..] {
+        let pair = arg.split("=")
+        if pair.len() != 2 { fail Err { msg: "expected key=value: $arg" } }
+        if pair[0] == "tile" {
+            let xy = picks(pair[1], 2)?
+            if xy[0] <= 0.0 || xy[1] <= 0.0 { fail Err { msg: "tile size must be positive" } }
+            s.tile = v2(xy[0], xy[1])
+        } else if pair[0] == "metal" { s.metal = pbr_unit(pair[1])? }
+        else if pair[0] == "rough" { s.rough = pbr_unit(pair[1])? }
+        else { fail Err { msg: "unknown PBR option: $arg" } }
+    }
+    for path in [s.picture.clone(), s.bump.clone(), s.rough_picture.clone()] {
+        if path == "" { continue }
+        if path.contains("|") || path.contains("\n") || path.contains("\r") { fail Err { msg: "invalid PM texture path" } }
+        let image = read_picture(path)?
+        if image.w == 0 || image.h == 0 { fail Err { msg: "empty map: $path" } }
+    }
+    p.stuffs[k] = s.clone()
+    save_piece(a[3], p)?
+    s
+}
+
+pub fn pbr_cli(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Err, std.sys.IoError } {
+    let s = pbr_apply(a)?
+    std.sys.Stdio.write_out("wrote ${a[3]} material ${s.name} color=${s.picture} normal=${s.bump} roughness=${s.rough_picture} tile=${s.tile.x},${s.tile.y} metal=${s.metal} rough=${s.rough}\n")?
+}

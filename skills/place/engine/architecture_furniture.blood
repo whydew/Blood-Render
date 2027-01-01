@@ -1,0 +1,81 @@
+namespace place
+
+// Width along X, depth along Y, front at Y=0. Positive dimensions in metres.
+priv fn timber(mut p: Piece) -> u32 {
+    p.stuff(Stuff { name: "walnut", color: rgb(126.0, 73.0, 44.0), rough: 0.38, coat: 0.2 })
+}
+priv fn brass(mut p: Piece) -> u32 {
+    p.stuff(Stuff { name: "brass", color: rgb(217.0, 165.0, 85.0), rough: 0.27, metal: 1.0 })
+}
+
+pub fn facade(width: f32, height: f32, depth: f32) -> Piece {
+    let p = new_piece("facade")
+    if width <= 0.0 || height <= 0.0 || depth <= 0.0 { return p }
+    let wall = p.stuff(Stuff { name: "plaster", color: rgb(229.0, 220.0, 196.0), rough: 0.8 })
+    let wood = timber(mut p)
+    let glass = p.stuff(Stuff { name: "glass", color: rgb(224.0, 246.0, 252.0), glass: 1.0, rough: 0.02 })
+    let door = Opening { x: width * 0.1, z: 0.0, w: width * 0.24, h: height * 0.8 }
+    let window = Opening { x: width * 0.48, z: height * 0.33, w: width * 0.42, h: height * 0.47 }
+    p.solid.join(panel(width, height, depth, [door, window], wall), Put {})
+    let t = least(width, height) * 0.024
+    for a in [door, window] {
+        let cut = Opening { x: t, z: if a.z == 0.0 { 0.0 } else { t }, w: a.w - t * 2.0, h: a.h - (if a.z == 0.0 { t } else { t * 2.0 }) }
+        p.solid.join(panel(a.w, a.h, depth * 0.7, [cut], wood), Put { at: v3(a.x, depth * 0.15, a.z) })
+    }
+    let x = window.x + window.w * 0.5
+    p.solid.join(block(v3(x - t * 0.25, depth * 0.2, window.z + t), v3(x + t * 0.25, depth * 0.45, window.z + window.h - t), 0.0, 1, wood), Put {})
+    p.solid.join(block(v3(window.x + t, depth * 0.45, window.z + t), v3(window.x + window.w - t, depth * 0.48, window.z + window.h - t), 0.0, 1, glass), Put {})
+    p
+}
+
+pub fn cabinet(width: f32, depth: f32, height: f32) -> Piece {
+    let p = new_piece("cabinet")
+    let t = least(width, least(depth, height)) * 0.06
+    if t <= 0.0 { return p }
+    let wood = timber(mut p)
+    let metal = brass(mut p)
+    for z in [0.0f32, height - t] {
+        p.solid.join(block(v3(0.0, 0.0, z), v3(width, depth, z + t), t * 0.1, 2, wood), Put {})
+    }
+    for x in [0.0f32, width - t] {
+        p.solid.join(block(v3(x, t, t), v3(x + t, depth, height - t), t * 0.06, 2, wood), Put {})
+    }
+    p.solid.join(block(v3(t, depth - t, t), v3(width - t, depth, height - t), 0.0, 1, wood), Put {})
+    let face = Opening { x: 0.0, z: 0.0, w: width * 0.5 - t * 0.2, h: height - t * 2.2 }
+    let cut = face.offset(-t * 1.7)
+    for i in 0..2 {
+        let x = t * 0.1 + num(i) * width * 0.5
+        let z = t * 1.1
+        p.solid.join(panel(face.w, face.h, t, [cut], wood), Put { at: v3(x, 0.0, z) })
+        p.solid.join(block(v3(x + cut.x, t * 0.5, z + cut.z), v3(x + cut.x + cut.w, t, z + cut.z + cut.h), t * 0.08, 2, wood), Put {})
+        let grip = x + (if i == 0 { face.w - t } else { t })
+        let hinge = x + (if i == 0 { 0.0 } else { face.w })
+        p.solid.join(ball(v3(grip, -t * 0.4, height * 0.58), v3(t * 0.52, t * 0.65, t * 0.52), 16, metal), Put {})
+        for level in [height * 0.2, height * 0.8] {
+            p.solid.join(rod([v3(hinge, 0.0, level - t), v3(hinge, 0.0, level + t)], 12, true, metal, { _ => t * 0.16 }), Put {})
+        }
+    }
+    p
+}
+
+// Four posts, flush butt joints, rails, seat board and a rounded upholstered pad.
+pub fn bench(width: f32, depth: f32, height: f32) -> Piece {
+    let p = new_piece("bench")
+    let t = least(width, least(depth, height)) * 0.11
+    if t <= 0.0 { return p }
+    let wood = timber(mut p)
+    let cloth = p.stuff(Stuff { name: "velvet", color: rgb(43.0, 105.0, 105.0), rough: 0.87, sheen: 0.52 })
+    let h = height - t * 2.2
+    for x in [t, width - 2.0 * t] {
+        for y in [t, depth - 2.0 * t] {
+            p.solid.join(block(v3(x, y, 0.0), v3(x + t, y + t, h), t * 0.08, 2, wood), Put {})
+        }
+        p.solid.join(block(v3(x, 2.0 * t, h - t), v3(x + t, depth - 2.0 * t, h), t * 0.05, 2, wood), Put {})
+    }
+    for y in [t, depth - 2.0 * t] {
+        p.solid.join(block(v3(2.0 * t, y, h - t), v3(width - 2.0 * t, y + t, h), t * 0.05, 2, wood), Put {})
+    }
+    p.solid.join(block(v3(0.0, 0.0, h), v3(width, depth, h + t * 0.5), t * 0.1, 2, wood), Put {})
+    p.solid.join(block(v3(0.0, 0.0, h + t * 0.5), v3(width, depth, height), t * 0.65, 5, cloth), Put {})
+    p
+}

@@ -70,13 +70,16 @@ pub struct Morph {
 }
 
 /// A movement: at every moment how each bone is turned against its parent, where the first bone is, and which one of
-/// the shapes is on (moment i shows shape `first + i`; the last moment is the first again).
+/// the shapes is on (moment i shows shape `first + i`; loops repeat with travel added to the root).
 pub struct Clip {
     pub name: str
     pub seconds: f32
     pub turns: Vec<Vec<Quat>>
     pub root: Vec<Vec3>
     pub first: Option<u64>
+    pub weights: Vec<f32> = []
+    pub looped: bool = true
+    pub travel: Vec3 = v3(0.0,0.0,0.0)
 }
 
 /// The parts of the binary file as glTF names them, one accessor per view.
@@ -148,26 +151,46 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
     let n_prims: u64 = 0
     for mid in 0..mats.len() {
         // the vertices of this material, in the mesh's order
-        let mine: Vec<u32> = Vec.filled(m.pos.len(), 0)
+        let mapped = mats[mid].normal.len() > 0
+        let stride: u64 = if mapped { 2 } else { 1 }
+        let mine: Vec<u32> = Vec.filled(m.pos.len() * stride, 0)
+        let sums: Vec<Vec3> = Vec.filled(if mapped { mine.len() } else { 0 }, v3(0.0,0.0,0.0))
         for t in m.tris {
             if t.mat != mid.to_u32() { continue }
-            mine[t.a.to_u64()] = 1
-            mine[t.b.to_u64()] = 1
-            mine[t.c.to_u64()] = 1
+            let side = if mapped { tangent_side(m, t) } else { 0 }
+            if mapped { tangent_face(mut sums, m, t, side) }
+            mine[t.a.to_u64() * stride + side] = 1
+            mine[t.b.to_u64() * stride + side] = 1
+            mine[t.c.to_u64() * stride + side] = 1
         }
         let pos: Vec<Vec3> = []
         let nrm: Vec<Vec3> = []
         let from: Vec<u32> = []
         for i in 0..mine.len() {
             if mine[i] == 0 { continue }
-            from.push(i.to_u32())
-            pos.push(m.pos[i])
-            nrm.push(m.nrm[i])
+            from.push((i / stride).to_u32())
+            pos.push(m.pos[i / stride])
+            nrm.push(m.nrm[i / stride])
             mine[i] = from.len().to_u32()       // new number + 1
         }
         if from.len() == 0 { continue }
         let a_pos = put_points(mut p, pos)
         let a_nrm = put_points(mut p, nrm)
+        let tangent = ""
+        if mapped {
+            let start = p.bin.len()
+            for i in 0..mine.len() {
+                if mine[i] == 0 { continue }
+                let u = tangent_dir(sums[i], m.nrm[i / stride])
+                push_f32_le(mut p.bin, u.x)
+                push_f32_le(mut p.bin, u.z)
+                push_f32_le(mut p.bin, -u.y)
+                push_f32_le(mut p.bin, if i % 2 == 1 { -1.0 } else { 1.0 })
+            }
+            let tv = end_view(mut p, start, 34962)
+            let ta = add_accessor(mut p, "\"bufferView\": $tv, \"componentType\": 5126, \"count\": ${from.len()}, \"type\": \"VEC4\"")
+            tangent = ", \"TANGENT\": $ta"
+        }
         let off = p.bin.len()
         for i in from {
             let u = m.uv[i.to_u64()]
@@ -190,9 +213,10 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
         let cnt: u64 = 0
         for t in m.tris {
             if t.mat != mid.to_u32() { continue }
-            p.bin.push_u32_le(mine[t.a.to_u64()] - 1)
-            p.bin.push_u32_le(mine[t.b.to_u64()] - 1)
-            p.bin.push_u32_le(mine[t.c.to_u64()] - 1)
+            let side = if mapped { tangent_side(m, t) } else { 0 }
+            p.bin.push_u32_le(mine[t.a.to_u64() * stride + side] - 1)
+            p.bin.push_u32_le(mine[t.b.to_u64() * stride + side] - 1)
+            p.bin.push_u32_le(mine[t.c.to_u64() * stride + side] - 1)
             cnt += 3
         }
         let i_view = end_view(mut p, off, 34963)
@@ -204,8 +228,10 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
             let by: Vec<Vec3> = Vec.filled(from.len(), v3(0.0, 0.0, 0.0))
             let any = false
             for q in 0..mo.at.len() {
-                let i = mine[mo.at[q].to_u64()]
-                if i > 0 { by[(i - 1).to_u64()] = mo.by[q]; any = true }
+                for side in 0..stride {
+                    let i = mine[mo.at[q].to_u64() * stride + side]
+                    if i > 0 { by[(i - 1).to_u64()] = mo.by[q]; any = true }
+                }
             }
             let a = if any { put_points(mut p, by) } else {
                 if still is .None { still = .Some(put_still(mut p, from.len())) }
@@ -214,38 +240,45 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
             targets.push("${if targets.len() > 0 { ", " } else { "" }}{ \"POSITION\": $a }")
         }
         let shapes = if targets.len() > 0 { ", \"targets\": [$targets]" } else { "" }
-        prims.push("${if n_prims > 0 { ",\n" } else { "" }}    { \"attributes\": { \"POSITION\": $a_pos, \"NORMAL\": $a_nrm, \"TEXCOORD_0\": $a_uv, \"JOINTS_0\": $a_jnt, \"WEIGHTS_0\": $a_wgt }, \"indices\": $a_idx, \"material\": $mid$shapes }")
+        prims.push("${if n_prims > 0 { ",\n" } else { "" }}    { \"attributes\": { \"POSITION\": $a_pos, \"NORMAL\": $a_nrm$tangent, \"TEXCOORD_0\": $a_uv, \"JOINTS_0\": $a_jnt, \"WEIGHTS_0\": $a_wgt }, \"indices\": $a_idx, \"material\": $mid$shapes }")
         n_prims += 1
     }
 
     let moves = ""
     for c in clips {
-        let n = c.turns.len()
+        let n = if c.weights.len() > 0 && morphs.len() > 0 && c.turns.len() == 0 { c.weights.len() / morphs.len() } else { c.turns.len() }
+        if n == 0 { continue }
+        let last = if c.looped { n } else { n - 1 }
         let samplers: Vec<str> = []
         let channels: Vec<str> = []
         let off = p.bin.len()
-        for i in 0..=n { push_f32_le(mut p.bin, c.seconds * i.to_f32() / n.to_f32()) }
+        for i in 0..=last { push_f32_le(mut p.bin, c.seconds * i.to_f32() / if last == 0 { 1.0 } else { last.to_f32() }) }
         let v = end_view(mut p, off, 0)
-        let when = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${n + 1}, \"type\": \"SCALAR\", \"min\": [0], \"max\": [${c.seconds}]")
+        let end = if last == 0 { 0.0 } else { c.seconds }
+        let when = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${last + 1}, \"type\": \"SCALAR\", \"min\": [0], \"max\": [$end]")
+        if c.turns.len() > 0 {
         for b in 0..nb {
             off = p.bin.len()
-            for i in 0..=n { let q = c.turns[i % n][b]; for x in [q.x, q.z, -q.y, q.w] { push_f32_le(mut p.bin, x) } }
+            for i in 0..=last { let q = c.turns[i % n][b]; for x in [q.x, q.z, -q.y, q.w] { push_f32_le(mut p.bin, x) } }
             v = end_view(mut p, off, 0)
-            let a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${n + 1}, \"type\": \"VEC4\"")
+            let a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${last + 1}, \"type\": \"VEC4\"")
             channels.push("{ \"sampler\": ${samplers.len()}, \"target\": { \"node\": ${b + 1}, \"path\": \"rotation\" } }")
             samplers.push("{ \"input\": $when, \"output\": $a }")
         }
         off = p.bin.len()
-        for i in 0..=n { let r = c.root[i % n]; for x in [r.x, r.z, -r.y] { push_f32_le(mut p.bin, x) } }
+        for i in 0..=last { let r = c.root[i % n]; if i == n { r = v_add(r, c.travel) }; for x in [r.x, r.z, -r.y] { push_f32_le(mut p.bin, x) } }
         v = end_view(mut p, off, 0)
-        let a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${n + 1}, \"type\": \"VEC3\"")
+        let a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${last + 1}, \"type\": \"VEC3\"")
         channels.push("{ \"sampler\": ${samplers.len()}, \"target\": { \"node\": 1, \"path\": \"translation\" } }")
         samplers.push("{ \"input\": $when, \"output\": $a }")
-        if c.first is .Some(first) {
+        }
+        let a: u64 = 0
+        if c.first is .Some(_) || c.weights.len() > 0 {
+            let first = c.first ?? 0
             off = p.bin.len()
-            for i in 0..=n { for k in 0..morphs.len() { push_f32_le(mut p.bin, if k == first + i % n { 1.0 } else { 0.0 }) } }
+            for i in 0..=last { for k in 0..morphs.len() { push_f32_le(mut p.bin, if c.weights.len() > 0 { c.weights[(i % n) * morphs.len() + k] } else if k == first + i % n { 1.0 } else { 0.0 }) } }
             v = end_view(mut p, off, 0)
-            a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${(n + 1) * morphs.len()}, \"type\": \"SCALAR\"")
+            a = add_accessor(mut p, "\"bufferView\": $v, \"componentType\": 5126, \"count\": ${(last + 1) * morphs.len()}, \"type\": \"SCALAR\"")
             channels.push("{ \"sampler\": ${samplers.len()}, \"target\": { \"node\": 0, \"path\": \"weights\" } }")
             samplers.push("{ \"input\": $when, \"output\": $a }")
         }

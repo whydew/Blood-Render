@@ -16,7 +16,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  lm rm <file.json> <name>\n")?
     std.sys.Stdio.write_out("  render <file.json> [--out file.png] [--size PX] [--view turnaround|head|front|side|back|3q|yaw:DEGREES[:PITCH]]\n")?
     std.sys.Stdio.write_out("  grid <who|file> [--view VIEW,...] [--at X,Y,Z|LANDMARK] [--move RIGHT,UP] [--across MM] [--size PX] [--dark 0..255] [--out grid.png]\n")?
-    std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX]\n")?
+    std.sys.Stdio.write_out("  export <file.json> --out DIR [--size PX] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]\n")?
     std.sys.Stdio.write_out("  compare <a.json> <b.json> --out cmp.png [--size PX]\n")?
     std.sys.Stdio.write_out("  crop-compare <drawing> <render> <x> <y> <w> <h> [--out crop_compare.png] [--gap 8] [--px-cm PX_PER_CM]\n")?
     std.sys.Stdio.write_out("  metahuman <parts-dir|person.gltf> --face SKM_Face.dna --body SKM_Body.dna --who NAME [--look look.json] [--out dir]\n")?
@@ -33,10 +33,12 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  hair <gnm_pack.bin> [--style short|bob|long|wavy|curly] [--out DIR] [--size 480]\n")?
     std.sys.Stdio.write_out("  studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]\n")?
     std.sys.Stdio.write_out("  pack-faces <FaceXModel-dir> <faces.bin>\n")?
-    std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]\n")?
+    std.sys.Stdio.write_out("  carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin [--cues rhubarb.json]] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]\n")?
     std.sys.Stdio.write_out("  bra list | info <preset> [--json] | score --cut X --body B --side S --strap T --hard H | render <preset> [--out bra.png] [--size 512]\n")?
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
-    std.sys.Stdio.write_out("  validate <file.json> [--json]\n")?
+    std.sys.Stdio.write_out("  validate <file.json> [--json] | validate file.gltf | validate --samples Models\n")?
+    std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..96 (fox)] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
+    std.sys.Stdio.write_out("  motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\n  flip reference.png test.png heatmap.png\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
     std.sys.Stdio.write_out("  edit <file.json>   (interactive REPL session)\n")?
 }
@@ -125,7 +127,7 @@ priv fn do_render(c: blood_render.Character, path: str, out_path: str, view_name
     say_grid(preview_grid(m, c, path, out_path))?
 }
 
-priv fn do_export(c: blood_render.Character, out_dir: str, size: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, blood_render.Err } {
+priv fn do_export(c: blood_render.Character, out_dir: str, size: u64, bvh: str = "", ground: str = "") needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, blood_render.Err } {
     std.sys.Fs.make_dir_all(out_dir)?
     let m = blood_render.build_character(c)?
     let rig = blood_render.build_rig(c, m)
@@ -138,7 +140,10 @@ priv fn do_export(c: blood_render.Character, out_dir: str, size: u64) needs { st
     let meas_path = std.path.join(out_dir, "measured.json")
     let json_path = std.path.join(out_dir, "${c.name}_manifest.json")
     blood_render.write_obj(obj_path, m)?
+    let act = blood_render.load_performance(bvh, ground, rig)?
     let walk = blood_render.walk_clip(m, rig, c)
+    for x in act.0 { walk.1.push(x.clone()) }
+    if act.1 != "" { std.sys.Stdio.write_out("${act.1}\n")? }
     blood_render.write_gltf(gltf_path, bin_name, bin_path, c, m, rig, walk.0, walk.1)?
     blood_render.bake_all_maps(out_dir, c, 256)?
     let tex = blood_render.load_textures_from_dir(out_dir, c.name)
@@ -300,6 +305,13 @@ pub fn main() -> u8 {
                 return 2
             }
             let cmd = args[0]
+            if cmd == "fauna" { blood_render.fauna_cli(args.view_of())?; return 0 }
+            if cmd == "motion" { blood_render.motion_cli(args.view_of())?; return 0 }
+            if cmd == "flip" { blood_render.flip_cli(args.view_of())?; return 0 }
+            if cmd == "validate" && args.len() >= 2 && (args[1].ends_with(".gltf") || args[1] == "--samples") {
+                blood_render.validate_cli(args.view_of())?
+                return 0
+            }
 
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
                 print_usage()?
@@ -579,18 +591,22 @@ pub fn main() -> u8 {
             }
 
             if cmd == "export" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: export <file.json> --out DIR [--size PX]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: export <file.json> --out DIR [--size PX] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]" } }
                 let path = args[1]
                 let out_dir = "out"
                 let size: u64 = 512
+                let bvh = ""
+                let ground = ""
                 let i: u64 = 2
                 while i + 1 < args.len() {
+                    if args[i] == "--bvh" { bvh = args[i + 1].clone(); i += 2; continue }
+                    if args[i] == "--ground" { ground = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--out" { out_dir = args[i + 1].clone(); i += 2; continue }
                     if args[i] == "--size" { size = blood_render.parse_u64_or(args[i + 1], 512); i += 2; continue }
                     i += 1
                 }
                 let c = blood_render.load_any_character(resolve_person(path))?
-                provide { std.tasks.PoolTasks } { do_export(c, out_dir, size)? }
+                provide { std.tasks.PoolTasks } { do_export(c, out_dir, size, bvh, ground)? }
                 return 0
             }
 
@@ -1111,11 +1127,14 @@ pub fn main() -> u8 {
             }
 
             if cmd == "carry" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: carry <parts-dir> --who NAME [--look look.json] [--out dir] [--size 2048] [--faces faces.bin [--cues rhubarb.json]] [--bvh a.bvh[,b.bvh]] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]]" } }
                 let who = ""
                 let given = ""
                 let out = "out"
                 let size: u64 = 2048
+                let cues = ""
+                let bvh = ""
+                let ground = ""
                 let faces = ""
                 let i: u64 = 2
                 while i < args.len() {
@@ -1124,6 +1143,9 @@ pub fn main() -> u8 {
                     else if args[i] == "--look" { given = args[i + 1].clone() }
                     else if args[i] == "--out" { out = args[i + 1].clone() }
                     else if args[i] == "--size" { size = blood_render.parse_u64_or(args[i + 1], 2048) }
+                    else if args[i] == "--cues" { cues = args[i + 1].clone() }
+                    else if args[i] == "--bvh" { bvh = args[i + 1].clone() }
+                    else if args[i] == "--ground" { ground = args[i + 1].clone() }
                     else if args[i] == "--faces" { faces = args[i + 1].clone() }
                     else { fail blood_render.Err { msg: "carry: unknown option ${args[i]}" } }
                     i += 2
@@ -1133,7 +1155,7 @@ pub fn main() -> u8 {
                 let at = blood_render.find_look(args[1], who, given)?
                 let look = blood_render.load_look(at, true)?
                 std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")?
-                let checks = provide { std.tasks.PoolTasks } { blood_render.export_character(args[1], who, look, out, size, faces)? }
+                let checks = provide { std.tasks.PoolTasks } { blood_render.export_character(args[1], who, look, out, size, faces, cues, bvh, ground)? }
                 let failed: u8 = 0
                 for r in checks {
                     std.sys.Stdio.write_out("  ${if r.ok { "PASS" } else { "FAIL" }}  ${r.what}: ${r.says}\n")?

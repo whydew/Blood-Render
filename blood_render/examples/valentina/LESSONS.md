@@ -8,6 +8,11 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 
 | What you see | Cause | Fix | Where |
 |---|---|---|---|
+| A captured walk floats towards its end and feet stop planting | The capture's floor is not level, ankles creep up by 5 to 9 cm | Measure foot height from the lowest foot within half a second, not from the lowest of the clip | `floor_level` in `perform.blood` |
+| The toe of a swinging foot goes 5 cm into the next step | Only the ankle was kept clear of the ground | Test heel, ball and toe | `sunk` in `perform.blood` |
+| Captured arms cross the body or the person walks backwards | Captures rest in a T-pose and face +Z with their left at +X. Blood rests with arms down, facing +Y with its left at -X | Carry world turns over from limb direction to limb direction, and turn the axes when the left leg is at +X | `capture_clip` in `perform_bvh.blood` |
+| Four faces meet along one edge near a fused limb | A coarse grid face alternates inside and outside samples | Resolve the shallower inside samples before extracting the dual mesh | `organic.blood` |
+| Dark gaps where an animal tail bends | The tube has open ends and adjacent sections turn independently | Cap each end and cover the pivot with a rounded joint | `fauna.blood` |
 | Hips fold in and thighs come through shorts in a deep squat; lumps on the thighs in a run | Skin bent by the main bones alone loses about 11 cm of the front of the hip into a crease | Bend with MetaHuman's corrective joints. Better cloth weights or cloth simulation do not cure it | `stand_soft` in `dna_pose.blood` |
 | Skin pokes through tight clothes | Cloth and skin follow slightly different bones | Give tight cloth the exact weights of the nearest skin **that faces the same way**, eight bones a point | `valentina_hold.blood` |
 | Trouser and stocking legs shoot out as strings in a wide squat | The nearest skin inside the thigh can be the other leg | Keep each leg tied to the leg it was cut from. Left or right of the middle is no test, loose legs cross it | `valentina_hold.blood` |

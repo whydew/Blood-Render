@@ -1,0 +1,68 @@
+namespace place
+
+test "solids angled through cut" {
+    let a = block(v3(-1.0,-1.0,-0.5),v3(1.0,1.0,0.5),0.0,0,0)
+    let b = new_solid()
+    b.join(block(v3(-0.25,-0.25,-2.0),v3(0.25,0.25,2.0),0.0,0,1),Put { turn: v3(0.0,30.0,0.0) })
+    assert solid_closed(a)
+    if solid_boolean(a,b,"difference") is .Some(c) {
+        assert solid_closed(c)
+        assert (solid_volume(c) - (4.0 - 0.25/deg(30.0).cos())).abs() < 0.0001
+    } else { assert false }
+}
+
+test "solids coplanar overlap and rejection" {
+    let a = block(v3(0.0,0.0,0.0),v3(2.0,1.0,1.0),0.0,0,0)
+    let b = block(v3(1.0,0.0,0.0),v3(3.0,1.0,1.0),0.0,0,0)
+    for op in ["union","intersection","difference"] {
+        if solid_boolean(a,b,op) is .Some(c) {
+            let expected: f32 = if op == "union" { 3.0 } else { 1.0 }
+            assert (solid_volume(c)-expected).abs() < 0.0001
+        } else { assert false }
+    }
+    a.tri[0] = a.tri[1]
+    assert !solid_closed(a)
+    assert solid_boolean(a,b,"difference") is .None
+    assert collision_boxes(a,0.0) is .None
+}
+
+test "solids chair probe clears legs and hits seat" {
+    let s = block(v3(0.0,0.0,1.0),v3(2.0,2.0,1.25),0.0,0,0)
+    for x in [0.125f32,1.625] { for y in [0.125f32,1.625] {
+        s.join(block(v3(x,y,0.0),v3(x+0.25,y+0.25,1.0),0.0,0,0),Put {})
+    } }
+    if collision_boxes(s,0.0) is .Some(parts) {
+        let volume: f32 = 0.0
+        let hit = false
+        for box in parts {
+            assert solid_closed(box)
+            volume += solid_volume(box)
+            let lo = v3(9.0,9.0,9.0)
+            let hi = v3(-9.0,-9.0,-9.0)
+            for p in box.pos {
+                lo = v3(least(lo.x,p.x),least(lo.y,p.y),least(lo.z,p.z))
+                hi = v3(most(hi.x,p.x),most(hi.y,p.y),most(hi.z,p.z))
+            }
+            if lo.x < 1.05 && hi.x > 0.95 {
+                assert lo.z >= 1.0
+                if lo.y <= 1.0 && hi.y >= 1.0 { hit = true }
+            }
+        }
+        assert hit
+        assert (volume-1.25).abs() < 0.0001
+    } else { assert false }
+    if collision_boxes(s,1.0) is .Some(parts) { assert parts.len() == 1 } else { assert false }
+}
+
+test "solids connected notched wall preserves opening" {
+    let wall = block(v3(0.0,0.0,0.0),v3(3.0,0.25,3.0),0.0,0,0)
+    let door = block(v3(1.0,-1.0,-1.0),v3(2.0,1.0,2.0),0.0,0,0)
+    if solid_boolean(wall,door,"difference") is .Some(c) {
+        assert solid_closed(c)
+        if collision_boxes(c,0.001) is .Some(parts) {
+            let volume: f32 = 0.0
+            for box in parts { volume += solid_volume(box) }
+            assert (volume-1.75).abs() < 0.0001
+        } else { assert false }
+    } else { assert false }
+}

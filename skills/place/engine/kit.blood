@@ -1,0 +1,59 @@
+namespace place
+
+// CLI sizes are always metres. Order is width, depth, height for every kit.
+pub fn kit_piece(kind: str, size: str, extra: [str]) -> Piece fails { Err } {
+    let d = picks(size, 3)?
+    for n in d { if n <= 0.0 { fail Err { msg: "expected positive width,depth,height" } } }
+    let wings = kind == "elbow" || kind == "courtyard"
+    if wings && extra.len() != 1 { fail Err { msg: "provide a wing width after the roof dimensions" } }
+    if !wings && kind != "panel" && extra.len() > 0 { fail Err { msg: "only panel accepts opening rectangles" } }
+    if kind == "facade" { return facade(d[0], d[2], d[1]) }
+    if kind == "cabinet" { return cabinet(d[0], d[1], d[2]) }
+    if kind == "bench" { return bench(d[0], d[1], d[2]) }
+    let p = new_piece(kind)
+    let m = p.stuff(Stuff { name: "surface", color: rgb(228.0, 217.0, 199.0) })
+    if kind == "panel" {
+        let holes: Vec<Opening> = []
+        for raw in extra {
+            let r = picks(raw, 4)?
+            if r[2] <= 0.0 || r[3] <= 0.0 { fail Err { msg: "expected opening x,z,width,height" } }
+            holes.push(Opening { x: r[0], z: r[1], w: r[2], h: r[3] })
+        }
+        p.solid = panel(d[0], d[2], d[1], holes, m)
+    } else if wings {
+        let wing = pick_number(extra[0])?
+        if wing <= 0.0 { fail Err { msg: "expected positive wing width" } }
+        let slope = 2.0 * d[2] / wing
+        p.solid = if kind == "elbow" { elbow_roof(d[0], d[1], wing, slope, m) } else { courtyard_roof(d[0], d[1], wing, slope, m) }
+    } else if kind == "roof" {
+        p.solid = hip_roof(d[0], d[1], 2.0 * d[2] / least(d[0], d[1]), m)
+    } else if kind == "stairs" {
+        let count = most(1.0, (d[2] / 0.18).ceil())
+        if count > 1024.0 { fail Err { msg: "too many steps" } }
+        p.solid = stairs(count.to_u64(), d[0] / count, d[2] / count, d[1], m)
+    } else { fail Err { msg: "expected panel, facade, roof, elbow, courtyard, stairs, cabinet or bench" } }
+    p
+}
+
+test "kit keeps a through-opening in the collision mesh and a separate cut material" {
+    let wall = kit_piece("panel", "4,0.2,3", ["1,1,1,1"])?
+    let .Some(boxes) = collision_boxes(wall.solid, 0.0) else { assert false; return }
+    assert boxes.len() == 4
+    let a = kit_piece("panel", "2,1,2", [])?
+    let b = kit_piece("panel", "1,2,1", [])?
+    for i in 0..b.solid.pos.len() { b.solid.pos[i] = add(b.solid.pos[i], v3(0.5, -0.5, 0.5)) }
+    boolean_piece(mut a, mut b, "difference")?
+    assert a.stuffs.len() == 2 && a.solid.mat.contains(1)
+    assert (solid_volume(a.solid) - 3.0).abs() < 0.001
+}
+
+pub fn boolean_piece(mut a: Piece, mut b: Piece, op: str) fails { Err } {
+    let base = a.stuffs.len().to_u32()
+    for i in 0..b.solid.mat.len() { b.solid.mat[i] += base }
+    let .Some(out) = solid_boolean(a.solid, b.solid, op) else {
+        fail Err { msg: "unsupported boolean, expected two closed convex operands and a manifold result" }
+    }
+    if out.tri.len() == 0 { fail Err { msg: "empty boolean result" } }
+    a.solid = move out
+    for s in b.stuffs { a.stuffs.push(s.clone()) }
+}

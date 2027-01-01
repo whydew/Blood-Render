@@ -1,6 +1,8 @@
 # blood_render
 
-A character creator, editor, sculptor, rigger, texture baker and renderer in **Blood 0.0.28**, built for AI agents that make people for Unreal Engine 5. Modeling needs no Unreal, Blender or Python. Unreal comes in once, at the end, to import the result.
+Create, rig and render people and animals in **Blood 0.0.28**. The companion Place engine builds props and buildings and renders them together with posed characters. Both work without Unreal, Blender or Python.
+
+- [Shared scenes](SCENES.md) covers procedural animals, architecture, furniture, camera matching, image comparisons and export checks.
 
 - [STATUS.md](STATUS.md): what was done last and what is open.
 - [PORTS.md](PORTS.md): outside repos worth porting to Blood, their licences and the order to do them in.
@@ -327,6 +329,23 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | File | Purpose |
 |---|---|
 | `main.blood` | The commands |
+| `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
+| `fauna_motion.blood` | Gaits, turns, flight, swimming, crawling and springy tails and ears |
+| `perform_bvh.blood` | BVH motion capture onto the 17-bone person |
+| `perform.blood` | Foot planting on flat ground, ramps and steps, and transitions between captures |
+| `speech.blood` | Rhubarb mouth cues as face shape weights |
+| Place `pbr.blood` | Poly Haven, ambientCG and Matter Library materials |
+| `organic.blood` | Surface Nets fox body and two-bone fitting from edited Walk poses |
+| Place `daylight.blood` | Preetham sky and sun disk sampling |
+| Place `terrain.blood`, `grove.blood` | Warped cellular terrain, adaptive triangulation and seeded trees |
+| Place `hull.blood`, `exr.blood` | Per-component collision hulls and linear OpenEXR output |
+| `fox_motion.blood` | Sample skinned glTF animations, face shapes included, into static OBJ poses |
+| `tangent.blood` | Indexed triangle tangents and mirrored UV splits for normal-mapped exports |
+| `validate.blood` | Export checks and Khronos sample checks |
+| `flip.blood` | LDR-FLIP heatmaps |
+| Place `architecture.blood`, `architecture_furniture.blood`, `kit.blood` | Panels, roofs, stairs, glazing and furniture |
+| Place `solids.blood`, `solids_collision.blood` | Convex booleans and axis-aligned collision boxes |
+| Place `camera.blood`, `stage.blood` | Two-point perspective and static scene assembly |
 | `agent.blood` | `schema` and `apply` |
 | `kit.blood` | Reads `humans/<who>.py`, preset names, `humans/settings.json` |
 | `scene.blood` | The project file, presets, colours, landmarks, manifest |

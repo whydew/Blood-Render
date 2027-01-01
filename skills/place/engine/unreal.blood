@@ -48,7 +48,8 @@ pub fn save_unreal(scene: str, dir: str) needs { std.sys.Fs } fails { std.sys.Io
         let v = sc.views[i]
         let c = v.lens
         if i > 0 { views.push(",\n") }
-        views.push("{\"name\":\"${v.name}\",\"photo\":\"${js_path(v.photo)}\",\"w\":${v.w},\"at\":${js3(c.at)},\"right\":${js3(c.right)},\"up\":${js3(c.up)},\"ahead\":${js3(c.ahead)},\"f\":${c.f},\"cx\":${c.cx},\"cy\":${c.cy},\"pw\":${c.w},\"ph\":${c.h},\"open\":${c.open},\"focus\":${c.focus},\"sky\":${js3(v.sky)},\"back\":${js3(v.back)},\"exposure\":${v.tone.exposure},\"wb\":${js3(v.tone.wb)},\"contrast\":${v.tone.contrast},\"sat\":${v.tone.sat}}")
+        let day = if v.day.sun.z > 0.0 { ",\"sun\":${js3(v.day.sun)},\"sunlight\":${v.day.beam.x},\"turbidity\":${v.day.haze},\"skylight\":${v.day.zenith}" } else { "" }
+        views.push("{\"name\":\"${v.name}\",\"photo\":\"${js_path(v.photo)}\",\"w\":${v.w},\"at\":${js3(c.at)},\"right\":${js3(c.right)},\"up\":${js3(c.up)},\"ahead\":${js3(c.ahead)},\"f\":${c.f},\"cx\":${c.cx},\"cy\":${c.cy},\"pw\":${c.w},\"ph\":${c.h},\"open\":${c.open},\"focus\":${c.focus},\"sky\":${js3(v.sky)},\"back\":${js3(v.back)},\"exposure\":${v.tone.exposure},\"wb\":${js3(v.tone.wb)},\"contrast\":${v.tone.contrast},\"sat\":${v.tone.sat}$day}")
     }
     let text = "{\"units\":\"metres, z up, x right, y ahead\",\n\"views\":[$views],\n\"lamps\":[$lamps],\n\"gains\":[$gains],\n\"items\":[$items],\n\"pieces\":{$pieces}}\n"
     let b: Vec<u8> = std.bytes.of_str(text)
