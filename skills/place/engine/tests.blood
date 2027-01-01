@@ -49,3 +49,56 @@ test "a glb tint never passes 1, and its factor is kept" {
     p.solid.paint({ q, _ => scale(v3(1.0, 1.0, 1.0), 0.5 + 2.0 * q.x) })
     assert (tint_peaks(p)[0] - 2.5).abs() < 1e-5
 }
+
+test "Radiance flat and RLE rows, exposure and seam" {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n")
+    b.push_u32_le(0x81000080)
+    b.push_u32_le(0x81800000)
+    let a = read_around(b.view_of(), 0.0, 2.0, true) ?? empty_around()
+    assert a.w == 2 && a.pixels[0].x == 2.0
+    let seam = outside(a, v3(-1.0, 0.0, 0.0)).0
+    assert (seam.x - 1.0).abs() < 1e-5 && (seam.z - 1.0).abs() < 1e-5
+    let r = std.bytes.Bytes.with_capacity(128)
+    r.push_str("#?RADIANCE\n\n-Y 1 +X 8\n")
+    r.push_u32_le(0x08000202)
+    r.push_byte(8)
+    for i in 0..8 { r.push_byte(i.to_u8()) }
+    r.push_u32_le(0x40888088)
+    r.push_byte(136)
+    assert (read_around(r.view_of(), 0.0, 1.0, true) ?? empty_around()).w == 0
+    r.push_byte(129)
+    let m = read_around(r.view_of(), 0.0, 1.0, true) ?? empty_around()
+    assert m.w == 8 && m.pixels[7].x == 7.0 / 128.0 && m.pixels[3].y == 1.0 && m.pixels[3].z == 0.5
+}
+
+test "a uniform white panorama returns the diffuse reflectance" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let b = std.bytes.Bytes.with_capacity(128)
+        b.push_str("#?RADIANCE\n\n-Y 2 +X 4\n")
+        for _ in 0..8 { b.push_u32_le(0x81808080) }
+        w.around = read_around(b.view_of(), 0.0, 1.0, true) ?? empty_around()
+        w.surf.push(Surface { color: v3(0.5, 0.5, 0.5), emit: v3(0.0, 0.0, 0.0), rough: 0.6, metal: 0.0, spec: 0.0, coat: 0.0, coat_rough: 0.1, sheen: 0.0, through: 0.0, glass: 0.0, bump_much: 0.0, tu: 1.0, tv: 1.0, pic: NO, bump: NO, rpic: NO })
+        let plane = block(v3(-10.0, -10.0, 0.0), v3(10.0, 10.0, 0.1), 0.0, 0, 0)
+        for i in 0..plane.pos.len() { w.pos.push(plane.pos[i]); w.nrm.push(plane.nrm[i]); w.uv.push(plane.uv[i]); w.tint.push(plane.tint[i]) }
+        for t in plane.tri { w.tri.push(t); w.mat.push(0) }
+        w.ready()
+        let c = Lens { at: v3(0.0, 0.0, 2.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), ahead: v3(0.0, 0.0, -1.0), f: 100.0, cx: 0.5, cy: 0.5, w: 1.0, h: 1.0, open: 0.0, focus: 1.0 }
+        let f = shoot(w, c, 1, [0.0, 0.0, 1.0, 1.0], 20000, 4, 100.0, 0.0)
+        assert (f.light[0].x - 0.5).abs() < 0.01
+    }
+}
+
+test "paint flakes survive a piece round trip" {
+    let head = "car\n"
+    head.push(stuff_line(Stuff { name: "paint", flake: 0.625 }))
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("PM01")
+    b.push_u32_le(head.len().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_str(head)
+    let p = unpack_piece(b.view_of(), "car.pm") ?? new_piece("missing")
+    assert p.stuffs.len() == 1 && p.stuffs[0].flake == 0.625
+}
