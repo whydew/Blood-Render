@@ -1,5 +1,15 @@
 # Status
 
+## 2026-12-31: the MetaHuman face rig
+
+| Source, commit, licence | Now in | What it does here |
+|---|---|---|
+| [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic) 994deb4, MIT | `dna_face.blood` | `dna --face`: brows, lids, lips and jaw from controls or sliders, and wrinkle map strengths |
+
+- Checked against compiled OpenRigLogic on `SKM_Face.dna` of Unreal 5.8: 20 faces with up to 80 random controls or sliders, and three with a turned head and neck, are within 0.006 mm at every vertex. Wrinkle maps agree to 0.0000001.
+- Fixed: `dna --bend` used the four strongest bones of a point. It now uses all of them: two poses of `SKM_Body.dna` went from at most 2.8 and 16.2 mm off to 0.006 mm.
+- Open: neural networks in a DNA file are not run, exported glTFs still carry four bones a point, and no file at hand has blend shapes, so those are only covered by a small made-up test.
+
 ## 2026-12-31 repo survey
 
 Ranked [100 further repos](REPOS.md). Licence, last push and archive state were checked on GitHub, code was not run.

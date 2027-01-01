@@ -1,0 +1,179 @@
+namespace blood_render
+
+// The face of a MetaHuman moved by its own rig: brows, lids, lips and jaw from about 250 controls between 0 and 1.
+//
+// Ported from Epic's OpenRigLogic at 994deb4 (MIT licence): src/riglogic/conditionaltable (animator's sliders to face controls, and
+// face controls to wrinkle maps), psdnet (corrections where controls meet), blendshapes and joints/cpu/bpcm (bones that count in angles).
+// Changes: one plain loop instead of vector code, only the finest level of detail, and no neural networks: a file that has them is told of.
+// Epic's faces are not part of that licence and none is in this repository.
+
+/// Straight pieces of a curve from one list of numbers to another: `slope` * x + `cut` where x lies between `low` and `high`.
+pub struct DnaTable {
+    from: Vec<u32>
+    to: Vec<u32>
+    low: Vec<f32>
+    high: Vec<f32>
+    slope: Vec<f32>
+    cut: Vec<f32>
+}
+
+/// A control that is the product of others, for what two or more of them do only together.
+priv struct DnaPsd {
+    of: Vec<u32>
+    by: f32
+}
+
+pub struct DnaFace {
+    pub sliders: Vec<str>       // what an animator's board has
+    pub shapes: Vec<str>
+    pub maps: Vec<str>          // wrinkle masks
+    pub nets: u64               // controls set by neural networks, which are not run
+    board: DnaTable
+    psds: Vec<DnaPsd>
+    shows: Vec<(u32, u32)>      // which control is the weight of which shape
+    lines: DnaTable
+}
+
+pub fn no_face() -> DnaFace {
+    DnaFace { sliders: [], shapes: [], maps: [], nets: 0, board: no_table(), psds: [], shows: [], lines: no_table() }
+}
+
+priv fn no_table() -> DnaTable { DnaTable { from: [], to: [], low: [], high: [], slope: [], cut: [] } }
+
+priv fn dna_table(b: [u8], mut at: u64, ins: u64, outs: u64) -> DnaTable fails { Err } {
+    let t = DnaTable { from: dna_u16s(b, mut at)?, to: dna_u16s(b, mut at)?, low: dna_f32s(b, mut at)?, high: dna_f32s(b, mut at)?, slope: dna_f32s(b, mut at)?, cut: dna_f32s(b, mut at)? }
+    let n = t.from.len()
+    let whole = t.to.len() == n && t.low.len() == n && t.high.len() == n && t.slope.len() == n && t.cut.len() == n
+    for x in t.from { whole = whole && x.to_u64() < ins }
+    for x in t.to { whole = whole && x.to_u64() < outs }
+    if !whole { fail Err { msg: "a table of the face in the DNA file does not hold together" } }
+    t
+}
+
+/// What the table makes of `x`, `outs` numbers between 0 and 1.
+priv fn table_says(t: DnaTable, x: [f32], outs: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(outs, 0.0)
+    let i: u64 = 0
+    while i < t.from.len() {
+        let v = x[t.from[i].to_u64()]
+        let k = i
+        i += 1
+        if v < t.low[k] || v > t.high[k] { continue }
+        out[t.to[k].to_u64()] += t.slope[k] * v + t.cut[k]
+        // pieces of one curve follow each other and meet at their ends: only the first counts
+        while i < t.from.len() && t.from[i] == t.from[k] && t.to[i] == t.to[k] { i += 1 }
+    }
+    for k in 0..outs { out[k] = std.num.min(std.num.max(out[k], 0.0), 1.0) }
+    out
+}
+
+/// The part of the behaviour at `at` that comes before the bones: sliders, then corrections. `raw` face controls stand before
+/// the corrections among all `many`.
+priv fn read_board(b: [u8], mut at: u64, mut f: DnaFace, raw: u64, many: u64) fails { Err } {
+    let n = dna_u16(b, mut at)?
+    f.board = dna_table(b, mut at, f.sliders.len(), raw)?
+    let row = dna_u16s(b, mut at)?
+    let col = dna_u16s(b, mut at)?
+    let by = dna_f32s(b, mut at)?
+    for _ in 0..n { f.psds.push(DnaPsd { of: [], by: 1.0 }) }
+    if col.len() != row.len() || by.len() != row.len() { fail Err { msg: "the corrections of the face in the DNA file do not belong together" } }
+    for i in 0..row.len() {
+        let r = row[i].to_u64()
+        if r < raw || r >= raw + n || col[i].to_u64() >= many { fail Err { msg: "a correction of the face in the DNA file is for a control that is not there" } }
+        f.psds[r - raw].of.push(col[i])
+        f.psds[r - raw].by *= by[i]
+    }
+}
+
+/// The part after the bones: shapes, then wrinkle masks.
+priv fn read_shows(b: [u8], mut at: u64, mut f: DnaFace, many: u64) fails { Err } {
+    dna_u16s(b, mut at)?
+    let from = dna_u16s(b, mut at)?
+    let to = dna_u16s(b, mut at)?
+    if from.len() != to.len() { fail Err { msg: "the shapes of the face in the DNA file do not belong together" } }
+    for i in 0..from.len() {
+        if from[i].to_u64() >= many || to[i].to_u64() >= f.shapes.len() { fail Err { msg: "a shape of the face in the DNA file is not there" } }
+        f.shows.push((from[i], to[i]))
+    }
+    dna_u16s(b, mut at)?
+    f.lines = dna_table(b, mut at, many, f.maps.len())?
+}
+
+/// Set the corrections among all controls `v`, from place `first` on.
+priv fn correct(f: DnaFace, mut v: Vec<f32>, first: u64) {
+    let seen: Vec<f32> = []
+    for x in v { seen.push(std.num.min(std.num.max(x, 0.0), 1.0)) }
+    for i in 0..f.psds.len() {
+        let p = f.psds[i]
+        let w = if p.of.len() == 0 { 0.0 } else { p.by }
+        for c in p.of { w *= seen[c.to_u64()] }
+        v[first + i] = std.num.min(w, 1.0)
+    }
+}
+
+/// How much of each shape `v` asks for, in the order of `shapes`.
+pub fn shape_weights(f: DnaFace, v: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(f.shapes.len(), 0.0)
+    for s in f.shows { out[s.1.to_u64()] = v[s.0.to_u64()] }
+    out
+}
+
+/// How strongly each wrinkle mask shows, in the order of `maps`.
+pub fn wrinkle_weights(f: DnaFace, v: [f32]) -> Vec<f32> { table_says(f.lines, v, f.maps.len()) }
+
+/// "jawOpen=0.6 eyeBlinkL=1" or the board's sliders, "CTRL_C_jaw.ty=0.6". `controls` are the names of the file; what
+/// stands before the last dot may be left out.
+pub fn parse_face(f: DnaFace, controls: [str], s: str) -> Vec<(u64, f32)> fails { Err } {
+    let out: Vec<(u64, f32)> = []
+    let board: Vec<f32> = Vec.filled(f.sliders.len(), 0.0)
+    let slid = false
+    let own: Vec<(u64, f32)> = []
+    for one in split_ws(s) {
+        let half = one.split("=")
+        if half.len() != 2 { fail Err { msg: "a face is written control=amount, not $one" } }
+        let x = (std.num.parse_f64(half[1]) catch { _ => fail Err { msg: "${half[1]} in $one is not a number" } }).to_f32()
+        let k = f.sliders.index_of(half[0]) ?? board.len()
+        if k < board.len() { board[k] = x; slid = true; continue }
+        let found: Vec<u64> = []
+        for i in 0..controls.len() { if controls[i] == half[0] || controls[i].ends_with(".${half[0]}") { found.push(i) } }
+        if found.len() != 1 { fail Err { msg: "the DNA file has ${found.len()} face controls called ${half[0]}: --controls lists them" } }
+        own.push((found[0], x))
+    }
+    if slid {
+        let raw = table_says(f.board, board, controls.len())
+        for i in 0..raw.len() { if raw[i] != 0.0 { out.push((i, raw[i])) } }
+    }
+    out.append_cloned(own)
+    out
+}
+
+test "sliders, corrections, shapes and wrinkles of a face" {
+    // one slider that opens to one side and closes to the other, two controls, one correction where they meet
+    let t = DnaTable { from: [0, 0, 0], to: [0, 0, 1], low: [0.0, 0.5, -1.0], high: [0.5, 1.0, 0.0], slope: [1.0, 3.0, -1.0], cut: [0.0, -1.0, 0.0] }
+    let half = table_says(t, [0.5], 2)
+    assert half[0] == 0.5 && half[1] == 0.0
+    assert table_says(t, [1.0], 2)[0] == 1.0
+    assert table_says(t, [-0.25], 2)[1] == 0.25
+    let f = no_face()
+    f.sliders = ["CTRL_jaw.ty"]
+    f.shapes = ["open", "both"]
+    f.maps = ["brow"]
+    f.board = t
+    f.psds = [DnaPsd { of: [0, 1], by: 4.0 }]
+    f.shows = [(0, 0), (2, 1)]
+    f.lines = DnaTable { from: [2], to: [0], low: [0.0], high: [1.0], slope: [0.5], cut: [0.0] }
+    let v: Vec<f32> = [0.5, 0.25, 0.0]
+    correct(f, mut v, 2)
+    assert v[2] == 0.5
+    v[0] = 2.0
+    correct(f, mut v, 2)
+    assert v[2] == 1.0
+    let w = shape_weights(f, v)
+    assert w[0] == 2.0 && w[1] == 1.0 && wrinkle_weights(f, v)[0] == 0.5
+    let names = ["CTRL_expressions.jawOpen", "CTRL_expressions.jawShut"]
+    let set = parse_face(f, names, "CTRL_jaw.ty=0.25 jawShut=0.75")?
+    assert set.len() == 2 && set[0].0 == 0 && set[0].1 == 0.25 && set[1].0 == 1 && set[1].1 == 0.75
+    let broke = false
+    parse_face(f, names, "smile=1") catch { _ => { broke = true; set.clone() } }
+    assert broke
+}
