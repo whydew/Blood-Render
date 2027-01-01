@@ -1,0 +1,136 @@
+namespace blood_render
+
+// What the cloth of drape.blood must do, against what is known on paper.
+
+/// `nx` x `ny` points `step` apart in the plane z = `z`, every other square cut the other way.
+priv fn test_sheet(nx: u64, ny: u64, step: f32, z: f32) -> (Vec<Vec3>, Vec<Tri>) {
+    let p: Vec<Vec3> = []
+    let t: Vec<Tri> = []
+    for x in 0..nx { for y in 0..ny {
+        p.push(v3(x.to_f32() * step, y.to_f32() * step, z))
+        if x + 1 == nx || y + 1 == ny { continue }
+        let a = (x * ny + y).to_u32()
+        let b = a + ny.to_u32()
+        if (x + y) % 2 == 0 { t.push(Tri { a, b, c: b + 1, mat: 0 }); t.push(Tri { a, b: b + 1, c: a + 1, mat: 0 }) }
+        else { t.push(Tri { a, b, c: a + 1, mat: 0 }); t.push(Tri { a: b, b: b + 1, c: a + 1, mat: 0 }) }
+    } }
+    (p, t)
+}
+priv fn no_skin() -> Nearby { nearby([], [], 1.0) }
+
+test "a strip hung by one end grows by its own weight as its stiffness says" {
+    let s = test_sheet(26, 4, 0.02, 0.0)
+    let w = weave(s.0.len(), s.1, flat_tris(s.0, s.1), WEAVE_BEND)
+    let up: Vec<Vec3> = []
+    let held: Vec<bool> = []
+    for p in s.0 { up.push(v3(p.y, 0.0, 1.0 - p.x)); held.push(p.x == 0.0) }
+    let x = provide { std.tasks.PoolTasks } { drape(w, up, held, no_skin(), 0, 4.0) }
+    let e = 4.0 * WEAVE_MU * (WEAVE_LAMBDA + WEAVE_MU) / (WEAVE_LAMBDA + 2.0 * WEAVE_MU)
+    let want = WEAVE_HEAVY * 9.81 * 0.25 / (2.0 * e)
+    let grew = 0.5 - x[25 * 4 + 1].z
+    let _ = dbg("grew $grew want $want")
+    assert (grew / want - 1.0).abs() < 0.15
+}
+
+test "a stiff strip held level bends as a beam does" {
+    let f = test_cut(0.16, 0.06, 0.02)?
+    let tris = f.1.clone()
+    let bend: f32 = 5e-3
+    let w = weave(f.0.len(), tris, flat_tris(f.0, tris), bend)
+    let held: Vec<bool> = []
+    let start: Vec<Vec3> = []
+    for p in f.0 { held.push(p.x < 0.0401); start.push(v3(p.x, p.y, 1.0)) }
+    let x = provide { std.tasks.PoolTasks } { drape(w, start, held, no_skin(), 0, 3.0) }
+    let free: f32 = 0.12
+    let want = WEAVE_HEAVY * 9.81 * free * free * free * free / (8.0 * bend)
+    let fell = 1.0 - x[8 + 1].z
+    let _ = dbg("fell $fell want $want")
+    // never stiffer than a beam; softer, as its free edges curl the other way and that takes some of the bend's cost off
+    assert fell > want * 0.98 && fell < want * 1.7
+}
+
+test "a strip 5% too long between two holders sags as a chain does" {
+    let s = test_sheet(31, 4, 0.02, 1.0)
+    let w = weave(s.0.len(), s.1, flat_tris(s.0, s.1), WEAVE_BEND)
+    let held: Vec<bool> = []
+    let start: Vec<Vec3> = []
+    for p in s.0 {
+        held.push(p.x == 0.0 || p.x > 0.599)
+        let u = p.x / 0.6
+        start.push(v3(p.x / 1.05, p.y, 1.0 - 0.3 * u * (1.0 - u)))
+    }
+    let x = provide { std.tasks.PoolTasks } { drape(w, start, held, no_skin(), 0, 4.0) }
+    // half a span a = 0.285714 and half a length 0.3: c sinh(a / c) = 0.3, sag c (cosh(a / c) - 1)
+    let lo: f32 = 0.1
+    let hi: f32 = 5.0
+    for _ in 0..60 { let c = (lo + hi) * 0.5; let q = 0.285714 / c; if c * (q.exp() - (-q).exp()) * 0.5 > 0.3 { lo = c } else { hi = c } }
+    let q = 0.285714 / lo
+    let want = lo * ((q.exp() + (-q).exp()) * 0.5 - 1.0)
+    let sag = 1.0 - x[15 * 4 + 1].z
+    let _ = dbg("sag $sag want $want")
+    assert (sag / want - 1.0).abs() < 0.04
+}
+
+test "a towel dropped on its end folds up and never goes through itself" {
+    let s = test_sheet(31, 13, 0.015, 0.0)
+    let w = weave(s.0.len(), s.1, flat_tris(s.0, s.1), WEAVE_BEND)
+    let up: Vec<Vec3> = []
+    for p in s.0 { up.push(v3(0.002 * (p.x * 23.0).sin() + 0.001 * (p.y * 31.0).sin(), p.y, 0.02 + p.x)) }
+    let held: Vec<bool> = Vec.filled(up.len(), false)
+    assert cloth_crossings(w, up) == 0
+    let x = up
+    for _ in 0..3 {
+        x = provide { std.tasks.PoolTasks } { drape(w, x, held, no_skin(), 0, 0.4) }
+        assert cloth_crossings(w, x) == 0
+    }
+    let top: f32 = 0.0
+    for p in x { top = std.f32.max(top, p.z); assert p.z > 0.0 }
+    let near: f32 = 1.0
+    for t in provide { std.tasks.PoolTasks } { find_touches(w, x) } { near = std.f32.min(near, t.far) }
+    let _ = dbg("top $top nearest $near")
+    // it lies in layers that touch
+    assert top < 0.15 && near > 0.0002 && near < WEAVE_NEAR
+
+    // Two disconnected triangles cross through the interior of both faces.
+    let bad = [v3(0.0,0.0,0.0),v3(1.0,0.0,0.0),v3(0.0,1.0,0.0),v3(0.2,0.2,-0.1),v3(0.2,0.2,0.1),v3(0.2,0.5,0.1)]
+    let tris = [Tri { a: 0,b: 1,c: 2,mat: 0 },Tri { a: 3,b: 4,c: 5,mat: 0 }]
+    assert cloth_crossings(weave(6,tris,flat_tris(bad,tris),WEAVE_BEND),bad) == 2
+}
+
+/// An outline of `wide` x `tall` filled as patterns are, points `step` apart.
+priv fn test_cut(wide: f32, tall: f32, step: f32) -> (Vec<Vec3>, Vec<Tri>) fails { Err } {
+    let ring: Vec<Vec3> = []
+    let c = [v3(0.0, 0.0, 0.0), v3(wide, 0.0, 0.0), v3(wide, tall, 0.0), v3(0.0, tall, 0.0)]
+    for i in 0..4 {
+        let d = v_sub(c[(i + 1) % 4], c[i])
+        let n = (v_len(d) / step).round()
+        for k in 0..n.to_u64() { ring.push(v_add(c[i], v_scale(d, k.to_f32() / n))) }
+    }
+    let f = fill_outline(ring, step)?
+    let t: Vec<Tri> = []
+    for q in f.1 { t.push(Tri { a: q[0], b: q[1], c: q[2], mat: 0 }) }
+    (f.0, t)
+}
+
+test "cloth cut from a pattern costs the same to roll up any way" {
+    for step in [0.017f32, 0.01f32] {
+        let s = test_cut(0.5, 0.4, step)?
+        let w = weave(s.0.len(), s.1, flat_tris(s.0, s.1), 1.0)
+        for k in 0..6 {
+            let g = k.to_f32() * PI / 6.0
+            let r: f32 = 0.3
+            let x: Vec<Vec3> = []
+            for p in s.0 {
+                let u = p.x * g.cos() + p.y * g.sin()
+                let v = p.y * g.cos() - p.x * g.sin()
+                x.push(v3(r * (u / r).sin(), v, r * (1.0 - (u / r).cos())))
+            }
+            let cost: f32 = 0.0
+            for f in w.folds { let b = bent_of(f, x); cost += 0.5 * v_dot(b, b) }
+            let area: f32 = 0.0
+            for a in w.area { area += a }
+            let q = cost / (0.5 / (r * r) * area)
+            assert (q - 1.0).abs() < 0.08
+        }
+    }
+}

@@ -1,0 +1,53 @@
+namespace place
+
+priv fn cells_area(c: [VoronoiCell]) -> f32 { let a: f32 = 0.0; for q in c { a += area(q.ring) }; a }
+
+test "voronoi cells fill a concave outline and each point is nearest to its own site" {
+    // a U: cells between the arms are split in two
+    let u: Vec<V2> = [v2(0.0, 0.0), v2(3.0, 0.0), v2(3.0, 2.0), v2(2.0, 2.0), v2(2.0, 0.5), v2(1.0, 0.5), v2(1.0, 2.0), v2(0.0, 2.0)]
+    let sites = voronoi_sites(u, 25, 7, 0, 1.0)
+    assert sites.len() == 25
+    sites.push(v2(1.5, 1.5))
+    let cells = voronoi_cells(u, sites, 0.0, 1.0)
+    assert (cells_area(cells) - 4.5).abs() < 1e-4
+    // the upper site owns both arms above y = 1
+    let arms = voronoi_cells(u, [v2(1.5, 2.0), v2(1.5, 0.0)], 0.0, 1.0)
+    assert arms.len() == 3 && arms[0].site == 0 && arms[1].site == 0
+    assert (area(arms[0].ring) - 1.0).abs() < 1e-5 && (area(arms[1].ring) - 1.0).abs() < 1e-5 && (area(arms[2].ring) - 2.5).abs() < 1e-5
+    for k in 0..3000 {
+        let p = v2(3.0 * chance(2 * k, 90), 2.0 * chance(2 * k + 1, 90))
+        let n: u64 = 0
+        for c in cells { if voronoi_inside(p, c.ring) {
+            n += 1
+            for s in sites { assert v2_far(p, sites[c.site]) <= v2_far(p, s) + 1e-4 }
+        } }
+        assert n == (if voronoi_inside(p, u) { 1 } else { 0 })
+    }
+}
+
+test "voronoi relaxation evens the cells out and the joint has its width" {
+    let box: Vec<V2> = [v2(0.0, 0.0), v2(2.0, 0.0), v2(2.0, 1.0), v2(0.0, 1.0)]
+    let worst: [f32; 2] = [0.0, 0.0]
+    for k in 0..2 {
+        let sites = voronoi_sites(box, 40, 3, if k == 0 { 0 } else { 12 }, 1.0)
+        let cells = voronoi_cells(box, sites, 0.0, 1.0)
+        assert cells.len() == 40
+        for c in cells { worst[k] = most(worst[k], (area(c.ring) - 0.05).abs()) }
+    }
+    assert worst[1] < 0.5 * worst[0]
+    let two = voronoi_cells(box, [v2(0.5, 0.5), v2(1.5, 0.5)], 0.1, 1.0)
+    assert two.len() == 2 && (area(two[0].ring) - 0.95).abs() < 1e-5
+}
+
+test "voronoi paving and stone wall are closed stones clear of each other" {
+    for kind in ["paving", "stonewall"] {
+        let p = stone_kit(kind, if kind == "paving" { [1.5f32, 1.0, 0.06] } else { [1.5f32, 0.3, 1.0] }, ["30", "0.01", "5", "0,0", "1.5,0", "1.5,1", "0.8,1", "0.8,0.5", "0,0.5"])?
+        let .Some(parts) = solid_parts(p.solid) else { assert false; return }
+        assert parts.len() >= 31
+        let mortar: u64 = 0
+        for q in parts { assert solid_closed(q); if q.mat[0] == 1 { mortar += 1 } }
+        assert mortar == 1
+        let q = stone_kit(kind, if kind == "paving" { [1.5f32, 1.0, 0.06] } else { [1.5f32, 0.3, 1.0] }, ["30", "0.01", "5", "0,0", "1.5,0", "1.5,1", "0.8,1", "0.8,0.5", "0,0.5"])?
+        for i in 0..p.solid.pos.len() { assert length(sub(p.solid.pos[i], q.solid.pos[i])) == 0.0 }
+    }
+}

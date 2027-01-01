@@ -1,0 +1,183 @@
+namespace place
+
+// A patch of grass, one implementation from two sources read at these commits:
+//
+// GarrettGunnell/Grass 6de5844 (MIT, Copyright (c) 2022 Garrett Gunnell): the jittered field of blades with a height from noise, the
+// bands of wind broken up by simplex noise, and a sway that grows with the square of the way up and differs from blade to blade.
+// SkyeShark/SeedThree 6b4b9b9 (MIT, Copyright (c) 2026 SkyeShark): blades that lean, curve and narrow, dark at the root, some dry.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
+// (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do
+// so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or
+// substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+// SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
+// OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// Changed: upstream pushes points sideways, which stretches a blade in strong wind. Here wind turns each piece of the blade, so its
+// length never changes. Blades stand on a ground piece, not on steep slopes or under water. No culling, cards or moving picture: one
+// piece holds one moment, and the next time= gives the next.
+
+pub struct Meadow {
+    pub height: f32 = 0.35      // metres, give or take a third
+    pub blades: f32 = 150.0     // a square metre, near by. Far away a quarter of them, wider
+    pub wind: f32 = 0.0         // metres a second
+    pub toward: f32 = 0.0       // degrees from +X
+    pub time: f32 = 0.0
+}
+pub const MEADOW_MOST: f32 = 400000.0
+
+/// Triangles of a piece by the square of ground they stand over, to ask how high it is.
+struct Ground { x: f32, y: f32, cell: f32, over: Vec<Vec<u32>> }
+const GROUND_N: u64 = 128
+fn ground_of(s: Solid, x: f32, y: f32, width: f32) -> Ground {
+    let g = Ground { x, y, cell: width / num(GROUND_N), over: Vec.filled(GROUND_N * GROUND_N, []) }
+    let end = GROUND_N.to_f32() - 1.0
+    for i in 0..s.tri.len() {
+        let a = s.pos[s.tri[i][0].to_u64()]
+        let b = s.pos[s.tri[i][1].to_u64()]
+        let c = s.pos[s.tri[i][2].to_u64()]
+        let lx = (least(a.x, least(b.x, c.x)) - x) / g.cell
+        let hx = (most(a.x, most(b.x, c.x)) - x) / g.cell
+        let ly = (least(a.y, least(b.y, c.y)) - y) / g.cell
+        let hy = (most(a.y, most(b.y, c.y)) - y) / g.cell
+        if hx < 0.0 || hy < 0.0 || lx > end + 1.0 || ly > end + 1.0 { continue }
+        for v in clamp(ly, 0.0, end).to_u64()..clamp(hy, 0.0, end).to_u64() + 1 { for u in clamp(lx, 0.0, end).to_u64()..clamp(hx, 0.0, end).to_u64() + 1 {
+            g.over[v * GROUND_N + u].push(i.to_u32())
+        } }
+    }
+    g
+}
+/// The highest point of the piece over (x, y) and how level it is there, 1 flat.
+fn ground_at(g: Ground, s: Solid, x: f32, y: f32) -> Option<V2> {
+    let u = (x - g.x) / g.cell
+    let v = (y - g.y) / g.cell
+    if u < 0.0 || v < 0.0 || u >= num(GROUND_N) || v >= num(GROUND_N) { return .None }
+    let best: Option<V2> = .None
+    for i in g.over[v.to_u64() * GROUND_N + u.to_u64()] {
+        let t = s.tri[i.to_u64()]
+        let a = s.pos[t[0].to_u64()]
+        let b = sub(s.pos[t[1].to_u64()], a)
+        let c = sub(s.pos[t[2].to_u64()], a)
+        let d = b.x * c.y - b.y * c.x
+        if d.abs() < 1e-12 { continue }
+        let p = ((x - a.x) * c.y - (y - a.y) * c.x) / d
+        let q = (b.x * (y - a.y) - b.y * (x - a.x)) / d
+        if p < -1e-4 || q < -1e-4 || p + q > 1.0001 { continue }
+        let z = a.z + p * b.z + q * c.z
+        if best is .Some(o) { if o.x >= z { continue } }
+        best = .Some(v2(z, norm(cross(b, c)).z.abs()))
+    }
+    best
+}
+
+/// How hard the wind pulls at a place, 0.2 to 1: bands that run with it, torn by noise.
+pub fn meadow_gust(m: Meadow, x: f32, y: f32, seed: u32) -> f32 {
+    let a = deg(m.toward)
+    let on = x * a.cos() + y * a.sin()
+    let band = on * 0.9 + 1.1 * simplex2(v2(x * 0.22, y * 0.22), seed).x - m.time * (0.6 + 0.25 * m.wind)
+    (band.sin() + 1.5) * 0.4
+}
+
+/// One blade: it starts `lean` from upright toward `way`, curls by `curl` more, and `push` pulls it over. Angles in radians.
+fn meadow_blade(mut s: Solid, at: Vec3, way: f32, lean: f32, curl: f32, far: f32, wide: f32, push: V2, parts: u64, mat: u32, tint: Vec3) {
+    let side = v3(-way.sin(), way.cos(), 0.0)
+    let p = at
+    let last: u32 = 0
+    for i in 0..parts + 1 {
+        let t = num(i) / num(parts)
+        let bend = lean + curl * t
+        let d = norm(v3(bend.sin() * way.cos() + push.x * t * t, bend.sin() * way.sin() + push.y * t * t, bend.cos()))
+        if i > 0 { p = add(p, scale(d, far / num(parts))) }
+        let n = norm(cross(side, d))
+        let w = 0.5 * wide * (1.0 - powf(t, 1.4))
+        // the soil and the other blades keep the light from the root
+        let c = scale(tint, mix(0.3, 1.0, sat(t * 1.6)))
+        let edge: u64 = if i == parts { 1 } else { 2 }
+        for k in 0..edge {
+            let q: f32 = if edge == 1 { 0.0 } else if k == 0 { -1.0 } else { 1.0 }
+            let id = s.point(add(p, scale(side, w * q)), v2(0.5 + 0.5 * q, t))
+            s.nrm[id.to_u64()] = norm(add(n, scale(side, 0.35 * q)))
+            s.tint[id.to_u64()] = c
+            if k == 0 {
+                if i == parts { s.face(last, last + 1, id, mat) }
+                else if i > 0 { s.quad(last, last + 1, id + 1, id, mat) }
+                if i < parts { last = id }
+            }
+        }
+    }
+}
+
+/// Grass over a square of `width` metres from (x, y), on `ground` and clear of `water` where there are any.
+pub fn meadow_piece(m: Meadow, x: f32, y: f32, width: f32, ground: Option<Piece>, water: Option<Piece>, seed: u32, far: bool) -> Piece {
+    let p = new_piece("grass")
+    let green = p.stuff(Stuff { name: "grass", color: rgb(104.0, 138.0, 52.0), rough: 0.55, through: 0.3 })
+    let straw = p.stuff(Stuff { name: "straw", color: rgb(190.0, 168.0, 104.0), rough: 0.7, through: 0.2 })
+    let soil: Option<Ground> = if ground is .Some(g) { .Some(ground_of(g.solid, x, y, width)) } else { .None }
+    let wet: Option<Ground> = if water is .Some(g) { .Some(ground_of(g.solid, x, y, width)) } else { .None }
+    let n = (width * m.blades.sqrt()).round().to_u64()
+    let cell = width / num(n)
+    let a = deg(m.toward)
+    let pull = 3.0 * (1.0 - (-m.wind / 12.0).exp())
+    for j in 0..n { for i in 0..n {
+        // far away every other blade both ways, in the very places they have near by
+        if far && (i % 2 == 1 || j % 2 == 1) { continue }
+        let k = (j * n + i) * 8
+        let u = x + (num(i) + chance(k, seed)) * cell
+        let v = y + (num(j) + chance(k + 1, seed)) * cell
+        let z: f32 = 0.0
+        if soil is .Some(g) { if ground is .Some(q) {
+            let .Some(h) = ground_at(g, q.solid, u, v) else { continue }
+            if h.y < 0.8 { continue }
+            z = h.x
+        } }
+        if wet is .Some(g) { if water is .Some(q) { if ground_at(g, q.solid, u, v) is .Some(h) { if h.x > z - 0.02 { continue } } } }
+        let own = chance(k + 2, seed)
+        let lump = simplex2(v2(u * 0.55, v * 0.55), seed + 5).x
+        let tall = m.height * (0.82 + 0.25 * lump) * mix(0.65, 1.15, own)
+        let dry = chance(k + 3, seed) < 0.07
+        let shade = 0.8 + 0.4 * chance(k + 4, seed)
+        let hue = v3(shade * (1.0 + 0.25 * lump), shade, shade * 0.9)
+        let sway = pull * meadow_gust(m, u, v, seed) * mix(0.8, 1.0, own)
+        let lean = 0.08 + 0.3 * chance(k + 5, seed)
+        meadow_blade(mut p.solid, v3(u, v, z - 0.01), TAU * chance(k + 6, seed), lean, 0.25 + 0.9 * chance(k + 7, seed), tall,
+            m.height * (if far { 0.05 } else { 0.025 }), v2(sway * a.cos(), sway * a.sin()), if far { 2 } else { 4 }, if dry { straw } else { green }, hue)
+    } }
+    p
+}
+
+pub fn meadow_cli(a: [str]) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let usage = "grass out.pm x y width seed [height=0.35] [blades=150 a square metre] [wind=m/s,degrees] [time=s] [ground=terrain.pm] [water=river.pm] [far]"
+    if a.len() < 6 || !a[1].ends_with(".pm") { fail Err { msg: usage } }
+    let x = outdoor_number(a[2])?
+    let y = outdoor_number(a[3])?
+    let width = outdoor_number(a[4])?
+    let seed = outdoor_seed(a[5])?
+    let m = Meadow {}
+    let far = false
+    let ground: Option<Piece> = .None
+    let water: Option<Piece> = .None
+    for w in a[6..] {
+        if w == "far" { far = true }
+        else if w.starts_with("height=") { m.height = outdoor_number(w[7..])? }
+        else if w.starts_with("blades=") { m.blades = outdoor_number(w[7..])? }
+        else if w.starts_with("time=") { m.time = outdoor_number(w[5..])? }
+        else if w.starts_with("ground=") { ground = .Some(load_piece(w[7..].clone())?) }
+        else if w.starts_with("water=") { water = .Some(load_piece(w[6..].clone())?) }
+        else if w.starts_with("wind=") {
+            let q = w.clone().split("=")[1].split(",")
+            if q.len() != 2 { fail Err { msg: usage } }
+            m.wind = outdoor_number(q[0])?
+            m.toward = outdoor_number(q[1])?
+        } else { fail Err { msg: usage } }
+    }
+    if !(x.abs() < 1e6 && y.abs() < 1e6 && width > 0.0 && m.height > 0.0 && m.height <= 5.0 && m.blades > 0.0 && m.wind >= 0.0 && m.wind < 200.0 && m.time.abs() < 1e6) { fail Err { msg: usage } }
+    let count = width * width * m.blades * (if far { 0.25 } else { 1.0 })
+    if !(count >= 1.0 && count <= MEADOW_MOST) { fail Err { msg: "that makes ${whole(count)} blades, 1 to 400000 fit: change the patch, blades= or far" } }
+    let p = meadow_piece(m, x, y, width, ground, water, seed, far)
+    if p.solid.tri.len() == 0 { fail Err { msg: "no grass grows here: the ground is missing, steeper than 37 degrees or under water" } }
+    p.name = stem_of(a[1])
+    save_piece(a[1], p)?
+    "${p.solid.tri.len()} triangles"
+}

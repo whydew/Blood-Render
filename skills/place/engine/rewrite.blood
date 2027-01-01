@@ -1,0 +1,232 @@
+namespace place
+
+// Rewrite rules on a grid of letters, for what has to grow step by step: a house plan, a maze, a yard.
+// Ported from mxgmn/MarkovJunior 42aaf24 (source/Node.cs, RuleNode.cs, OneNode.cs, AllNode.cs, ParallelNode.cs, Path.cs,
+// Rule.cs, SymmetryHelper.cs), MIT, Copyright (c) 2022 Maxim Gumin.
+// Changed: flat grids only, rules in plain text, matches are looked for anew each step. Left out: fields, observations,
+// search, maps, convolutions and the built-in wave function collapse, for which collapse.blood is the solver.
+//
+//   symbols BWR            every letter; the first fills the grid
+//   origin W               that letter in the middle
+//   union ? BW             ? stands for either on the left side
+//   same x                 none, x (mirrored left and right), or all eight turns when not given
+//   one [n] RB=WR ...      one place at random, again until none is left or n times. Rows are divided by /, * is anything
+//   all [n] ..             every place that does not overlap another, at once
+//   prl [n] [p=0.5] ..     every place at once, each with that chance
+//   path A B on C as D     the shortest way from an A to a B over C, drawn as D
+//   markov / sequence      with lines two spaces further in: always the first that still can, or one after the other
+
+struct GrowRule { w: u64, h: u64, from: Vec<u8>, to: Vec<u8> }
+struct GrowNode { kind: str, rules: Vec<GrowRule>, most: u64, p: f32, kids: Vec<u64>, used: u64, at: u64, letters: Vec<u8> }
+pub struct Grown { w: u64, h: u64, cell: Vec<u8>, steps: u64, seed: u32, dice: u64, unions: Vec<(u8, Vec<u8>)> }
+
+pub fn Grown.rows(g: Grown) -> Vec<str> {
+    let o: Vec<str> = []
+    for y in 0..g.h { o.push(std.text.from_utf8_slice(g.cell[(y * g.w)..((y + 1) * g.w)]) catch { std.Malformed { .. } => "" }) }
+    o
+}
+priv fn Grown.roll(mut g: Grown) -> f32 { g.dice += 1; chance(g.dice, g.seed) }
+priv fn Grown.fits(g: Grown, r: GrowRule, x: u64, y: u64) -> bool {
+    for j in 0..r.h { for i in 0..r.w {
+        let want = r.from[j * r.w + i]
+        let c = g.cell[(y + j) * g.w + x + i]
+        if want == c || want == '*' { continue }
+        let may = false
+        for u in g.unions { if u.0 == want && u.1.contains(c) { may = true } }
+        if !may { return false }
+    } }
+    true
+}
+priv fn Grown.put(mut g: Grown, r: GrowRule, x: u64, y: u64) { for j in 0..r.h { for i in 0..r.w { let c = r.to[j * r.w + i]; if c != '*' { g.cell[(y + j) * g.w + x + i] = c } } } }
+
+priv fn grow_rules(words: [str], same: str) -> Vec<GrowRule> fails { Err } {
+    let out: Vec<GrowRule> = []
+    for w in words {
+        let q = w.split("=")
+        if q.len() != 2 { fail Err { msg: "a rule is LEFT=RIGHT, not $w" } }
+        let a = q[0].split("/")
+        let b = q[1].split("/")
+        let r = GrowRule { w: a[0].len(), h: a.len(), from: [], to: [] }
+        if a.len() != b.len() || r.w == 0 { fail Err { msg: "both sides of $w want the same size" } }
+        for k in 0..a.len() {
+            if a[k].len() != r.w || b[k].len() != r.w { fail Err { msg: "both sides of $w want the same size" } }
+            for c in std.bytes.of_str(a[k]) { r.from.push(c) }
+            for c in std.bytes.of_str(b[k]) { r.to.push(c) }
+        }
+        let first = out.len()
+        for k in 0..8 {
+            if (same == "none" && k > 0) || (same == "x" && k != 0 && k != 4) { continue }
+            let t = GrowRule { w: if k % 2 == 1 { r.h } else { r.w }, h: if k % 2 == 1 { r.w } else { r.h }, from: [], to: [] }
+            for y in 0..t.h { for x in 0..t.w {
+                let u = if k >= 4 { t.w - 1 - x } else { x }
+                let p = match k % 4 { 0 => (u, y), 1 => (y, r.h - 1 - u), 2 => (r.w - 1 - u, r.h - 1 - y), _ => (r.w - 1 - y, u) }
+                t.from.push(r.from[p.1 * r.w + p.0])
+                t.to.push(r.to[p.1 * r.w + p.0])
+            } }
+            let twin = false
+            for j in first..out.len() { if out[j].w == t.w && out[j].from == t.from && out[j].to == t.to { twin = true } }
+            if !twin { out.push(t) }
+        }
+    }
+    out
+}
+
+/// Run the rules in `text` on a grid.
+pub fn regrow(text: str, w: u64, h: u64, seed: u32) -> Grown fails { Err } {
+    let g = Grown { w, h, cell: [], steps: 0, seed, dice: 0, unions: [] }
+    let nodes: Vec<GrowNode> = [GrowNode { kind: "sequence", rules: [], most: 0, p: 1.0, kids: [], used: 0, at: 0, letters: [] }]
+    // who takes the lines of each depth
+    let over: Vec<u64> = [0]
+    let same = ""
+    let known = ""
+    for l in text.lines() {
+        let a = words_of(l)
+        if a.len() == 0 || a[0].starts_with("//") { continue }
+        if a[0] == "symbols" && a.len() == 2 { known = a[1].clone(); g.cell = Vec.filled(w * h, known.byte(0)); continue }
+        if known == "" { fail Err { msg: "the rules begin with: symbols LETTERS" } }
+        if a[0] == "origin" && a.len() == 2 { g.cell[h / 2 * w + w / 2] = a[1].byte(0); continue }
+        if a[0] == "union" && a.len() == 3 { g.unions.push((a[1].byte(0), std.bytes.of_str(a[2]))); continue }
+        if a[0] == "same" && a.len() == 2 && (a[1] == "x" || a[1] == "none") { same = a[1].clone(); continue }
+        let deep: u64 = 0
+        while deep < l.len() && l.byte(deep) == ' ' { deep += 1 }
+        deep /= 2
+        if deep >= over.len() { fail Err { msg: "too far in: $l" } }
+        over.truncate(deep + 1)
+        let n = GrowNode { kind: a[0].clone(), rules: [], most: 0, p: 1.0, kids: [], used: 0, at: 0, letters: [] }
+        let id = nodes.len()
+        if n.kind == "markov" || n.kind == "sequence" { over.push(id) } else if n.kind == "path" {
+            if a.len() != 7 || a[3] != "on" || a[5] != "as" { fail Err { msg: "path A B on C as D, not: $l" } }
+            for k in [1u64, 2, 4, 6] { n.letters.push(a[k].byte(0)) }
+        } else if n.kind == "one" || n.kind == "all" || n.kind == "prl" {
+            let at: u64 = 1
+            if at < a.len() && !a[at].contains("=") { n.most = whole_of(a[at])?; at += 1 }
+            if at < a.len() && a[at].starts_with("p=") { n.p = pick_number(a[at][2..])?; at += 1 }
+            n.rules = grow_rules(a[at..], same)?
+            if n.rules.len() == 0 { fail Err { msg: "no rule in: $l" } }
+            for r in n.rules { for c in r.to { if c != '*' && !std.bytes.of_str(known).contains(c) { fail Err { msg: "a letter that is not among the symbols in: $l" } } } }
+        } else { fail Err { msg: "not a rule: $l" } }
+        nodes.push(n)
+        nodes[over[deep]].kids.push(id)
+    }
+    if g.cell.len() == 0 { fail Err { msg: "the rules begin with: symbols LETTERS" } }
+    while g.go(mut nodes, 0) { g.steps += 1; if g.steps > 200000 { fail Err { msg: "these rules do not come to an end" } } }
+    g
+}
+priv fn grow_reset(mut nodes: Vec<GrowNode>, k: u64) { nodes[k].used = 0; nodes[k].at = 0; for c in nodes[k].kids.clone() { grow_reset(mut nodes, c) } }
+/// One step of a node. False when it has nothing more to do.
+priv fn Grown.go(mut g: Grown, mut nodes: Vec<GrowNode>, k: u64) -> bool {
+    let kind = nodes[k].kind.clone()
+    if kind == "markov" || kind == "sequence" {
+        if kind == "markov" { nodes[k].at = 0 }
+        let kids = nodes[k].kids.clone()
+        while nodes[k].at < kids.len() {
+            if g.go(mut nodes, kids[nodes[k].at]) { return true }
+            nodes[k].at += 1
+        }
+        grow_reset(mut nodes, k)
+        return false
+    }
+    if nodes[k].most > 0 && nodes[k].used >= nodes[k].most { return false }
+    nodes[k].used += 1
+    if kind == "path" { return g.walk(nodes[k].letters) }
+    let hits: Vec<(u32, u32, u32)> = []
+    for i in 0..nodes[k].rules.len() { let r = nodes[k].rules[i]; if r.w <= g.w && r.h <= g.h { for y in 0..(g.h - r.h + 1) { for x in 0..(g.w - r.w + 1) { if g.fits(r, x, y) { hits.push((i.to_u32(), x.to_u32(), y.to_u32())) } } } } }
+    if hits.len() == 0 { return false }
+    if kind == "one" {
+        let q = hits[std.num.min((g.roll() * num(hits.len())).to_u64(), hits.len() - 1)]
+        g.put(nodes[k].rules[q.0.to_u64()], q.1.to_u64(), q.2.to_u64())
+        return true
+    }
+    if kind == "all" { for i in 1..std.num.max(hits.len(), 1) { let j = std.num.min((g.roll() * num(i + 1)).to_u64(), i); let t = hits[i]; hits[i] = hits[j]; hits[j] = t } }
+    let taken: Vec<bool> = Vec.filled(g.cell.len(), false)
+    let was = g.cell.clone()
+    for q in hits {
+        let r = nodes[k].rules[q.0.to_u64()].clone()
+        if kind == "prl" { if g.roll() > nodes[k].p { continue } } else {
+            let free = true
+            for j in 0..r.h { for i in 0..r.w { if taken[(q.2.to_u64() + j) * g.w + q.1.to_u64() + i] { free = false } } }
+            if !free { continue }
+            for j in 0..r.h { for i in 0..r.w { taken[(q.2.to_u64() + j) * g.w + q.1.to_u64() + i] = true } }
+        }
+        g.put(r, q.1.to_u64(), q.2.to_u64())
+    }
+    was != g.cell || nodes[k].p < 1.0
+}
+/// The shortest way from the first letter to the second over the third, drawn as the fourth. Ties by chance.
+priv fn Grown.walk(mut g: Grown, l: [u8]) -> bool {
+    let far: Vec<u32> = Vec.filled(g.cell.len(), 0)
+    let line: Vec<u64> = []
+    for c in 0..g.cell.len() { if g.cell[c] == l[1] { far[c] = 1; line.push(c) } }
+    let at: u64 = 0
+    let start = NO_CELL
+    let ways: f32 = 0.0
+    let found: u32 = 0
+    while at < line.len() {
+        let c = line[at]
+        at += 1
+        if found > 0 && far[c] >= found { break }
+        for d in 0..4 {
+            let o = weave_beside(g.w, g.h, c, d)
+            if o == NO_CELL || far[o] != 0 { continue }
+            if g.cell[o] == l[0] { far[o] = far[c] + 1; found = far[o]; ways += 1.0; if g.roll() * ways < 1.0 { start = o } } else if g.cell[o] == l[2] { far[o] = far[c] + 1; line.push(o) }
+        }
+    }
+    if start == NO_CELL || found <= 2 { return false }
+    let c = start
+    while far[c] > 2 {
+        let next = NO_CELL
+        let n: f32 = 0.0
+        for d in 0..4 { let o = weave_beside(g.w, g.h, c, d); if o != NO_CELL && far[o] == far[c] - 1 && g.cell[o] != l[0] { n += 1.0; if g.roll() * n < 1.0 { next = o } } }
+        if next == NO_CELL { return false }
+        g.cell[next] = l[3]
+        c = next
+    }
+    true
+}
+
+/// The outlines of all cells that hold one of `letters`, a cell `size` metres wide. Cells that only touch at a corner part.
+pub fn grown_outline(rows: [str], letters: str, size: f32) -> Vec<Vec<V2>> fails { Err } {
+    let h = rows.len()
+    let w = if h > 0 { rows[0].len() } else { 0 }
+    let full: Vec<bool> = []
+    for y in 0..h { if rows[h - 1 - y].len() != w { fail Err { msg: "rows differ in length" } }; for c in std.bytes.of_str(rows[h - 1 - y]) { full.push(std.bytes.of_str(letters).contains(c)) } }
+    cells_outline(full, w, size)
+}
+priv fn cell_full(full: [bool], w: u64, h: u64, x: u64, y: u64) -> bool { x > 0 && y > 0 && x <= w && y <= h && full[(y - 1) * w + x - 1] }
+/// Rings round the marked cells, rows from y = 0: outer ones against the clock, courts with it, largest first.
+pub fn cells_outline(full: [bool], w: u64, size: f32) -> Vec<Vec<V2>> {
+    let h = full.len() / w
+    // the edge that leaves each corner in each direction, full cell on its left
+    let out: Vec<Vec<V2>> = []
+    let n = w + 1
+    let go: Vec<bool> = Vec.filled(n * (h + 1) * 4, false)
+    for y in 0..=h { for x in 0..=w {
+        let a = cell_full(full, w, h, x, y)
+        let b = cell_full(full, w, h, x + 1, y)
+        let c = cell_full(full, w, h, x + 1, y + 1)
+        let d = cell_full(full, w, h, x, y + 1)
+        go[(y * n + x) * 4] = c && !b
+        go[(y * n + x) * 4 + 1] = d && !c
+        go[(y * n + x) * 4 + 2] = a && !d
+        go[(y * n + x) * 4 + 3] = b && !a
+    } }
+    for k0 in 0..go.len() {
+        if !go[k0] { continue }
+        let ring: Vec<V2> = []
+        let k = k0
+        loop {
+            go[k] = false
+            let c = k / 4
+            let d = k % 4
+            let to = match d { 0 => c + 1, 1 => c + n, 2 => c - 1, _ => c - n }
+            // left first keeps to the same cell where two touch at a corner
+            let next = k0
+            for t in [1u64, 0, 3] { let e = to * 4 + (d + t) % 4; if go[e] || e == k0 { next = e; if t != 0 { ring.push(v2(num(to % n) * size, num(to / n) * size)) }; break } }
+            if next == k0 { break }
+            k = next
+        }
+        out.push(ring)
+    }
+    out.sort_by({ a, b => let p = area(a); let q = area(b); if p > q { Ordering.Less } else if p < q { Ordering.Greater } else { Ordering.Equal } })
+    out
+}

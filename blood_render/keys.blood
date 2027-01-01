@@ -1,0 +1,165 @@
+// Fewer keys in a clip, with a limit in millimetres on how far any skinned point may move.
+//
+// nfrechette/acl at a029bc3, MIT, Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors:
+// includes/acl/compression/impl/rigid_shell_utils.h (a bone's shell, the farthest point that hangs on it or on its
+// children, turns a distance into an angle), includes/acl/compression/impl/keyframe_stripping.h (drop keys whose
+// neighbours say the same) and impl/compact.transform.h (a track that does not change keeps one key).
+// Changed: keys are ordinary glTF keys between which the player goes straight, and every bone keeps its own. The
+// result is checked on boxes round the skinned points, not on three points per bone, and redone tighter until it holds.
+// Left out: small number formats, bit rates per bone, the database, its decompressor: glTF has no room for them.
+namespace blood_render
+
+// The farthest any point held by a bone or by a bone under it can be from the bone's joint.
+priv fn keys_shells(r: Reel) -> Vec<f32> {
+    let n = r.rig.bones.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 0..n {
+        let j = n - 1 - k
+        if r.lo[j].x <= r.hi[j].x { for c in 0..8 { out[j] = std.f32.max(out[j], v_len(v_sub(keys_corner(r, j, c), r.rig.bones[j].rest))) } }
+        let up = r.rig.bones[j].parent
+        if up >= 0 && out[j] > 0.0 { let u = up.to_u64(); out[u] = std.f32.max(out[u], out[j] + v_len(v_sub(r.rig.bones[j].rest, r.rig.bones[u].rest))) }
+    }
+    out
+}
+
+priv fn keys_corner(r: Reel, j: u64, c: u64) -> Vec3 {
+    v3(if c & 1 == 0 { r.lo[j].x } else { r.hi[j].x }, if c & 2 == 0 { r.lo[j].y } else { r.hi[j].y }, if c & 4 == 0 { r.lo[j].z } else { r.hi[j].z })
+}
+
+// How far key `k` of a track is from the straight way between keys `i` and `j`, in the track's own measure: metres at
+// the shell, metres, or metres summed over the shapes.
+priv fn keys_off(r: Reel, t: ReelTrack, shell: f32, i: u64, j: u64, k: u64) -> f32 {
+    let u = if i == j { 0.0 } else { (t.times[k] - t.times[i]) / (t.times[j] - t.times[i]) }
+    if t.path == "rotation" {
+        let d = q_mul(q_back(reel_quat(t.data, k)), reel_mix(reel_quat(t.data, i), reel_quat(t.data, j), u))
+        return 2.0 * v_len(v3(d.x, d.y, d.z)) * shell
+    }
+    if t.path == "translation" { return v_len(v_sub(motion_triple(t.data, k * 3), v_mix(motion_triple(t.data, i * 3), motion_triple(t.data, j * 3), u))) }
+    let n = r.shapes.len()
+    let sum: f32 = 0.0
+    for h in 0..n { sum += ((1.0 - u) * t.data[i * n + h] + u * t.data[j * n + h] - t.data[k * n + h]).abs() * r.swing[h] }
+    sum
+}
+
+priv fn keys_track(r: Reel, t: ReelTrack, shell: f32, most: f32) -> ReelTrack {
+    let n = t.times.len()
+    let wide = t.data.len() / n
+    let keep: Vec<u64> = [0]
+    let still = true
+    for k in 1..n { if keys_off(r, t, shell, 0, 0, k) > most { still = false; break } }
+    // the root holds the clip's length, even when it stands
+    if still && t.path == "translation" && n > 1 { keep.push(n - 1) }
+    if !still {
+        let i: u64 = 0
+        while i + 1 < n {
+            let j = i + 1
+            if !t.step { while j + 1 < n {
+                let fits = true
+                for k in (i + 1)..=j { if keys_off(r, t, shell, i, j + 1, k) > most { fits = false; break } }
+                if !fits { break }
+                j += 1
+            } } else { while j + 1 < n && keys_off(r, t, shell, i, i, j) <= most { j += 1 } }
+            keep.push(j)
+            i = j
+        }
+    }
+    let out = ReelTrack { bone: t.bone, path: t.path.clone(), step: t.step, times: [], data: [] }
+    for k in keep { out.times.push(t.times[k]); for h in 0..wide { out.data.push(t.data[k * wide + h]) } }
+    out
+}
+
+/// The most any skinned point can be off between two versions of a clip, in metres, at every key and halfway.
+/// A point is a mix of the same point carried by its bones, so the corners of each bone's box bound it.
+priv fn keys_error(r: Reel, a: ReelAnim, b: ReelAnim) -> f32 {
+    let times: Vec<f32> = []
+    for t in a.tracks { if t.times.len() > times.len() { times = t.times.clone() } }
+    let worst: f32 = 0.0
+    for k in 0..(times.len() * 2 - 1) {
+        let s = if k % 2 == 0 { times[k / 2] } else { (times[k / 2] + times[k / 2 + 1]) * 0.5 }
+        let p = reel_pose(r, a, s)
+        let q = reel_pose(r, b, s)
+        let (at, world) = ik_stand(r.rig, p.0, p.1)
+        let (bt, turned) = ik_stand(r.rig, q.0, q.1)
+        let skin: f32 = 0.0
+        for j in 0..at.len() {
+            if r.lo[j].x > r.hi[j].x { continue }
+            for c in 0..8 {
+                let d = v_sub(keys_corner(r, j, c), r.rig.bones[j].rest)
+                skin = std.f32.max(skin, v_len(v_sub(v_add(at[j], q_turned(world[j], d)), v_add(bt[j], q_turned(turned[j], d)))))
+            }
+        }
+        for h in 0..p.2.len() { skin += (p.2[h] - q.2[h]).abs() * r.swing[h] }
+        worst = std.f32.max(worst, skin)
+    }
+    worst
+}
+
+/// Drop every key the clip can do without while no skinned point moves more than `most` metres. Gives the error left.
+priv fn keys_thin(r: Reel, a: ReelAnim, most: f32) -> (ReelAnim, f32) fails { Err } {
+    let shells = keys_shells(r)
+    let share = most
+    for _ in 0..12 {
+        let out = ReelAnim { name: a.name.clone(), tracks: [] }
+        for t in a.tracks { out.tracks.push(keys_track(r, t, shells[t.bone], share)) }
+        let left = keys_error(r, a, out)
+        if left <= most { return (out, left) }
+        // errors of a chain of bones add up
+        share *= std.f32.max(0.3, std.f32.min(0.8, 0.95 * most / left))
+    }
+    fail Err { msg: "clip ${a.name} cannot be thinned to ${most * 1000.0} mm" }
+}
+
+priv fn keys_count(a: ReelAnim) -> u64 {
+    let n: u64 = 0
+    for t in a.tracks { n += t.times.len() }
+    n
+}
+
+test "keys: thinned clips stay under their limit on every skinned point that motion shows" {
+    provide { std.sys.Host } {
+        let rig = perform_rig()?
+        let walk = capture_clip(walk_bvh(3.0, 0.0, 0.3), rig, 0.01)?
+        walk.name = "Walk"
+        // a talking mouth and a hand that trembles, one jump in the middle
+        let talk = walk.clone()
+        talk.name = "Talk"
+        for i in 0..talk.turns.len() {
+            for k in 0..11 { talk.weights.push(0.5 + 0.5 * (i.to_f32() * 0.37 + k.to_f32()).sin()) }
+            talk.turns[i][BONE_HAND_R] = turn_exp(v3(0.2 * (i.to_f32() * 2.1).sin(), 0.0, if i > 20 { 0.8 } else { 0.0 }))
+        }
+        reel_sample("test_run/keys/full.gltf", [walk, talk])?
+        let r = reel_open("test_run/keys/full.gltf")?
+        for mm in [0.5f32, 5.0] {
+            let out = reel_open("test_run/keys/full.gltf")?
+            for i in 0..2 { out.anims[i] = keys_thin(r, r.anims[i], mm * 0.001)?.0; assert keys_count(out.anims[i]) * 2 < keys_count(r.anims[i]) }
+            let to = "test_run/keys/thin.gltf"
+            reel_save(out, to)?
+            validate_export(to)?
+            let most: f32 = 0.0
+            for name in ["Walk", "Talk"] {
+                let end = reel_end(r.anims[reel_find(r, name)?])
+                assert (reel_end(out.anims[reel_find(out, name)?]) - end).abs() < 0.0001
+                for k in 0..23 {
+                    let t = end * k.to_f32() / 22.0
+                    let a = motion_pose("test_run/keys/full.gltf", name, t, 1.0)?.0
+                    let b = motion_pose(to, name, t, 1.0)?.0
+                    for i in 0..a.pos.len() { most = std.f32.max(most, v_len(v_sub(a.pos[i], b.pos[i]))) }
+                }
+            }
+            assert most <= mm * 0.00101
+            // it uses the room it is given
+            assert most > mm * 0.0002
+        }
+    }
+}
+
+test "keys: a still clip keeps one key a bone and its length" {
+    provide { std.sys.Host } {
+        let rig = perform_rig()?
+        let still = Clip { name: "Still", seconds: 2.0, turns: Vec.filled(60, ik_rest(rig)), root: Vec.filled(60, rig.bones[0].rest), first: .None, looped: false }
+        reel_sample("test_run/keys/still.gltf", [still])?
+        let r = reel_open("test_run/keys/still.gltf")?
+        let (a, left) = keys_thin(r, r.anims[0], 0.001)?
+        assert keys_count(a) == rig.bones.len() + 2 && left < 0.000001 && reel_end(a) == 2.0
+    }
+}

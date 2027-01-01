@@ -1,0 +1,306 @@
+namespace blood_render
+
+// Practical glTF-Validator checks for Blood's external, dense glTF 2.0 exports.
+// Validate all byte ranges before touching any component. Report the first fault.
+priv struct CheckAccessor {
+    start: u64
+    stride: u64
+    count: u64
+    component: u64
+    shape: str
+}
+
+priv fn check_field(v: view std.json.Value, key: str) -> str {
+    (v.get_view(key) ?? return "").as_str() ?? ""
+}
+
+priv fn check_uint(v: view std.json.Value, path: str) -> u64 fails { Err } {
+    let n = v.as_f64() ?? fail Err { msg: "TYPE_MISMATCH $path expected integer" }
+    if n < 0.0 || n > 4294967295.0 || n.to_i64().to_f64() != n {
+        fail Err { msg: "VALUE_NOT_IN_RANGE $path expected unsigned 32-bit integer" }
+    }
+    n.to_i64().to_u64()
+}
+
+priv fn check_number(v: view std.json.Value, key: str, path: str) -> u64 fails { Err } {
+    let x = v.get_view(key) ?? fail Err { msg: "UNDEFINED_PROPERTY $path/$key" }
+    check_uint(x, "$path/$key")?
+}
+
+priv fn check_offset(v: view std.json.Value, path: str) -> u64 fails { Err } {
+    let x = v.get_view("byteOffset") ?? return 0
+    check_uint(x, "$path/byteOffset")?
+}
+
+priv fn check_layout(doc: view std.json.Value, size: u64, bin: [u8]) -> Vec<CheckAccessor> fails { Err } {
+    let views = doc.get_view("bufferViews") ?? fail Err { msg: "UNDEFINED_PROPERTY /bufferViews" }
+    for i in 0..views.len() {
+        let path = "/bufferViews/$i"
+        let v = views.at_view(i) ?? fail Err { msg: "TYPE_MISMATCH $path" }
+        if check_number(v, "buffer", path)? != 0 { fail Err { msg: "UNRESOLVED_REFERENCE $path/buffer" } }
+        let length = check_number(v, "byteLength", path)?
+        if length == 0 || check_offset(v, path)? + length > size { fail Err { msg: "BUFFER_VIEW_TOO_LONG $path" } }
+        if v.get_view("byteStride") is .Some(s) {
+            let stride = check_uint(s, "$path/byteStride")?
+            if stride < 4 || stride > 252 || stride % 4 != 0 { fail Err { msg: "INVALID_BYTE_STRIDE $path" } }
+        }
+    }
+    let all = doc.get_view("accessors") ?? fail Err { msg: "UNDEFINED_PROPERTY /accessors" }
+    let out: Vec<CheckAccessor> = []
+    for i in 0..all.len() {
+        let path = "/accessors/$i"
+        let a = all.at_view(i) ?? fail Err { msg: "TYPE_MISMATCH $path" }
+        // put_still writes one zero VEC3 at index zero. Every implicit row
+        // is identical, so the same checked 12 bytes serve every row.
+        if a.get_view("sparse") is .Some(sparse) {
+            let bad = "unsupported sparse accessor $path (expected Blood zero morph)"
+            let count = check_number(a, "count", path)?
+            if count == 0 || check_field(a, "type") != "VEC3" || check_number(a, "componentType", path)? != 5126 || check_number(sparse, "count", path)? != 1 || a.get_view("bufferView") is .Some(_) { fail Err { msg: bad } }
+            let start: u64 = 0
+            for key in ["indices", "values"] {
+                let part = sparse.get_view(key) ?? fail Err { msg: bad }
+                if key == "indices" && check_number(part, "componentType", path)? != 5125 { fail Err { msg: bad } }
+                let v = views.at_view(check_number(part, "bufferView", path)?) ?? fail Err { msg: bad }
+                start = check_offset(v, path)?
+                let length: u64 = if key == "indices" { 4 } else { 12 }
+                if start % 4 != 0 || check_offset(part, path)? != 0 || check_number(v, "byteLength", path)? != length { fail Err { msg: bad } }
+                for k in 0..length { if bin[start + k] != 0 { fail Err { msg: bad } } }
+            }
+            out.push(CheckAccessor { start, stride: 0, count, component: 5126, shape: "VEC3" })
+            continue
+        }
+        let id = check_number(a, "bufferView", path)?
+        let v = views.at_view(id) ?? fail Err { msg: "UNRESOLVED_REFERENCE $path/bufferView" }
+        let count = check_number(a, "count", path)?
+        let component = check_number(a, "componentType", path)?
+        let shape = check_field(a, "type")
+        let width: u64 = if shape == "SCALAR" { 1 } else if shape == "VEC2" { 2 } else if shape == "VEC3" { 3 } else if shape == "VEC4" { 4 } else if shape == "MAT4" { 16 } else { fail Err { msg: "unsupported $path/type $shape" } }
+        let bytes: u64 = if component == 5121 { 1 } else if component == 5123 { 2 } else if component == 5125 || component == 5126 { 4 } else { fail Err { msg: "unsupported $path/componentType" } }
+        let offset = check_offset(a, path)?
+        let start = check_offset(v, path)? + offset
+        let stride = width * bytes
+        if v.get_view("byteStride") is .Some(s) { stride = check_uint(s, path)? }
+        if start % bytes != 0 || offset % bytes != 0 { fail Err { msg: "ACCESSOR_OFFSET_ALIGNMENT $path" } }
+        if count == 0 || stride < width * bytes || offset + (count - 1) * stride + width * bytes > check_number(v, "byteLength", path)? {
+            fail Err { msg: "ACCESSOR_TOO_LONG $path in /bufferViews/$id" }
+        }
+        if component == 5126 {
+            for row in 0..count { for k in 0..width {
+                let bits = read_u32_le(bin, start + row * stride + k * 4)
+                if (bits & 2139095040) == 2139095040 { fail Err { msg: "ACCESSOR_INVALID_FLOAT $path[$row][$k]" } }
+            } }
+        }
+        out.push(CheckAccessor { start, stride, count, component, shape })
+    }
+    out
+}
+
+priv fn check_ref(all: [CheckAccessor], obj: view std.json.Value, key: str, path: str) -> CheckAccessor fails { Err } {
+    let i = check_number(obj, key, path)?
+    if i >= all.len() { fail Err { msg: "UNRESOLVED_REFERENCE $path/$key" } }
+    all[i].clone()
+}
+
+priv fn check_index(a: CheckAccessor, bin: [u8], off: u64) -> u64 {
+    if a.component == 5121 { bin[off].to_u64() } else if a.component == 5123 { read_u16_le(bin, off).to_u64() } else { read_u32_le(bin, off).to_u64() }
+}
+
+priv fn check_primitive(p: view std.json.Value, all: [CheckAccessor], bin: [u8], path: str, joints: u64) -> str fails { Err } {
+    let attrs = p.get_view("attributes") ?? fail Err { msg: "UNDEFINED_PROPERTY $path/attributes" }
+    let pos = check_ref(all, attrs, "POSITION", path)?
+    let n = pos.count
+    if pos.shape != "VEC3" || pos.component != 5126 { fail Err { msg: "INVALID_FORMAT $path/POSITION" } }
+    if pos.stride == 0 { fail Err { msg: "unexpected sparse base position $path" } }
+    if p.get_view("targets") is .Some(targets) {
+        for i in 0..targets.len() {
+            let target = targets.at_view(i) ?? fail Err { msg: "TYPE_MISMATCH $path/targets/$i" }
+            let delta = check_ref(all, target, "POSITION", "$path/targets/$i")?
+            if delta.count != n || delta.component != 5126 || delta.shape != "VEC3" {
+                fail Err { msg: "invalid morph POSITION $path/targets/$i" }
+            }
+        }
+    }
+    let count = n
+    if p.get_view("indices") is .Some(_) {
+        let a = check_ref(all, p, "indices", path)?
+        if a.shape != "SCALAR" || a.component == 5126 { fail Err { msg: "INVALID_FORMAT $path/indices" } }
+        count = a.count
+        for i in 0..count {
+            if check_index(a, bin, a.start + i * a.stride) >= n { fail Err { msg: "ACCESSOR_INDEX_OOB $path/indices[$i]" } }
+        }
+    }
+    if p.get_view("mode") is .Some(m) {
+        if check_uint(m, path)? != 4 { fail Err { msg: "unsupported non-triangle primitive $path" } }
+    }
+    if count % 3 != 0 { fail Err { msg: "MESH_PRIMITIVE_INCOMPATIBLE_MODE $path" } }
+    let summary = "vertices=$n triangles=${count / 3}"
+    for key in ["NORMAL", "TANGENT", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"] {
+        if attrs.get_view(key) is .None {
+            if joints > 0 && (key == "JOINTS_0" || key == "WEIGHTS_0") { fail Err { msg: "NODE_SKIN_WITH_NON_SKINNED_MESH $path/$key" } }
+            continue
+        }
+        let a = check_ref(all, attrs, key, path)?
+        if a.count != n { fail Err { msg: "MESH_PRIMITIVE_UNEQUAL_ACCESSOR_COUNT $path/$key" } }
+        let shape = if key == "NORMAL" { "VEC3" } else if key == "TEXCOORD_0" { "VEC2" } else { "VEC4" }
+        let valid = if key == "JOINTS_0" { a.component == 5121 || a.component == 5123 } else { a.component == 5126 }
+        if a.shape != shape || !valid { fail Err { msg: "unsupported attribute format $path/$key" } }
+        summary.push(" $key")
+        if key == "TEXCOORD_0" { continue }
+        for i in 0..n {
+            let o = a.start + i * a.stride
+            if key == "JOINTS_0" {
+                let step: u64 = if a.component == 5121 { 1 } else { 2 }
+                for k in 0..4 {
+                    if joints > 0 && check_index(a, bin, o + step * k) >= joints { fail Err { msg: "ACCESSOR_JOINTS_INDEX_OOB $path/$key[$i]" } }
+                }
+                continue
+            }
+            let x = read_f32_le(bin, o)
+            let y = read_f32_le(bin, o + 4)
+            let z = read_f32_le(bin, o + 8)
+            if key == "WEIGHTS_0" {
+                let w = read_f32_le(bin, o + 12)
+                let sum = x + y + z + w
+                if !(x >= 0.0 && y >= 0.0 && z >= 0.0 && w >= 0.0 && sum >= 0.999 && sum <= 1.001) {
+                    fail Err { msg: "ACCESSOR_WEIGHTS_NON_NORMALIZED $path/$key[$i]" }
+                }
+            } else {
+                let norm = x*x + y*y + z*z
+                if !(norm >= 0.998 && norm <= 1.002) { fail Err { msg: "ACCESSOR_VECTOR3_NON_UNIT $path/$key[$i]" } }
+                if key == "TANGENT" {
+                    let w = read_f32_le(bin, o + 12)
+                    if w != 1.0 && w != -1.0 { fail Err { msg: "ACCESSOR_INVALID_SIGN $path/$key[$i]" } }
+                }
+            }
+        }
+    }
+    summary
+}
+
+priv fn check_clips(doc: view std.json.Value, all: [CheckAccessor], bin: [u8], nodes: u64) -> str fails { Err } {
+    let clips = doc.get_view("animations") ?? return ""
+    let summary = ""
+    for i in 0..clips.len() {
+        let path = "/animations/$i"
+        let clip = clips.at_view(i) ?? fail Err { msg: "TYPE_MISMATCH $path" }
+        let channels = clip.get_view("channels") ?? fail Err { msg: "UNDEFINED_PROPERTY $path/channels" }
+        let samplers = clip.get_view("samplers") ?? fail Err { msg: "UNDEFINED_PROPERTY $path/samplers" }
+        if channels.len() == 0 { fail Err { msg: "EMPTY_ENTITY $path/channels" } }
+        let seconds = 0.0f32
+        for j in 0..channels.len() {
+            let at = "$path/channels/$j"
+            let c = channels.at_view(j) ?? fail Err { msg: "TYPE_MISMATCH $at" }
+            let t = c.get_view("target") ?? fail Err { msg: "UNDEFINED_PROPERTY $at/target" }
+            if check_number(t, "node", at)? >= nodes { fail Err { msg: "UNRESOLVED_REFERENCE $at/target/node" } }
+            let s = samplers.at_view(check_number(c, "sampler", at)?) ?? fail Err { msg: "UNRESOLVED_REFERENCE $at/sampler" }
+            let times = check_ref(all, s, "input", at)?
+            let values = check_ref(all, s, "output", at)?
+            let key = check_field(t, "path")
+            let shape = if key == "rotation" { "VEC4" } else if key == "translation" || key == "scale" { "VEC3" } else if key == "weights" { "SCALAR" } else { fail Err { msg: "INVALID_VALUE $at/target/path" } }
+            let multiplier: u64 = if check_field(s, "interpolation") == "CUBICSPLINE" { 3 } else { 1 }
+            let rows = times.count * multiplier
+            if times.component != 5126 || times.shape != "SCALAR" || values.component != 5126 || values.shape != shape || values.count % rows != 0 || (key != "weights" && values.count != rows) {
+                fail Err { msg: "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_FORMAT $at" }
+            }
+            let last = -1.0f32
+            for k in 0..times.count {
+                let time = read_f32_le(bin, times.start + k * times.stride)
+                if !(time >= 0.0 && time > last) { fail Err { msg: "ACCESSOR_ANIMATION_INPUT_NON_INCREASING $at[$k]" } }
+                last = time
+            }
+            seconds = std.f32.max(seconds, last)
+        }
+        summary.push("clip=${check_field(clip, "name")} channels=${channels.len()} end_s=$seconds\n")
+    }
+    summary
+}
+
+priv fn validate_export(path: str) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 $path" }
+    }
+    let doc = std.json.Value.parse(strip_bom(raw)) catch { _ => fail Err { msg: "INVALID_JSON $path" } }
+    let asset = doc.get_view("asset") ?? fail Err { msg: "UNDEFINED_PROPERTY /asset" }
+    if check_field(asset, "version") != "2.0" { fail Err { msg: "unsupported /asset/version" } }
+    let buffers = doc.get_view("buffers") ?? fail Err { msg: "UNDEFINED_PROPERTY /buffers" }
+    if buffers.len() != 1 { fail Err { msg: "expected one external buffer" } }
+    let b = buffers.at_view(0) ?? fail Err { msg: "TYPE_MISMATCH /buffers" }
+    let uri = check_field(b, "uri")
+    if uri.len() == 0 || uri.contains(":") || uri.contains("..") || uri.contains("\\") || uri.starts_with("/") {
+        fail Err { msg: "expected a relative local /buffers/0/uri" }
+    }
+    let dir = std.path.parent_in(.Windows, path) catch { std.NotFound => "." }
+    let bin = std.sys.Fs.read(std.path.join(dir, uri))?
+    let size = check_number(b, "byteLength", "/buffers/0")?
+    if size > bin.len() { fail Err { msg: "BUFFER_BYTE_LENGTH_MISMATCH $uri expected $size bytes, read ${bin.len()}" } }
+    let all = check_layout(doc, size, bin)?
+    let nodes = doc.get_view("nodes") ?? fail Err { msg: "UNDEFINED_PROPERTY /nodes" }
+    let meshes = doc.get_view("meshes") ?? fail Err { msg: "UNDEFINED_PROPERTY /meshes" }
+    if meshes.len() == 0 { fail Err { msg: "EMPTY_ENTITY /meshes" } }
+    let joints: u64 = 0
+    if doc.get_view("skins") is .Some(skins) {
+        if skins.len() != 1 { fail Err { msg: "expected a single skin" } }
+        let skin = skins.at_view(0) ?? fail Err { msg: "TYPE_MISMATCH /skins" }
+        let ids = skin.get_view("joints") ?? fail Err { msg: "UNDEFINED_PROPERTY /skins/0/joints" }
+        joints = ids.len()
+        if joints == 0 { fail Err { msg: "EMPTY_ENTITY /skins/0/joints" } }
+        let seen: Vec<bool> = Vec.filled(nodes.len(), false)
+        for j in 0..joints {
+            let at = "/skins/0/joints/$j"
+            let id = check_uint(ids.at_view(j) ?? fail Err { msg: "TYPE_MISMATCH $at" }, at)?
+            if id >= nodes.len() || seen[id] { fail Err { msg: "invalid or duplicate joint $at" } }
+            seen[id] = true
+        }
+        if skin.get_view("inverseBindMatrices") is .Some(_) {
+            let a = check_ref(all, skin, "inverseBindMatrices", "/skins/0")?
+            if a.shape != "MAT4" || a.component != 5126 || a.count < joints { fail Err { msg: "INVALID_FORMAT /skins/0/inverseBindMatrices" } }
+        }
+    }
+    let skinned: Vec<bool> = Vec.filled(meshes.len(), false)
+    for i in 0..nodes.len() {
+        let node = nodes.at_view(i) ?? fail Err { msg: "TYPE_MISMATCH /nodes/$i" }
+        if node.get_view("mesh") is .Some(m) {
+            let id = check_uint(m, "/nodes/$i/mesh")?
+            if id >= meshes.len() { fail Err { msg: "UNRESOLVED_REFERENCE /nodes/$i/mesh" } }
+            if node.get_view("skin") is .Some(s) {
+                if check_uint(s, "/nodes/$i/skin")? != 0 || joints == 0 { fail Err { msg: "UNRESOLVED_REFERENCE /nodes/$i/skin" } }
+                skinned[id] = true
+            }
+        }
+    }
+    let summary = "nodes=${nodes.len()} joints=$joints accessors=${all.len()}\n"
+    for i in 0..meshes.len() {
+        let mesh = meshes.at_view(i) ?? fail Err { msg: "TYPE_MISMATCH /meshes/$i" }
+        let prims = mesh.get_view("primitives") ?? fail Err { msg: "UNDEFINED_PROPERTY /meshes/$i/primitives" }
+        if prims.len() == 0 { fail Err { msg: "EMPTY_ENTITY /meshes/$i/primitives" } }
+        for j in 0..prims.len() {
+            let at = "/meshes/$i/primitives/$j"
+            let p = prims.at_view(j) ?? fail Err { msg: "TYPE_MISMATCH $at" }
+            let info = check_primitive(p, all, bin, at, if skinned[i] { joints } else { 0 })?
+            summary.push("$at $info\n")
+        }
+    }
+    summary.push(check_clips(doc, all, bin, nodes.len())?)
+    summary
+}
+
+pub fn validate_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
+    if args.len() == 3 && args[1] == "--samples" {
+        for name in ["NormalTangentTest", "NormalTangentMirrorTest", "Fox"] {
+            let report = validate_export(std.path.join(args[2], "$name/glTF/$name.gltf"))?
+            let expected = if name == "Fox" { "vertices=1728 triangles=576 TEXCOORD_0 JOINTS_0 WEIGHTS_0" } else if name == "NormalTangentTest" { "vertices=3983 triangles=7774 NORMAL TEXCOORD_0" } else { "vertices=2770 triangles=5240 NORMAL TANGENT TEXCOORD_0" }
+            if !report.contains(expected) { fail Err { msg: "$name expected $expected" } }
+            if name == "Fox" {
+                for item in ["joints=24 ", "clip=Survey channels=21 ", "clip=Walk channels=21 ", "clip=Run channels=21 "] {
+                    if !report.contains(item) { fail Err { msg: "Fox expected $item" } }
+                }
+            }
+            std.sys.Stdio.write_out("PASS $name\n$report")?
+        }
+        return
+    }
+    if args.len() != 2 { fail Err { msg: "usage: validate file.gltf | validate --samples Models" } }
+    let report = validate_export(args[1])?
+    std.sys.Stdio.write_out("PASS ${args[1]}\n$report")?
+}

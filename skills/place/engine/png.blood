@@ -96,8 +96,8 @@ priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
     if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
-/// Decode an 8-bit non-interlaced PNG (grey, RGB, or RGBA) into an RGB `Image`.
-pub fn decode_png(bytes: [u8]) -> Image fails { Err } {
+/// The bytes of an 8-bit non-interlaced PNG (grey, RGB, or RGBA; grey of 16 bits too): width, height, bytes a pixel.
+priv fn png_bytes(bytes: [u8]) -> (u64, u64, u64, Vec<u8>) fails { Err } {
     if bytes.len() < 8
         || bytes[0] != 0x89 || bytes[1] != 0x50 || bytes[2] != 0x4e || bytes[3] != 0x47
         || bytes[4] != 0x0d || bytes[5] != 0x0a || bytes[6] != 0x1a || bytes[7] != 0x0a {
@@ -171,6 +171,24 @@ pub fn decode_png(bytes: [u8]) -> Image fails { Err } {
             buf[ro + x] = (val & 0xff).to_u8()
         }
     }
+    (w, h, ch, buf)
+}
+
+/// Red, green, blue and cover, 4 bytes a pixel in `data`. Cover is full where the file has none.
+pub fn decode_png_rgba(bytes: [u8]) -> Image fails { Err } {
+    let (w, h, ch, buf) = png_bytes(bytes)?
+    if ch == 4 { return Image { w, h, data: buf } }
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for i in 0..(w * h) {
+        for c in 0..3 { out.push(buf[i * ch + (if ch == 3 { c } else { 0 })]) }
+        out.push(255)
+    }
+    Image { w, h, data: out }
+}
+
+/// Decode an 8-bit non-interlaced PNG (grey, RGB, or RGBA) into an RGB `Image`.
+pub fn decode_png(bytes: [u8]) -> Image fails { Err } {
+    let (w, h, ch, buf) = png_bytes(bytes)?
     if ch == 3 {
         return Image { w, h, data: buf }
     }

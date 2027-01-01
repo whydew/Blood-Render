@@ -10,6 +10,28 @@
 - Fixed: `dna --bend` used the four strongest bones of a point. It now uses all of them: two poses of `SKM_Body.dna` went from at most 2.8 and 16.2 mm off to 0.006 mm.
 - Open: neural networks in a DNA file are not run, exported glTFs still carry four bones a point, and no file at hand has blend shapes, so those are only covered by a small made-up test.
 
+## 2026-12-31 repo survey
+
+Ranked [100 further repos](REPOS.md). Licence, last push and archive state were checked on GitHub, code was not run.
+
+## 2026-12-31 materials and animation
+
+Added [PBR import](SCENES.md#photographed-and-materialx-materials), [captured people](SCENES.md#captured-people), speech and animal gaits. All 129 native tests passed. [Verification](../maintenance/2026-12-31/performance/STATUS.md).
+
+## 2026-12-31 garden and organic fox
+
+Added [daylight, trees, terrain, organic foxes, weight fitting, collision hulls and OpenEXR](SCENES.md#daylight-and-the-garden). Fixed GLB metal packing. [All 116 native tests passed](../maintenance/2026-12-31/outdoors/STATUS.md).
+
+## 2026-12-31 shared scenes
+
+Implemented the focused ports and [shared scene workflow](SCENES.md). Blood Render passed 66 tests and Place passed 38. The [verification log](../maintenance/2026-12-31/ports/STATUS.md) records the remaining checks.
+
+## 2026-12-31: renderer research
+
+Expanded [PORTS.md](PORTS.md#props-buildings-and-animals-2026-12-31) with eight more repos and the Khronos Fox fixture. Verified 11 upstream links and local references. Window, cabinet and animal checks remain proposals.
+
+Added five candidates and acceptance checks to [PORTS.md](PORTS.md#renderer-shortlist-2026-12-31). Verified ten upstream links and checked Studio, glTF export and tracing code. No renders or benchmarks run.
+
 ## 2026-12-30: evolved-bra integrated in Blood
 
 | Source, commit, licence | Now in | What it does here |

@@ -1,0 +1,292 @@
+// /*
+//  * Copyright (c) 2020-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+//  *
+//  * Redistribution and use in source and binary forms, with or without
+//  * modification, are permitted provided that the following conditions are met:
+//  *
+//  * 1. Redistributions of source code must retain the above copyright notice, this
+//  * list of conditions and the following disclaimer.
+//  *
+//  * 2. Redistributions in binary form must reproduce the above copyright notice,
+//  * this list of conditions and the following disclaimer in the documentation
+//  * and/or other materials provided with the distribution.
+//  *
+//  * 3. Neither the name of the copyright holder nor the names of its
+//  * contributors may be used to endorse or promote products derived from
+//  * this software without specific prior written permission.
+//  *
+//  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+//  * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+//  * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//  * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+//  * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+//  * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//  * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+//  * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+//  * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+//  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//  *
+//  * SPDX-FileCopyrightText: Copyright (c) 2020-2025 NVIDIA CORPORATION & AFFILIATES
+//  * SPDX-License-Identifier: BSD-3-Clause
+//  */
+
+// LDR-FLIP, https://github.com/NVlabs/flip/blob/main/src/cpp/FLIP.h
+namespace blood_render
+
+priv fn flip_power(x: f32, p: f32) -> f32 {
+    if x <= 0.0 { 0.0 } else { (p * x.ln()).exp() }
+}
+
+priv fn flip_linear(c: u8) -> f32 {
+    let s = c.to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { flip_power((s + 0.055) / 1.055, 2.4) }
+}
+
+// Linear sRGB to XYZ relative to D65.
+priv fn flip_xyz(r: f32, g: f32, b: f32) -> Vec3 {
+    v3((10135552.0*r + 8788810.0*g + 4435075.0*b) / 24577794.0 * 1.052156925,
+       (2613072.0*r + 8788810.0*g + 887015.0*b) / 12288897.0,
+       (1425312.0*r + 8788810.0*g + 70074185.0*b) / 73733382.0 * 0.918357670)
+}
+
+priv fn flip_curve(t: f32) -> f32 {
+    if t > 0.008856452 { flip_power(t, 1.0 / 3.0) } else { 7.787037*t + 4.0/29.0 }
+}
+
+priv fn flip_lab(xyz: Vec3) -> Vec3 {
+    let fy = flip_curve(xyz.y)
+    let l = 116.0*fy - 16.0
+    // Hunt adjustment scales both Lab chroma components by L/100.
+    v3(l, 5.0*l*(flip_curve(xyz.x)-fy), 2.0*l*(fy-flip_curve(xyz.z)))
+}
+
+priv fn flip_clip(t: f32) -> f32 { std.f32.min(1.0, std.f32.max(0.0, t)) }
+
+priv fn flip_gamut(y: f32, cx: f32, cz: f32) -> Vec3 {
+    let x = (y+cx)*0.950428545
+    let z = (y-cz)*1.088900371
+    flip_lab(flip_xyz(
+        flip_clip(3.241003275*x - 1.537398934*y - 0.498615861*z),
+        flip_clip(-0.969224334*x + 1.875930071*y + 0.041554224*z),
+        flip_clip(0.055639423*x - 0.204011202*y + 1.057148933*z)))
+}
+
+priv fn flip_norm(x: f32, y: f32) -> f32 { (x*x + y*y).sqrt() }
+
+priv fn flip_distance(a: Vec3, b: Vec3) -> f32 {
+    flip_power((a.x-b.x).abs() + flip_norm(a.y-b.y, a.z-b.z), 0.7)
+}
+
+// Default 3840 px display with viewing distance equal to screen width.
+priv const FLIP_PPD: f32 = 67.020643
+
+priv fn flip_spatial(b: f32, amplitude: f32) -> Vec<f32> {
+    let taps: Vec<f32> = []
+    // ceil(3 * ppd * sqrt(max(b)/(2*pi^2))) = 10
+    for i in 0..21 {
+        let x = (i.to_f32()-10.0)/FLIP_PPD
+        taps.push(amplitude * (-9.8696044*x*x/b).exp())
+    }
+    taps
+}
+
+priv fn flip_sum(taps: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for t in taps { sum += t }
+    sum
+}
+
+priv fn flip_feature(order: u64) -> Vec<f32> {
+    let sigma = 0.041 * FLIP_PPD
+    let taps: Vec<f32> = []
+    let pos: f32 = 0.0
+    let neg: f32 = 0.0
+    // ceil(3 * sigma) = 9. Normalize each derivative lobe separately.
+    for i in 0..19 {
+        let x = i.to_f32()-9.0
+        let q = x*x/(sigma*sigma)
+        let g = (-0.5*q).exp()
+        let t = if order == 1 { -x*g } else if order == 2 { (q-1.0)*g } else { g }
+        taps.push(t)
+        if t > 0.0 { pos += t } else { neg -= t }
+    }
+    for i in 0..taps.len() {
+        let divisor = if taps[i] > 0.0 { pos } else { neg }
+        taps[i] = taps[i] / divisor
+    }
+    taps
+}
+
+// Separable convolution, repeating the border pixel on each axis.
+priv fn flip_pass(src: [f32], width: u64, vertical: bool, taps: [f32]) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.filled(src.len(), 0.0)
+    let stride = if vertical { width } else { 1 }
+    let size = if vertical { src.len()/width } else { width }
+    let radius = taps.len()/2
+    for i in 0..src.len() {
+        let at = (i/stride)%size
+        let base = i - at*stride
+        let sum: f32 = 0.0
+        for j in 0..taps.len() {
+            let k = if at+j < radius { 0 } else if at+j >= size+radius { size-1 } else { at+j-radius }
+            sum += src[base + k*stride]*taps[j]
+        }
+        dst[i] = sum
+    }
+    dst
+}
+
+priv fn flip_blur(src: [f32], width: u64, mut taps: Vec<f32>, scale: f32) -> Vec<f32> {
+    for i in 0..taps.len() { taps[i] = taps[i]/scale }
+    let row = flip_pass(src, width, false, taps.view_of())
+    flip_pass(row.view_of(), width, true, taps.view_of())
+}
+
+priv fn flip_magnitude(y: [f32], smooth: [f32], w: u64, g: [f32], order: u64) -> Vec<f32> {
+    let d = flip_feature(order)
+    let row = flip_pass(y, w, false, d.view_of())
+    let dx = flip_pass(row.view_of(), w, true, g)
+    let dy = flip_pass(smooth, w, true, d.view_of())
+    for i in 0..dx.len() { dx[i] = flip_norm(dx[i], dy[i]) }
+    dx
+}
+
+priv struct FlipPlanes {
+    lab: Vec<Vec3>
+    edge: Vec<f32>
+    point: Vec<f32>
+}
+
+priv fn flip_planes(img: Image) -> FlipPlanes {
+    let w = img.w
+    let y: Vec<f32> = []
+    let cx: Vec<f32> = []
+    let cz: Vec<f32> = []
+    for i in 0..(w*img.h) {
+        let p = flip_xyz(flip_linear(img.data[3*i]), flip_linear(img.data[3*i+1]), flip_linear(img.data[3*i+2]))
+        // Keep YCxCz in normalized units throughout the linear filters.
+        y.push(p.y)
+        cx.push(p.x-p.y)
+        cz.push(p.y-p.z)
+    }
+    let gy = flip_spatial(0.0047, 1.0)
+    let gc = flip_spatial(0.0053, 1.0)
+    let gz = flip_spatial(0.04, (34.1 * (3.14159265f32/0.04).sqrt()).sqrt())
+    let gz2 = flip_spatial(0.025, (13.5 * (3.14159265f32/0.025).sqrt()).sqrt())
+    let scale = flip_norm(flip_sum(gz.view_of()), flip_sum(gz2.view_of()))
+    let yscale = flip_sum(gy.view_of())
+    let sy = flip_blur(y.view_of(), w, mut gy, yscale)
+    let cscale = flip_sum(gc.view_of())
+    let sc = flip_blur(cx.view_of(), w, mut gc, cscale)
+    let sz = flip_blur(cz.view_of(), w, mut gz, scale)
+    let sz2 = flip_blur(cz.view_of(), w, mut gz2, scale)
+    let lab: Vec<Vec3> = []
+    for i in 0..y.len() { lab.push(flip_gamut(sy[i], sc[i], sz[i]+sz2[i])) }
+    let g = flip_feature(0)
+    let smooth = flip_pass(y.view_of(), w, false, g.view_of())
+    let edge = flip_magnitude(y.view_of(), smooth.view_of(), w, g.view_of(), 1)
+    let point = flip_magnitude(y.view_of(), smooth.view_of(), w, g.view_of(), 2)
+    FlipPlanes { lab, edge, point }
+}
+
+priv fn flip_errors(a: Image, b: Image) -> Vec<f32> fails { Err } {
+    if a.w == 0 || a.h == 0 || a.w != b.w || a.h != b.h {
+        fail Err { msg: "flip requires two nonempty PNGs of equal dimensions" }
+    }
+    let r = flip_planes(a)
+    let t = flip_planes(b)
+    let limit = flip_distance(flip_lab(flip_xyz(0.0,1.0,0.0)), flip_lab(flip_xyz(0.0,0.0,1.0)))
+    let errors: Vec<f32> = []
+    for i in 0..r.lab.len() {
+        let d = flip_distance(r.lab[i], t.lab[i])/limit
+        let color = if d < 0.4 { 0.95*d/0.4 } else { 0.95 + 0.05*(d-0.4)/0.6 }
+        let edge = (r.edge[i]-t.edge[i]).abs()
+        let point = (r.point[i]-t.point[i]).abs()
+        let feature = (0.70710678*std.f32.max(edge, point)).sqrt()
+        errors.push(flip_clip(flip_power(color, 1.0-feature)))
+    }
+    errors
+}
+
+pub fn flip_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
+    if args.len() != 4 { fail Err { msg: "usage: flip ref.png test.png heatmap.png" } }
+    let a = read_png(args[1])?
+    let b = read_png(args[2])?
+    let errors = flip_errors(a, b)?
+    let heat = make_image(a.w, a.h, 0, 0, 0)
+    let palette = flip_magma()
+    let sum: f64 = 0.0
+    let peak: f32 = 0.0
+    for i in 0..errors.len() {
+        let e = errors[i]
+        sum += e.to_f64()
+        peak = std.f32.max(peak, e)
+        let offset = (255.0*e + 0.5).to_u64()*3
+        for c in 0..3 { heat.data[i*3+c] = palette[offset+c] }
+    }
+    write_png(args[3], heat)?
+    let mean = sum/errors.len().to_f64()
+    std.sys.Stdio.write_out("LDR-FLIP mean=$mean max=$peak ppd=$FLIP_PPD\n")?
+}
+
+test "LDR-FLIP identity and shape guard" {
+    let a = make_image(1, 1, 35, 127, 255)
+    let equal = flip_errors(a, a)?
+    assert equal[0] == 0.0
+    let bad = try { let _ = flip_errors(a, make_image(2, 1, 0, 0, 0))?; false } catch { Err { .. } => true }
+    assert bad
+}
+
+test "LDR-FLIP matches NVlabs CPU evaluate on an edge and a point" {
+    let a = make_image(17, 13, 128, 0, 0)
+    let b = make_image(17, 13, 0, 0, 0)
+    for i in 0..221 {
+        if i%17 >= 8 { b.data[3*i+1] = 255 }
+    }
+    b.data[3*37+2] = 255
+    let e = flip_errors(a, b)?
+    let reverse = flip_errors(b, a)?
+    for i in 0..221 { assert e[i] == reverse[i] }
+    assert (flip_sum(e.view_of())/221.0 - 0.911938488).abs() < 0.00005
+    assert (e[0]-0.803010523).abs() < 0.00005
+    assert (e[37]-0.694618404).abs() < 0.00005
+    assert (e[110]-0.992860794).abs() < 0.00005
+}
+
+// NVlabs MapMagma rounded to 8-bit RGB, one row per eight colors.
+priv fn flip_magma() -> Vec<u8> {
+    [
+        0, 0, 4, 1, 0, 5, 1, 1, 6, 1, 1, 8, 2, 1, 9, 2, 2, 11, 2, 2, 13, 3, 3, 15,
+        3, 3, 18, 4, 4, 20, 5, 4, 22, 6, 5, 24, 6, 5, 26, 7, 6, 28, 8, 7, 30, 9, 7, 32,
+        10, 8, 34, 11, 9, 36, 12, 9, 38, 13, 10, 41, 14, 11, 43, 16, 11, 45, 17, 12, 47, 18, 13, 49,
+        19, 13, 52, 20, 14, 54, 21, 14, 56, 22, 15, 59, 24, 15, 61, 25, 16, 63, 26, 16, 66, 28, 16, 68,
+        29, 17, 71, 30, 17, 73, 32, 17, 75, 33, 17, 78, 34, 17, 80, 36, 18, 83, 37, 18, 85, 39, 18, 88,
+        41, 17, 90, 42, 17, 92, 44, 17, 95, 45, 17, 97, 47, 17, 99, 49, 17, 101, 51, 16, 103, 52, 16, 105,
+        54, 16, 107, 56, 16, 108, 57, 15, 110, 59, 15, 112, 61, 15, 113, 63, 15, 114, 64, 15, 116, 66, 15, 117,
+        68, 15, 118, 69, 16, 119, 71, 16, 120, 73, 16, 120, 74, 16, 121, 76, 17, 122, 78, 17, 123, 79, 18, 123,
+        81, 18, 124, 82, 19, 124, 84, 19, 125, 86, 20, 125, 87, 21, 126, 89, 21, 126, 90, 22, 126, 92, 22, 127,
+        93, 23, 127, 95, 24, 127, 96, 24, 128, 98, 25, 128, 100, 26, 128, 101, 26, 128, 103, 27, 128, 104, 28, 129,
+        106, 28, 129, 107, 29, 129, 109, 29, 129, 110, 30, 129, 112, 31, 129, 114, 31, 129, 115, 32, 129, 117, 33, 129,
+        118, 33, 129, 120, 34, 129, 121, 34, 130, 123, 35, 130, 124, 35, 130, 126, 36, 130, 128, 37, 130, 129, 37, 129,
+        131, 38, 129, 132, 38, 129, 134, 39, 129, 136, 39, 129, 137, 40, 129, 139, 41, 129, 140, 41, 129, 142, 42, 129,
+        144, 42, 129, 145, 43, 129, 147, 43, 128, 148, 44, 128, 150, 44, 128, 152, 45, 128, 153, 45, 128, 155, 46, 127,
+        156, 46, 127, 158, 47, 127, 160, 47, 127, 161, 48, 126, 163, 48, 126, 165, 49, 126, 166, 49, 125, 168, 50, 125,
+        170, 51, 125, 171, 51, 124, 173, 52, 124, 174, 52, 123, 176, 53, 123, 178, 53, 123, 179, 54, 122, 181, 54, 122,
+        183, 55, 121, 184, 55, 121, 186, 56, 120, 188, 57, 120, 189, 57, 119, 191, 58, 119, 192, 58, 118, 194, 59, 117,
+        196, 60, 117, 197, 60, 116, 199, 61, 115, 200, 62, 115, 202, 62, 114, 204, 63, 113, 205, 64, 113, 207, 64, 112,
+        208, 65, 111, 210, 66, 111, 211, 67, 110, 213, 68, 109, 214, 69, 108, 216, 69, 108, 217, 70, 107, 219, 71, 106,
+        220, 72, 105, 222, 73, 104, 223, 74, 104, 224, 76, 103, 226, 77, 102, 227, 78, 101, 228, 79, 100, 229, 80, 100,
+        231, 82, 99, 232, 83, 98, 233, 84, 98, 234, 86, 97, 235, 87, 96, 236, 88, 96, 237, 90, 95, 238, 91, 94,
+        239, 93, 94, 240, 95, 94, 241, 96, 93, 242, 98, 93, 242, 100, 92, 243, 101, 92, 244, 103, 92, 244, 105, 92,
+        245, 107, 92, 246, 108, 92, 246, 110, 92, 247, 112, 92, 247, 114, 92, 248, 116, 92, 248, 118, 92, 249, 120, 93,
+        249, 121, 93, 249, 123, 93, 250, 125, 94, 250, 127, 94, 250, 129, 95, 251, 131, 95, 251, 133, 96, 251, 135, 97,
+        252, 137, 97, 252, 138, 98, 252, 140, 99, 252, 142, 100, 252, 144, 101, 253, 146, 102, 253, 148, 103, 253, 150, 104,
+        253, 152, 105, 253, 154, 106, 253, 155, 107, 254, 157, 108, 254, 159, 109, 254, 161, 110, 254, 163, 111, 254, 165, 113,
+        254, 167, 114, 254, 169, 115, 254, 170, 116, 254, 172, 118, 254, 174, 119, 254, 176, 120, 254, 178, 122, 254, 180, 123,
+        254, 182, 124, 254, 183, 126, 254, 185, 127, 254, 187, 129, 254, 189, 130, 254, 191, 132, 254, 193, 133, 254, 194, 135,
+        254, 196, 136, 254, 198, 138, 254, 200, 140, 254, 202, 141, 254, 204, 143, 254, 205, 144, 254, 207, 146, 254, 209, 148,
+        254, 211, 149, 254, 213, 151, 254, 215, 153, 254, 216, 154, 253, 218, 156, 253, 220, 158, 253, 222, 160, 253, 224, 161,
+        253, 226, 163, 253, 227, 165, 253, 229, 167, 253, 231, 169, 253, 233, 170, 253, 235, 172, 252, 236, 174, 252, 238, 176,
+        252, 240, 178, 252, 242, 180, 252, 244, 182, 252, 246, 184, 252, 247, 185, 252, 249, 187, 252, 251, 189, 252, 253, 191,
+    ]
+}

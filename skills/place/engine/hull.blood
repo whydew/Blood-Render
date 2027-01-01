@@ -1,0 +1,158 @@
+namespace place
+
+// Incremental visible-face / horizon construction, following Jolt's
+// Jolt/Geometry/ConvexHullBuilder.cpp (MIT). Triangles, no convex radius.
+priv fn hull_normal(p: [Vec3], t: [u32;3]) -> Vec3 {
+    let a = p[t[0].to_u64()]
+    let u = sub(p[t[1].to_u64()],a)
+    let v = sub(p[t[2].to_u64()],a)
+    norm(v3((u.y.to_f64()*v.z.to_f64()-u.z.to_f64()*v.y.to_f64()).to_f32(),
+            (u.z.to_f64()*v.x.to_f64()-u.x.to_f64()*v.z.to_f64()).to_f32(),
+            (u.x.to_f64()*v.y.to_f64()-u.y.to_f64()*v.x.to_f64()).to_f32()))
+}
+
+pub fn convex_hull(points: [Vec3]) -> Option<Solid> {
+    if build_hull(points,false) is .Some(h) { return .Some(move h) }
+    // Rounded parts can present long sequences of almost coplanar faces.
+    // Retry small parts using farthest support points, a costlier ordering.
+    if points.len() > 1024 { return .None }
+    build_hull(points,true)
+}
+
+priv fn build_hull(points: [Vec3], reorder: bool) -> Option<Solid> {
+    if points.len() < 4 { return .None }
+    let seed: [u32;4] = [0,0,0,0]
+    let a = points[0]
+    for step in 1..4 {
+        let best: f32 = 0.00001
+        let axis = norm(sub(points[seed[1].to_u64()],a))
+        let n = norm(cross(axis,sub(points[seed[2].to_u64()],a)))
+        for i in 1..points.len() {
+            let d = sub(points[i],a)
+            let dist = if step == 1 { length(d) } else if step == 2 { length(cross(axis,d)) } else { dot(n,d).abs() }
+            if dist > best { best = dist; seed[step] = i.to_u32() }
+        }
+        if seed[step] == 0 { return .None }
+    }
+    let mid = scale(add(add(a,points[seed[1].to_u64()]),add(points[seed[2].to_u64()],points[seed[3].to_u64()])),0.25)
+    let faces: Vec<[u32;3]> = []
+    for i in 0..4 {
+        let t = [seed[i],seed[(i+1)%4],seed[(i+2)%4]]
+        if dot(hull_normal(points,t),sub(mid,points[t[0].to_u64()])) > 0.0 { t = [t[0],t[2],t[1]] }
+        faces.push(t)
+    }
+    let added: Vec<bool> = Vec.filled(points.len(),false)
+    for j in seed { added[j.to_u64()] = true }
+    for step in 0..points.len() {
+        let i = step
+        if reorder {
+            i = points.len()
+            let far: f32 = 0.000002
+            for t in faces {
+                let n = hull_normal(points,t)
+                let origin = points[t[0].to_u64()]
+                for j in 0..points.len() {
+                    if added[j] { continue }
+                    let d = dot(n,sub(points[j],origin))
+                    if d > far { i = j; far = d }
+                }
+            }
+            if i == points.len() { break }
+            added[i] = true
+        }
+        let rim: Map<(u32,u32),bool> = Map.new()
+        let removed: Vec<[u32;3]> = []
+        let keep: Vec<[u32;3]> = []
+        for t in faces {
+            if dot(hull_normal(points,t),sub(points[i],points[t[0].to_u64()])) > 0.00000001 {
+                removed.push(t)
+                for k in 0..3 { rim.insert((t[k],t[(k+1)%3]),true) }
+            } else { keep.push(t) }
+        }
+        for t in removed { for k in 0..3 {
+            let u = t[k]
+            let v = t[(k+1)%3]
+            if !rim.contains((v,u)) { keep.push([u,v,i.to_u32()]) }
+        } }
+        faces = move keep
+    }
+    let s = new_solid()
+    let ids: Vec<u32> = Vec.filled(points.len(),0xffffffff)
+    for t in faces {
+        let n = hull_normal(points,t)
+        for p in points { if dot(n,sub(p,points[t[0].to_u64()])) > 0.00001 { return .None } }
+        for j in t {
+            let k = j.to_u64()
+            if ids[k] == 0xffffffff { ids[k] = s.point(points[k],v2(0.0,0.0)) }
+        }
+        s.face(ids[t[0].to_u64()],ids[t[1].to_u64()],ids[t[2].to_u64()],0)
+    }
+    if !solid_closed(s) || solid_volume(s) <= 0.0 { return .None }
+    s.smooth(0.0)
+    .Some(move s)
+}
+
+priv fn component(parent: [u64], start: u64) -> u64 {
+    let i = start
+    while parent[i] != i { i = parent[i] }
+    i
+}
+
+// Join vertices split at material and normal seams before finding components.
+pub fn convex_hulls(s: Solid) -> Option<Vec<Solid>> {
+    if s.tri.len() == 0 { return .None }
+    let parent: Vec<u64> = []
+    let seen: Map<(i64,i64,i64),u64> = Map.new()
+    for i in 0..s.pos.len() {
+        let p = scale(s.pos[i],100000.0)
+        let key = ((p.x+0.5).floor().to_i64(),(p.y+0.5).floor().to_i64(),(p.z+0.5).floor().to_i64())
+        let id = seen.get_cloned(key) ?? i
+        if id == i { seen.insert(key,i) }
+        parent.push(id)
+    }
+    let used: Vec<bool> = Vec.filled(parent.len(),false)
+    for t in s.tri {
+        for j in t { if j.to_u64() >= parent.len() { return .None }; used[j.to_u64()] = true }
+        for k in 1..3 {
+            let a = component(parent,t[0].to_u64())
+            let b = component(parent,t[k].to_u64())
+            if a != b { parent[std.num.max(a,b)] = std.num.min(a,b) }
+        }
+    }
+    let groups: Map<u64,u64> = Map.new()
+    let sets: Vec<Vec<Vec3>> = []
+    for i in 0..parent.len() {
+        if !used[i] { continue }
+        let id = component(parent,i)
+        let g = groups.get_cloned(id) ?? sets.len()
+        if g == sets.len() { groups.insert(id,g); sets.push([]) }
+        sets[g].push(s.pos[i])
+    }
+    let parts: Vec<Solid> = []
+    for pts in sets {
+        let .Some(h) = convex_hull(pts) else { return .None }
+        parts.push(move h)
+    }
+    .Some(move parts)
+}
+
+test "hulls keep space between tilted chair legs" {
+    let s = new_solid()
+    let leg = block(v3(-0.05,-0.05,0.0),v3(0.05,0.05,0.8),0.0,1,0)
+    for x in [-0.4f32,0.4f32] { s.join(leg,Put { at: v3(x,0.0,0.0), turn: v3(0.0,12.0,17.0) }) }
+    let .Some(parts) = convex_hulls(s) else { assert false; return }
+    assert parts.len() == 2
+    for h in parts {
+        assert (solid_volume(h)-0.008).abs() < 0.00001
+        for v in h.pos { assert v.x.abs() > 0.15 }
+    }
+}
+
+test "convex hulls for all rounded bench parts" {
+    let p = bench(1.2,0.45,0.46)
+    let .Some(h) = convex_hulls(p.solid) else { assert false; return }
+    assert h.len() == 10
+    let unit = cabinet(0.84,0.42,0.84)
+    let .Some(parts) = convex_hulls(unit.solid) else { assert false; return }
+    assert parts.len() == 15
+}
