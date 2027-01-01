@@ -9,6 +9,12 @@ A standalone character creator for Unreal Engine 5, written in Blood and made fo
 - [What is done and what is open](blood_render/STATUS.md)
 - [Repos to port next](blood_render/PORTS.md)
 
+## People that pass for filmed ones
+
+- [Human skill](skills/human/SKILL.md): what gives a digital person away in Unreal, in which order to cure it, and the settings that worked.
+- [Human crew](skills/human-lead/SKILL.md): a lead, [suppliers](skills/human-supplier/SKILL.md) and blind [critics](skills/human-critic/SKILL.md) for a whole person.
+
 ## Rooms and places
 
 - [Place skill](skills/place/SKILL.md): build and render a room or prop in Blood, hold it against a photograph and check the pieces for clashes. A separate program from the character creator.
+- [Car generator](skills/place/SKILL.md#cars): twelve bodies, seven noses and twelve fronts, by slider, by name or made up from a seed, with a contact sheet to choose from.

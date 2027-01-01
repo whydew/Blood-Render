@@ -1,0 +1,340 @@
+// Eyes, lids, head and small movements that lie over any clip: looking at a point, blinks, glances, breath, nods.
+//
+// pixiv/three-vrm at d381848, MIT, Copyright (c) 2019-2026 pixiv Inc.: packages/three-vrm-core/src/lookAt/VRMLookAt.ts
+// (the target in the head's own frame as yaw and pitch) and VRMLookAtExpressionApplier.ts (yaw and pitch become
+// weights of in, out, up and down shapes through a range with a limit).
+// met4citizen/TalkingHead at 7dfb8c0, MIT, Copyright (c) 2023-2024 Mika Suominen, modules/talkinghead.mjs: single and
+// double blinks with their times, lids that follow a look down, breath, and hand gestures reached by IK that stay
+// away while a body clip plays.
+// Changed: times come from a seed. The neck follows the eyes and gives them the rest, every eye aims for itself.
+// Left out: VRM files and spring bones, moods, emoji, stock poses, the browser and the speech service.
+namespace blood_render
+
+priv const LIFE_FPS: f32 = 30.0
+priv const LIFE_ACROSS: f32 = 0.60      // tangent of the turn at weight 1 of Blood's eyeLookIn and eyeLookOut
+priv const LIFE_UP: f32 = 0.42
+priv const LIFE_DOWN: f32 = 0.50
+
+priv fn life_bone(rig: Rig, name: str) -> Option<u64> {
+    for j in 0..rig.names.len() { if rig.names[j] == name { return .Some(j) } }
+    .None
+}
+
+priv fn life_add(mut w: Vec<f32>, shapes: [str], name: str, much: f32) {
+    for k in 0..shapes.len() { if shapes[k] == name { w[k] = std.f32.max(0.0, std.f32.min(1.0, w[k] + much)) } }
+}
+
+priv fn life_cap(x: f32, lo: f32, hi: f32) -> f32 { std.f32.max(lo, std.f32.min(hi, x)) }
+
+/// The weights that turn an eye by `yaw` (to the person's left) and `pitch` (up), radians: in, out, up, down. Past its
+/// range the eye stops.
+pub fn life_gaze(left: bool, yaw: f32, pitch: f32) -> [f32; 4] {
+    let y = life_cap(yaw, -1.2, 1.2).tan() / LIFE_ACROSS
+    let out = if left { y } else { -y }
+    let p = life_cap(pitch, -1.2, 1.2).tan()
+    [life_cap(-out, 0.0, 1.0), life_cap(out, 0.0, 1.0), life_cap(p / LIFE_UP, 0.0, 1.0), life_cap(-p / LIFE_DOWN, 0.0, 1.0)]
+}
+
+/// How shut the lids are at a moment, from a list of blinks: (start, held shut), seconds. 50 ms down, 100 ms up.
+priv fn life_lid(blinks: [(f32, f32)], t: f32) -> f32 {
+    for b in blinks {
+        let s = t - b.0
+        if s <= 0.0 || s >= 0.15 + b.1 { continue }
+        return if s < 0.05 { s / 0.05 } else if s < 0.05 + b.1 { 1.0 } else { 1.0 - (s - 0.05 - b.1) / 0.1 }
+    }
+    0.0
+}
+
+priv fn life_blinks(seconds: f32, seed: u32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let t: f32 = 0.0
+    let i: u64 = 0
+    while true {
+        let twice = rnd(i, seed + 11) > 0.85
+        t += 1.0 + (if twice { 3.0 } else { 7.0 }) * 0.5 * (rnd(i, seed + 12) + rnd(i, seed + 13))
+        if t > seconds - 0.4 { break }
+        let held = 0.1 + (if twice { 0.1 } else { 0.2 }) * rnd(i, seed + 14) * rnd(i, seed + 15)
+        out.push((t, held))
+        t += held + 0.15
+        if twice {
+            t += 0.01 + 0.39 * rnd(i, seed + 16)
+            if t > seconds - 0.4 { break }
+            let again = 0.1 + 0.1 * rnd(i, seed + 17)
+            out.push((t, again))
+            t += again + 0.15
+        }
+        i += 1
+    }
+    out
+}
+
+/// Small looks to the side: the eyes' extra yaw and pitch at every frame. `much` is 1 for someone who looks about.
+priv fn life_glances(frames: u64, seed: u32, much: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let now = (0.0f32, 0.0f32)
+    let from = now
+    let to = now
+    let since: f32 = 0.0
+    let next: f32 = 0.8
+    let away = false
+    let i: u64 = 0
+    for _ in 0..frames {
+        since += 1.0 / LIFE_FPS
+        if since > next {
+            away = !away
+            from = now
+            to = if away { ((rnd(i, seed + 21) * 1.2 - 0.6) * 0.54 * much, (rnd(i, seed + 22) * 0.8 - 0.2) * 0.40 * much * (if rnd(i, seed + 23) > 0.5 { 1.0 } else { -0.6 })) } else { (0.0, 0.0) }
+            next = if away { 0.4 + 0.9 * rnd(i, seed + 24) } else { 1.2 + 3.5 * rnd(i, seed + 24) }
+            since = 0.0
+            i += 1
+        }
+        // an eye is there in some 60 ms
+        let u = sstep(0.0, 0.065, since + 0.5 / LIFE_FPS)
+        now = (from.0 + (to.0 - from.0) * u, from.1 + (to.1 - from.1) * u)
+        out.push(now)
+    }
+    out
+}
+
+// A slow wander between -1 and 1.
+priv fn life_wave(t: f32, seed: u32) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..3 { sum += (6.2831853 * (t * (0.07 + 0.11 * k.to_f32() + 0.06 * rnd(k, seed)) + rnd(k, seed + 1))).sin() * (if k == 0 { 0.5 } else { 0.25 }) }
+    sum
+}
+
+// The mean over `w` frames to either side.
+priv fn life_mean(row: [f32], w: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..row.len() {
+        let a = if i < w { 0 } else { i - w }
+        let b = std.num.min(row.len(), i + w + 1)
+        let sum: f32 = 0.0
+        for k in a..b { sum += row[k] }
+        out.push(sum / (b - a).to_f32())
+    }
+    out
+}
+
+// Turn bones as if the last one had been turned by `more` in the world, each taking the same part.
+priv fn life_bend(rig: Rig, mut row: Vec<Quat>, bones: [u64], more: Vec3) {
+    if bones.len() == 0 || v_len(more) < 0.000001 { return }
+    let part = turn_exp(v_scale(more, 1.0 / bones.len().to_f32()))
+    for b in bones {
+        let up = rig.bones[b].parent
+        let p = if up < 0 { q_none() } else { world_turn(rig, row, up.to_u64()) }
+        row[b] = q_unit(q_mul(q_back(p), q_mul(part, q_mul(p, row[b]))))
+    }
+}
+
+priv fn life_named(rig: Rig, start: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // spine_04_latissimus and the like only help the skin
+    for j in 0..rig.names.len() { if rig.names[j].starts_with(start) && rig.names[j].len() <= start.len() + 3 { out.push(j) } }
+    out
+}
+
+/// Breath, sway and small head movements for every frame, nods with the voice, blinks, brows. `jaw` is how open the
+/// mouth is at each frame, empty for someone silent.
+priv fn life_idle(rig: Rig, mut rows: Vec<Vec<Quat>>, shapes: [str], mut weights: Vec<Vec<f32>>, jaw: [f32], seed: u32) {
+    let spine = life_named(rig, "spine")
+    let neck = life_named(rig, "neck")
+    if life_bone(rig, "head") is .Some(h) { neck.push(h) }
+    let blinks = life_blinks(rows.len().to_f32() / LIFE_FPS, seed)
+    let quick = if jaw.len() > 0 { life_mean(jaw, 4) } else { [] }
+    let slow = if jaw.len() > 0 { life_mean(jaw, 20) } else { [] }
+    for f in 0..rows.len() {
+        let t = f.to_f32() / LIFE_FPS
+        let c = (t + 4.2 * rnd(0, seed + 31)) % 4.2
+        let breath = sstep(1.5, 2.7, c) * (1.0 - sstep(3.2, 4.2, c))
+        life_bend(rig, mut rows[f], spine, v3(0.012 * breath + 0.008 * life_wave(t, seed + 32), 0.014 * life_wave(t, seed + 34), 0.02 * life_wave(t, seed + 36)))
+        let nod = if jaw.len() > 0 { life_cap(slow[f] - quick[f], -0.5, 0.5) * 0.16 } else { 0.0 }
+        life_bend(rig, mut rows[f], neck, v3(0.03 * life_wave(t, seed + 38) + nod - 0.006 * breath, 0.03 * life_wave(t, seed + 40), 0.045 * life_wave(t, seed + 42)))
+        let lid = life_lid(blinks, t)
+        for s in ["Left", "Right"] {
+            life_add(mut weights[f], shapes, "eyeBlink$s", lid)
+            life_add(mut weights[f], shapes, "mouthSmile$s", 0.06 + 0.05 * life_wave(t, seed + 44))
+        }
+        life_add(mut weights[f], shapes, "browInnerUp", 0.07 + 0.07 * life_wave(t, seed + 46) + (if jaw.len() > 0 { 0.3 * sstep(0.25, 0.6, slow[f]) } else { 0.0 }))
+    }
+}
+
+/// Turn neck, head and eyes at `target`, or let the eyes only glance about. The head makes most of a wide turn, slower
+/// than the eyes; what is left the eyes do. Something far behind is not followed.
+priv fn life_look(rig: Rig, mut rows: Vec<Vec<Quat>>, roots: [Vec3], shapes: [str], mut weights: Vec<Vec<f32>>, target: Option<Vec3>, glances: [(f32, f32)]) fails { Err } {
+    let head = life_bone(rig, "head") ?? fail Err { msg: "looking needs a bone named head" }
+    let neck = life_named(rig, "neck")
+    neck.push(head)
+    let size = rig.bones[head].rest.z / 1.55
+    let turned = (0.0f32, 0.0f32)
+    let speed = (0.0f32, 0.0f32)
+    for f in 0..rows.len() {
+        let want = (0.0f32, 0.0f32)
+        if target is .Some(goal) {
+            let (at, world) = ik_stand(rig, rows[f], roots[f])
+            let d = q_turned(q_back(world[head]), v_sub(goal, v_add(at[head], q_turned(world[head], v_scale(v3(0.0, 0.09, 0.09), size)))))
+            let yaw = std.f32.atan2(-d.x, d.y)
+            let pitch = std.f32.atan2(d.z, (d.x * d.x + d.y * d.y).sqrt())
+            let sees = 1.0 - sstep(1.75, 2.2, yaw.abs())
+            want = (sees * life_cap((if yaw < 0.0 { -1.0 } else { 1.0 }) * std.f32.max(0.0, yaw.abs() - 0.1) * 0.85, -0.95, 0.95),
+                    sees * life_cap((if pitch < 0.0 { -1.0 } else { 1.0 }) * std.f32.max(0.0, pitch.abs() - 0.08) * 0.7, -0.45, 0.4))
+            // a spring without overshoot, in step at the start
+            if f == 0 { turned = want }
+            let k: f32 = 9.0
+            for _ in 0..4 {
+                let dt = 0.25 / LIFE_FPS
+                speed = (speed.0 + dt * (k * k * (want.0 - turned.0) - 2.0 * k * speed.0), speed.1 + dt * (k * k * (want.1 - turned.1) - 2.0 * k * speed.1))
+                turned = (turned.0 + dt * speed.0, turned.1 + dt * speed.1)
+            }
+            let more = turn_log(q_mul(turn_exp(v3(0.0, 0.0, turned.0)), turn_exp(v3(turned.1, 0.0, 0.0))))
+            life_bend(rig, mut rows[f], neck, q_turned(world[head], more))
+        }
+        let (at, world) = ik_stand(rig, rows[f], roots[f])
+        let down: f32 = 0.0
+        for left in [true, false] {
+            let side = if left { "Left" } else { "Right" }
+            let yaw = glances[f].0
+            let pitch = glances[f].1
+            if target is .Some(goal) {
+                let d = q_turned(q_back(world[head]), v_sub(goal, v_add(at[head], q_turned(world[head], v_scale(v3(if left { -0.032 } else { 0.032 }, 0.09, 0.09), size)))))
+                let y = std.f32.atan2(-d.x, d.y)
+                let sees = 1.0 - sstep(1.3, 1.7, y.abs())
+                yaw += y * sees
+                pitch += std.f32.atan2(d.z, (d.x * d.x + d.y * d.y).sqrt()) * sees
+            }
+            let w = life_gaze(left, yaw, pitch)
+            let names = ["In", "Out", "Up", "Down"]
+            for k in 0..4 { life_add(mut weights[f], shapes, "eyeLook${names[k]}$side", w[k]) }
+            life_add(mut weights[f], shapes, "eyeBlink$side", 0.25 * w[3])
+        }
+    }
+}
+
+/// Arms that rise and open while someone speaks who has no body clip. (from, hold, side) per gesture.
+priv fn life_gestures(rig: Rig, mut rows: Vec<Vec<Quat>>, roots: [Vec3], jaw: [f32], seed: u32) fails { Err } {
+    let limits = ik_limits(rig)
+    let sides: Vec<(u64, u64, f32)> = []
+    for s in [("upperarm_l", "hand_l", -1.0f32), ("upperarm_r", "hand_r", 1.0)] {
+        sides.push((life_bone(rig, s.0) ?? return, life_bone(rig, s.1) ?? return, s.2))
+    }
+    let loud = life_mean(jaw, 10)
+    let t: f32 = 0.2
+    let i: u64 = 0
+    while true {
+        t += 0.2 + 1.3 * rnd(i, seed + 51)
+        let hold = 0.3 + 0.9 * rnd(i, seed + 52)
+        let end = t + 0.5 + hold + 0.65
+        if end > rows.len().to_f32() / LIFE_FPS { break }
+        // no gesture into a pause
+        if loud[(t * LIFE_FPS).to_u64() + 8] < 0.08 { t += 0.3; i += 1; continue }
+        let pick = rnd(i, seed + 53)
+        for s in sides {
+            if (pick < 0.3 && s.2 > 0.0) || (pick > 0.65 && s.2 < 0.0) { continue }
+            let base = rows[(t * LIFE_FPS).to_u64()].clone()
+            let (at, _) = ik_stand(rig, base, roots[0])
+            let k = at[s.0].z / 1.42
+            let goal = v_add(at[s.0], v_scale(v3(s.2 * (0.02 + 0.12 * rnd(i, seed + 54)) - s.2 * 0.05, 0.26 + 0.08 * rnd(i, seed + 55), -0.34 + 0.16 * rnd(i, seed + 56)), k))
+            // only the arm gives way
+            let arm: Vec<u64> = []
+            let j = s.1.to_i32()
+            while j >= 0 { arm.push(j.to_u64()); if j.to_u64() == s.0 { break }; j = rig.bones[j.to_u64()].parent }
+            let free: Vec<Limit> = []
+            for b in 0..base.len() { free.push(if arm.contains(b) { limits[b] } else { let w = turn_log(base[b]); Limit { lo: w, hi: w } }) }
+            let got = ik_reach(rig, free, base, roots[0], [Goal { bone: s.1, tip: v3(0.0, 0.0, 0.0), at: goal }], false)
+            for f in (t * LIFE_FPS).to_u64()..std.num.min(rows.len(), (end * LIFE_FPS).to_u64() + 1) {
+                let u = f.to_f32() / LIFE_FPS
+                let much = sstep(t, t + 0.5, u) * (1.0 - sstep(end - 0.65, end, u))
+                // a beat on the stressed syllables
+                for b in arm { rows[f][b] = turn_between(rows[f][b], got.turns[b], much) }
+                let fore = arm[if arm.len() > 1 { 1 } else { 0 }]
+                rows[f][fore] = q_unit(q_mul(rows[f][fore], track_hinge(v_sub(rig.bones[fore].rest, rig.bones[s.0].rest), 0.25 * (loud[f] - 0.3) * much)))
+            }
+        }
+        t = end - 0.35
+        i += 1
+    }
+}
+
+test "life: eyes meet a point from any side, never leave their range and leave the back alone" {
+    let rig = perform_rig()?
+    let shapes: Vec<str> = []
+    for s in ["Left", "Right"] { for k in ["In", "Out", "Up", "Down"] { shapes.push("eyeLook$k$s") }; shapes.push("eyeBlink$s") }
+    let none: Vec<(f32, f32)> = Vec.filled(30, (0.0, 0.0))
+    for a in 0..24 { for z in [0.6f32, 1.6, 2.4] {
+        let yaw = (a.to_f32() - 11.5) * 0.2618
+        let goal = v3(-1.5 * yaw.sin(), 1.5 * yaw.cos(), z)
+        let rows = Vec.filled(30, ik_rest(rig))
+        let weights: Vec<Vec<f32>> = Vec.filled(30, Vec.filled(10, 0.0))
+        let roots = Vec.filled(30, rig.bones[0].rest)
+        life_look(rig, mut rows, roots, shapes, mut weights, .Some(goal), none)?
+        let (at, world) = ik_stand(rig, rows[29], roots[0])
+        let head = BONE_HEAD
+        for e in 0..2 {
+            let w = weights[29][(e * 5)..(e * 5 + 5)]
+            for x in w { assert x >= 0.0 && x <= 1.0 }
+            assert (w[0] == 0.0 || w[1] == 0.0) && (w[2] == 0.0 || w[3] == 0.0)
+            if yaw.abs() > 1.4 { continue }
+            // where that eye looks, from its weights
+            let s: f32 = if e == 0 { 1.0 } else { -1.0 }
+            let p = v_add(at[head], q_turned(world[head], v3(-0.032 * s, 0.09, 0.09)))
+            let ya = ((w[1] - w[0]) * LIFE_ACROSS * s).atan()
+            let pi = (w[2] * LIFE_UP - w[3] * LIFE_DOWN).atan()
+            let see = q_turned(world[head], v3(-ya.sin() * pi.cos(), ya.cos() * pi.cos(), pi.sin()))
+            let want = v_norm(v_sub(goal, p))
+            assert std.f32.atan2(v_len(v_cross(see, want)), v_dot(see, want)) < 0.06
+        }
+        // behind: nothing moves. The body never does
+        if yaw.abs() > 2.3 { assert v_len(turn_log(rows[29][head])) < 0.01 }
+        for j in 0..rig.bones.len() { if j != head && !rig.names[j].starts_with("neck") { assert v_len(turn_log(rows[29][j])) < 0.0001 } }
+        assert v_len(turn_log(world[head])) < 1.1
+    } }
+    // in front of the nose the eyes cross
+    let near = life_gaze(true, -0.3, 0.0)
+    assert near[0] > 0.4 && near[1] == 0.0 && life_gaze(false, 0.3, 0.0)[0] > 0.4
+}
+
+test "life: blinks are short, shut the eyes, come at a human rate and follow the seed" {
+    for s in 0..20 {
+        let seed = s.to_u32()
+        let b = life_blinks(120.0, seed)
+        assert b.len() >= 14 && b.len() <= 50
+        for i in 0..b.len() {
+            assert b[i].1 >= 0.1 && b[i].1 <= 0.3
+            if i > 0 { assert b[i].0 > b[i - 1].0 + b[i - 1].1 + 0.15 && b[i].0 - b[i - 1].0 < 9.0 }
+            assert life_lid(b, b[i].0 + 0.06) == 1.0 && life_lid(b, b[i].0 - 0.005) < 0.6
+        }
+        assert life_blinks(120.0, seed) == b
+        assert life_lid(b, 119.99) == 0.0
+    }
+    assert life_blinks(120.0, 1) != life_blinks(120.0, 2)
+    let g = life_glances(3000, 7, 1.0)
+    let away: u64 = 0
+    for x in g { assert x.0.abs() <= 0.33 && x.1 <= 0.25 && x.1 >= -0.2; if x.0.abs() + x.1.abs() > 0.03 { away += 1 } }
+    assert away > 300 && away < 1500
+}
+
+test "life: an idle body sways without moving hips or legs, and gestures keep to the limits" {
+    let rig = perform_rig()?
+    let shapes: Vec<str> = ["eyeBlinkLeft", "eyeBlinkRight", "browInnerUp"]
+    let rows = Vec.filled(300, ik_rest(rig))
+    let weights: Vec<Vec<f32>> = Vec.filled(300, Vec.filled(3, 0.0))
+    let jaw: Vec<f32> = []
+    for f in 0..300 { jaw.push(std.f32.max(0.0, (f.to_f32() * 0.9).sin()) * (if f > 200 { 0.0 } else { 0.8 })) }
+    life_idle(rig, mut rows, shapes, mut weights, jaw, 3)
+    life_gestures(rig, mut rows, Vec.filled(300, rig.bones[0].rest), jaw, 3)?
+    let lim = ik_limits(rig)
+    let lift: f32 = 0.0
+    let most: f32 = 0.0
+    for f in 0..300 {
+        for b in [BONE_THIGH_L, BONE_CALF_R, BONE_FOOT_L, 0] { assert v_len(turn_log(rows[f][b])) < 0.00001 }
+        assert ik_inside([rows[f][BONE_HEAD]], [lim[BONE_HEAD]])
+        for b in [BONE_LOWERARM_L, BONE_LOWERARM_R] { let w = turn_log(rows[f][b]); assert w.x > -0.15 && w.x < 2.6 }
+        for w in weights[f] { assert w >= 0.0 && w <= 1.0 }
+        let (at, _) = ik_stand(rig, rows[f], rig.bones[0].rest)
+        lift = std.f32.max(lift, std.f32.max(at[BONE_HAND_L].z, at[BONE_HAND_R].z) - rig.bones[BONE_HAND_L].rest.z)
+        // silence ends the gestures
+        if f == 299 { assert at[BONE_HAND_L].z < rig.bones[BONE_HAND_L].rest.z + 0.05 && at[BONE_HAND_R].z < rig.bones[BONE_HAND_R].rest.z + 0.05 }
+        if f > 0 { for b in 0..rig.bones.len() { most = std.f32.max(most, v_len(turn_log(q_mul(rows[f][b], q_back(rows[f - 1][b]))))) } }
+    }
+    assert lift > 0.15 && most < 0.35
+}

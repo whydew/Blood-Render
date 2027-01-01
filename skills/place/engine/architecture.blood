@@ -1,0 +1,272 @@
+namespace place
+
+// Metres, Z up. Independent Blood implementations of the restricted algorithms below.
+@derive(Copy)
+pub struct Opening { pub x: f32, pub z: f32, pub w: f32, pub h: f32 }
+
+/// Rectangular parallel offset, positive grows outward (miter corners).
+pub fn Opening.offset(a: Opening, d: f32) -> Opening {
+    Opening { x: a.x - d, z: a.z - d, w: a.w + d * 2.0, h: a.h + d * 2.0 }
+}
+
+priv fn cut_insert(mut cuts: Vec<f32>, x: f32) {
+    for v in cuts { if (v - x).abs() < 1e-6 { return } }
+    let i = cuts.len()
+    cuts.push(x)
+    while i > 0 && cuts[i - 1] > x { cuts[i] = cuts[i - 1]; i -= 1 }
+    cuts[i] = x
+}
+
+// Clipper2 (AngusJohnson/Clipper2, clipper.engine.cpp) difference by nonzero fill,
+// specialised to axis-aligned paths. Every endpoint is a scan event. Reuse the
+// same cuts in adjacent strips so even overlapping cuts leave no T-junctions.
+pub fn panel(width: f32, height: f32, depth: f32, holes: [Opening], mat: u32) -> Solid {
+    let s = new_solid()
+    if width <= 0.0 || height <= 0.0 || depth <= 0.0 { return s }
+    let xs: Vec<f32> = [0.0, width]
+    let zs: Vec<f32> = [0.0, height]
+    for a in holes {
+        cut_insert(mut xs, clamp(a.x, 0.0, width))
+        cut_insert(mut xs, clamp(a.x + a.w, 0.0, width))
+        cut_insert(mut zs, clamp(a.z, 0.0, height))
+        cut_insert(mut zs, clamp(a.z + a.h, 0.0, height))
+    }
+    let nx = xs.len() - 1
+    let nz = zs.len() - 1
+    let stride = nx + 2
+    let inside: Vec<bool> = Vec.filled(stride * (nz + 2), false)
+    for j in 0..nz { for i in 0..nx {
+        let x = (xs[i] + xs[i + 1]) * 0.5
+        let z = (zs[j] + zs[j + 1]) * 0.5
+        let keep = true
+        for a in holes {
+            if x >= a.x && x < a.x + a.w && z >= a.z && z < a.z + a.h { keep = false }
+        }
+        inside[(j + 1) * stride + i + 1] = keep
+    } }
+    for j in 0..nz { for i in 0..nx {
+        let k = (j + 1) * stride + i + 1
+        if inside[k] {
+            let corners: [V2; 4] = [v2(xs[i], zs[j]), v2(xs[i + 1], zs[j]), v2(xs[i + 1], zs[j + 1]), v2(xs[i], zs[j + 1])]
+            let cuts: [bool; 4] = [!inside[k - stride], !inside[k + 1], !inside[k + stride], !inside[k - 1]]
+            arch_extrude(mut s, corners, cuts, depth, mat)
+        }
+    } }
+    s.smooth(30.0)
+    s
+}
+
+// Counter-clockwise x,z ring. Side UVs are distance along the edge and depth.
+priv fn arch_extrude(mut s: Solid, p: [V2], sides: [bool], depth: f32, mat: u32) {
+    let start = s.pos.len().to_u32()
+    let n = p.len().to_u32()
+    for a in p { s.point(v3(a.x, 0.0, a.y), a) }
+    for a in p { s.point(v3(a.x, depth, a.y), a) }
+    for t in fill_outline(p) {
+        s.face(start + t[0], start + t[1], start + t[2], mat)
+        s.face(start + n + t[0], start + n + t[2], start + n + t[1], mat)
+    }
+    for i in 0..p.len() { if sides[i] {
+        let a = p[i]
+        let b = p[(i + 1) % p.len()]
+        let w = v2_far(a, b)
+        let k = s.point(v3(a.x, 0.0, a.y), v2(0.0, 0.0))
+        s.point(v3(a.x, depth, a.y), v2(0.0, depth))
+        s.point(v3(b.x, depth, b.y), v2(w, depth))
+        s.point(v3(b.x, 0.0, b.y), v2(w, 0.0))
+        s.quad(k, k + 1, k + 2, k + 3, mat)
+    } }
+}
+
+priv fn roof_distance(a: V2, b: V2, p: V2) -> f32 {
+    ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / v2_far(a, b)
+}
+
+/// Straight skeleton of a strictly convex CCW plan (iconbuild/py_straight_skeleton).
+/// With no split events, wavefront time is minimum distance to a supporting line.
+/// Clip each face at equal-time bisectors. Eaves z=0, slope is rise per metre.
+pub fn convex_roof(plan: [V2], slope: f32, mat: u32) -> Solid {
+    let s = new_solid()
+    let n = plan.len()
+    if n < 3 || slope <= 0.0 { return s }
+    for i in 0..n {
+        let a = plan[i]
+        let b = plan[(i + 1) % n]
+        if v2_far(a, b) < 1e-5 { return new_solid() }
+        for j in 0..n {
+            if j != i && j != (i + 1) % n && roof_distance(a, b, plan[j]) <= 0.0 { return new_solid() }
+        }
+        s.point(v3(a.x, a.y, 0.0), a)
+    }
+    for t in fill_outline(plan) { s.face(t[2], t[1], t[0], mat) }
+    for i in 0..n {
+        let a = plan[i]
+        let b = plan[(i + 1) % n]
+        let ring: Vec<V2> = []
+        for q in plan { ring.push(q) }
+        for j in 0..n { if j != i {
+            let c = plan[j]
+            let d = plan[(j + 1) % n]
+            let next: Vec<V2> = []
+            for k in 0..ring.len() {
+                let p = ring[k]
+                let q = ring[(k + 1) % ring.len()]
+                let u = roof_distance(c, d, p) - roof_distance(a, b, p)
+                let v = roof_distance(c, d, q) - roof_distance(a, b, q)
+                if u >= -1e-6 { next.push(p) }
+                if (u > 1e-6 && v < -1e-6) || (u < -1e-6 && v > 1e-6) {
+                    let f = u / (u - v)
+                    next.push(v2(p.x + f * (q.x - p.x), p.y + f * (q.y - p.y)))
+                }
+            }
+            ring = move next
+        } }
+        let start = s.pos.len().to_u32()
+        for q in ring { s.point(v3(q.x, q.y, slope * roof_distance(a, b, q)), q) }
+        for t in fill_outline(ring) { s.face(start + t[0], start + t[1], start + t[2], mat) }
+    }
+    s.smooth(1.0)
+    s
+}
+
+pub fn hip_roof(width: f32, depth: f32, slope: f32, mat: u32) -> Solid {
+    convex_roof([v2(0.0, 0.0), v2(width, 0.0), v2(width, depth), v2(0.0, depth)], slope, mat)
+}
+
+pub fn stairs(count: u64, run: f32, rise: f32, width: f32, mat: u32) -> Solid {
+    let s = new_solid()
+    if count == 0 || run <= 0.0 || rise <= 0.0 || width <= 0.0 { return s }
+    let p: Vec<V2> = [v2(0.0, 0.0), v2(num(count) * run, 0.0)]
+    for i in 0..count {
+        let x = num(count - i)
+        p.push(v2(x * run, x * rise))
+        p.push(v2((x - 1.0) * run, x * rise))
+    }
+    let sides: Vec<bool> = Vec.filled(p.len(), true)
+    arch_extrude(mut s, p, sides, width, mat)
+    s.smooth(30.0)
+    s
+}
+
+// Earcut (mapbox/earcut.hpp, eliminateHole and isEar), specialised to one
+// strictly interior simple ring. Split the boundary at the first leftward hit
+// so the bridge needs no vertex visibility search. Output indexes both faces.
+priv fn arch_turn(a: V2, b: V2, c: V2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Outer CCW, hole clockwise. The bridge may insert a point in an outer edge.
+/// Returns an empty mesh for a stalled ear search. No intersecting rings.
+pub fn pierced_panel(outer: [V2], hole: [V2], depth: f32, mat: u32) -> Solid {
+    let s = new_solid()
+    if outer.len() < 3 || hole.len() < 3 || depth <= 0.0 || area(outer) <= 0.0 || area(hole) >= 0.0 { return s }
+    let h: u64 = 0
+    for i in 1..hole.len() { if hole[i].x < hole[h].x { h = i } }
+    let q = hole[h]
+    let x: f32 = -1e30
+    let at = outer.len()
+    for i in 0..outer.len() {
+        let a = outer[i]
+        let b = outer[(i + 1) % outer.len()]
+        if (a.y > q.y) != (b.y > q.y) {
+            let k = a.x + (b.x - a.x) * (q.y - a.y) / (b.y - a.y)
+            if k < q.x && k > x { x = k; at = i }
+        }
+    }
+    if at == outer.len() { return s }
+    let bridge = v2(x, q.y)
+    let ring: Vec<V2> = [bridge]
+    for i in 0..hole.len() { ring.push(hole[(h + i) % hole.len()]) }
+    ring.push(q)
+    ring.push(bridge)
+    for i in 0..outer.len() {
+        let v = outer[(at + 1 + i) % outer.len()]
+        if v2_far(v, bridge) > 1e-6 { ring.push(v) }
+    }
+    let n = ring.len().to_u32()
+    let left: Vec<u64> = []
+    for i in 0..ring.len() { left.push(i); s.point(v3(ring[i].x, 0.0, ring[i].y), ring[i]) }
+    for a in ring { s.point(v3(a.x, depth, a.y), a) }
+    for i in 0..ring.len() {
+        if i != 0 && i != hole.len() + 1 {
+            let a = i.to_u32()
+            let b = (a + 1) % n
+            s.quad(a, a + n, b + n, b, mat)
+        }
+    }
+    while left.len() > 2 {
+        let m = left.len()
+        for i in 0..m {
+            let a = left[(i + m - 1) % m]
+            let b = left[i]
+            let c = left[(i + 1) % m]
+            let ok = arch_turn(ring[a], ring[b], ring[c]) > 0.0
+            if ok { for j in 0..m {
+                let p = ring[left[j]]
+                if v2_far(p, ring[a]) > 1e-6 && v2_far(p, ring[b]) > 1e-6 && v2_far(p, ring[c]) > 1e-6 &&
+                    arch_turn(ring[left[(j + m - 1) % m]], p, ring[left[(j + 1) % m]]) <= 0.0 &&
+                    arch_turn(ring[a], ring[b], p) >= 0.0 && arch_turn(ring[b], ring[c], p) >= 0.0 && arch_turn(ring[c], ring[a], p) >= 0.0 { ok = false }
+            } }
+            if ok {
+                s.face(a.to_u32(), b.to_u32(), c.to_u32(), mat)
+                s.face(a.to_u32() + n, c.to_u32() + n, b.to_u32() + n, mat)
+                let _ = left.remove(i) ?? 0
+                break
+            }
+        }
+        if left.len() == m { return new_solid() }
+    }
+    s.smooth(15.0)
+    s
+}
+
+// Closed-form split events for uniform-width orthogonal wings. The eave
+// corners travel along 45-degree bisectors until the two sides meet. One
+// strip per eave provides a valley at every re-entrant corner.
+priv fn arch_strip(mut s: Solid, a: V2, b: V2, u: V2, v: V2, high: f32, mat: u32) {
+    let k = s.point(v3(a.x, a.y, 0.0), a)
+    s.point(v3(b.x, b.y, 0.0), b)
+    s.point(v3(v.x, v.y, high), v)
+    s.face(k, k + 1, k + 2, mat)
+    if v2_far(u, v) > 1e-6 {
+        s.point(v3(u.x, u.y, high), u)
+        s.face(k, k + 2, k + 3, mat)
+    }
+}
+
+/// L plan with equal-width wings on the west and south sides.
+pub fn elbow_roof(w: f32, d: f32, wing: f32, slope: f32, mat: u32) -> Solid {
+    let s = new_solid()
+    if wing <= 0.0 || wing >= least(w, d) || slope <= 0.0 { return s }
+    let r = wing * 0.5
+    let p: [V2; 6] = [v2(0.0, 0.0), v2(w, 0.0), v2(w, wing), v2(wing, wing), v2(wing, d), v2(0.0, d)]
+    let q: [V2; 6] = [v2(r, r), v2(w - r, r), v2(w - r, r), v2(r, r), v2(r, d - r), v2(r, d - r)]
+    for a in p { s.point(v3(a.x, a.y, 0.0), a) }
+    for t in fill_outline(p) { s.face(t[2], t[1], t[0], mat) }
+    for i in 0..6 {
+        let j = (i + 1) % 6
+        arch_strip(mut s, p[i], p[j], q[i], q[j], r * slope, mat)
+    }
+    s.smooth(1.0)
+    s
+}
+
+/// Rectangular court with the same wing depth on all four sides.
+pub fn courtyard_roof(w: f32, d: f32, wing: f32, slope: f32, mat: u32) -> Solid {
+    let s = new_solid()
+    if wing <= 0.0 || wing * 2.0 >= least(w, d) || slope <= 0.0 { return s }
+    let r = wing * 0.5
+    let p: [V2; 4] = [v2(0.0, 0.0), v2(w, 0.0), v2(w, d), v2(0.0, d)]
+    let q: [V2; 4] = [v2(r, r), v2(w - r, r), v2(w - r, d - r), v2(r, d - r)]
+    let h: [V2; 4] = [v2(wing, wing), v2(w - wing, wing), v2(w - wing, d - wing), v2(wing, d - wing)]
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        arch_strip(mut s, p[i], p[j], q[i], q[j], r * slope, mat)
+        arch_strip(mut s, h[j], h[i], q[j], q[i], r * slope, mat)
+        let k = s.pos.len().to_u32()
+        for a in [p[i], h[i], h[j], p[j]] { s.point(v3(a.x, a.y, 0.0), a) }
+        s.quad(k, k + 1, k + 2, k + 3, mat)
+    }
+    s.smooth(1.0)
+    s
+}

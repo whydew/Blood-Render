@@ -56,7 +56,10 @@ def stuff(home, s, pictures):
     rough = number(s["rough"])
     if "rough" in pictures:
         rough = times(picture(pictures["rough"]), "G", rough)
-    ends = [(color, "", P.MP_BASE_COLOR), (rough, "", P.MP_ROUGHNESS), (number(s["metal"]), "", P.MP_METALLIC), (number(s["spec"]), "", P.MP_SPECULAR)]
+    metal = number(s["metal"])
+    if s.get("metal_picture") and "rough" in pictures:
+        metal = times(picture(pictures["rough"]), "B", metal)
+    ends = [(color, "", P.MP_BASE_COLOR), (rough, "", P.MP_ROUGHNESS), (metal, "", P.MP_METALLIC), (number(s["spec"]), "", P.MP_SPECULAR)]
     if "normal" in pictures:
         flat = rgb([s["bump_much"]] * 2 + [1.0])
         ends.append((times(picture(pictures["normal"]), "RGB", flat), "", P.MP_NORMAL))

@@ -1,0 +1,271 @@
+namespace blood_render
+
+// Two short cuts for the studio's quick preview, which has one look a pixel and eight lamps: light under the skin in two passes, and
+// chance whose grain is so fine that the eye passes over it.
+//
+// Ported from iryoku/separable-sss at b217468 (BSD licence, Copyright (C) 2012 Jorge Jimenez and Diego Gutierrez), Demo/Code/SeparableSSS.h
+// and .cpp (17 places across, then 17 down, closer together in the middle; a place at another depth counts as the pixel itself). Changes:
+// the weights are the share of Burley's profile, the one `spread` uses, that falls between two places, not Jimenez' sum of Gaussians.
+// And from bartwronski/BlueNoiseGenerator at df27c0f (MIT licence, Copyright (c) 2014 bartwronski), blue_noise_generator.cpp (pixels trade
+// values while that puts like ones further apart). Changes: one size, 64 by 64, one thread, ranks in place of chance values.
+
+const BLUE_SIDE: u64 = 64
+
+/// 64 x 64 values 0..255 in which neighbours are as unlike as `tries` trades could make them; it goes on past its edges without a seam.
+fn blue_mask(tries: u64) -> Vec<u8> {
+    let n = BLUE_SIDE * BLUE_SIDE
+    let rank: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { rank.push(i.to_u32()) }
+    for i in 0..n { let j = i + (rnd(i, 1) * (n - i).to_f32()).to_u64() % (n - i); let x = rank[i]; rank[i] = rank[j]; rank[j] = x }
+    // e^-|a - b| is the smaller of two quotients
+    let up: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { up.push((rank[i].to_f32() / n.to_f32()).exp()) }
+    for t in 0..tries {
+        let a = (rnd(t, 2) * n.to_f32()).to_u64() % n
+        let b = (rnd(t, 3) * n.to_f32()).to_u64() % n
+        if a == b { continue }
+        let was = blue_close(up, a) + blue_close(up, b)
+        let x = up[a]
+        up[a] = up[b]
+        up[b] = x
+        if blue_close(up, a) + blue_close(up, b) >= was { up[b] = up[a]; up[a] = x }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for u in up { out.push(std.f32.min(255.0, (u.ln() * 256.0 + 0.01).floor()).to_u8()) }
+    out
+}
+/// How much a pixel is like those three or fewer away.
+priv fn blue_close(up: [f32], i: u64) -> f32 {
+    let x = i % BLUE_SIDE
+    let y = i / BLUE_SIDE
+    let me = up[i]
+    let sum: f32 = 0.0
+    for dy in 0..7u64 { for dx in 0..7u64 {
+        if dx == 3 && dy == 3 { continue }
+        let q = up[((y + 61 + dy) % BLUE_SIDE) * BLUE_SIDE + (x + 61 + dx) % BLUE_SIDE]
+        sum += std.f32.min(me / q, q / me) * BLUE_FAR[dx] * BLUE_FAR[dy]
+    } }
+    sum
+}
+// e^-(d / 2.1)^2 for d -3..3
+const BLUE_FAR: [f32; 7] = [0.1299227, 0.4037117, 0.7971181, 1.0, 0.7971181, 0.4037117, 0.1299227]
+
+/// Number `dim` of a pixel, 0..1: fine-grained over the picture, and every `dim` from another corner of the mask.
+@inline
+pub fn blue_at(x: u64, y: u64, dim: u64) -> f32 {
+    let at = ((y + dim * 37) & 63) * BLUE_SIDE + ((x + dim * 49) & 63)
+    ((BLUE_MASK[at >> 3] >> ((at & 7) * 8)) & 255).to_f32() / 256.0 + 0.002
+}
+
+const SSSS_TAPS: u64 = 8        // to either side
+
+/// Share of the light that comes out in the strip up to `x` falloffs to one side of a line it went in along.
+priv fn strip_within(x: f32) -> f32 {
+    // the profile summed over rings, each by how much of it lies nearer than `x`
+    let sum: f32 = 0.0
+    let last: f32 = 0.0
+    for i in 1..=200 {
+        let r = 30.0 * i.to_f32() * i.to_f32() / 40000.0
+        let m = 30.0 * (i.to_f32() - 0.5) * (i.to_f32() - 0.5) / 40000.0
+        let now = out_within(r)
+        sum += (now - last) * (if m <= x { 1.0 } else { (x / m).asin() * 0.63661977 })
+        last = now
+    }
+    sum
+}
+
+/// `spread` in two passes of 17 places: across, then down. Good where light changes slowly or along one line, a little square at a small spot.
+priv fn spread_quick(src: [Vec4], w: u64, h: u64, px: f32) -> Vec<Vec4> needs { std.tasks.Tasks } {
+    // places lie as far out as red needs; every colour has its own weights for them
+    let wide = falloff(SKIN_PATH[0], SKIN_BACK[0]) * px * 9.0
+    let off: [f32; 9] = [0.0; 9]
+    for i in 1..=SSSS_TAPS { off[i] = wide * (i * i).to_f32() / 64.0 }
+    let wt: [[f32; 3]; 9] = [[0.0; 3]; 9]
+    for c in 0..3 {
+        let d = falloff(SKIN_PATH[c], SKIN_BACK[c]) * px
+        let last = strip_within(std.f32.max(0.5, off[1] * 0.5) / d)
+        wt[0][c] = last
+        for i in 1..=SSSS_TAPS {
+            let now = if i == SSSS_TAPS { 1.0 } else { strip_within(std.f32.max(0.5, (off[i] + off[i + 1]) * 0.5) / d) }
+            wt[i][c] = (now - last) * 0.5
+            last = now
+        }
+    }
+    let cur = spread_way(src, w, h, off, wt, px, true)
+    spread_way(cur, w, h, off, wt, px, false)
+}
+priv fn spread_way(src: [Vec4], w: u64, h: u64, off: [f32; 9], wt: [[f32; 3]; 9], px: f32, across: bool) -> Vec<Vec4> needs { std.tasks.Tasks } {
+    let out: Vec<Vec4> = Vec.filled(w * h, Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1e9 })
+    let n = (if across { w } else { h }).to_i64()
+    std.tasks.par_for_chunks_mut(mut out, w, { y, mut row =>
+        for x in 0..w {
+            let me = src[y * w + x]
+            if me.w > 1e8 { continue }
+            let r = me.x * wt[0][0]
+            let g = me.y * wt[0][1]
+            let b = me.z * wt[0][2]
+            let at = if across { x } else { y }
+            for i in 1..=SSSS_TAPS { for side in 0..2 {
+                let d = if side == 0 { off[i] } else { -off[i] }
+                let p = at.to_f32() + d
+                let q = me
+                let j = p.floor().to_i64()
+                if j >= 0 && j + 1 < n {
+                    let f = p - j.to_f32()
+                    let a = if across { src[y * w + j.to_u64()] } else { src[j.to_u64() * w + x] }
+                    let z = if across { src[y * w + j.to_u64() + 1] } else { src[(j.to_u64() + 1) * w + x] }
+                    if a.w > 1e8 { a = z; f = 0.0 } else if z.w > 1e8 { f = 0.0 }
+                    if a.w < 1e8 {
+                        q = Vec4 { x: a.x + (z.x - a.x) * f, y: a.y + (z.y - a.y) * f, z: a.z + (z.z - a.z) * f, w: a.w + (z.w - a.w) * f }
+                        // as far back as across: no longer the same skin
+                        let s = std.f32.min(1.0, std.f32.max(0.0, (q.w - me.w).abs() * px / (off[i] + 1.0) - 0.5))
+                        q = Vec4 { x: q.x + (me.x - q.x) * s, y: q.y + (me.y - q.y) * s, z: q.z + (me.z - q.z) * s, w: q.w }
+                    }
+                }
+                r += q.x * wt[i][0]
+                g += q.y * wt[i][1]
+                b += q.z * wt[i][2]
+            } }
+            row[x] = Vec4 { x: r, y: g, z: b, w: me.w }
+        }
+    })
+    out
+}
+
+// blue_mask(400000), eight values a word
+const BLUE_MASK: [u64; 512] = [
+    0x04ee28aa2048ae24, 0x2177cc609e104a8f, 0x39708f1347a69251, 0xab7419548d4b9c83, 0xf6ce95c0802bcce6, 0x3acc428cb3550226,
+    0x79ad4f79d804f320, 0x9ebf89c74e8eb760, 0x773ddd6b98e5c470, 0xbcf83db7e87add5b, 0x6cddb0cfeb06c9e5, 0x6026a4ddb809e328,
+    0x5b2de356ae92490c, 0xc59be71664e297b8, 0xf58f259e5c318096, 0x4563f57c08c9e728, 0xa7174bcc783615f3, 0xae88175094572bbd,
+    0xc7205998365e8429, 0xbe81eb602efa5d99, 0x85167b3b02ca2edd, 0x0d70ac2b76c848e9, 0x13cec2febf44db65, 0xd4159d2859a8448a,
+    0xca918005f85ea88c, 0x3657de30b10585ff, 0x3cf4017bfcbd1a65, 0x390fc51a77b0cd11, 0xcd66b3f65cf173ac, 0x3bf04bd4ffa51333,
+    0x3c754d1d7411a0b1, 0x3ab851ebd91c69d7, 0x28eb539a2cbc4b00, 0xf19d0b75c3ed1f61, 0xad469f2ab142d8a6, 0x4ff18f4c9f398158,
+    0xef0544902da31883, 0x7222819e36577d90, 0xf2a569b790cf55e5, 0xe88431c1648a9f06, 0x783bcdb41ae5799f, 0xc476fbd5519b41b8,
+    0x8bdb5cc670ed046b, 0x9bcf69e201d52bea, 0x76a2c6dc62bae75f, 0x06d3bd0869e20dbc, 0x592fe70144f62cb5, 0x6912aa7a0af02cc0,
+    0xdb9617ef7145cc29, 0x2e9015662b8be40e, 0x146ea61b51918320, 0x03b61d3f8bf363b7, 0x27561933058a4623, 0x654da98c27adf94e,
+    0x72d623835aa6177d, 0xd247fb4fcc43b280, 0x517340a92f88faaa, 0xe15e3ab3c9176bb0, 0xd242fad60eb8d442, 0xda8656cb74bf2055,
+    0xdaeb72aaf9d17caa, 0xff35f345dc6e3e9e, 0x10b19acdec389bd7, 0x1992c8219d0f51f7, 0x26d9c061079a5f3f, 0xbef1aa7ef44e86f9,
+    0x02882d9b38f5659a, 0x6c3ff9a3143bad7c, 0x8a5fc1944d1635ef, 0x9172d01c5e94c11e, 0x6a3141bd1264bd47, 0x7fe06889e26ea4dd,
+    0x640d86f9d7c810be, 0x084c206e07d339ac, 0x4fe8ac7048ae1b75, 0x2d9c1ae24f87f7bf, 0xcc2e0ae47f62b4c6, 0x2311bea303ed850b,
+    0x1a7bfb6d89ae32d1, 0xf3235835b9f8318c, 0xe89836244caf2274, 0xd08b39a6bb2d914a, 0xd527c30a89e254a2, 0x5883bb68d2073a72,
+    0xf755a535cf3e980b, 0xee57876f4bd2324f, 0x5ba2d51d49e00167, 0x429dab197a460ccd, 0x71ccb1639cde8652, 0xfd6ee153e969e004,
+    0x964077d955c92f1d, 0xd522f42592bea61b, 0xb3866fb824e688fb, 0xcaaa32f3b81fa16e, 0x2bb9855beda7819c, 0xd701c7ed9957eac1,
+    0x204ee8731b38f08e, 0x5bb30d871944c8a5, 0xbe46fa1491f37cbc, 0x3d60a57855df66ed, 0xee1246fd07774bb7, 0x4821df096689dd3c,
+    0x0138f210c63a2a6c, 0xb9337411d8823ca7, 0xf5c00a95cf590ae2, 0x41df2da0f4769555, 0x028eb26a22aa450c, 0x9604c83f0f33824e,
+    0xcd97dbac8fdd2167, 0xfb78c69746af0e77, 0x7ed163ae6e97e70c, 0x4764f98d4fb51e6d, 0x8a298137feb3a279, 0x7594c248ac1034d9,
+    0x63e831d44ce98bcf, 0xd1e17eef93c6ff19, 0x1d41611c6dbc1385, 0xa13f1558fc27e364, 0xdf9f4a2a027ad7b3, 0x14ae2a3ba9d1f951,
+    0x6243a3c56d1e3dcc, 0xf4082468dd5bca0c, 0x86c4a00a93c5275b, 0x4422b15c20b99eda, 0xbdec89cd41f75aa5, 0x8dba6ddfc14e8fad,
+    0x2b87ddb7f31e485d, 0x71d7e76a17429011, 0xb3fa16e6519bdd8c, 0xb287c5ff8327a7ea, 0x542a4af55875a918, 0x72f50da8732d6c3b,
+    0x2a5a0634a34fe6c2, 0x04f12d81a4730a46, 0xe96438569d87c831, 0x2e0292bdf078caaf, 0x975db77c2e13f8bc, 0x46e03557bb916744,
+    0xa211e2982138e466, 0x304f86d337e809c7, 0xa3dfc3f086218b06, 0x51db680e3aecc4fa, 0x8a0bbde72f67eca1, 0x4d64419f4e05582f,
+    0x26da0b46c77f6408, 0x1177b44102da1478, 0x74b77f63cff2bd97, 0xdeac60fb985b92fd, 0x5d9670b40fc36393, 0xbf2698d0aa5f1c88,
+    0xff21a87c17d51679, 0x83b0ffd120ace272, 0x34ad8af2b0e13bc4, 0xd2ec1581a530f6c2, 0xd6385caf15a4502c, 0x2d0bc41644b82548,
+    0x054020603547d0f8, 0x83f64e772cd8b435, 0x9cca7549c25db23d, 0xee7118378d7cbf44, 0xe4711d5e2653981e, 0xaa6590fc54cd4380,
+    0x1cc306fb43847201, 0xa0788c50d380e470, 0xc076fca67eecb156, 0xdaab13bffc526be6, 0x62df39059ffc9407, 0x348ce1bf64e6522d,
+    0x5900d0a57e01cad5, 0x3ece341ce46aad9b, 0x53ea92bd29cbf394, 0x3ed8f2ae2f19b4a1, 0x8ed913d7b90e6f20, 0x2e3f93861da00b9c,
+    0x8f1bf5c94e21e565, 0x56a0144c08a521ec, 0x3e8b2ff648b06888, 0xe65799b989092cf0, 0x8525476da40c6227, 0x056a206f9460fd0c,
+    0x2b5232965f4b9b87, 0x75bae25a37d73ff3, 0xa56fb47c6b8e49cb, 0xf92ed559ed7fba00, 0x17b2df95c312ea3d, 0xa06e0de14dc77ab8,
+    0xc9afdc82db3aecb7, 0xb1e6c148d4e44376, 0x73be83ee19dec9fe, 0x1df1066dc57e5cca, 0x573c17e511bb29a4, 0x63bb7aad933cd77a,
+    0xce7268552673a31d, 0x1ec836aa6118e95c, 0xf150115f218d4f75, 0xab5a37a20025ad27, 0xa20045b47b3d732f, 0x9a7c4ca3eab42112,
+    0xc6d99c50a9fa58d7, 0xdb041cfc2c6612f4, 0x4afd1433ec8852bf, 0xf44a7efe25883aa7, 0xa032a1fdbca3d402, 0x829819f17488ce59,
+    0xf8d36e0ff923ba0b, 0x6b2cb5152e4a9969, 0x1b347f2dc4078516, 0x7f955773cfba42a7, 0x8dd79acaab01e22f, 0x62b2d594deaf6a06,
+    0x096bc97b0f2f843b, 0xe53c6bc99b4567ea, 0x5d25ac8cd55ea149, 0xf7c4d986f68bd0e4, 0x68eab7ee678edc4e, 0xefaf3eeca3169653,
+    0xbf107f45b3659746, 0x7929166933c5f532, 0x97e6435cf065c1eb, 0xd011a6310af5b635, 0x3a7c4b9d377dee55, 0xa4056136640032a6,
+    0x91067117471fbd37, 0x7508c22952dc7df9, 0xe36a2553eb16c723, 0xa8c28f53099d4479, 0x801bb9923ed3a10b, 0x677efad63a8b1dda,
+    0x920ce35bd10929b0, 0x478fde9ebc7951c8, 0xcf40a97dd6f3ac7a, 0xd9499d836400c62b, 0xa930f2cba53381a8, 0xe038f6d476eb2690,
+    0xabd02f017e1f4a5c, 0x1a49bf8e4bc57959, 0xc0f68815bff790cb, 0xd2124aff248fdf19, 0x16ebc5339910652b, 0x66facb15e19f3f68,
+    0x58d08d0a66fb4de6, 0x9d7c11478cba15e0, 0x4869fbb2e2ab8718, 0xe785005de470fc09, 0x672a57ad30697636, 0xb6e76589cd0ba84d,
+    0x944c8b6de14ffd87, 0x971836ba70f67fb2, 0x0dbe397a98b92807, 0x6fe561c530a34d71, 0x347ec8415a2be9bb, 0x9f3eb224ac1799c4,
+    0x9704de7241b61656, 0x6ea123c248e537f2, 0xe260f5062c93c327, 0xc1608053331bc108, 0x42fe59e145da6978, 0x4102ac1f63fed6b3,
+    0xf09c1a730d9cff5b, 0xfe6cda90cc542e61, 0x70b59e85efdb98ce, 0x993e00ab6f2cbbd3, 0x3c17a6c5b0680bee, 0x47dc98eba954d28b,
+    0x9b9013b00223a6d2, 0xc387f3da99087e1d, 0x068acfe3b655d425, 0xba307def3889d6b2, 0x3cf65024057f5e0d, 0x1ce97a56fa12885b,
+    0x67cb34578438d45f, 0xba2312ba3b946dee, 0x65c829ee719556fd, 0x32a05a394ac62de1, 0x6835a748698c0cb1, 0xa7204b05611477e3,
+    0xa71bc85abb3df14e, 0x42d2be92dacd9f14, 0xb18097efe51b8fb2, 0x3a866cfa09de2414, 0xd5547dc54adb0f7b, 0x61d41591b46b9336,
+    0x49d22cec1bcc744d, 0x7c92deafcbf8962a, 0xee337a8dd5a522c7, 0x4b710d3244214d84, 0xfa490c244e7603f7, 0x24adcf5280c3a24b,
+    0xaf44219c6d3ca2e9, 0xfb1e6de303f958ef, 0xc3fe786c3ff09ee3, 0x0efc6a248e4056ae, 0x0cd369f70f6a84e1, 0xad22835ef27bb6c2,
+    0x1eb5d364bbda9c60, 0x62e2459e2c6176ce, 0x0795bdf607d223c1, 0x78b3c74d7cb8228c, 0x187da001afc13005, 0x965840c07ba10370,
+    0x40b54b982ec05730, 0xe992dda59a026be3, 0x58a182f7a7542dcd, 0x9100b810efb13991, 0x76e71861ae56764a, 0x48a438ee30a450d0,
+    0x37bddb4366145a9f, 0xe9a41dd133edc9e1, 0x935e07a8e21681ce, 0x0635c11acf593213, 0xe326710942881672, 0x187cfc539315d902,
+    0x32457ed83687ddf5, 0xb81e8e0d80dc1367, 0x5d0e95e879f4c535, 0xb60483df5f0f478e, 0xe97fd73d86f64e3b, 0x43f54c71ef84bfa5,
+    0x3c63cee537c1dba9, 0xb4263ad3be677bf8, 0xf8ca9c53f0259a3e, 0xf863c35afb43bda9, 0x7ece29531f8b6cd8, 0x2af84c8eb26ea0fe,
+    0x63ff1cc45fb17490, 0x816a0ea4234fda3e, 0xbe97145b8efe2855, 0x61e3a45d8324498c, 0x760c31a704cb1aba, 0x782f92ce9d16682a,
+    0x4fb063bacfab450a, 0x116ec0ec37d21a2e, 0x0cb354932404e0c4, 0xc89adc5ec0fd1884, 0xdc509fb12175a7ec, 0x7a9350ed08c0a618,
+    0x4f95e5bd66925dd8, 0x9bdb07304dc686ed, 0xeb31e00d9530ee5b, 0x40a65628037bdfa9, 0x6b27a12fce6f389d, 0x042bb0348a9f37c3,
+    0x25730eebd13a108d, 0x1e00cb3176d8ff6b, 0xab185921f4b63ff1, 0xb347e875aae80ac3, 0x00818ffc7415c587, 0xd260dcad6194456f,
+    0x90d9f779ec9153f7, 0xd469f74d016fb9e3, 0xb6f4c640665be252, 0xaf6e42b018973443, 0x85dbca386f09852a, 0x106a9dfe207d5a33,
+    0xc23f61aa4257dc3f, 0x89089416f5d5b71d, 0x036249beaa0ed827, 0x8440c37fe7229b42, 0xa33295bb809ab228, 0x52fa96de4c65ef7d,
+    0x6b2682af9746dea2, 0xbf30d65f42d9a0ff, 0x50e3b619ca7f9ff3, 0x6832ee406f3886fc, 0xcc268312286584b5, 0xef9c1e5dd23ff459,
+    0x6a02712cf403c262, 0x7a0bc179c91eadd6, 0xe7a258def21bc7b4, 0x1f5993c907be3e0e, 0x0b5c9a2ade0a286f, 0xce9e77dfae265dd2,
+    0xa9ed9a6cf843e615, 0xbc02e48bab0a7684, 0xc447e51da04c2377, 0xe61f5c3a04895112, 0xb6390322826d5c2e, 0xa3ef81512c8d795a,
+    0x771fe89063ff8bd0, 0x1d60c4038d11a693, 0x0fe4c236a7d67253, 0xa41b7839c54dd435, 0xf8998bd15edbff33, 0x6298d7a9fc9be12b,
+    0xd861ca9e39d19212, 0x540631a8e0f3af1c, 0x34b8734eb935a940, 0xfbd73150baea72f1, 0x6c5b89512611bfa2, 0x6c51f9276793f796,
+    0x771a4dbd82128dd0, 0xbc783449d171375d, 0xfd8247e7b508fcd8, 0xbbd3f8945f0b4696, 0xd69ef704d385e51f, 0x2aac816924cb4113,
+    0xb92200f0cf823c90, 0xecb688d0e71128cd, 0xefa4e4073b6cbc3d, 0x50ea0e996411c785, 0x68c41d947e4a3c73, 0x7c6c451fc9b7772b,
+    0x6643853d6e0f5aa0, 0x476df2d03da857c2, 0x78da9c8eb975e90f, 0x7a0a45baa76f3e55, 0x072d7fabf0299c13, 0xb024b2f88244e0b1,
+    0xe40156f65fcaa52c, 0xc410dc548138d19f, 0x05efb01fc899f741, 0xe0199103ea8d802a, 0x30fb491c650152b9, 0xc72d965c037af0af,
+    0xb658d86a507df941, 0x8560dc52ae259540, 0xb741a92fe1198df2, 0xf0a78a1afbe86214, 0x9670cd55e3317018, 0x84c15aa17410b9e6,
+    0xcf7da7d730f29d70, 0xe653cc19e08d9d18, 0x8a173fc2b518d587, 0x0fcb953909cc62fe, 0x947bd36c89b851d4, 0x953465b393274c76,
+    0xdc342584a6b93ebc, 0xd13b1eb531f11b44, 0x03b35d3e88c6192b, 0xa16bf1365228cb45, 0xd561f1098f495e22, 0x447329f3b546e728,
+    0xf62a10c2580634b1, 0xd908de4303cea4d9, 0x7bb56414fe06824e, 0x90fe4de165a9cd5f, 0xdf6820e8a84c62df, 0xbc1fa882daa45c71,
+    0xc0a17e32e9a8cd75, 0x9b00be5b7da28304, 0x5e489bee2198fb5f, 0x258a50f2bb6a350c, 0xa3f2c94cd5975acb, 0x6d0b7ac387459603,
+    0xfd99c00f7cfab646, 0x0e42c063fd0dd191, 0x731ab455981439e9, 0x83ee4bd910d0543d, 0xb2df7038d166e015, 0xfbae779a1c8ced99,
+    0x321274883dea176f, 0xc7aee4132bf44fe4, 0x0e4a34e05c25069a, 0x8f79e44b31892254, 0xe146f3ca2586b1fd, 0xcd1e6e9b2795f5b8,
+    0x1f8105a1bb8a3abc, 0xa24015d84a7457d3, 0x569db827ab7bb536, 0x1a523ca66217be89, 0xc7aa8a71b69e3fdb, 0xd659049ed4b577eb,
+    0x288c0772e062466a, 0x50ab35bceb722f5f, 0x60c0e56c235005a3, 0x08cc59acffc20f39, 0x7ff93bd4084cf288, 0x2f6c97ed75aad62d,
+    0x671ef22ed36aed90, 0xa82cf6265d13de43, 0xc6699cae3509b717, 0x68f58ecf561386af, 0xa8482992f4d685e9, 0x639aeb243ba289ea,
+    0x0cbf67e86230dcc4, 0xfcd30ac855fd6bcb, 0x99b405547d234e82, 0x80c68cbb67ae3980, 0xfe3bd656ea74f849, 0x41127e0040abdc1c,
+    0x8effb50d4275bb29, 0x4a1e7f67e3532201, 0xed48229984b07428, 0x58ab7b2a471f9140, 0xec3cd99fce0dadcc, 0x3c104bdd7b07fd23,
+    0x0c7b291291a0dbc8, 0x78df269af9745a8f, 0xc66e37e0ac5e14b4, 0xc1fab702b075c85d, 0x5279b40fc9510395, 0x336de6a281bc01c5,
+    0xc05c82338de94400, 0x99e77322ca8eba57, 0xe696c7ea711c2759, 0xd064a354bb29c649, 0x7d1ac9589136f494, 0x9e3d55d48c43f431,
+    0xa1d88b3afedd37eb, 0x1cc74c10f0dd2e5e, 0x8f0af160c36d9dbe, 0x09adfa5266a019d6, 0x703eb55e3bd2a887, 0x334fb7ea800ef0a5,
+    0xac5487f502ce667d, 0xda08932efc1cb2d9, 0x0df92366b9781b68, 0x3df78acb366fb3e8, 0x72af430e1ffd5384, 0x795f13d832ed8241,
+    0xd70bf11a8ab652e5, 0xe8092037de6b3f1b,
+]
+
+test "the mask is the one the trades make, and neighbours in it even each other out" {
+    let m = blue_mask(400000)
+    for i in 0..512u64 { for k in 0..8u64 { assert m[i * 8 + k].to_u64() == (BLUE_MASK[i] >> (k * 8)) & 255 } }
+    // the mean of 4 x 4 neighbours strays far less from the middle than with plain chance, over the seam too
+    let fine: f32 = 0.0
+    let plain: f32 = 0.0
+    for y in 0..32u64 { for x in 0..32u64 {
+        let a: f32 = 0.0
+        let b: f32 = 0.0
+        for j in 0..4u64 { for i in 0..4u64 {
+            a += blue_at(x * 2 + i, y * 2 + j, 3) - 0.5
+            b += rnd((y * 2 + j) * 99 + x * 2 + i, 5) - 0.5
+        } }
+        fine += a * a
+        plain += b * b
+    } }
+    assert fine * 4.0 < plain
+}
+
+test "the quick blur bleeds over a shadow's edge as Burley says, and stops where the skin does" {
+    provide { std.tasks.PoolTasks } {
+        // half light, half dark, 20 pixels to a centimetre; a hole, and a strip lying 3 cm further back
+        let w: u64 = 160
+        let src: Vec<Vec4> = []
+        for y in 0..w { for x in 0..w {
+            let l: f32 = if x < 80 { 1.0 } else { 0.0 }
+            src.push(Vec4 { x: l, y: l, z: l, w: if y > 150 && x > 100 { 1e9 } else if y < 30 { 3.0 } else { 0.0 } })
+        } }
+        let got = spread_quick(src, w, w, 20.0)
+        for x in 40..120u64 {
+            let q = got[90 * w + x]
+            let far = (x.to_f32() + 0.5 - 80.0).abs() / 20.0
+            let c = 0.5 * strip_within(far / falloff(SKIN_PATH[0], SKIN_BACK[0]))
+            let want = if x < 80 { 0.5 + c } else { 0.5 - c }
+            assert (q.x - want).abs() < 0.03
+            // red goes furthest
+            if x >= 82 && x < 88 { assert q.x > q.y && q.y > q.z }
+        }
+        // where all is lit alike nothing is lost, beside a hole or a step as well
+        for i in 0..src.len() { src[i].x = 0.7 }
+        let flat = spread_quick(src, w, w, 20.0)
+        for i in 0..src.len() { assert if src[i].w > 1e8 { flat[i].w > 1e8 } else { (flat[i].x - 0.7).abs() < 1e-4 } }
+        // no light comes across the step: a bright front does not light a dark back
+        for y in 0..w { for x in 0..w { src[y * w + x].x = if y < 30 { 0.0 } else { 1.0 } } }
+        assert spread_quick(src, w, w, 20.0)[28 * w + 40].x < 0.03
+    }
+}

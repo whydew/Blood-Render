@@ -7,7 +7,8 @@ const ACT_FPS: f32 = 30.0
 
 /// Her bones through a movement, as rigid as a game moves them, and how far she goes, in metres.
 priv fn clip_of(name: str, rig: Rig, all: [Vec<Frame>], gone: [Vec3], move shapes: Vec<Vec<f32>>) -> Clip {
-    let c = Clip { name: name.clone(), seconds: all.len().to_f32() / ACT_FPS, root: [], turns: [], places: [], shapes }
+    let c = Clip { name: name.clone(), seconds: all.len().to_f32() / ACT_FPS, root: [], turns: [], first: .None }
+    for row in shapes { for x in row { c.weights.push(x) } }
     for k in 0..all.len() {
         let f = all[k]
         let turns: Vec<Quat> = []

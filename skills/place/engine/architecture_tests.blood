@@ -1,0 +1,47 @@
+namespace place
+
+priv fn arch_volume(s: Solid) -> f32 {
+    let total: f32 = 0.0
+    for t in s.tri {
+        let a = s.pos[t[0].to_u64()]
+        let b = s.pos[t[1].to_u64()]
+        let c = s.pos[t[2].to_u64()]
+        total += dot(a, cross(b, c)) / 6.0
+    }
+    total
+}
+
+test "profile difference removes the union of cuts, including a flush door" {
+    let w = Opening { x: 1.0, z: 0.5, w: 1.0, h: 2.0 }
+    let d = Opening { x: 1.5, z: 0.0, w: 1.0, h: 2.0 }
+    let a = panel(4.0, 3.0, 0.2, [w], 0)
+    assert (arch_volume(a) - 2.0).abs() < 0.00001
+    let b = panel(4.0, 3.0, 0.2, [w, d], 0)
+    assert (arch_volume(b) - 1.75).abs() < 0.00001
+    for t in b.tri {
+        let p = scale(add(add(b.pos[t[0].to_u64()], b.pos[t[1].to_u64()]), b.pos[t[2].to_u64()]), 1.0 / 3.0)
+        assert !(p.x > 1.5 && p.x < 2.5 && p.z < 0.0001)
+    }
+}
+
+test "ear clipping leaves a triangular through hole" {
+    let s = pierced_panel([v2(0.0, 0.0), v2(4.0, 0.0), v2(4.0, 3.0), v2(0.0, 3.0)], [v2(1.0, 1.0), v2(2.0, 2.0), v2(3.0, 1.0)], 0.2, 0)
+    assert (arch_volume(s) - 2.2).abs() < 0.00001
+}
+
+test "convex skeleton ridge, pyramid and stairs" {
+    let r = hip_roof(4.0, 2.0, 0.5, 0)
+    let z: f32 = 0.0
+    for p in r.pos { z = most(z, p.z) }
+    assert (z - 0.5).abs() < 0.00001
+    assert (arch_volume(r) - 5.0 / 3.0).abs() < 0.00001
+    assert (arch_volume(hip_roof(2.0, 2.0, 1.0, 0)) - 4.0 / 3.0).abs() < 0.00001
+    assert (arch_volume(stairs(4, 0.3, 0.18, 0.9, 0)) - 0.486).abs() < 0.00001
+}
+
+test "equal-width elbows and courtyards collapse to connected ridges" {
+    // Section area varies linearly with wavefront time for the court and quadratically
+    // for an elbow. Integrate (6 - 2t)(2 - 2t) over the unit rise.
+    assert (arch_volume(elbow_roof(4.0, 4.0, 2.0, 1.0, 0)) - 16.0 / 3.0).abs() < 0.00001
+    assert (arch_volume(courtyard_roof(8.0, 6.0, 2.0, 1.0, 0)) - 20.0).abs() < 0.00001
+}

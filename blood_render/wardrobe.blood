@@ -86,9 +86,7 @@ pub fn walk_clip(m: Mesh, rig: Rig, c: Character) -> (Vec<Morph>, Vec<Clip>) nee
         turns.push(turn)
         root.push(at.0[0])
     }
-    // every moment is a shape of its own
-    let on: Vec<Vec<f32>> = if n > 0 { [[if k == i { 1.0f32 } else { 0.0 } for k in 0..WALK_MOMENTS] for i in 0..WALK_MOMENTS] } else { [] }
-    let clip = Clip { name: "walk", seconds: 1.0, turns, root, places: [], shapes: on }
+    let clip = Clip { name: "walk", seconds: 1.0, turns, root, first: if n > 0 { .Some(0) } else { .None } }
     if n == 0 { return ([], [clip]) }
     let base = m.pos.len() - n
     let moments: Vec<u64> = []

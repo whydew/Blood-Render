@@ -1,0 +1,426 @@
+// Landmarks of a filmed face and body (MediaPipe's 478 and 33 points) into face shapes and bone turns.
+//
+// yeemachine/kalidokit at 6437947, MIT, Copyright (c) 2021 yeemachine: src/FaceSolver (which points make eyes, brows,
+// pupils, mouth and the plane of the head, and the ratios that mean open and shut, calcEyes.ts, calcMouth.ts,
+// calcHead.ts) and src/PoseSolver (which points make arms, legs and hips, when a limb counts as not seen).
+// Changed: the face is turned back into the head's own frame before anything is measured, left stays left (no mirror),
+// limbs point where the points do, through directions instead of fitted Euler formulas, inside ik.blood's limits.
+// Left out: the hand solver (21 finger points), the 2D guess of how far the hips are from the camera, its VRM demo.
+namespace blood_render
+
+// JSON: { "fps": 30, "size": [width, height], "frames": [{ "face": [[x, y, z], ...478], "pose": [[x, y, z, seen], ...33] }] }
+// Points may also be objects { x, y, z, visibility }. Face points in pixels, or in 0 to 1 with `size`. Pose points are
+// MediaPipe's world landmarks, metres. A frame without one of the two keeps the last.
+priv struct TrackFrame {
+    face: Vec<Vec3>
+    pose: Vec<Vec3>         // in Blood's axes: the person's left at -x, towards the camera +y, up +z
+    seen: Vec<f32>
+}
+
+priv fn track_points(v: std.json.Value, sx: f32, sy: f32, want: u64) -> (Vec<Vec3>, Vec<f32>) fails { Err } {
+    if v.len() < want { fail Err { msg: "a frame has ${v.len()} points, needed are $want" } }
+    let out: Vec<Vec3> = []
+    let seen: Vec<f32> = []
+    for i in 0..want {
+        let p = v.at_view(i) ?? fail Err { msg: "point $i is missing" }
+        let a = [0.0f32, 0.0, 0.0, 1.0]
+        let keys = ["x", "y", "z", "visibility"]
+        for k in 0..4 {
+            let x = if p.get_view("x") is .Some(_) { p.get_view(keys[k]) } else { p.at_view(k) }
+            if x is .Some(n) { a[k] = (n.as_f64() ?? fail Err { msg: "point $i is not made of numbers" }).to_f32() }
+            else if k < 3 { fail Err { msg: "point $i needs x, y and z" } }
+            if !(a[k].abs() < 1000000.0) { fail Err { msg: "point $i is out of range" } }
+        }
+        out.push(v3(-a[0] * sx, -a[2] * sx, -a[1] * sy))
+        seen.push(a[3])
+    }
+    (out, seen)
+}
+
+priv fn track_read(raw: str) -> (f32, Vec<TrackFrame>) fails { Err } {
+    let doc = std.json.Value.parse(strip_bom(raw)) catch { _ => fail Err { msg: "the landmarks are not valid JSON" } }
+    let frames = doc.get_view("frames") ?? fail Err { msg: "the landmarks need a list `frames`" }
+    let fps = if doc.get_view("fps") is .Some(x) { (x.as_f64() ?? 0.0).to_f32() } else { 30.0 }
+    if !(fps >= 5.0 && fps <= 240.0) || frames.len() == 0 || frames.len().to_f32() / fps > 600.0 { fail Err { msg: "landmarks need 5 to 240 frames a second and up to 10 minutes" } }
+    let size = (1.0f32, 1.0f32)
+    if doc.get_view("size") is .Some(s) { size = (json_f32(s, 0), json_f32(s, 1)); if size.0 <= 0.0 || size.1 <= 0.0 { fail Err { msg: "bad size of the picture" } } }
+    let out: Vec<TrackFrame> = []
+    for i in 0..frames.len() {
+        let f = frames.at_view(i) ?? continue
+        let now = TrackFrame { face: [], pose: [], seen: [] }
+        if f.get_view("face") is .Some(v) { if v.len() > 0 { now.face = track_points(v, size.0, size.1, 478)?.0 } }
+        if f.get_view("pose") is .Some(v) { if v.len() > 0 { let (p, s) = track_points(v, 1.0, 1.0, 33)?; now.pose = p; now.seen = s } }
+        if i > 0 {
+            if now.face.len() == 0 { now.face = out[i - 1].face.clone() }
+            if now.pose.len() == 0 { now.pose = out[i - 1].pose.clone(); now.seen = out[i - 1].seen.clone() }
+        }
+        out.push(now)
+    }
+    // a start without points takes the first that come
+    for i in 1..out.len() {
+        let k = out.len() - 1 - i
+        if out[k].face.len() == 0 { out[k].face = out[k + 1].face.clone() }
+        if out[k].pose.len() == 0 { out[k].pose = out[k + 1].pose.clone(); out[k].seen = out[k + 1].seen.clone() }
+    }
+    if out[0].face.len() == 0 && out[0].pose.len() == 0 { fail Err { msg: "the landmarks hold neither a face nor a pose" } }
+    (fps, out)
+}
+
+// The turn that brings +X to `x` and +Z as near to `z` as it can.
+priv fn track_frame(x: Vec3, z: Vec3) -> Quat {
+    let a = v_norm(x)
+    let q = capture_align(v3(1.0, 0.0, 0.0), a)
+    let have = q_turned(q, v3(0.0, 0.0, 1.0))
+    let want = v_norm(v_sub(z, v_scale(a, v_dot(a, z))))
+    let s = v_dot(v_cross(have, want), a)
+    q_unit(q_mul(turn_exp(v_scale(a, std.f32.atan2(s, v_dot(have, want)))), q))
+}
+
+priv fn track_remap(x: f32, lo: f32, hi: f32) -> f32 { life_cap((x - lo) / (hi - lo), 0.0, 1.0) }
+
+// Across the face only, as kalidokit measures lids.
+priv fn track_flat(a: Vec3, b: Vec3) -> f32 { ((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)).sqrt() }
+
+// Three heights over the width.
+priv fn track_ratio(p: [Vec3], k: [u64; 8]) -> f32 {
+    (track_flat(p[k[2]], p[k[5]]) + track_flat(p[k[3]], p[k[6]]) + track_flat(p[k[4]], p[k[7]])) / 3.0 / std.f32.max(1e-9, track_flat(p[k[0]], p[k[1]]))
+}
+
+/// How a filmed head is turned in front of the camera, and the weights of its face by shape name.
+pub fn track_face(points: [Vec3]) -> (Quat, Vec<(str, f32)>) {
+    let bottom = v_scale(v_add(points[397], points[172]), 0.5)
+    let top = v_scale(v_add(points[21], points[251]), 0.5)
+    let turn = track_frame(v_sub(points[21], points[251]), v_sub(top, bottom))
+    let p: Vec<Vec3> = []
+    for q in points { p.push(q_turned(q_back(turn), v_sub(q, top))) }
+    let out: Vec<(str, f32)> = []
+    // the eye at the left of the picture is the person's right one
+    let yaw = turn_yaw(turn)
+    let shut = [0.0f32, 0.0]
+    let eyes: [[u64; 8]; 2] = [[263, 362, 387, 386, 385, 373, 374, 380], [130, 133, 160, 159, 158, 144, 145, 153]]
+    for e in 0..2 { shut[e] = 1.0 - track_remap(track_ratio(p, eyes[e]) / 0.285, 0.35, 0.7) }
+    // an eye turned away from the camera does as the other; two lids that nearly agree do agree, a wink stays
+    if yaw > 0.5 { shut[0] = shut[1] } else if yaw < -0.5 { shut[1] = shut[0] }
+    else if (shut[0] - shut[1]).abs() < 0.8 { let m = std.f32.max(shut[0], shut[1]) * 0.95 + std.f32.min(shut[0], shut[1]) * 0.05; shut = [m, m] }
+    let pupils: [u64; 2] = [473, 468]
+    let gaze = (0.0f32, 0.0f32)
+    for e in 0..2 {
+        let wide = std.f32.max(1e-9, track_flat(p[eyes[e][0]], p[eyes[e][1]]))
+        let mid = v_scale(v_add(p[eyes[e][0]], p[eyes[e][1]]), 0.5)
+        let iris = p[pupils[e]]
+        // an eyeball's radius is some 0.41 of the distance between the corners of the lids
+        gaze.0 += 0.5 * life_cap((mid.x - iris.x) / wide / 0.41, -0.9, 0.9).asin()
+        gaze.1 += 0.5 * life_cap(((iris.z - mid.z) / wide - 0.075) / 0.41, -0.9, 0.9).asin()
+    }
+    let brows: [[u64; 8]; 2] = [[265, 464, 293, 334, 296, 449, 450, 451], [35, 244, 63, 105, 66, 229, 230, 231]]
+    for e in 0..2 {
+        let side = if e == 0 { "Left" } else { "Right" }
+        let open = 1.0 - shut[e]
+        let w = life_gaze(e == 0, gaze.0, gaze.1)
+        let names = ["In", "Out", "Up", "Down"]
+        // under a shut lid there is no pupil to see
+        for k in 0..4 { out.push(("eyeLook${names[k]}$side", w[k] * sstep(0.2, 0.5, open))) }
+        out.push(("eyeBlink$side", shut[e]))
+        out.push(("browOuterUp$side", track_remap(track_ratio(p, brows[e]) / 1.15 - 1.0, 0.07, 0.125)))
+    }
+    out.push(("browInnerUp", (out[5].1 + out[11].1) * 0.3))
+    // mouth: kalidokit's shares of the five vowels, put on ARKit's shapes as speech.blood does
+    let inner = v_len(v_sub(p[133], p[362]))
+    let outer = v_len(v_sub(p[130], p[263]))
+    let open = v_len(v_sub(p[13], p[14])) / std.f32.max(1e-9, inner)
+    let wide = (track_remap(v_len(v_sub(p[61], p[291])) / std.f32.max(1e-9, outer), 0.45, 0.9) - 0.3) * 2.0
+    let y = track_remap(open, 0.17, 0.5)
+    let i = life_cap(track_remap(wide, 0.0, 1.0) * 2.0 * track_remap(y, 0.2, 0.7), 0.0, 1.0)
+    let o = (1.0 - i) * track_remap(y, 0.3, 1.0) * 0.4
+    let narrow = track_remap(-wide, 0.0, 0.6)
+    out.push(("jawOpen", life_cap(track_remap(open, 0.03, 0.75), 0.0, 1.0)))
+    out.push(("mouthFunnel", life_cap(o * 1.5 * narrow, 0.0, 1.0)))
+    out.push(("mouthPucker", life_cap(narrow * (1.0 - y) * 0.9, 0.0, 1.0)))
+    for s in ["Left", "Right"] {
+        out.push(("mouthStretch$s", 0.5 * i))
+        out.push(("mouthSmile$s", life_cap(0.5 * (wide - 0.5), 0.0, 0.5)))
+    }
+    (turn, out)
+}
+
+// An elbow bent by `much` on an arm that lies along `along` at rest.
+priv fn track_hinge(along: Vec3, much: f32) -> Quat {
+    let a = v_norm(along)
+    turn_exp(v_scale(v_norm(v_sub(v3(1.0, 0.0, 0.0), v_scale(a, a.x))), much))
+}
+
+// The turn that lays `along` (rest) on `to`, with the joint after it bending round its own x.
+priv fn track_limb(along: Vec3, to: Vec3, hinge: Vec3, rough: Quat) -> Quat {
+    let plain = q_mul(capture_align(q_turned(rough, along), to), rough)
+    let bent = v_len(hinge)
+    if bent < 0.05 { return plain }
+    let z0 = v_scale(v_norm(along), -1.0)
+    let x0 = v_norm(v_sub(v3(1.0, 0.0, 0.0), v_scale(z0, z0.x)))
+    let z1 = v_scale(v_norm(to), -1.0)
+    let x1 = v_norm(v_sub(hinge, v_scale(z1, v_dot(hinge, z1))))
+    let exact = q_mul(track_frame(x1, z1), q_back(track_frame(x0, z0)))
+    turn_between(plain, exact, sstep(0.05, 0.3, bent))
+}
+
+/// Turn a person's bones as the 33 points of a pose stand, inside the limits. Limbs that are not seen stay as `row` has
+/// them.
+priv fn track_body(rig: Rig, limits: [Limit], mut row: Vec<Quat>, p: [Vec3], seen: [f32]) fails { Err } {
+    let hips = v_scale(v_add(p[23], p[24]), 0.5)
+    let up = v_sub(v_scale(v_add(p[11], p[12]), 0.5), hips)
+    let low = track_frame(v_sub(p[24], p[23]), up)
+    let chest = track_frame(v_sub(p[12], p[11]), up)
+    let pelvis = track_bone(rig, "pelvis")?
+    row[pelvis] = low
+    if pelvis != 0 { row[0] = q_none() }
+    let spine = life_named(rig, "spine")
+    for b in spine { row[b] = q_none() }
+    life_bend(rig, mut row, spine, turn_log(q_mul(chest, q_back(low))))
+    for s in [("_l", 11u64, 23u64), ("_r", 12, 24)] {
+        let a = s.1
+        let l = s.2
+        if seen[a + 4] >= 0.23 && seen[a + 2] >= 0.23 {
+            let arm = track_bone(rig, "upperarm${s.0}")?
+            let fore = track_bone(rig, "lowerarm${s.0}")?
+            let hand = track_bone(rig, "hand${s.0}")?
+            let u = v_sub(p[a + 2], p[a])
+            let f = v_sub(p[a + 4], p[a + 2])
+            let q = track_limb(v_sub(rig.bones[fore].rest, rig.bones[arm].rest), u, v_cross(v_norm(u), v_norm(f)), chest)
+            track_set(rig, limits, mut row, arm, q)
+            let along = v_sub(rig.bones[hand].rest, rig.bones[fore].rest)
+            q = world_turn(rig, row, arm)
+            track_set(rig, limits, mut row, fore, q_mul(capture_align(q_turned(q, along), f), q))
+            // little finger and first finger
+            let g = v_sub(v_scale(v_add(p[a + 6], p[a + 8]), 0.5), p[a + 4])
+            q = world_turn(rig, row, fore)
+            row[hand] = q_none()
+            if v_len(g) > 0.01 { track_set(rig, limits, mut row, hand, q_mul(capture_align(q_turned(q, along), g), q)) }
+        }
+        if seen[l + 2] >= 0.63 && seen[l + 4] >= 0.63 {
+            let thigh = track_bone(rig, "thigh${s.0}")?
+            let calf = track_bone(rig, "calf${s.0}")?
+            let foot = track_bone(rig, "foot${s.0}")?
+            let u = v_sub(p[l + 2], p[l])
+            let c = v_sub(p[l + 4], p[l + 2])
+            track_set(rig, limits, mut row, thigh, track_limb(v_sub(rig.bones[calf].rest, rig.bones[thigh].rest), u, v_cross(v_norm(c), v_norm(u)), low))
+            let q = world_turn(rig, row, thigh)
+            track_set(rig, limits, mut row, calf, q_mul(capture_align(q_turned(q, v_sub(rig.bones[foot].rest, rig.bones[calf].rest)), c), q))
+            // heel and toe
+            let t = v_sub(p[l + 8], p[l + 6])
+            q = world_turn(rig, row, calf)
+            row[foot] = q_none()
+            if v_len(t) > 0.03 { track_set(rig, limits, mut row, foot, q_mul(capture_align(q_turned(q, v3(0.0, 1.0, 0.0)), t), q)) }
+        }
+    }
+}
+
+priv fn track_bone(rig: Rig, name: str) -> u64 fails { Err } { life_bone(rig, name) ?? fail Err { msg: "body landmarks need a person with a bone $name" } }
+
+priv fn track_set(rig: Rig, limits: [Limit], mut row: Vec<Quat>, bone: u64, world: Quat) {
+    let up = rig.bones[bone].parent
+    let p = if up < 0 { q_none() } else { world_turn(rig, row, up.to_u64()) }
+    row[bone] = turn_exp(ik_clamp(turn_log(q_mul(q_back(p), world)), limits[bone]))
+}
+
+/// Landmarks at `LIFE_FPS` laid over `rows`: the body stands on its lower foot, the head turns in front of the body.
+priv fn track_clip(rig: Rig, raw: str, mut rows: Vec<Vec<Quat>>, mut roots: Vec<Vec3>, shapes: [str], mut weights: Vec<Vec<f32>>) fails { Err } {
+    let (fps, frames) = track_read(raw)?
+    let limits = ik_limits(rig)
+    let calm = track_calm(frames)
+    let neck = life_named(rig, "neck")
+    if life_bone(rig, "head") is .Some(h) { neck.push(h) }
+    let feet: Vec<u64> = []
+    for n in ["foot_l", "foot_r"] { if life_bone(rig, n) is .Some(b) { feet.push(b) } }
+    let stood: Vec<Vec3> = []
+    for f in 0..rows.len() {
+        let t = life_cap(f.to_f32() * fps / LIFE_FPS, 0.0, (calm.len() - 1).to_f32())
+        let i = t.to_u64()
+        let a = calm[i]
+        let b = calm[std.num.min(i + 1, calm.len() - 1)]
+        let u = t - i.to_f32()
+        if a.pose.len() > 0 {
+            let p: Vec<Vec3> = []
+            for k in 0..33 { p.push(v_mix(a.pose[k], b.pose[k], u)) }
+            track_body(rig, limits, mut rows[f], p, a.seen)?
+            let (at, _) = ik_stand(rig, rows[f], roots[f])
+            if feet.len() == 2 {
+                // whichever foot is lower carries: it keeps its place on the floor
+                let low = if at[feet[0]].z < at[feet[1]].z { 0 } else { 1 }
+                let want = if stood.len() == 0 { at[feet[low]] } else { stood[low] }
+                roots[f] = v_add(roots[f], v3(want.x - at[feet[low]].x, want.y - at[feet[low]].y, rig.bones[feet[low]].rest.z - at[feet[low]].z))
+                let (now, _) = ik_stand(rig, rows[f], roots[f])
+                stood = [now[feet[0]], now[feet[1]]]
+            }
+        }
+        if a.face.len() > 0 {
+            let p: Vec<Vec3> = []
+            for k in 0..478 { p.push(v_mix(a.face[k], b.face[k], u)) }
+            let (turn, w) = track_face(p)
+            // against the body the clip has, as far as a neck can
+            if neck.len() > 0 {
+                let head = neck[neck.len() - 1]
+                for n in neck { rows[f][n] = q_none() }
+                let d = turn_log(q_mul(turn, q_back(world_turn(rig, rows[f], head))))
+                let far = v_len(d)
+                life_bend(rig, mut rows[f], neck, if far > 1.2 { v_scale(d, 1.2 / far) } else { d })
+            }
+            for x in w { for k in 0..shapes.len() { if shapes[k] == x.0 { weights[f][k] = x.1 } } }
+        }
+    }
+}
+
+// Landmarks tremble. Five neighbours share a pose, three a face, whose blinks are short.
+priv fn track_calm(frames: [TrackFrame]) -> Vec<TrackFrame> {
+    let out: Vec<TrackFrame> = []
+    for i in 0..frames.len() {
+        let now = frames[i].clone()
+        for k in 0..now.pose.len() { now.pose[k] = v3(0.0, 0.0, 0.0) }
+        for k in 0..now.face.len() { now.face[k] = v3(0.0, 0.0, 0.0) }
+        for o in [(-2i64, 0.0625f32, 0.0f32), (-1, 0.25, 0.25), (0, 0.375, 0.5), (1, 0.25, 0.25), (2, 0.0625, 0.0)] {
+            let j = std.num.max(0, std.num.min(frames.len().to_i64() - 1, i.to_i64() + o.0)).to_u64()
+            for k in 0..now.pose.len() { now.pose[k] = v_add(now.pose[k], v_scale(frames[j].pose[k], o.1)) }
+            if o.2 > 0.0 { for k in 0..now.face.len() { now.face[k] = v_add(now.face[k], v_scale(frames[j].face[k], o.2)) } }
+        }
+        out.push(now)
+    }
+    out
+}
+
+// The points of a face that are used, in metres in Blood's axes: lids `shut` 0..1, looking by `gaze`, mouth open by
+// `open` and `wide` metres.
+priv fn track_sample_face(turn: Quat, shut_l: f32, shut_r: f32, gaze: (f32, f32), open: f32, wide: f32) -> Vec<Vec3> {
+    let p: Vec<Vec3> = Vec.filled(478, v3(0.0, 0.09, 0.0))
+    for e in 0..2 {
+        let s: f32 = if e == 0 { -1.0 } else { 1.0 }          // the left eye lies at -x
+        let eye: [u64; 8] = if e == 0 { [263, 362, 387, 386, 385, 373, 374, 380] } else { [130, 133, 160, 159, 158, 144, 145, 153] }
+        let lid = 0.0086 * (1.0 - (if e == 0 { shut_l } else { shut_r }))
+        p[eye[0]] = v3(s * 0.046, 0.075, 0.0)
+        p[eye[1]] = v3(s * 0.018, 0.08, 0.0)
+        for k in 0..3 { let x = s * (0.040 - 0.008 * k.to_f32()); p[eye[2 + k]] = v3(x, 0.085, lid * 0.6); p[eye[5 + k]] = v3(x, 0.085, -lid * 0.4) }
+        let c = v3(s * 0.032, 0.073, 0.0021)
+        p[if e == 0 { 473 } else { 468 }] = v_add(c, v_scale(v3(-gaze.0.sin() * gaze.1.cos(), gaze.0.cos() * gaze.1.cos(), gaze.1.sin()), 0.0115))
+        let brow: [u64; 8] = if e == 0 { [265, 464, 293, 334, 296, 449, 450, 451] } else { [35, 244, 63, 105, 66, 229, 230, 231] }
+        p[brow[0]] = v3(s * 0.05, 0.07, 0.0)
+        p[brow[1]] = v3(s * 0.016, 0.08, 0.0)
+        for k in 0..3 { let x = s * (0.040 - 0.008 * k.to_f32()); p[brow[2 + k]] = v3(x, 0.09, 0.024); p[brow[5 + k]] = v3(x, 0.085, -0.014) }
+    }
+    p[21] = v3(0.07, 0.03, 0.045); p[251] = v3(-0.07, 0.03, 0.045)
+    p[397] = v3(-0.055, 0.03, -0.085); p[172] = v3(0.055, 0.03, -0.085)
+    p[13] = v3(0.0, 0.09, -0.06 + open * 0.3); p[14] = v3(0.0, 0.09, -0.06 - open * 0.7)
+    p[61] = v3(wide * 0.5, 0.08, -0.06); p[291] = v3(-wide * 0.5, 0.08, -0.06)
+    for i in 0..478 { p[i] = q_turned(turn, p[i]) }
+    p
+}
+
+priv fn track_says(w: [(str, f32)], name: str) -> f32 {
+    for x in w { if x.0 == name { return x.1 } }
+    -1.0
+}
+
+test "track: a turned face gives its turn, lids, gaze and mouth, left and right the right way round" {
+    for turn in [v3(0.0, 0.0, 0.0), v3(0.3, 0.0, 0.0), v3(0.0, 0.0, 0.45), v3(-0.2, 0.25, -0.4)] {
+        let q = turn_exp(turn)
+        let (got, w) = track_face(track_sample_face(q, 0.0, 0.0, (0.0, 0.0), 0.0, 0.05))
+        assert v_len(turn_log(q_mul(got, q_back(q)))) < 0.001
+        assert track_says(w, "eyeBlinkLeft") < 0.05 && track_says(w, "eyeBlinkRight") < 0.05 && track_says(w, "jawOpen") < 0.01
+        // looking 0.3 to the own left and down
+        w = track_face(track_sample_face(q, 0.0, 0.0, (0.3, -0.25), 0.0, 0.05)).1
+        assert (track_says(w, "eyeLookOutLeft") * LIFE_ACROSS - (0.3f32).tan()).abs() < 0.06 && track_says(w, "eyeLookInLeft") == 0.0
+        assert (track_says(w, "eyeLookInRight") * LIFE_ACROSS - (0.3f32).tan()).abs() < 0.06 && track_says(w, "eyeLookDownLeft") > 0.3 && track_says(w, "eyeLookUpLeft") == 0.0
+        w = track_face(track_sample_face(q, 1.0, 1.0, (0.0, 0.0), 0.03, 0.05)).1
+        assert track_says(w, "eyeBlinkLeft") > 0.95 && track_says(w, "eyeBlinkRight") > 0.95 && track_says(w, "jawOpen") > 0.6
+    }
+    // a wink of the left eye stays one, a pursed mouth puckers, a wide one stretches
+    let w = track_face(track_sample_face(q_none(), 1.0, 0.0, (0.0, 0.0), 0.0, 0.035)).1
+    assert track_says(w, "eyeBlinkLeft") > 0.95 && track_says(w, "eyeBlinkRight") < 0.05 && track_says(w, "mouthPucker") > 0.4
+    w = track_face(track_sample_face(q_none(), 0.0, 0.0, (0.0, 0.0), 0.012, 0.07)).1
+    assert track_says(w, "mouthPucker") == 0.0 && track_says(w, "mouthStretchLeft") > 0.2
+}
+
+// The 33 points of a rig as it stands.
+priv fn track_sample_pose(rig: Rig, row: [Quat], root: Vec3) -> Vec<Vec3> {
+    let (at, world) = ik_stand(rig, row, root)
+    let p: Vec<Vec3> = Vec.filled(33, at[BONE_HEAD])
+    for s in [(0u64, BONE_UPPERARM_L, BONE_THIGH_L), (1, BONE_UPPERARM_R, BONE_THIGH_R)] {
+        for k in 0..3 { p[11 + s.0 + 2 * k] = at[s.1 + k]; p[23 + s.0 + 2 * k] = at[s.2 + k] }
+        let palm = v_add(at[s.1 + 2], q_turned(world[s.1 + 2], v_scale(v_norm(v_sub(rig.bones[s.1 + 2].rest, rig.bones[s.1 + 1].rest)), 0.09)))
+        p[17 + s.0] = palm; p[19 + s.0] = palm
+        p[29 + s.0] = v_add(at[s.2 + 2], q_turned(world[s.2 + 2], v3(0.0, -0.05, -0.06)))
+        p[31 + s.0] = v_add(at[s.2 + 2], q_turned(world[s.2 + 2], v3(0.0, 0.16, -0.06)))
+    }
+    p
+}
+
+test "track: a body's points give the pose back, unseen limbs keep the clip's, wild points keep the limits" {
+    let rig = perform_rig()?
+    let lim = ik_limits(rig)
+    let seen: Vec<f32> = Vec.filled(33, 1.0)
+    let made = ik_rest(rig)
+    made[BONE_PELVIS] = turn_exp(v3(0.0, 0.0, 0.5))
+    made[BONE_UPPERARM_L] = turn_exp(v3(1.2, 0.3, 0.0))
+    made[BONE_LOWERARM_L] = turn_exp(v3(1.3, 0.0, 0.0))
+    made[BONE_UPPERARM_R] = turn_exp(v3(0.0, -1.1, 0.0))
+    made[BONE_LOWERARM_R] = turn_exp(v3(0.9, 0.0, 0.0))
+    made[BONE_THIGH_L] = turn_exp(v3(1.1, 0.0, 0.0))
+    made[BONE_CALF_L] = turn_exp(v3(-1.4, 0.0, 0.0))
+    let p = track_sample_pose(rig, made, v3(0.0, 0.0, 0.0))
+    let row = ik_rest(rig)
+    track_body(rig, lim, mut row, p, seen)?
+    let (a, _) = ik_stand(rig, made, v3(0.0, 0.0, 0.0))
+    let (b, _) = ik_stand(rig, row, v3(0.0, 0.0, 0.0))
+    for j in [BONE_LOWERARM_L, BONE_HAND_L, BONE_LOWERARM_R, BONE_HAND_R, BONE_CALF_L, BONE_FOOT_L, BONE_FOOT_R] {
+        assert v_len(v_sub(a[j], b[j])) < 0.03
+    }
+    let hidden = seen.clone()
+    hidden[15] = 0.1
+    let kept = ik_rest(rig)
+    kept[BONE_UPPERARM_L] = turn_exp(v3(0.2, 0.0, 0.0))
+    track_body(rig, lim, mut kept, p, hidden)?
+    assert (turn_log(kept[BONE_UPPERARM_L]).x - 0.2).abs() < 0.0001 && v_len(turn_log(kept[BONE_UPPERARM_R])) > 0.9
+    for s in 0..40 {
+        let wild: Vec<Vec3> = []
+        for k in 0..33 { let n = s * 99 + k; wild.push(v3(rnd(n, 1) - 0.5, rnd(n, 2) - 0.5, rnd(n, 3) - 0.5)) }
+        let r = ik_rest(rig)
+        track_body(rig, lim, mut r, wild, seen)?
+        for j in BONE_UPPERARM_L..17 { assert (q_dot(r[j], r[j]) - 1.0).abs() < 0.001 && ik_inside([r[j]], [lim[j]]) }
+    }
+}
+
+priv fn track_json(points: [Vec3], sx: f32, sy: f32) -> str {
+    let out: Vec<str> = []
+    // back to the camera's axes
+    for p in points { out.push("[${-p.x / sx},${-p.z / sy},${-p.y / sx}]") }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn track_refused(raw: str) -> bool {
+    let _ = track_read(raw) catch { Err { .. } => return true }
+    false
+}
+
+test "track: a file of landmarks becomes a clip that stands on its feet" {
+    let rig = perform_rig()?
+    let frames: Vec<str> = []
+    for i in 0..30 {
+        let row = ik_rest(rig)
+        let a = 0.5 * (i.to_f32() * 0.2).sin()
+        row[BONE_THIGH_L] = turn_exp(v3(a, 0.0, 0.0))
+        row[BONE_THIGH_R] = turn_exp(v3(-0.4 * a, 0.0, 0.0))
+        let face = track_sample_face(turn_exp(v3(0.0, 0.0, 0.3)), 0.0, 0.0, (0.0, 0.0), 0.02, 0.05)
+        for k in 0..478 { face[k] = v_add(face[k], v3(-0.3, 0.0, -0.3)) }
+        // the middle frame lost the person
+        frames.push(if i == 15 { "{}" } else { "{\"pose\":${track_json(track_sample_pose(rig, row, v3(0.0, 0.0, 0.0)), 1.0, 1.0)},\"face\":${track_json(face, 1.6, 0.9)}}" })
+    }
+    let raw = "{\"fps\":30,\"size\":[1.6,0.9],\"frames\":[${std.text.join(frames, ",")}]}"
+    let rows = Vec.filled(30, ik_rest(rig))
+    let roots = Vec.filled(30, rig.bones[0].rest)
+    let weights: Vec<Vec<f32>> = Vec.filled(30, [0.0])
+    track_clip(rig, raw, mut rows, mut roots, ["jawOpen"], mut weights)?
+    for f in 0..30 {
+        let (at, world) = ik_stand(rig, rows[f], roots[f])
+        assert (std.f32.min(at[BONE_FOOT_L].z, at[BONE_FOOT_R].z) - rig.bones[BONE_FOOT_L].rest.z).abs() < 0.0001
+        assert (turn_yaw(world[BONE_HEAD]) - 0.3).abs() < 0.02 && weights[f][0] > 0.3
+    }
+    for bad in ["{", "{\"frames\":[]}", "{\"frames\":[{}]}", "{\"frames\":[{\"pose\":[[1,2,3]]}]}", "{\"fps\":0,\"frames\":[{\"pose\":[]}]}"] {
+        assert track_refused(bad)
+    }
+}

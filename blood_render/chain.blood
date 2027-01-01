@@ -1,0 +1,209 @@
+// Chains with a limit at every joint, for spines, necks and tails: FABRIK, one implementation from two repos.
+//
+// TheComet/ik at c472230, MIT, Copyright (c) 2017 Alex Murray, src/solver/FABRIK/solver_FABRIK.c: pass from the tip to
+// the base and back, and its plan (left commented out there) to apply limits on turns carried from the base.
+// lo-th/fullik at 08854fb, MIT, Copyright (c) lo-th and three.js authors, src/core/Chain3D.js: a cone per joint,
+// keep the best pass, stop when nothing changes.
+// Changed: a cone stands round the direction the bone has at rest against its parent, not round its parent's own
+// direction, so a curved neck keeps its curve. A chain in line with its goal is nudged sideways, both repos lock there.
+// Left out: branching trees of chains and hinges, which ik.blood does.
+namespace blood_render
+
+priv const CHAIN_CONE: f32 = 0.61       // 35 degrees
+
+// The bones from under the root, or from the last fork of bones of other names, to `tip`. A head hangs on the spine,
+// a tail on the root.
+priv fn chain_bones(rig: Rig, tip: u64) -> Vec<u64> {
+    let up: Vec<u64> = []
+    let j = tip.to_i32()
+    while j >= 0 && (rig.bones[j.to_u64()].parent >= 0 || up.len() == 0) { up.push(j.to_u64()); j = rig.bones[j.to_u64()].parent }
+    let out: Vec<u64> = []
+    for k in 0..up.len() { out.push(up[up.len() - 1 - k]) }
+    out
+}
+
+// Turn the chain's bones so that their joints follow `at`, each within `cone` of its rest direction. Gives the joints.
+priv fn chain_lay(rig: Rig, bones: [u64], end: Vec3, base: Vec3, over: Quat, first: [Quat], cones: [f32], at: [Vec3], mut turns: Vec<Quat>) -> Vec<Vec3> {
+    let out: Vec<Vec3> = [base]
+    let above = over
+    for i in 0..bones.len() {
+        let j = bones[i]
+        let along = if i + 1 < bones.len() { v_sub(rig.bones[bones[i + 1]].rest, rig.bones[j].rest) } else { end }
+        // the bone as the clip has it, then the least turn that points it at the next joint
+        let now = q_mul(above, first[j])
+        let want = v_sub(at[i + 1], out[i])
+        let world = q_mul(capture_align(q_turned(now, along), if v_len(want) < 0.000001 { q_turned(now, along) } else { want }), now)
+        let axis = v_norm(q_turned(above, along))
+        let dir = v_norm(q_turned(world, along))
+        let off = std.f32.atan2(v_len(v_cross(axis, dir)), v_dot(axis, dir))
+        if off > cones[i] {
+            let side = v_cross(axis, dir)
+            if v_len(side) < 0.00001 { side = v_cross(axis, if axis.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }) }
+            world = q_mul(turn_exp(v_scale(v_norm(side), cones[i] - off)), world)
+        }
+        turns[j] = q_unit(q_mul(q_back(above), world))
+        out.push(v_add(out[i], q_turned(world, along)))
+        above = world
+    }
+    out
+}
+
+/// Bend the chain that ends in bone `tip` until the point `end` (from the bone's joint, at rest) is at `goal`, no joint
+/// more than `cone` radians from its rest direction, or from where `turns` already has it. Gives the turns and the miss.
+pub fn chain_reach(rig: Rig, turns: [Quat], root: Vec3, tip: u64, end: Vec3, goal: Vec3, cone: f32) -> (Vec<Quat>, f32) {
+    let bones = chain_bones(rig, tip)
+    let (at, world) = ik_stand(rig, turns, root)
+    let up = rig.bones[bones[0]].parent
+    let over = if up < 0 { q_none() } else { world[up.to_u64()] }
+    let base = at[bones[0]]
+    let n = bones.len()
+    let long: Vec<f32> = []
+    let cones: Vec<f32> = []
+    let p: Vec<Vec3> = []
+    for i in 0..n {
+        let along = if i + 1 < n { v_sub(rig.bones[bones[i + 1]].rest, rig.bones[bones[i]].rest) } else { end }
+        long.push(v_len(along))
+        let q = turns[bones[i]]
+        let d = v_norm(q_turned(q, along))
+        let a = v_norm(along)
+        cones.push(std.f32.max(cone, std.f32.atan2(v_len(v_cross(a, d)), v_dot(a, d))))
+        p.push(at[bones[i]])
+    }
+    p.push(v_add(at[tip], q_turned(world[tip], end)))
+    let face: Vec<Quat> = []
+    for j in bones { face.push(world[j]) }
+    let best = turns.to_vec()
+    let miss = v_len(v_sub(p[n], goal))
+    let last = miss
+    let stuck: u64 = 0
+    let quiet: u64 = 0      // passes that brought nothing
+    for round in 0..240 {
+        if miss < 0.00005 { break }
+        // tip to base; a bone keeps the next one inside its cone, as fullik does on its way back
+        p[n] = goal
+        let out_way = v3(0.0, 0.0, 0.0)
+        for k in 0..n {
+            let i = n - 1 - k
+            let j = bones[i]
+            let along = if i + 1 < n { v_sub(rig.bones[bones[i + 1]].rest, rig.bones[j].rest) } else { end }
+            let d = v_sub(p[i + 1], p[i])
+            let have = q_turned(face[i], along)
+            let w = q_mul(capture_align(have, if v_len(d) < 0.000001 { have } else { d }), face[i])
+            if k > 0 {
+                let next = if i + 2 < n { v_sub(rig.bones[bones[i + 2]].rest, rig.bones[bones[i + 1]].rest) } else { end }
+                let axis = v_norm(q_turned(w, next))
+                let side = v_cross(axis, out_way)
+                let off = std.f32.atan2(v_len(side), v_dot(axis, out_way))
+                if off > cones[i + 1] && v_len(side) > 0.00001 { w = q_mul(turn_exp(v_scale(v_norm(side), off - cones[i + 1])), w) }
+            }
+            out_way = v_norm(q_turned(w, along))
+            p[i] = v_sub(p[i + 1], v_scale(out_way, long[i]))
+        }
+        // base to tip, with the limits
+        let t = turns.to_vec()
+        p = chain_lay(rig, bones, end, base, over, turns, cones, p, mut t)
+        let (_, now) = ik_stand(rig, t, root)
+        for i in 0..n { face[i] = now[bones[i]] }
+        let off = v_len(v_sub(p[n], goal))
+        quiet += 1
+        if off < miss * 0.98 { quiet = 0 }
+        if off < miss { miss = off; best = t }
+        if quiet > 12 || (off - last).abs() < 0.00001 + off * 0.0005 {
+            quiet = 0
+            // no way on along this line: bow the chain to one side after another, less each time
+            stuck += 1
+            if stuck > 30 { break }
+            // joint by joint from the tip, each turned at the goal: gets out of most places where the passes lock
+            if stuck % 2 == 1 {
+                let (a, w) = ik_stand(rig, best, root)
+                for i in 0..n { p[i] = a[bones[i]] }
+                p[n] = v_add(a[tip], q_turned(w[tip], end))
+                for _ in 0..8 { for k in 0..n {
+                    let i = n - 1 - k
+                    let from = v_sub(p[n], p[i])
+                    let to = v_sub(goal, p[i])
+                    if v_len(from) < 0.00001 || v_len(to) < 0.00001 { continue }
+                    let q = capture_align(from, to)
+                    for m in (i + 1)..(n + 1) { p[m] = v_add(p[i], q_turned(q, v_sub(p[m], p[i]))) }
+                    let u = turns.to_vec()
+                    p = chain_lay(rig, bones, end, base, over, turns, cones, p, mut u)
+                    let d = v_len(v_sub(p[n], goal))
+                    if d < miss { miss = d; best = u.clone() }
+                } }
+                continue
+            }
+            let line = v_norm(v_sub(goal, base))
+            let side = v_norm(v_cross(line, if line.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }))
+            side = q_turned(turn_exp(v_scale(line, stuck.to_f32() * 2.4)), side)
+            let much = 0.6 / (1.0 + 0.5 * stuck.to_f32())
+            for i in 1..n { p[i] = v_add(p[i], v_scale(side, much * long[i])) }
+        }
+        last = off
+    }
+    (best, miss)
+}
+
+// A tail or neck of `n` bones of 0.1 m along +X, each `curve` radians up from the one before.
+priv fn chain_rig(n: u64, curve: f32) -> Rig {
+    let r = Rig { names: ["root"], bones: [Bone { parent: -1, rest: v3(0.0, 0.0, 1.0) }], held: [] }
+    let p = v3(0.1, 0.0, 1.0)
+    for i in 0..n {
+        r.names.push("c$i")
+        r.bones.push(Bone { parent: i.to_i32(), rest: p })
+        let a = curve * i.to_f32()
+        p = v_add(p, v3(0.1 * a.cos(), 0.0, 0.1 * a.sin()))
+    }
+    r
+}
+
+priv fn chain_within(r: Rig, turns: [Quat], end: Vec3, cone: f32) -> bool {
+    for j in 1..r.bones.len() {
+        let along = if j + 1 < r.bones.len() { v_sub(r.bones[j + 1].rest, r.bones[j].rest) } else { end }
+        let d = q_turned(turns[j], along)
+        if std.f32.atan2(v_len(v_cross(along, d)), v_dot(along, d)) > cone + 0.001 { return false }
+    }
+    true
+}
+
+test "chain: straight and curved chains reach goals inside their cones and keep their lengths" {
+    let slack: u64 = 0
+    for curve in [0.0f32, 0.25] {
+        let r = chain_rig(6, curve)
+        let end = v3(0.1 * (curve * 5.0).cos(), 0.0, 0.1 * (curve * 5.0).sin())
+        // poses made inside the limits give goals that can surely be reached
+        for s in 0..200 {
+            let made = ik_rest(r)
+            for j in 1..7 { made[j] = turn_exp(v3((rnd(s * 7 + j, 1) - 0.5) * 0.3, (rnd(s * 7 + j, 2) - 0.5) * 0.7, (rnd(s * 7 + j, 3) - 0.5) * 0.7)) }
+            let (at, world) = ik_stand(r, made, r.bones[0].rest)
+            let goal = v_add(at[6], q_turned(world[6], end))
+            let got = chain_reach(r, ik_rest(r), r.bones[0].rest, 6, end, goal, CHAIN_CONE)
+            if got.1 > 0.001 { slack += 1 }
+            assert got.1 < 0.005
+            assert chain_within(r, got.0, end, CHAIN_CONE)
+            let (p, w) = ik_stand(r, got.0, r.bones[0].rest)
+            assert v_len(v_sub(v_add(p[6], q_turned(w[6], end)), goal)) < 0.005
+        }
+    }
+    assert slack <= 4       // of 400 more than a millimetre off
+}
+
+test "chain: goals out of reach, behind, in line and at the base end in a sane pose" {
+    let r = chain_rig(6, 0.0)
+    let end = v3(0.1, 0.0, 0.0)
+    let root = r.bones[0].rest
+    let far = chain_reach(r, ik_rest(r), root, 6, end, v3(0.1, 5.0, 1.0), CHAIN_CONE)
+    assert chain_within(r, far.0, end, CHAIN_CONE)
+    // the best six joints of 35 degrees can do is a bow that soon points at it
+    assert far.1 < 5.0 - 0.40 && far.1 > 4.39
+    let behind = chain_reach(r, ik_rest(r), root, 6, end, v3(-3.0, 0.0, 1.0), CHAIN_CONE)
+    assert chain_within(r, behind.0, end, CHAIN_CONE) && behind.1 < 3.7
+    // straight ahead but nearer than the chain is long: it has to buckle
+    let near = chain_reach(r, ik_rest(r), root, 6, end, v3(0.55, 0.0, 1.0), CHAIN_CONE)
+    assert chain_within(r, near.0, end, CHAIN_CONE) && near.1 < 0.001
+    let at_base = chain_reach(r, ik_rest(r), root, 6, end, v3(0.1, 0.0, 1.0), CHAIN_CONE)
+    assert chain_within(r, at_base.0, end, CHAIN_CONE)
+    for q in at_base.0 { assert (q_dot(q, q) - 1.0).abs() < 0.001 }
+    // a goal where the tip already is moves nothing
+    let still = chain_reach(r, ik_rest(r), root, 6, end, v3(0.7, 0.0, 1.0), CHAIN_CONE)
+    for q in still.0 { assert v_len(turn_log(q)) < 0.0001 }
+}
