@@ -39,6 +39,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  validate <file.json> [--json] | validate file.gltf | validate --samples Models\n")?
     std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..96 (fox)] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
     std.sys.Stdio.write_out("  motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\n  flip reference.png test.png heatmap.png\n")?
+    std.sys.Stdio.write_out("  ${blood_render.MESH_USE}\n")?
     std.sys.Stdio.write_out("  apply <file.json> <patch.json> [--no-render] [--json]\n")?
     std.sys.Stdio.write_out("  edit <file.json>   (interactive REPL session)\n")?
 }

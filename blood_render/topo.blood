@@ -169,6 +169,28 @@ pub fn topo_joined(t: Topo, a: u32, b: u32) -> bool {
     false
 }
 
+/// The half-edge from `a` to `b`, or NO_HALF.
+pub fn topo_find(t: Topo, a: u32, b: u32) -> u32 {
+    let h = t.out[a.to_u64()]
+    if h == NO_HALF { return NO_HALF }
+    let at = h
+    while true {
+        if topo_to(t, at) == b { return at }
+        let o = t.opp[at.to_u64()]
+        if o == NO_HALF { break }
+        at = topo_next(o)
+        if at == h { return NO_HALF }
+    }
+    at = h
+    while true {
+        let o = t.opp[topo_prev(at).to_u64()]
+        if o == NO_HALF { return NO_HALF }
+        at = o
+        if topo_to(t, at) == b { return at }
+    }
+    NO_HALF
+}
+
 /// Cut the edge of `h` at place `p`. Both triangles beside it become two. Gives the new point.
 /// The edge from the start of `h` to the new point keeps the number `h`.
 pub fn topo_split(mut t: Topo, h: u32, p: Vec3) -> u32 {

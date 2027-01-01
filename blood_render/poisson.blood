@@ -1,0 +1,264 @@
+namespace blood_render
+
+// One closed surface from points that know which way is out.
+//
+// Ported from PoissonRecon, github.com/mkazhdan/PoissonRecon at e4e4698 (Src/Reconstructors.h and the parts of FEMTree it
+// calls), MIT licence, Copyright (c) 2015 mkazhdan. Kept: the screened Poisson equation (the field whose slope best
+// matches the normals, held to one half at the points), points weighted by the surface each stands for, normals spread
+// wider where points are sparse, a solution carried from coarse to fine, no slope across the rim of the box, the level
+// taken as the mean at the points.
+// Changed: one even grid in place of an octree, so detail is limited by the grid (128 cells is about 2 million nodes)
+// and not by the points. Left out: trimming where points are missing, colours, envelopes, and running in parts.
+
+/// A surface through `pos` with outward normals `nrm`, on a grid `cells` wide along the longest side. Gaps are closed.
+pub fn points_surface(pos: [Vec3], nrm: [Vec3], cells: u64) -> Topo {
+    let empty = topo_of([], [])
+    if pos.len() == 0 { return empty }
+    let lo = pos[0]
+    let hi = lo
+    for p in pos {
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    }
+    let size = v_sub(hi, lo)
+    let long = std.f32.max(size.x, std.f32.max(size.y, size.z))
+    if long <= 0.0 { return empty }
+    let rough: Option<Field> = .None
+    // each grid starts from the answer of the one before
+    let n = cells
+    let steps: Vec<u64> = [n]
+    while n > 24 { n = n / 2; steps.push(n) }
+    for i in 0..steps.len() {
+        let step = long * 1.1 / steps[steps.len() - 1 - i].to_f32()
+        rough = .Some(poisson_field(pos, nrm, lo, hi, step, rough))
+    }
+    let .Some(f) = rough else { return empty }
+    field_surface(f, 0.0)
+}
+
+/// Points that share a cell, as one.
+priv struct Sample { p: Vec3, n: Vec3, count: f32 }
+
+/// Shares of the eight nodes round a place given in cells.
+@inline
+priv fn eight(g: Vec3, n: [u64; 3]) -> (u64, u64, u64, Vec3) {
+    let x = std.num.min(std.f32.max(0.0, g.x).to_u64(), n[0] - 2)
+    let y = std.num.min(std.f32.max(0.0, g.y).to_u64(), n[1] - 2)
+    let z = std.num.min(std.f32.max(0.0, g.z).to_u64(), n[2] - 2)
+    (x, y, z, v3(std.f32.clamp(g.x - x.to_f32(), 0.0, 1.0), std.f32.clamp(g.y - y.to_f32(), 0.0, 1.0), std.f32.clamp(g.z - z.to_f32(), 0.0, 1.0)))
+}
+
+@inline
+priv fn eight_share(t: Vec3, m: u64) -> f32 { (if m & 1 != 0 { t.x } else { 1.0 - t.x }) * (if m & 2 != 0 { t.y } else { 1.0 - t.y }) * (if m & 4 != 0 { t.z } else { 1.0 - t.z }) }
+
+/// The field on a grid of `step`: below zero inside. Its values are not distances, only its zero is a surface.
+priv fn poisson_field(pos: [Vec3], nrm: [Vec3], lo: Vec3, hi: Vec3, step: f32, rough: Option<Field>) -> Field {
+    // room for the coarsest spreading on all sides
+    let mid = v_scale(v_add(lo, hi), 0.5)
+    let half = v_scale(v_sub(hi, lo), 0.55 / step)
+    let n: [u64; 3] = [half.x.ceil().to_u64() * 2 + 7, half.y.ceil().to_u64() * 2 + 7, half.z.ceil().to_u64() * 2 + 7]
+    let origin = v_sub(mid, v_scale(v3((n[0] - 1).to_f32(), (n[1] - 1).to_f32(), (n[2] - 1).to_f32()), step * 0.5))
+    let all = n[0] * n[1] * n[2]
+    let skip: [u64; 3] = [1, n[0], n[0] * n[1]]
+
+    let cell: Map<u64, u64> = Map.new<u64, u64>()
+    let s: Vec<Sample> = []
+    for i in 0..pos.len() {
+        let l = v_len(nrm[i])
+        if !(l > 0.0) { continue }
+        let g = v_scale(v_sub(pos[i], origin), 1.0 / step)
+        let e = eight(g, n)
+        let key = e.0 + e.1 * skip[1] + e.2 * skip[2]
+        let at = cell.lookup(key) ?? s.len()
+        if at == s.len() { cell.insert(key, at); s.push(Sample { p: v3(0.0, 0.0, 0.0), n: v3(0.0, 0.0, 0.0), count: 0.0 }) }
+        s[at] = Sample { p: v_add(s[at].p, g), n: v_add(s[at].n, v_scale(nrm[i], 1.0 / l)), count: s[at].count + 1.0 }
+    }
+    for i in 0..s.len() {
+        let l = v_len(s[i].n)
+        s[i] = Sample { p: v_scale(s[i].p, 1.0 / s[i].count), n: if l > 1e-6 { v_scale(s[i].n, 1.0 / l) } else { v3(0.0, 0.0, 0.0) }, count: s[i].count }
+    }
+
+    // points per cell on ever coarser grids; each point uses the finest that holds enough of them
+    let grids: Vec<[u64; 3]> = []
+    let slope: Vec<Vec<Vec3>> = []
+    let area: Vec<f32> = Vec.filled(s.len(), 0.0)
+    let level: Vec<u64> = Vec.filled(s.len(), std.u64.MAX)
+    let wide: f32 = 1.0
+    for l in 0u64..6 {
+        let m: [u64; 3] = [0, 0, 0]
+        for k in 0..3 { m[k] = ((n[k] - 1).to_f32() / wide).ceil().to_u64() + 1; if m[k] < 2 { m[k] = 2 } }
+        let count: Vec<f32> = Vec.filled(m[0] * m[1] * m[2], 0.0)
+        for a in s {
+            let e = eight(v_scale(a.p, 1.0 / wide), m)
+            for c in 0u64..8 { count[e.0 + (c & 1) + m[0] * (e.1 + ((c >> 1) & 1) + m[1] * (e.2 + (c >> 2)))] += eight_share(e.3, c) * a.count }
+        }
+        let field: Vec<Vec3> = Vec.filled(count.len(), v3(0.0, 0.0, 0.0))
+        for i in 0..s.len() {
+            if level[i] != std.u64.MAX { continue }
+            let e = eight(v_scale(s[i].p, 1.0 / wide), m)
+            let here: f32 = 0.0
+            for c in 0u64..8 { here += eight_share(e.3, c) * count[e.0 + (c & 1) + m[0] * (e.1 + ((c >> 1) & 1) + m[1] * (e.2 + (c >> 2)))] }
+            if here < 1.5 && l < 5 { continue }
+            level[i] = l
+            // on a flat patch with r points a cell, `here` is 2/3 r on average: the surface one point stands for, in cells
+            let part = s[i].count * 0.6667 / std.f32.max(here, 0.3)
+            area[i] = part * wide * wide
+            for c in 0u64..8 {
+                let at = e.0 + (c & 1) + m[0] * (e.1 + ((c >> 1) & 1) + m[1] * (e.2 + (c >> 2)))
+                field[at] = v_sub(field[at], v_scale(s[i].n, part * eight_share(e.3, c)))
+            }
+        }
+        grids.push(m)
+        slope.push(field)
+        wide = wide * 2.0
+    }
+    // all onto the finest grid: a slope a cell of twice the width is half as steep
+    for l in 0u64..5 {
+        let from = 4 - l
+        let m = grids[from]
+        let big = grids[from + 1]
+        for z in 0..m[2] { for y in 0..m[1] { for x in 0..m[0] {
+            let e = eight(v3(x.to_f32() * 0.5, y.to_f32() * 0.5, z.to_f32() * 0.5), big)
+            let sum = v3(0.0, 0.0, 0.0)
+            for c in 0u64..8 { sum = v_add(sum, v_scale(slope[from + 1][e.0 + (c & 1) + big[0] * (e.1 + ((c >> 1) & 1) + big[1] * (e.2 + (c >> 2)))], eight_share(e.3, c))) }
+            let at = x + m[0] * (y + m[1] * z)
+            slope[from][at] = v_add(slope[from][at], v_scale(sum, 0.5))
+        } } }
+    }
+
+    // least squares: slopes along all grid edges, and one half at the points
+    let b: Vec<f64> = Vec.filled(all, 0.0)
+    let scale: Vec<f64> = Vec.filled(all, 0.0)
+    for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] {
+        let i = x + n[0] * (y + n[1] * z)
+        for k in 0..3 {
+            if (if k == 0 { x } else if k == 1 { y } else { z }) + 1 == n[k] { continue }
+            let j = i + skip[k]
+            let want = 0.5 * (axis64(slope[0][i], k) + axis64(slope[0][j], k))
+            b[i] -= want
+            b[j] += want
+            scale[i] += 1.0
+            scale[j] += 1.0
+        }
+    } } }
+    let pull: Vec<(u64, Vec3, f64)> = []
+    for i in 0..s.len() {
+        let e = eight(s[i].p, n)
+        let at = e.0 + e.1 * skip[1] + e.2 * skip[2]
+        let w = 2.0 * area[i].to_f64()
+        pull.push((at, e.3, w))
+        for c in 0u64..8 {
+            let g = eight_share(e.3, c).to_f64()
+            let j = at + (c & 1) + ((c >> 1) & 1) * skip[1] + (c >> 2) * skip[2]
+            b[j] += 0.5 * w * g
+            scale[j] += w * g * g
+        }
+    }
+    let x: Vec<f64> = Vec.filled(all, 0.0)
+    if rough is .Some(r) {
+        for z in 0..n[2] { for y in 0..n[1] { for c in 0..n[0] {
+            let p = v_scale(v_sub(v_add(origin, v_scale(v3(c.to_f32(), y.to_f32(), z.to_f32()), step)), r.lo), 1.0 / r.step)
+            let e = eight(p, [r.nx, r.ny, r.nz])
+            let sum: f32 = 0.0
+            for m in 0u64..8 { sum += eight_share(e.3, m) * r.d[e.0 + (m & 1) + r.nx * (e.1 + ((m >> 1) & 1) + r.ny * (e.2 + (m >> 2)))] }
+            x[c + n[0] * (y + n[1] * z)] = 0.5 - (sum / r.step).to_f64()
+        } } }
+    }
+    let _ = solve_even(b, scale, Vec.filled(all, true), mut x, 600, 1e-4, { v, mut out =>
+        for i in 0..all { out[i] = 0.0 }
+        for z in 0..n[2] { for y in 0..n[1] {
+            let row = n[0] * (y + n[1] * z)
+            for c in 0..n[0] {
+                let i = row + c
+                if c + 1 < n[0] { let d = v[i + 1] - v[i]; out[i] -= d; out[i + 1] += d }
+                if y + 1 < n[1] { let d = v[i + skip[1]] - v[i]; out[i] -= d; out[i + skip[1]] += d }
+                if z + 1 < n[2] { let d = v[i + skip[2]] - v[i]; out[i] -= d; out[i + skip[2]] += d }
+            }
+        } }
+        for q in pull {
+            let sum: f64 = 0.0
+            for c in 0u64..8 { sum += eight_share(q.1, c).to_f64() * v[q.0 + (c & 1) + ((c >> 1) & 1) * skip[1] + (c >> 2) * skip[2]] }
+            for c in 0u64..8 { out[q.0 + (c & 1) + ((c >> 1) & 1) * skip[1] + (c >> 2) * skip[2]] += q.2 * sum * eight_share(q.1, c).to_f64() }
+        }
+    })
+
+    // the level at the points
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    for i in 0..s.len() {
+        let here: f64 = 0.0
+        for c in 0u64..8 { here += eight_share(pull[i].1, c).to_f64() * x[pull[i].0 + (c & 1) + ((c >> 1) & 1) * skip[1] + (c >> 2) * skip[2]] }
+        sum += here * s[i].count.to_f64()
+        weight += s[i].count.to_f64()
+    }
+    let iso = sum / std.f64.max(weight, 1.0)
+    Field { lo: origin, step, nx: n[0], ny: n[1], nz: n[2], d: [((iso - v) * step.to_f64()).to_f32() for v in x] }
+}
+
+/// Points spread evenly over a mesh, `gap` apart, with the directions of their faces.
+pub fn mesh_points(t: Topo, gap: f32) -> (Vec<Vec3>, Vec<Vec3>) {
+    let pos: Vec<Vec3> = []
+    let nrm: Vec<Vec3> = []
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        let n = topo_area2(t, f)
+        let l = len64(n).to_f32()
+        if l <= 0.0 { continue }
+        let a = t.pos[t.v[f * 3].to_u64()]
+        let u = v_sub(t.pos[t.v[f * 3 + 1].to_u64()], a)
+        let v = v_sub(t.pos[t.v[f * 3 + 2].to_u64()], a)
+        let k = std.f32.max(1.0, std.f32.max(v_len(u), std.f32.max(v_len(v), v_len(v_sub(u, v)))) / gap).ceil().to_u64()
+        for i in 0..k { for j in 0..(k - i) {
+            // the middles of the k by k small triangles, both ways up
+            for up in [1.0f32, 2.0] {
+                if up == 2.0 && i + j + 1 >= k { continue }
+                pos.push(v_add(a, v_add(v_scale(u, (i.to_f32() + up / 3.0) / k.to_f32()), v_scale(v, (j.to_f32() + up / 3.0) / k.to_f32()))))
+                nrm.push(v_scale(n, 1.0 / l))
+            }
+        } }
+    }
+    (pos, nrm)
+}
+
+test "a surface through uneven, rough points on a ball closes the gap between them" {
+    let pos: Vec<Vec3> = []
+    let nrm: Vec<Vec3> = []
+    let seed: u64 = 5
+    let roll: fn(mut u64) -> f32 = { mut s => s = s * 48271 % 2147483647; (s % 100000).to_f32() / 100000.0 }
+    while pos.len() < 4000 {
+        let z = 1.0 - 2.0 * roll(mut seed)
+        let a = 6.2831853 * roll(mut seed)
+        let keep = roll(mut seed)
+        let off = 1.0 + 0.01 * (roll(mut seed) - 0.5)
+        let r = (1.0 - z * z).sqrt()
+        // six times as many points on one half, and none in a patch 0.5 wide
+        if a < 3.14159 && keep > 0.16 { continue }
+        let n = v3(r * a.cos(), r * a.sin(), z)
+        if v_len(v_sub(n, v3(0.0, -1.0, 0.0))) < 0.25 { continue }
+        pos.push(v_scale(n, off))
+        nrm.push(n)
+    }
+    let t = points_surface(pos, nrm, 48)
+    let c = topo_count(t)
+    assert topo_fault(t) == "" && c.borders == 0 && c.euler == 2 && c.parts == 1
+    let worst: f32 = 0.0
+    let mean: f32 = 0.0
+    for p in t.pos { let off = (v_len(p) - 1.0).abs(); worst = std.f32.max(worst, off); mean += off / t.pos.len().to_f32() }
+    assert mean < 0.006 && worst < 0.04
+    assert (topo_volume(t) / 4.18879 - 1.0).abs() < 0.015
+}
+
+test "a surface through points keeps a handle and a hollow corner, and joins loose parts" {
+    let b = topo_test_torus(1.0, 0.35, 50, 24)
+    let was = topo_of(b.0, b.1)
+    let p = mesh_points(was, 0.05)
+    let t = points_surface(p.0, p.1, 64)
+    let c = topo_count(t)
+    assert c.borders == 0 && c.euler == 0 && c.parts == 1 && topo_far(t, was) < 0.02
+    assert (topo_volume(t) / topo_volume(was) - 1.0).abs() < 0.02
+    let e = topo_test_ell()
+    let ell = topo_of(e.0, e.1)
+    let q = mesh_points(ell, 0.05)
+    let u = points_surface(q.0, q.1, 64)
+    assert topo_count(u).euler == 2 && topo_far(u, ell) < 0.06 && (topo_volume(u) / 3.0 - 1.0).abs() < 0.02
+}
