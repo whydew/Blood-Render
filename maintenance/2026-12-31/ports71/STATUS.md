@@ -15,7 +15,9 @@ Branch t3/port-71-repos, stacked on t3/find-renderer-repos-additions (PR #21). T
 | 2 | buildings (after props) | straight-skeleton, WaveFunctionCollapse, DeBroglie, MarkovJunior, procthor, building_tools, streets-gl, Elements | running |
 | 2 | cloth (any time) | Gaia, ipc-toolkit, freesewing, avbd-demo3d, box3d | running |
 
-## To do at integration
+## Integration
+
+Draft [PR #29](https://github.com/whydew/Blood-Render/pull/29) stacks on #21. The first five package guides are indexed in `blood_render/PORTS.md`.
 
 - Resumed the five Wilsonart checkouts after the account limit. The old PC lacks Blood, so the Windows toolchain runs the checks.
 - Reduced speech jaw and closure weights. All 134 renderer tests pass uncached. Fitted Maya before and after in `assets/pr/t3/port-71-repos/speech.jpg` (D to A, 0.2, 0.7 and 0.9 s).

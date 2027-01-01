@@ -1,6 +1,18 @@
 # Repos worth porting to Blood
 
-The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports. [REPOS.md](REPOS.md) ranks 100 more that are not covered here.
+The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports. [REPOS.md](REPOS.md) records the original ranking of 100 candidates. The [integration log](../maintenance/2026-12-31/ports71/STATUS.md) tracks the 71 selected for Blood.
+
+## Ranked ports
+
+Each package links to its upstream revisions, command examples, tests and remaining limits.
+
+| Package | Where to start |
+|---|---|
+| [Meshes](../maintenance/2026-12-31/ports71/meshes.md) | Use `mesh fill` for holes or `mesh fuse` for overlapping shells. Remove fur before fusing. |
+| [Props](../maintenance/2026-12-31/ports71/props.md) | Cut a concave solid with `boolean`, then bend it with `deform` or split it with `fracture`. |
+| [Outdoors](../maintenance/2026-12-31/ports71/outdoors.md) | Build terrain first so grass and plants can follow its height and avoid streams. |
+| [Animation](../maintenance/2026-12-31/ports71/animation.md) | Use `act` on a rigged glTF and inspect the result with `clip-sheet`. Speech needs face shapes. |
+| [Rendering](../maintenance/2026-12-31/ports71/rendering.md) | Set the finish with Place's `surface` and compare it under the same lighting with `look`. |
 
 ## PBR material libraries
 
