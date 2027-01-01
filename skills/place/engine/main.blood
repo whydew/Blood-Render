@@ -46,6 +46,9 @@ const HELP: str = """
     place mix <scene.txt> <view> <out.png> <a.film>=r,g,b <b.film>=r,g,b ... [pair=1] [grid=1]     lamps tried without tracing: one film for each lamp, shot with the other lamps and the sky off, each times a colour factor. Tone comes from the scene. A stuff that glows is in every film: `gain all <stuff>!=0,0,0` in all scenes but one
     place metres <scene.txt> <view> <px,py> ... [x=|y=|z=<metres>] [own=<piece>]     pixels of the photograph to metres, and how far apart they are
           with a plane, x=, y= or z=: where they meet it, no model needed. Without: where they meet our model. own: in that piece's own axes, chair#2 is the second chair
+    place points <scene.txt> <view> <points.txt> [now=<picture>] [light=<k or r,g,b>] [<stuff>=<k or r,g,b> ...] [mark=<out.png>]     colours at named points, before any light or paint is changed
+          points.txt, one a line: <name> <px,py> [is=<part of piece/stuff>] [want=r,g,b], pixels of the photograph; without want its own colour. now: our picture of the same view, from Unreal too if it uses this tone curve
+          says what stands at each point, and what its light must be multiplied by. light and stuffs: times what they are now; prints the colour to expect. mark: the photograph with the points numbered
     place pixels <scene.txt> <view> <x,y,z> ... [own=<piece>]     metres to pixels of the photograph
     place check <piece.pm>                   inside-out, broken and loose parts of one piece. Fails when it is not fit to share
     place clash <scene.txt> <folder> [only=<name>] [with=<file.pm>] [accept=<file>] [tol=5] [pics=12]
@@ -165,6 +168,7 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
         "look" => { if a.len() < 3 { fail place.Err { msg: "look <piece.pm> <out.png>" } }; look(a)? }
         "shot" => { if a.len() < 4 { fail place.Err { msg: "shot <scene.txt> <view> <out.png>" } }; shot(a)? }
         "metres" => { if a.len() < 4 { fail place.Err { msg: "metres <scene.txt> <view> <px,py> ..." } }; to_metres(a)? }
+        "points" => { if a.len() < 4 { fail place.Err { msg: "points <scene.txt> <view> <points.txt> [now=<picture>]" } }; points(a)? }
         "pixels" => { if a.len() < 4 { fail place.Err { msg: "pixels <scene.txt> <view> <x,y,z> ..." } }; to_pixels(a)? }
         "mix" => { if a.len() < 5 { fail place.Err { msg: "mix <scene.txt> <view> <out.png> <a.film>=r,g,b <b.film>=r,g,b .. [pair=1] [grid=1]" } }; mixed(a)? }
         "clash" => { if a.len() < 3 { fail place.Err { msg: "clash <scene.txt> <folder>" } }; clashes(a)? }
@@ -282,6 +286,67 @@ fn to_metres(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fail
         } else { say("${a[i]} > nothing there")?; last = .None }
     }
 }
+fn points(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let sc = place.read_scene(a[1])?
+    let v = view_named(sc, a)?
+    let list = place.read_points(std.sys.Fs.read_text(a[3]) catch { _ => fail place.Err { msg: "cannot read ${a[3]}" } })?
+    if list.len() == 0 { fail place.Err { msg: "no points in ${a[3]}" } }
+    if v.photo == "" { fail place.Err { msg: "view has no photo=" } }
+    let photo = place.read_picture(v.photo)?
+    let world = place.build_view(sc, v, "")?
+    let now: Option<place.Image> = if opt(a, "now", "") == "" { .None } else { .Some(place.read_picture(opt(a, "now", ""))?) }
+    if now is .Some(i) { if (place.num(i.h) / place.num(i.w) * v.lens.w / v.lens.h - 1.0).abs() > 0.01 { fail place.Err { msg: "now= is ${i.w} x ${i.h}, not the shape of the whole view: no pair=, no part=" } } }
+    let all: Vec<place.Sample> = []
+    for p in list {
+        let _ = pair_of("${p.at.x},${p.at.y}", v)?
+        // what fills most of the 5 x 5 pixels the colour is taken from: a line one pixel wide under the point itself is not it
+        let names: Vec<str> = []
+        for y in 0..5 { for x in 0..5 { names.push(if place.thing_at(world, v.lens, place.v2(p.at.x + place.num(x) - 2.0, p.at.y + place.num(y) - 2.0)) is .Some(t) { world.names[t.0.to_u64()].clone() } else { "nothing" }) } }
+        let most = place.most_of(names)
+        let thing = most.0.clone()
+        let bad = if p.is != "" && !thing.contains(p.is) { "NOT ${p.is}" } else { "" }
+        if most.1 < 20 { bad = "${if bad == "" { "" } else { "$bad, " }}EDGE, ${most.1} of 25 pixels" }
+        let want = if p.want == "" { place.colour_at(photo, p.at, v.lens.w) } else { place.three(p.want)? }
+        all.push(place.sample(p.name, thing, want, if now is .Some(i) { place.colour_at(i, p.at, v.lens.w) } else { want }, v.tone, bad))
+    }
+    // planned changes: a word that is no option and no stuff at any point is a slip of the pen
+    let light = place.three(opt(a, "light", "1"))?
+    let plan = opt(a, "light", "") != ""
+    let paint: Vec<place.Vec3> = Vec.filled(all.len(), place.v3(1.0, 1.0, 1.0))
+    for w in a[4..] {
+        let q = w.split("=")
+        if q.len() != 2 { fail place.Err { msg: "points does not know $w" } }
+        if q[0] == "now" || q[0] == "light" || q[0] == "mark" { continue }
+        let met = false
+        for i in 0..all.len() { if all[i].thing.ends_with("/${q[0]}") { paint[i] = place.three(q[1])?; met = true } }
+        if !met { fail place.Err { msg: "no point stands on a stuff named ${q[0]}" } }
+        plan = true
+    }
+    if plan && now.is_none() { fail place.Err { msg: "a forecast starts from a picture: now=" } }
+    let shared = place.shared_by(all)
+    for i in 0..all.len() {
+        let s = all[i]
+        let out = "${i + 1} ${s.name} ${place.tenth(list[i].at.x)},${place.tenth(list[i].at.y)} ${s.thing}${if s.bad == "" { "" } else { "  ${s.bad}" }}: wanted ${rgb_of(s.want)}"
+        if now.is_some() {
+            out.push(", now ${rgb_of(s.now)}, light x ${by_of(s.by)}")
+            if shared > 0.0 { out.push(", after the shared factor x ${by_of(place.scale(s.by, 1.0 / shared))}") }
+            if plan { let e = place.expected(s.now, place.times(light, paint[i]), v.tone); out.push(", expect ${rgb_of(e)}, still off ${signed(e.x - s.want.x)},${signed(e.y - s.want.y)},${signed(e.z - s.want.z)}") }
+        }
+        say(out)?
+    }
+    if now.is_some() { say(if shared > 0.0 { "SHARED: half the good points want more than x ${hundredth(shared)}, half less. That is the exposure; cure it first, then lamps, then paint" } else { "SHARED: fewer than three good points, no common factor" })? }
+    let mark = opt(a, "mark", "")
+    if mark != "" {
+        let w = std.num.max(photo.w, 1100)
+        let pic = place.part_of(photo, [0.0, 0.0, 1.0, 1.0], w, (place.num(w) * place.num(photo.h) / place.num(photo.w)).to_u64())
+        for i in 0..list.len() { place.mark_point(mut pic, place.num(w) / v.lens.w * list[i].at.x, place.num(w) / v.lens.w * list[i].at.y, i + 1) }
+        place.write_png(mark, pic)?
+    }
+}
+fn hundredth(x: f32) -> str { let k = (x * 100.0 + 0.5).to_u64(); "${k / 100}.${if k % 100 < 10 { "0" } else { "" }}${k % 100}" }
+fn by_of(c: place.Vec3) -> str { "${hundredth(c.x)},${hundredth(c.y)},${hundredth(c.z)}" }
+fn rgb_of(c: place.Vec3) -> str { "${(c.x + 0.5).to_u64()},${(c.y + 0.5).to_u64()},${(c.z + 0.5).to_u64()}" }
+fn signed(x: f32) -> str { let k = (x.abs() + 0.5).to_u64(); if k == 0 { "0" } else if x < 0.0 { "-$k" } else { "+$k" } }
 fn pair_of(s: str, v: place.View) -> place.V2 fails { place.Err } {
     let q = s.split(",")
     if q.len() != 2 { fail place.Err { msg: "a pixel is px,py, not $s" } }

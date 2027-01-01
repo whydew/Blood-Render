@@ -188,6 +188,29 @@ pub fn develop(f: Film, t: Tone) -> Image {
     }
     img
 }
+/// A stored colour (0..255) back to the light `develop` made it from, exposure and white balance still in it. Ratios of two such are ratios of light.
+pub fn undevelop(c: Vec3, t: Tone) -> Vec3 {
+    let d = scale(sub(c, v3(t.lift * 255.0, t.lift * 255.0, t.lift * 255.0)), 1.0 / most(1.0 - t.lift, 0.01))
+    let q = rgb(most(d.x, 0.0), most(d.y, 0.0), most(d.z, 0.0))
+    let l = lum(q)
+    q = add(v3(l, l, l), scale(sub(q, v3(l, l, l)), 1.0 / most(t.sat, 0.01)))
+    if t.neutral { un_neutral(q) } else { v3(uncurve1(q.x, t.contrast), uncurve1(q.y, t.contrast), uncurve1(q.z, t.contrast)) }
+}
+/// `neutral_curve` backwards.
+priv fn un_neutral(from: Vec3) -> Vec3 {
+    let c = v3(most(from.x, 0.0), most(from.y, 0.0), most(from.z, 0.0))
+    let bent = least(0.999, most(c.x, most(c.y, c.z)))
+    if bent >= 0.76 {
+        let peak = 0.52 + 0.0576 / (1.0 - bent)
+        let g = 1.0 - 1.0 / (0.15 * (peak - bent) + 1.0)
+        c = scale(sub(c, v3(bent * g, bent * g, bent * g)), peak / bent / (1.0 - g))
+        c = v3(most(c.x, 0.0), most(c.y, 0.0), most(c.z, 0.0))
+    }
+    let x = least(c.x, least(c.y, c.z))
+    let off = if x < 0.04 { 0.4 * x.sqrt() - x } else { 0.04 }
+    add(c, v3(off, off, off))
+}
+priv fn uncurve1(y: f32, g: f32) -> f32 { let q = clamp(y, 1e-5, 0.999); 0.18 * powf(q * 0.82 / (0.18 * (1.0 - q)), 1.0 / g) }
 @inline
 priv fn byte_of(x: f32) -> u8 { (sat(x) * 255.0 + 0.5).to_u8() }
 priv fn soften(f: Film, r: f32) -> Vec<Vec3> {
