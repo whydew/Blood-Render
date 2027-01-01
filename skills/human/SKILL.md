@@ -28,7 +28,7 @@ Each step shows up faults of the next one. The other way round you tune against 
 5. **Skin.** Same page. Pores and uneven shine first, colour second.
 6. **Life.** Breath, wandering weight, fingers that never hold quite still, a gaze that rests and then jumps, a brow that lets go between thoughts.
 
-In Unreal, read [references/unreal.md](references/unreal.md) before the first import.
+In Unreal, read [references/unreal.md](references/unreal.md) before the first import. If the person speaks to a recording, read [references/speech.md](references/speech.md) before you drive the lips.
 
 ## Look for, roughly in the order they give a character away
 
