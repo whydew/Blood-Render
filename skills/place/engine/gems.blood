@@ -21,7 +21,7 @@ pub fn gem(name: str, kind: Gem, deep: f32) -> Stuff {
         .citrine => (1.55, v3(0.90, 0.66, 0.16)),
         .crystal => (1.55, v3(0.97, 0.97, 0.97)),
     }
-    let k = 0.005 / most(1e-5, deep)
+    let k = 0.005 / most(1e-5, 2.2 * deep)      // light goes down, turns twice and comes back up
     Stuff { name: name.clone(), color: v3(powf(q.1.x, k), powf(q.1.y, k), powf(q.1.z, k)), glass: q.0 }
 }
 
@@ -104,7 +104,7 @@ pub fn step_cut(a: f32, b: f32, mat: u32) -> Solid {
     let all: Vec<Facet> = [facet(0.0, 0.0, v3(0.0, 0.0, 0.31))]
     let line = step_line(a / m, b / m)
     let above: [V2; 4] = [v2(0.0, 0.03), v2(0.12, 0.16), v2(0.26, 0.25), v2(0.40, 0.31)]        // (in from the edge, height)
-    let below: [V2; 4] = [v2(0.0, -0.03), v2(0.25, -0.42), v2(0.55, -0.72), v2(1.0, -0.98)]
+    let below: [V2; 4] = [v2(0.0, -0.03), v2(0.24, -0.36), v2(0.56, -0.71), v2(1.0, -1.11)]      // 54, 48 and 42 degrees: flatter ones leak
     for i in 0..8 {
         let p = line[i]
         let q = line[(i + 1) % 8]

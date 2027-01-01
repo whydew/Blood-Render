@@ -410,6 +410,8 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
     let way: f32 = 0.0
     let wide = spread
     let inside = NO             // the stone the path is in
+    let split = false           // a stone has split the light: this path is one colour, `hue` -1 red to 1 blue
+    let hue: f32 = 0.0
     while true {
         let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
         let lens = deep == 0
@@ -436,13 +438,23 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             if panes > 64 { break }
             if !seen { seen = true; first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: s.flat, far: way } }
             let out = leaves(w, h.id, d)
-            let eta = if out { s.s.glass } else { 1.0 / s.s.glass }
+            // fire: each colour bends a little differently, blue most. About 3% of (index - 1) from red to blue, as in most gems
+            let index = s.s.glass + (s.s.glass - 1.0) * 0.015 * hue
+            let eta = if out { index } else { 1.0 / index }
             let c = least(1.0, dot(s.flat, d).abs())
             let k = 1.0 - eta * eta * (1.0 - c * c)
             let through = k.max(0.0).sqrt()
             let a = (eta * c - through) / (eta * c + through)
             let b = (c - eta * through) / (c + eta * through)
             if k <= 0.0 || roll(mut dice) < 0.5 * (a * a + b * b) { d = norm(add(d, scale(s.flat, 2.0 * c))) } else {
+                if !split {
+                    // going in: from here on this path is one colour. A mirrored ray stays white
+                    split = true
+                    hue = roll(mut dice) * 2.0 - 1.0
+                    left = times(left, v3(4.0 * most(0.0, -hue), 2.0 * (1.0 - hue.abs()), 4.0 * most(0.0, hue)))      // evens out to white
+                    eta = 1.0 / (s.s.glass + (s.s.glass - 1.0) * 0.015 * hue)
+                    through = most(0.0, 1.0 - eta * eta * (1.0 - c * c)).sqrt()
+                }
                 d = norm(add(scale(d, eta), scale(s.flat, eta * c - through)))
                 inside = if out { NO } else { w.mat[h.id.to_u64()] }
             }

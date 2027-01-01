@@ -23,6 +23,7 @@ priv fn sides(s: Solid) -> u64 {
     for q in s.nrm { n.insert("${(q.x * 500.0).round()},${(q.y * 500.0).round()},${(q.z * 500.0).round()}", true) }
     n.len()
 }
+priv fn grey(q: Vec3) -> f32 { (q.x + q.y + q.z) / 3.0 }
 priv fn plain_surface() -> Surface { Surface { color: v3(1.0, 1.0, 1.0), emit: v3(0.0, 0.0, 0.0), rough: 1.0, metal: 0.0, spec: 0.0, coat: 0.0, coat_rough: 0.1, sheen: 0.0, through: 0.0, glass: 0.0, bump_much: 0.0, tu: 1.0, tv: 1.0, pic: NO, bump: NO, rpic: NO } }
 priv fn World.have(mut w: World, b: Solid, s: Surface) {
     let m = w.surf.len().to_u32()
@@ -64,7 +65,7 @@ test "a clear diamond in even light can not be seen" {
         w.ready()
         let f = shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 400, 4, 100.0, 0.0)
         let sum: f32 = 0.0
-        for y in 3..7 { for x in 3..7 { sum += f.light[y * 10 + x].x } }
+        for y in 3..7 { for x in 3..7 { sum += grey(f.light[y * 10 + x]) } }
         assert sum / 16.0 > 0.985 && sum / 16.0 < 1.005
     }
 }
@@ -78,7 +79,7 @@ test "a 5 mm slab of index 1.5 that lets half through gives the sum from the boo
         w.sky = v3(1.0, 1.0, 1.0)
         w.back = v3(1.0, 1.0, 1.0)
         w.ready()
-        let m = shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 4000, 4, 100.0, 0.0).light[55].x
+        let m = grey(shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 4000, 4, 100.0, 0.0).light[55])
         // mirrored 4% at each face: r + (1 - r)^2 a / (1 - r a)
         assert (m - 0.510).abs() < 0.012
     }
@@ -94,7 +95,7 @@ test "a glass ball turns what is behind it round" {
         red.emit = v3(1.0, 0.0, 0.0)
         w.have(block(v3(-0.3, 0.06, -0.3), v3(0.0, 0.07, 0.3), 0.0, 0, 0), red)
         w.ready()
-        let f = shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 200, 4, 100.0, 0.0)
+        let f = shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 900, 4, 100.0, 0.0)
         assert f.light[50].x > 0.9 && f.light[59].x < 0.1     // past the ball: red on the left
         assert f.light[53].x < 0.1 && f.light[56].x > 0.8     // through it: red on the right
     }
@@ -111,9 +112,51 @@ test "light of a lamp through a stone is counted once" {
             if with { w.have(block(v3(0.01, -0.04, -0.2), v3(0.4, -0.02, 0.2), 0.0, 0, 0), g) }
             w.lamps.push(Lamp { at: v3(0.2, -0.2, 0.0), u: v3(0.0, 0.0, 0.1), v: v3(0.07, 0.07, 0.0), power: v3(1.0, 1.0, 1.0), seen: false, shine: true })
             w.ready()
-            got.push(shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 20000, 1, 100.0, 0.0).light[54].x)
+            got.push(grey(shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 20000, 1, 100.0, 0.0).light[54]))
         }
         assert got[0] > 0.02
         assert (got[1] / got[0] - 1.0).abs() < 0.05
+    }
+}
+test "a brilliant seen from above shows its cut: eight dark arrows, light between them" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let g = plain_surface()
+        g.glass = 2.42
+        let s = new_solid()
+        // table to the lens
+        s.join(brilliant(0.008, 0.008, 0), Put { turn: v3(90.0, 0.0, 0.0) })
+        w.have(s, g)
+        let black = plain_surface()
+        black.color = v3(0.0, 0.0, 0.0)
+        w.have(block(v3(-0.055, -0.207, -0.055), v3(0.055, -0.205, 0.055), 0.0, 0, 0), black)
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.back = v3(1.0, 1.0, 1.0)
+        w.ready()
+        let c = Lens { at: v3(0.0, -0.2, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 1000.0, cx: 50.0, cy: 50.0, w: 100.0, h: 100.0, open: 0.0, focus: 1.0 }
+        let f = shoot(w, c, 100, [0.0, 0.0, 1.0, 1.0], 100, 4, 100.0, 0.0)
+        for i in 0..8 {
+            let on = 45.0 * num(i)
+            let dark = grey(f.light[spot(on, 14.0)])
+            let pale = grey(f.light[spot(on + 22.5, 19.0)])
+            assert dark < 0.45 && pale > 0.7
+        }
+    }
+}
+priv fn spot(turn: f32, r: f32) -> u64 { (50.0 - r * deg(turn).sin()).to_u64() * 100 + (50.0 + r * deg(turn).cos()).to_u64() }
+test "a diamond has fire: under one small lamp some of its light is coloured" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let g = plain_surface()
+        g.glass = 2.42
+        let s = new_solid()
+        s.join(brilliant(0.01, 0.01, 0), Put { turn: v3(80.0, 8.0, 0.0) })
+        w.have(s, g)
+        w.lamps.push(Lamp { at: v3(0.1, -0.5, 0.3), u: v3(0.03, 0.006, 0.0), v: v3(0.0, -0.015, -0.026), power: v3(10.0, 10.0, 10.0), seen: false, shine: true })
+        w.ready()
+        let c = Lens { at: v3(0.0, -0.2, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 400.0, cx: 20.0, cy: 20.0, w: 40.0, h: 40.0, open: 0.0, focus: 1.0 }
+        let apart: f32 = 0.0
+        for q in shoot(w, c, 40, [0.0, 0.0, 1.0, 1.0], 400, 4, 100.0, 0.0).light { apart = most(apart, (q.x - q.z).abs()) }
+        assert apart > 0.5
     }
 }
