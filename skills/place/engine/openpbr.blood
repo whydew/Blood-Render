@@ -11,7 +11,7 @@ namespace place
 // instead of the repo's stored ones; what lies under a layer is dimmed by what the layer returns both ways, so that light may be followed
 // from either end; fuzz is the mean of both ways for the same reason, with its return summed anew; the fuzz table is kept to 10 bits
 // a number. Glass facets are picked as the eye sees them (Heitz 2018), not by tungsten's wider lobe. Left out: thin films,
-// scattering inside, colour spread by glass, brushed directions, and varnish or fuzz on glass.
+// scattering inside, brushed directions, and varnish or fuzz on glass.
 
 /// What OpenPBR adds to a stuff. The stuff's own `spec`, `coat`, `coat_rough` and `sheen` (how much fuzz) still count.
 @derive(Copy)
@@ -26,21 +26,22 @@ pub struct Open {
     pub clear_color: Vec3 = v3(1.0, 1.0, 1.0)   // what is left after `clear_depth` metres, or after the whole thing if that is 0
     pub clear_depth: f32 = 0.0
     pub dull: f32 = 0.0                         // 1: scatters like dust or clay, flat to the edge
+    pub abbe: f32 = 0.0                         // solid glass: spreads colours the more the lower it is (crown 60, flint 30); 0: not at all
 }
 
 /// For a .pm file: the fields above in order.
 pub fn open_line(o: Open) -> str {
-    "${show3(o.edge)};${show3(o.coat_color)};${o.coat_ior};${show3(o.fuzz_color)};${o.fuzz_rough};${o.clear};${o.ior};${show3(o.clear_color)};${o.clear_depth};${o.dull}"
+    "${show3(o.edge)};${show3(o.coat_color)};${o.coat_ior};${show3(o.fuzz_color)};${o.fuzz_rough};${o.clear};${o.ior};${show3(o.clear_color)};${o.clear_depth};${o.dull}${if o.abbe > 0.0 { ";${o.abbe}" } else { "" }}"
 }
 pub fn open_of(line: str) -> Option<Open> {
     let q = line.split(";")
-    if q.len() != 10 { return .None }
-    .Some(Open { edge: v3_of(q[0]), coat_color: v3_of(q[1]), coat_ior: f_of(q[2]), fuzz_color: v3_of(q[3]), fuzz_rough: f_of(q[4]), clear: f_of(q[5]), ior: f_of(q[6]), clear_color: v3_of(q[7]), clear_depth: f_of(q[8]), dull: f_of(q[9]) })
+    if q.len() != 10 && q.len() != 11 { return .None }
+    .Some(Open { edge: v3_of(q[0]), coat_color: v3_of(q[1]), coat_ior: f_of(q[2]), fuzz_color: v3_of(q[3]), fuzz_rough: f_of(q[4]), clear: f_of(q[5]), ior: f_of(q[6]), clear_color: v3_of(q[7]), clear_depth: f_of(q[8]), dull: f_of(q[9]), abbe: if q.len() == 11 { f_of(q[10]) } else { 0.0 } })
 }
 
 /// The same for scene.json, with a comma before it; nothing where there is none.
 pub fn open_json(o: Option<Open>) -> str {
-    if o is .Some(o) { ",\"open\":{\"edge\":${js3(o.edge)},\"coat_color\":${js3(o.coat_color)},\"coat_ior\":${o.coat_ior},\"fuzz_color\":${js3(o.fuzz_color)},\"fuzz_rough\":${o.fuzz_rough},\"clear\":${o.clear},\"ior\":${o.ior},\"clear_color\":${js3(o.clear_color)},\"clear_depth\":${o.clear_depth},\"dull\":${o.dull}}" } else { "" }
+    if o is .Some(o) { ",\"open\":{\"edge\":${js3(o.edge)},\"coat_color\":${js3(o.coat_color)},\"coat_ior\":${o.coat_ior},\"fuzz_color\":${js3(o.fuzz_color)},\"fuzz_rough\":${o.fuzz_rough},\"clear\":${o.clear},\"ior\":${o.ior},\"clear_color\":${js3(o.clear_color)},\"clear_depth\":${o.clear_depth},\"dull\":${o.dull}${if o.abbe > 0.0 { ",\"abbe\":${o.abbe}" } else { "" }}}" } else { "" }
 }
 
 const OPEN_N: u64 = 32
@@ -449,10 +450,11 @@ fn surface_set(mut s: Stuff, arg: str) fails { Err } {
     let colour = q[0] == "color" || q[0] == "edge" || q[0] == "coat_color" || q[0] == "fuzz_color" || q[0] == "clear_color"
     let c = if colour { let c = picks(q[1], 3)?; v3(c[0], c[1], c[2]) } else { v3(0.0, 0.0, 0.0) }
     if colour && (least(c.x, least(c.y, c.z)) < 0.0 || most(c.x, most(c.y, c.z)) > 1.0) { fail Err { msg: "expected r,g,b in 0..1: $arg" } }
-    let free = q[0] == "ior" || q[0] == "coat_ior" || q[0] == "clear_depth"
+    let free = q[0] == "ior" || q[0] == "coat_ior" || q[0] == "clear_depth" || q[0] == "abbe"
     let n = if colour { 0.0 } else if free { pick_number(q[1])? } else { pbr_unit(q[1])? }
     if q[0] == "clear_depth" && n < 0.0 { fail Err { msg: "clear_depth is in metres" } }
     if (q[0] == "ior" || q[0] == "coat_ior") && (n < 1.0 || n > 4.0) { fail Err { msg: "expected 1..4: $arg" } }
+    if q[0] == "abbe" && n != 0.0 && !(n >= 5.0 && n <= 1000.0) { fail Err { msg: "abbe is 5..1000, or 0 for no spread: $arg" } }
     let o = s.open ?? Open {}
     match q[0] {
         "color" => { s.color = c; return }
@@ -471,6 +473,7 @@ fn surface_set(mut s: Stuff, arg: str) fails { Err } {
         "ior" => { o.ior = n }
         "clear_color" => { o.clear_color = c }
         "clear_depth" => { o.clear_depth = n }
+        "abbe" => { o.abbe = n }
         "dull" => { o.dull = n }
         _ => fail Err { msg: "unknown surface option: $arg" }
     }

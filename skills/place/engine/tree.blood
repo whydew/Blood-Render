@@ -649,7 +649,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     }
     pieces.clear()
     w.walls = build_grafted_walls(w.pos.view_of(), w.tri.view_of(), move bvhs, tri_bases.view_of(), total_tri)
-    if w.opens.len() > 0 { w.gives = open_table() }
+    if w.opens.len() > 0 { w.gives = open_table(); w.hues = hues_for(w.opens) }
     w
 }
 

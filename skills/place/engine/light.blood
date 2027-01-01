@@ -72,6 +72,7 @@ pub struct World {
     lut: Vec<f32>
     opens: Vec<Open>
     gives: OpenTable
+    hues: Hues
 }
 
 const NO: u32 = 0xFFFFFFFF
@@ -79,7 +80,7 @@ const NO: u32 = 0xFFFFFFFF
 pub fn new_world() -> World {
     let lut: Vec<f32> = []
     for i in 0..256 { lut.push(to_light(num(i) / 255.0)) }
-    World { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [], surf: [], names: [], pics: [], lamps: [], sky: v3(0.0, 0.0, 0.0), back: v3(0.0, 0.0, 0.0), walls: empty_walls(), lut, opens: [], gives: OpenTable { gloss: [], mean: [], fuzz: [] } }
+    World { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [], surf: [], names: [], pics: [], lamps: [], sky: v3(0.0, 0.0, 0.0), back: v3(0.0, 0.0, 0.0), walls: empty_walls(), lut, opens: [], gives: OpenTable { gloss: [], mean: [], fuzz: [] }, hues: Hues { rgb: [], odds: [], tint: [] } }
 }
 
 fn make_pic(move i: Image) -> Pic {
@@ -172,7 +173,7 @@ pub fn World.ready(mut w: World) needs { std.tasks.Tasks } {
     let tris: Vec<[Vec3; 3]> = Vec.with_capacity(w.tri.len())
     for t in w.tri { tris.push([w.pos[t[0].to_u64()], w.pos[t[1].to_u64()], w.pos[t[2].to_u64()]]) }
     w.walls = build_walls(tris)
-    if w.opens.len() > 0 { w.gives = open_table() }
+    if w.opens.len() > 0 { w.gives = open_table(); w.hues = hues_for(w.opens) }
 }
 
 @derive(Copy)
@@ -184,6 +185,9 @@ priv fn roll(mut d: Dice) -> f32 {
     let w = ((d.at >> ((d.at >> 28) + 4)) ^ d.at) * 277803737
     (((w >> 22) ^ w) >> 8).to_f32() / 16777216.0
 }
+/// The wavelengths of a pixel's looks, spread evenly.
+@overflow(wrap)
+priv fn hue_dice(d: Dice) -> f32 { ((d.look * 2654435769 + d.seed * 1597334677) >> 8).to_f32() / 16777216.0 }
 /// Number `dim` of place `deep` on a path: spread evenly over the looks of a pixel for the first places, plain chance after them.
 @inline
 priv fn spread_roll(mut d: Dice, e: EvenDraw, deep: u64, dim: u32) -> f32 {
@@ -344,7 +348,8 @@ priv fn bounce(s: Spot, sh: Shares, v: Vec3, pick: f32, r1: f32, turn: f32) -> V
 }
 
 /// A place as the eye meets it: ordinary, OpenPBR, or its solid glass.
-enum Ways { plain, open(OpenView), clear(f32) }
+/// (how it bends, and what light keeps that goes through its face).
+enum Ways { plain, open(OpenView), clear(f32, Vec3) }
 
 @inline
 priv fn lit_as(w: World, k: Ways, s: Spot, sh: Shares, v: Vec3, l: Vec3) -> (Vec3, Vec3, f32) {
@@ -356,11 +361,9 @@ priv fn lit_as(w: World, k: Ways, s: Spot, sh: Shares, v: Vec3, l: Vec3) -> (Vec
             let h = norm(add(v, l))
             open_lit(w.gives, q, sh, nl, sat(dot(s.n, h)), sat(dot(v, h)))
         },
-        .clear(eta) => {
+        .clear(eta, tint) => {
             let g = if (dot(s.n, l) > 0.0) == (dot(s.flat, l) > 0.0) { glass_lit(s.n, v, l, s.rough, eta) } else { (0.0f32, 0.0f32) }
-            let c = v3(1.0, 1.0, 1.0)
-            let o = w.opens[s.s.open.to_u64()]
-            if dot(s.n, l) < 0.0 && o.clear_depth <= 0.0 { c = v3(o.clear_color.x.sqrt(), o.clear_color.y.sqrt(), o.clear_color.z.sqrt()) }
+            let c = if dot(s.n, l) < 0.0 { tint } else { v3(1.0, 1.0, 1.0) }
             (v3(0.0, 0.0, 0.0), scale(c, g.0), g.1)
         },
     }
@@ -431,13 +434,14 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
     let way: f32 = 0.0
     let wide = spread
     let within = NO             // the solid glass the path is inside of
+    let hue: f32 = 0.0          // its wavelength, once it met glass that spreads colours
     while true {
         let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
         let lens = deep == 0 && odds == 0.0
         if within != NO && h.far < BVH_FAR {
             let g = w.opens[within.to_u64()]
             let k = h.far / g.clear_depth
-            left = times(left, v3(powf(g.clear_color.x, k), powf(g.clear_color.y, k), powf(g.clear_color.z, k)))
+            left = if hue > 0.0 && g.abbe > 0.0 { scale(left, powf(hue_at(w.hues.tint[within.to_u64()], hue), k)) } else { times(left, v3(powf(g.clear_color.x, k), powf(g.clear_color.y, k), powf(g.clear_color.z, k))) }
         }
         // lamps in the way
         let lh = lamp_hit(w, o, d, h.far)
@@ -482,7 +486,15 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         if s.s.open != NO {
             let g = w.opens[s.s.open.to_u64()]
             if g.clear > 0.0 && roll(mut dice) < g.clear * (1.0 - s.s.metal) {
-                kind = .clear(if s.front { g.ior } else { 1.0 / g.ior })
+                let ior = g.ior
+                let tint = v3(1.0, 1.0, 1.0)
+                if g.clear_depth <= 0.0 { tint = v3(g.clear_color.x.sqrt(), g.clear_color.y.sqrt(), g.clear_color.z.sqrt()) }
+                if g.abbe > 0.0 {
+                    if hue == 0.0 { let q = hue_pick(w.hues, hue_dice(dice)); hue = q.0; left = times(left, q.1) }
+                    ior = hue_bend(g.ior, g.abbe, hue)
+                    if g.clear_depth <= 0.0 { let k = hue_at(w.hues.tint[s.s.open.to_u64()], hue).sqrt(); tint = v3(k, k, k) }
+                }
+                kind = .clear(if s.front { ior } else { 1.0 / ior }, tint)
                 s.base = v3(0.98, 0.98, 0.98)
             } else {
                 let q = open_view(w.gives, OpenSpot { base: s.base, rough: s.rough, metal: s.s.metal, spec: s.s.spec, coat: s.s.coat, coat_rough: s.s.coat_rough, sheen: s.s.sheen, through: s.s.through, o: g }, nv)
@@ -494,7 +506,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         sum = add(sum, if lens { times(left, s.emit) } else { cap(times(left, s.emit), most_one) })
         let sh = if kind is .open(q) { open_shares(q) } else { shares(s, nv) }
         // glass takes plain chance: light may come through several times before it counts as another place
-        let even = if kind is .clear(_) { EVEN_DEEP } else { deep }
+        let even = if kind is .clear(_, _) { EVEN_DEEP } else { deep }
         let off = add(s.p, scale(s.flat, 2e-5 + way * 2e-6))
         // the way to a lamp (0, 1) and the next way (2, 3); the sun (0, 1), which lamp (2) and which shine (3)
         let ways = even_group(dice.look, 1 + deep.to_u32() * 2, dice.seed)
@@ -538,7 +550,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         let pick = spread_roll(mut dice, picks, even, 3)
         let r1 = spread_roll(mut dice, ways, even, 2)
         let turn = spread_roll(mut dice, ways, even, 3)
-        let next = if kind is .clear(eta) { glass_way(s.n, v, s.rough, eta, pick, r1, turn) } else { bounce(s, sh, v, pick, r1, turn) }
+        let next = if kind is .clear(eta, _) { glass_way(s.n, v, s.rough, eta, pick, r1, turn) } else { bounce(s, sh, v, pick, r1, turn) }
         let through = dot(s.flat, next) < 0.0
         // a facet of an open stuff that sends the look below the surface gives nothing
         if kind is .open(_) && pick < sh.coat + sh.spec && through { break }
@@ -551,7 +563,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         o = if dot(s.flat, next) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
         d = next
         skip = s.id
-        if kind is .clear(_) && (through || !s.front) {
+        if kind is .clear(_, _) && (through || !s.front) {
             panes += 1
             if panes > 24 { break }
             if through { within = if s.front && w.opens[s.s.open.to_u64()].clear_depth > 0.0 { s.s.open } else { NO } }

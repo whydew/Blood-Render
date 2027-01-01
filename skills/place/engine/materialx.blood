@@ -454,17 +454,18 @@ const MX_FACE: [(str, str, str); 38] = [
     ("fuzz_weight", "float", "0"), ("fuzz_color", "color3", "1,1,1"), ("fuzz_roughness", "float", "0.5"),
     ("coat_weight", "float", "0"), ("coat_color", "color3", "1,1,1"), ("coat_roughness", "float", "0"), ("coat_ior", "float", "1.6"),
     ("emission_luminance", "float", "0"), ("emission_color", "color3", "1,1,1"), ("geometry_thin_walled", "boolean", "false"), ("geometry_normal", "vector3", "0,0,1"),
+    ("transmission_dispersion_scale", "float", "0"), ("transmission_dispersion_abbe_number", "float", "20"),
     // not drawn: named when they would show
     ("specular_roughness_anisotropy", "float", "0"), ("coat_roughness_anisotropy", "float", "0"), ("coat_darkening", "float", "1"),
-    ("transmission_scatter", "color3", "0,0,0"), ("transmission_dispersion_scale", "float", "0"),
+    ("transmission_scatter", "color3", "0,0,0"),
     ("subsurface_weight", "float", "0"), ("thin_film_weight", "float", "0"), ("geometry_opacity", "float", "1"),
     // these matter only with one of those above
-    ("transmission_scatter_anisotropy", "float", "0"), ("transmission_dispersion_abbe_number", "float", "20"), ("subsurface_color", "color3", "0.8,0.8,0.8"),
+    ("transmission_scatter_anisotropy", "float", "0"), ("subsurface_color", "color3", "0.8,0.8,0.8"),
     ("subsurface_radius", "float", "1"), ("subsurface_radius_scale", "color3", "1,0.5,0.25"), ("subsurface_scatter_anisotropy", "float", "0"),
     ("thin_film_thickness", "float", "0.5"), ("thin_film_ior", "float", "1.4"),
 ]
-const MX_DRAWN: u64 = 22
-const MX_NAMED: u64 = 30
+const MX_DRAWN: u64 = 24
+const MX_NAMED: u64 = 31
 
 priv fn mx_rgb(v: MxVal) -> Vec3 { v3(v.c[0], v.c[1], v.c[2]) }
 
@@ -660,6 +661,7 @@ pub fn materialx_stuff(name: str, dir: str, xml: str, move set: Map<str, str>, s
         o.clear = clear
         o.clear_color = mx_rgb(v[9])
         o.clear_depth = v[10].c[0]
+        if v[22].c[0] > 0.0 && v[23].c[0] > 0.0 { o.abbe = v[23].c[0] / v[22].c[0] }
         notes.push("\nsolid glass: the mesh must be closed")
     }
     s.open = .Some(o)

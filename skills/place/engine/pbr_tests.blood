@@ -70,7 +70,10 @@ test "materialx: what does not vary needs no picture, and the surface fills Open
     // glass: solid, or a pane
     let g = mx_try(mx_file(MX_PLAIN, "", "<input name=\"transmission_weight\" type=\"float\" value=\"1\" /><input name=\"transmission_color\" type=\"color3\" value=\"0.9,0.8,0.7\" />"), [])?.0
     let .Some(q) = g.open else { assert false; return }
-    assert g.glass == 0.0 && q.clear == 1.0 && q.clear_color.y == 0.8
+    assert g.glass == 0.0 && q.clear == 1.0 && q.clear_color.y == 0.8 && q.abbe == 0.0
+    let h = mx_try(mx_file(MX_PLAIN, "", "<input name=\"transmission_weight\" type=\"float\" value=\"1\" /><input name=\"transmission_dispersion_scale\" type=\"float\" value=\"0.5\" /><input name=\"transmission_dispersion_abbe_number\" type=\"float\" value=\"25\" />"), [])?
+    let .Some(z) = h.0.open else { assert false; return }
+    assert z.abbe == 50.0 && !h.1.contains("left out")
     let p = mx_try(mx_file(MX_PLAIN, "", "<input name=\"transmission_weight\" type=\"float\" value=\"1\" /><input name=\"transmission_color\" type=\"color3\" value=\"0.9,0.8,0.7\" /><input name=\"geometry_thin_walled\" type=\"boolean\" value=\"true\" />"), [])?.0
     assert p.glass == 1.0 && p.color.z == 0.7
 } }
