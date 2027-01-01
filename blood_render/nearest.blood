@@ -1,20 +1,17 @@
 namespace blood_render
 
-// The nearest place on a surface. The surface is sorted into boxes once; every question then looks at few triangles.
+// The nearest place on a surface. The surface is sorted into boxes inside boxes once; every question then looks at few triangles.
+//
+// The question is ported from gkjohnson/three-mesh-bvh at 37ea8d7 (MIT licence, Copyright (c) 2018 Garrett Johnson),
+// src/core/cast/closestPointToPoint.template.js and shapecast: the nearer box first, and no box further than the best so far. Changes: it can
+// ask for triangles that face one way, and of places equally near the triangle with the highest number counts.
 
 pub struct Nearby {
     pos: Vec<Vec3>
     tris: Vec<Tri>
-    lo: Vec3
-    cell: f32
-    nx: u64
-    ny: u64
-    nz: u64
-    first: Vec<u32>     // where the triangles of a box start in `list`
-    list: Vec<u32>
+    tree: Bvh
 }
 
-/// A place on the surface: its triangle, how much of each corner, and how far off it is.
 @derive(Copy)
 pub struct Spot {
     pub tri: Tri
@@ -23,49 +20,18 @@ pub struct Spot {
     pub far: f32
 }
 
-priv fn cell_of(n: Nearby, p: Vec3) -> (u64, u64, u64) {
-    let f = 1.0 / n.cell
-    (
-        std.num.min((std.f32.max(0.0, p.x - n.lo.x) * f).to_u64(), n.nx - 1),
-        std.num.min((std.f32.max(0.0, p.y - n.lo.y) * f).to_u64(), n.ny - 1),
-        std.num.min((std.f32.max(0.0, p.z - n.lo.z) * f).to_u64(), n.nz - 1),
-    )
-}
-
-/// Sort triangles into boxes of about `cell` (same unit as `pos`; a little over the size of a triangle is best).
+/// Sort triangles into boxes. `cell` was the size of the boxes of an older way and is not needed any more.
 pub fn nearby(pos: [Vec3], tris: [Tri], cell: f32) -> Nearby {
-    let lo = v3(1e9, 1e9, 1e9)
-    let hi = v3(-1e9, -1e9, -1e9)
-    for t in tris { for i in [t.a, t.b, t.c] {
-        let p = pos[i.to_u64()]
-        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
-        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
-    } }
-    if tris.len() == 0 { lo = v3(0.0, 0.0, 0.0); hi = lo }
-    let size = v_sub(hi, lo)
-    // never more boxes than fit in memory
-    let c = std.f32.max(cell, std.f32.max(size.x, std.f32.max(size.y, size.z)) / 250.0 + 1e-6)
-    let n = Nearby { pos: pos.to_vec(), tris: tris.to_vec(), lo, cell: c, nx: (size.x / c).to_u64() + 1, ny: (size.y / c).to_u64() + 1, nz: (size.z / c).to_u64() + 1, first: [], list: [] }
-    let count: Vec<u32> = Vec.filled(n.nx * n.ny * n.nz + 1, 0)
-    for pass in 0..2 {
-        for i in 0..tris.len() {
-            let a = pos[tris[i].a.to_u64()]
-            let b = pos[tris[i].b.to_u64()]
-            let e = pos[tris[i].c.to_u64()]
-            let q0 = cell_of(n, v3(std.f32.min(a.x, std.f32.min(b.x, e.x)), std.f32.min(a.y, std.f32.min(b.y, e.y)), std.f32.min(a.z, std.f32.min(b.z, e.z))))
-            let q1 = cell_of(n, v3(std.f32.max(a.x, std.f32.max(b.x, e.x)), std.f32.max(a.y, std.f32.max(b.y, e.y)), std.f32.max(a.z, std.f32.max(b.z, e.z))))
-            for z in q0.2..=q1.2 { for y in q0.1..=q1.1 { for x in q0.0..=q1.0 {
-                let at = (z * n.ny + y) * n.nx + x
-                if pass == 0 { count[at + 1] += 1 } else { n.list[count[at].to_u64()] = i.to_u32(); count[at] += 1 }
-            } } }
-        }
-        if pass == 0 {
-            for i in 1..count.len() { count[i] += count[i - 1] }
-            n.first = count.clone()
-            n.list = Vec.filled(count[count.len() - 1].to_u64(), 0)
-        }
+    let lo: Vec<Vec3> = Vec.with_capacity(tris.len())
+    let hi: Vec<Vec3> = Vec.with_capacity(tris.len())
+    for t in tris {
+        let a = pos[t.a.to_u64()]
+        let b = pos[t.b.to_u64()]
+        let c = pos[t.c.to_u64()]
+        lo.push(v_least(a, v_least(b, c)))
+        hi.push(v_most(a, v_most(b, c)))
     }
-    n
+    Nearby { pos: pos.to_vec(), tris: tris.to_vec(), tree: build_bvh_alone(lo, hi) }
 }
 
 /// Place on a triangle nearest to `p`, as shares of its corners.
@@ -101,41 +67,52 @@ priv fn on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 /// The nearest place on the surface not further than `reach` from `p`.
 pub fn nearest_spot(n: Nearby, p: Vec3, reach: f32) -> Option<Spot> { nearest_facing(n, p, reach, p, -2.0) }
 
+@inline
+priv fn box_away(n: BvhNode, p: Vec3) -> f32 {
+    let x = std.f32.max(0.0, std.f32.max(n.lo.x - p.x, p.x - n.hi.x))
+    let y = std.f32.max(0.0, std.f32.max(n.lo.y - p.y, p.y - n.hi.y))
+    let z = std.f32.max(0.0, std.f32.max(n.lo.z - p.z, p.z - n.hi.z))
+    // a hair less, so that rounding never hides a place as near as the best
+    (x * x + y * y + z * z).sqrt() * 0.99999
+}
+
 /// The same among triangles that face the way of `way` (their directions' cosine at least `least`).
 pub fn nearest_facing(n: Nearby, p: Vec3, reach: f32, way: Vec3, least: f32) -> Option<Spot> {
     let best: Option<Spot> = .None
+    if n.tris.len() == 0 { return best }
     let limit = reach
-    let ring: u64 = 0
-    let c = cell_of(n, p)
-    let most = (reach / n.cell).to_u64() + 1
-    while ring <= most {
-        // everything in this ring is at least ring - 1 boxes away
-        if ring > 1 && (ring - 1).to_f32() * n.cell > limit { break }
-        let x0 = if c.0 > ring { c.0 - ring } else { 0 }
-        let y0 = if c.1 > ring { c.1 - ring } else { 0 }
-        let z0 = if c.2 > ring { c.2 - ring } else { 0 }
-        for z in z0..=std.num.min(c.2 + ring, n.nz - 1) {
-            for y in y0..=std.num.min(c.1 + ring, n.ny - 1) {
-                let edge = z + ring == c.2 || z == c.2 + ring || y + ring == c.1 || y == c.1 + ring
-                for x in x0..=std.num.min(c.0 + ring, n.nx - 1) {
-                    if !(edge || x + ring == c.0 || x == c.0 + ring) { continue }
-                    let at = (z * n.ny + y) * n.nx + x
-                    for q in n.first[at]..n.first[at + 1] {
-                        let t = n.tris[n.list[q.to_u64()].to_u64()]
-                        let a = n.pos[t.a.to_u64()]
-                        let b = n.pos[t.b.to_u64()]
-                        let e = n.pos[t.c.to_u64()]
-                        let w = on_triangle(p, a, b, e)
-                        let hit = v_add(v_scale(a, w.x), v_add(v_scale(b, w.y), v_scale(e, w.z)))
-                        let far = v_len(v_sub(p, hit))
-                        if far > limit { continue }
-                        if least > -1.0 && v_dot(v_norm(v_cross(v_sub(b, a), v_sub(e, a))), way) < least { continue }
-                        { limit = far; best = .Some(Spot { tri: t, w, p: hit, far }) }
-                    }
-                }
-            }
+    let who: u32 = 0
+    let later: [(f32, u32); 64] = [(0.0, 0); 64]
+    let up: u64 = 1
+    while up > 0 {
+        up -= 1
+        if later[up].0 > limit { continue }
+        let node = n.tree.nodes[later[up].1.to_u64()]
+        if node.count == 0 {
+            let near = node.first
+            let away = node.first + 1
+            let d0 = box_away(n.tree.nodes[near.to_u64()], p)
+            let d1 = box_away(n.tree.nodes[away.to_u64()], p)
+            if d0 > d1 { let x = d0; d0 = d1; d1 = x; let y = near; near = away; away = y }
+            if d1 <= limit && up < 64 { later[up] = (d1, away); up += 1 }
+            if d0 <= limit && up < 64 { later[up] = (d0, near); up += 1 }
+            continue
         }
-        ring += 1
+        for q in node.first..(node.first + node.count) {
+            let id = n.tree.order[q.to_u64()]
+            let t = n.tris[id.to_u64()]
+            let a = n.pos[t.a.to_u64()]
+            let b = n.pos[t.b.to_u64()]
+            let e = n.pos[t.c.to_u64()]
+            let w = on_triangle(p, a, b, e)
+            let hit = v_add(v_scale(a, w.x), v_add(v_scale(b, w.y), v_scale(e, w.z)))
+            let far = v_len(v_sub(p, hit))
+            if far > limit || (far == limit && best is .Some(_) && id < who) { continue }
+            if least > -1.0 && v_dot(v_norm(v_cross(v_sub(b, a), v_sub(e, a))), way) < least { continue }
+            limit = far
+            who = id
+            best = .Some(Spot { tri: t, w, p: hit, far })
+        }
     }
     best
 }
@@ -196,4 +173,57 @@ test "nearest place on a square" {
     let t = nearest_spot(n, v3(2.0, 0.5, 0.0), 1.5)
     assert t is .Some(h) && (h.far - 1.0).abs() < 1e-5
     assert nearest_spot(n, v3(2.0, 0.5, 0.0), 0.5) is .None
+}
+
+test "the nearest place is the one found by looking at every triangle, near, far, facing or out of reach" {
+    // a dented ball, a flat sheet through it with an open edge, and loose triangles of any size
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
+    for j in 0..=20u32 { for i in 0..40u32 {
+        let a = PI * j.to_f32() / 20.0
+        let b = 2.0 * PI * i.to_f32() / 40.0
+        let r = 1.0 - 0.6 * std.f32.max(0.0, a.sin() * b.cos())
+        pos.push(v3(r * a.sin() * b.cos(), r * a.sin() * b.sin(), r * a.cos()))
+        if j < 20 {
+            let k = (i + 1) % 40
+            tris.push(Tri { a: j * 40 + i, b: j * 40 + 40 + i, c: j * 40 + 40 + k, mat: 0 })
+            tris.push(Tri { a: j * 40 + i, b: j * 40 + 40 + k, c: j * 40 + k, mat: 0 })
+        }
+    } }
+    for i in 0..60u64 {
+        let k = pos.len().to_u32()
+        let at = v3(rnd(i, 1) * 4.0 - 2.0, rnd(i, 2) * 4.0 - 2.0, rnd(i, 3) * 4.0 - 2.0)
+        let big = if i % 7 == 0 { 2.0 } else { 0.1 }
+        pos.push(at)
+        pos.push(v_add(at, v_scale(v3(rnd(i, 4) - 0.5, rnd(i, 5) - 0.5, rnd(i, 6) - 0.5), big)))
+        pos.push(if i % 11 == 0 { at } else { v_add(at, v_scale(v3(rnd(i, 7) - 0.5, rnd(i, 8) - 0.5, rnd(i, 9) - 0.5), big)) })
+        tris.push(Tri { a: k, b: k + 1, c: k + 2, mat: 1 })
+    }
+    let n = nearby(pos, tris, 0.1)
+    let none: u64 = 0
+    for i in 0..1500u64 {
+        let wide = if i % 3 == 0 { 9.0 } else { 2.5 }
+        let p = v_scale(v3(rnd(i, 11) - 0.5, rnd(i, 12) - 0.5, rnd(i, 13) - 0.5), wide)
+        if i % 5 == 0 { p = pos[(i * 31) % pos.len()] }
+        let way = v_norm(v3(rnd(i, 14) - 0.5, rnd(i, 15) - 0.5, rnd(i, 16) - 0.5))
+        for least in [-2.0f32, 0.4] { for reach in [0.15f32, 20.0] {
+            let limit = reach
+            let who = NONE
+            for q in 0..tris.len() {
+                let a = pos[tris[q].a.to_u64()]
+                let b = pos[tris[q].b.to_u64()]
+                let e = pos[tris[q].c.to_u64()]
+                let w = on_triangle(p, a, b, e)
+                let far = v_len(v_sub(p, v_add(v_scale(a, w.x), v_add(v_scale(b, w.y), v_scale(e, w.z)))))
+                if far > limit || (least > -1.0 && v_dot(v_norm(v_cross(v_sub(b, a), v_sub(e, a))), way) < least) { continue }
+                limit = far
+                who = q.to_u32()
+            }
+            if nearest_facing(n, p, reach, way, least) is .Some(h) {
+                assert who != NONE && h.far == limit && h.tri.a == tris[who.to_u64()].a && h.tri.b == tris[who.to_u64()].b
+            } else { assert who == NONE; none += 1 }
+        } }
+    }
+    assert none > 100
+    assert nearest_spot(nearby(pos, [], 0.1), v3(0.0, 0.0, 0.0), 9.0) is .None
 }

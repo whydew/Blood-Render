@@ -1,0 +1,2 @@
+Scope: profile cuts, roof planes, steps, joinery and upholstery in Place. Build isolated under arch-build.
+Built and ran architecture_demo with Blood 0.0.28, writing six pieces in skills/place/example/out. Isolated place tests passed 31/31 including rectangular difference, an earcut hole, convex and equal-wing L/courtyard roofs and stairs. Unsupported: arbitrary polygon Booleans, multiple nonrectangular holes, general concave roofs.

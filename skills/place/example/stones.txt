@@ -1,0 +1,8 @@
+# A light tent, as jewellers use: bright all round, dark only where the lens is. That dark is what draws the facets.
+view stones photo= w=1000 pw=1000 ph=720 f=4100 cx=500 cy=360 at=0,-0.052,0.1931 right=1,0,0 up=0,0.9656,0.26 ahead=0,0.26,-0.9656 bounces=8
+piece example/out/stones.pm
+piece example/out/viewer.pm
+# two small lamps for the sparks
+lamp all at=-0.25,0.15,0.30 u=0.05,0.083,0 v=-0.067,0.042,-0.071 power=5,4.9,4.7
+lamp all at=0.28,0.05,0.28 u=0,-0.05,0 v=-0.035,0,0.035 power=6,6.1,6.3
+tone all exposure=1.0 contrast=1.25 sky=.62,.62,.63 back=.05,.05,.05

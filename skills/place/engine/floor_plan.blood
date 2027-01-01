@@ -1,0 +1,100 @@
+namespace place
+
+// Original Blood adaptation of allenai/procthor 53d5bd4 (generation/doors.py, Apache-2.0):
+// choose doorways on shared room boundaries and reserve their approaches before furnishing.
+// hypar-io/Elements 3409108 (Wall.cs, Floor.cs, MIT): keep boundary walls distinct from the floor plate.
+// This version uses one row of rooms and the Place panel and furniture generators.
+
+const FLOOR_BAY: f32 = 3.2
+const FLOOR_DEPTH: f32 = 3.8
+const FLOOR_WALL: f32 = 0.12
+
+struct FloorWall { at: Vec3, angle: f32, length: f32, openings: Vec<Opening> }
+struct RoomFloor { walls: Vec<FloorWall>, furniture: Vec<u32>, entry: u64 }
+
+priv fn room_floor(rooms: u64, seed: u32) -> RoomFloor fails { Err } {
+    if rooms < 2 || rooms > 8 { fail Err { msg: "floor needs 2 to 8 rooms" } }
+    // Doorways align across shared walls. Furniture can occupy the south side,
+    // leaving a continuous passage on the north through every room.
+    let labels: Vec<[str; 4]> = [["pass","wall","pass","wall"], ["pass","wall","pass","wall"]]
+    let layout = weave(tiles_by_side([2.0, 1.0], labels), Weave {
+        w: rooms, h: 1, seed, rules: [.Count { of: [false, true], least: 1, most: rooms - 1 }]
+    })?
+    let width = num(rooms) * FLOOR_BAY
+    let entry = (seed.to_u64() % rooms)
+    let walls: Vec<FloorWall> = []
+    let door = Opening { x: 2.45, z: 0.0, w: 0.9, h: 2.05 }
+    for i in 0..=rooms {
+        let holes: Vec<Opening> = if i > 0 && i < rooms { [door] } else { [] }
+        walls.push(FloorWall { at: v3(num(i) * FLOOR_BAY, FLOOR_WALL, 0.0), angle: 90.0, length: FLOOR_DEPTH - 2.0 * FLOOR_WALL, openings: holes })
+    }
+    let windows: Vec<Opening> = []
+    for i in 0..rooms { windows.push(Opening { x: num(i) * FLOOR_BAY + 0.9, z: 0.86, w: 1.4, h: 0.98 }) }
+    walls.push(FloorWall { at: v3(-FLOOR_WALL, 0.0, 0.0), angle: 0.0, length: width + FLOOR_WALL, openings: windows })
+    walls.push(FloorWall { at: v3(-FLOOR_WALL, FLOOR_DEPTH - FLOOR_WALL, 0.0), angle: 0.0, length: width + FLOOR_WALL,
+        openings: [Opening { x: num(entry) * FLOOR_BAY + 1.2, z: 0.0, w: 0.9, h: 2.05 }] })
+    RoomFloor { walls, furniture: layout.cells.clone(), entry }
+}
+
+pub fn building_floor_cli(a: [str]) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    if a.len() != 4 { fail Err { msg: "floor folder rooms seed" } }
+    let rooms = std.num.parse_u64(a[2]) ?? 0
+    let seed = building_seed(a[3])?
+    let plan = room_floor(rooms, seed)?
+    let dir = a[1]
+    if dir.contains(" ") || dir.contains("\t") || dir.contains("\n") || dir.contains("\r") {
+        fail Err { msg: "Place scene piece paths need a folder without whitespace" }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let width = num(rooms) * FLOOR_BAY
+    let f = new_piece("floor_plate")
+    let floor_mat = f.stuff(Stuff { name: "oak", color: rgb(184.0, 143.0, 104.0), rough: 0.85 })
+    f.solid = plan_slab([[v2(-FLOOR_WALL, 0.0), v2(width, 0.0), v2(width, FLOOR_DEPTH), v2(-FLOOR_WALL, FLOOR_DEPTH)]], -0.12, 0.0, floor_mat)?
+    save_piece("$dir/plate.pm", f)?
+    let shell = new_piece("walls")
+    let wall_mat = shell.stuff(Stuff { name: "plaster", color: rgb(217.0, 224.0, 212.0), rough: 0.9 })
+    for w in plan.walls {
+        shell.solid.join(panel(w.length, 2.45, FLOOR_WALL, w.openings, wall_mat), Put { at: w.at, turn: v3(0.0, 0.0, w.angle) })
+    }
+    save_piece("$dir/walls.pm", shell)?
+    let camera_z = 8.0 + width * 0.5
+    let scene = "view floor pw=720 ph=450 f=640 at=${width * 0.5},${FLOOR_DEPTH * 0.5 - camera_z * 0.192},$camera_z right=1,0,0 up=0,0.982,0.189 ahead=0,0.189,-0.982 sky=.7,.74,.8 back=.88,.9,.92 bounces=3 sun=-2,-4,8\npiece $dir/plate.pm\npiece $dir/walls.pm\n"
+    for i in 0..rooms {
+        let p = if plan.furniture[i] == 0 { cabinet(1.05, 0.42, 0.84) } else { bench(1.4, 0.52, 0.48) }
+        save_piece("$dir/room-$i.pm", p)?
+        scene.push("piece $dir/room-$i.pm at=${num(i) * FLOOR_BAY + 0.48},0.68,0\n")
+    }
+    std.sys.write_text("$dir/floor.txt", scene)?
+    "$rooms rooms, entry at room ${plan.entry + 1}, scene $dir/floor.txt"
+}
+
+priv fn building_seed(word: str) -> u32 fails { Err } {
+    let seed = std.num.parse_u64(word) ?? 4294967296
+    if seed > 4294967295 { fail Err { msg: "expected a 32-bit unsigned seed" } }
+    seed.to_u32()
+}
+
+test "furnished floor has a route from the entry to every room and clear approaches" {
+    for n in 2..=8 {
+        let p = room_floor(n, 41)?
+        let reach: Vec<bool> = Vec.filled(n, false)
+        reach[p.entry] = true
+        for _ in 0..n { for i in 1..n {
+            let w = p.walls[i]
+            assert w.openings.len() == 1
+            let d = w.openings[0]
+            assert d.w >= 0.9 && d.h >= 2.0 && d.z == 0.0
+            assert w.at.y + d.x >= 2.5 && d.x + d.w <= w.length
+            if reach[i - 1] || reach[i] { reach[i - 1] = true; reach[i] = true }
+        } }
+        assert !reach.contains(false)
+        assert p.furniture.contains(0) && p.furniture.contains(1)
+        for kind in p.furniture {
+            let f = if kind == 0 { cabinet(1.05, 0.42, 0.84) } else { bench(1.4, 0.52, 0.48) }
+            for q in f.solid.pos {
+                assert q.y + 0.68 > FLOOR_WALL && q.y + 0.68 < 2.5
+                assert q.x + 0.48 > FLOOR_WALL && q.x + 0.48 < FLOOR_BAY - FLOOR_WALL
+            }
+        }
+    }
+}

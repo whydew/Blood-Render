@@ -102,3 +102,17 @@ test "paint flakes survive a piece round trip" {
     let p = unpack_piece(b.view_of(), "car.pm") ?? new_piece("missing")
     assert p.stuffs.len() == 1 && p.stuffs[0].flake == 0.625
 }
+test "flake, glass and a metal picture share the end of a stuff's line, together and apart" {
+    for i in 0..8 {
+        let s = Stuff { name: "s", flake: if i % 2 == 1 { 0.5 } else { 0.0 }, metal_picture: if i / 2 % 2 == 1 { "m.png" } else { "" }, open: if i / 4 == 1 { .Some(Open { clear: 1.0 }) } else { .None } }
+        let head = "p\n${stuff_line(s)}"
+        let b = std.bytes.Bytes.with_capacity(512)
+        b.push_str("PM01")
+        b.push_u32_le(head.len().to_u32())
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+        b.push_str(head)
+        let q = unpack_piece(b.view_of(), "p.pm") ?? new_piece("missing")
+        assert q.stuffs.len() == 1 && q.stuffs[0].flake == s.flake && q.stuffs[0].metal_picture == s.metal_picture && q.stuffs[0].open.is_some() == s.open.is_some()
+    }
+}

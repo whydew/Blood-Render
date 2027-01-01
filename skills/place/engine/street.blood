@@ -1,0 +1,108 @@
+namespace place
+
+// Streets GL 2412c8e, MIT, Copyright (c) 2020-2023 StrandedKitty.
+// Original Blood adaptation of getBuildingParamsFromOSMTags.ts: derive wall and
+// roof heights from tags and build each footprint with the shared roof presets.
+// Read local OSM XML closed ways directly. No vector tiles or runtime service.
+
+struct StreetWay { refs: Vec<str>, tags: Map<str, str> }
+
+priv fn street_attr(tag: str, key: str) -> str {
+    let value = tag.split(" $key=")
+    if value.len() < 2 || value[1].len() < 2 { return "" }
+    let raw = value[1]
+    if raw.byte(0) == '"' { return raw.split("\"")[1].clone() }
+    if raw.byte(0) == '\'' { return raw.split("'")[1].clone() }
+    ""
+}
+
+priv fn street_tag(tags: Map<str, str>, key: str, default_text: str) -> str {
+    tags.get(key) ?? default_text.clone()
+}
+
+priv fn street_metres(tags: Map<str, str>, key: str, fallback: f32) -> f32 fails { Err } {
+    let s = street_tag(tags, key, "")
+    if s == "" { return fallback }
+    let value = pick_number(if s.ends_with("m") { s[0..(s.len() - 1)].trim() } else { s.trim() })?
+    if !(value >= 0.0 && value <= 1000.0) { fail Err { msg: "invalid $key: $s" } }
+    value
+}
+
+priv fn street_piece(text: str) -> Piece fails { Err } {
+    let nodes: Map<str, (f64, f64)> = Map.new()
+    let ways: Vec<StreetWay> = []
+    let refs: Vec<str> = []
+    let tags: Map<str, str> = Map.new()
+    let in_way = false
+    for part in text.split("<") {
+        let tag = part.split(">")[0].replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        if tag.starts_with("node ") {
+            let lat = std.num.parse_f64(street_attr(tag, "lat")) ?? 100.0
+            let lon = std.num.parse_f64(street_attr(tag, "lon")) ?? 200.0
+            if lat.abs() <= 90.0 && lon.abs() <= 180.0 { nodes.insert(street_attr(tag, "id"), (lon, lat)) }
+        } else if tag.starts_with("way ") {
+            refs.clear()
+            tags = Map.new()
+            in_way = true
+        } else if tag == "/way" && in_way {
+            let use = street_tag(tags, "building", "")
+            if use != "" && use != "no" { ways.push(StreetWay { refs: refs.clone(), tags: move tags }); tags = Map.new() }
+            in_way = false
+        } else if in_way && tag.starts_with("nd ") {
+            refs.push(street_attr(tag, "ref"))
+        } else if in_way && tag.starts_with("tag ") {
+            tags.insert(street_attr(tag, "k"), street_attr(tag, "v"))
+        }
+    }
+    if ways.len() == 0 { fail Err { msg: "no closed building ways in this extract" } }
+    let origin = (0.0f64, 0.0f64)
+    let origin_set = false
+    let p = new_piece("street")
+    let wall = p.stuff(Stuff { name: "masonry", color: rgb(217.0, 199.0, 175.0), rough: 0.9 })
+    let roof = p.stuff(Stuff { name: "tiles", color: rgb(144.0, 77.0, 61.0), rough: 0.8 })
+    for way in ways {
+        let n = way.refs.len()
+        if n < 4 || way.refs[0] != way.refs[n - 1] { fail Err { msg: "OSM building way must close on its first node" } }
+        let ring: Vec<V2> = []
+        for i in 0..(n - 1) {
+            let id = way.refs[i]
+            let point = nodes.get(id) catch { _ => fail Err { msg: "building node $id is missing from the extract" } }
+            if !origin_set { origin = point; origin_set = true }
+            let x = (point.0 - origin.0) * 111319.49 * (origin.1 * std.f64.PI / 180.0).cos()
+            let y = (point.1 - origin.1) * 111319.49
+            if x.abs() > 10000.0 || y.abs() > 10000.0 { fail Err { msg: "street extract must fit within 10 km of its first building node" } }
+            ring.push(v2(x.to_f32(), y.to_f32()))
+        }
+        let plan = plan_tidy([ring])?
+        let kind = street_tag(way.tags, "roof:shape", "flat")
+        let high = street_metres(way.tags, "roof:height", if kind == "flat" { 0.35 } else { 1.5 })?
+        let levels = street_metres(way.tags, "building:levels", 2.0)?
+        let total = street_metres(way.tags, "height", 3.0 * levels + high)?
+        let low = street_metres(way.tags, "min_height", 0.0)?
+        let base = total - high
+        if base - 0.12 <= low || high <= 0.0 { fail Err { msg: "building height must leave space above min_height for its roof" } }
+        p.solid.join(plan_slab(plan, low, base - 0.12, wall)?, Put {})
+        p.solid.join(plan_roof(plan, RoofWish { kind: kind.clone(), high }, roof, wall)?, Put { at: v3(0.0, 0.0, base) })
+    }
+    p
+}
+
+pub fn street_cli(a: [str]) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    if a.len() != 3 || !a[2].ends_with(".pm") { fail Err { msg: "street extract.osm out.pm" } }
+    let p = street_piece(text_or(a[1], "")?)?
+    save_piece(a[2], p)?
+    "${p.solid.tri.len()} faces from ${a[1]}"
+}
+
+test "street reads reordered XML attributes and projects building footprints and respects tagged heights" {
+    let source = "<osm><node lon='0' id='1' lat='0'/><node id='2' lat='0' lon='0.0001'/><node id='3' lat='0.00005' lon='0.0001'/><node id='4' lat='0.00005' lon='0'/><way id='5'><nd ref='1'/><nd ref='2'/><nd ref='3'/><nd ref='4'/><nd ref='1'/><tag v='yes' k='building'/><tag k='roof:shape' v='hipped'/><tag k='height' v='9 m'/><tag k='roof:height' v='2'/></way></osm>"
+    let s = street_piece(source)?.solid
+    assert (solid_top(s) - 9.0).abs() < 0.001
+    let east: f32 = 0.0
+    for v in s.pos { east = most(east, v.x) }
+    assert (east - 11.131949).abs() < 0.001
+    let .Some(parts) = solid_parts(s) else { assert false; return }
+    for part in parts { assert solid_closed(part) && solid_volume(part) > 0.0 }
+    let missing = try { let _ = street_piece(source.replace("id='4'", "id='8'"))?; false } catch { Err { .. } => true }
+    assert missing
+}

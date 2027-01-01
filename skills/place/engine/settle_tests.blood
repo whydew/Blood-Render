@@ -1,0 +1,81 @@
+namespace place
+
+// Behavioral checks for the Box3D/AVBD-derived settle solver.
+priv fn settle_test_box(x: f32, y: f32, z: f32) -> Solid {
+    block(v3(-x,-y,-z),v3(x,y,z),0.0,1,0)
+}
+
+test "settle brings a ten box stack to rest" {
+    let bodies: Vec<SettleBody> = []
+    let cube = settle_test_box(0.15,0.15,0.15)
+    for i in 0..10 {
+        bodies.push(settle_body(cube,Put { at: v3(0.0,0.0,0.16+0.305*i.to_f32()) },false)?)
+    }
+    settle_run(mut bodies,[],720,0.65)
+    for i in 0..10 {
+        assert (bodies[i].pos.z-(0.15+0.3*i.to_f32())).abs() < 0.035
+        assert length(bodies[i].vel) < 0.035
+        assert length(bodies[i].spin) < 0.12
+        assert bodies[i].basis[2].z > 0.99
+    }
+}
+
+test "settle friction holds a block below its friction angle and slides above it" {
+    let ramp = settle_test_box(3.0,0.8,0.1)
+    let cube = settle_test_box(0.2,0.2,0.08)
+    for angle in [20.0f32,38.0f32] {
+        let turn = v3(0.0,angle,0.0)
+        let at = v3(0.0,0.0,2.5)
+        let start = add(at,turned(v3(0.0,0.0,0.1801),turn))
+        let bodies = [settle_body(ramp,Put { at,turn },true)?,settle_body(cube,Put { at: start,turn },false)?].to_vec()
+        settle_run(mut bodies,[],100,0.5)
+        let moved = dot(sub(bodies[1].pos,start),turned(SETTLE_AXES[0],turn))
+        if angle < 30.0 { assert moved.abs() < 0.015 } else { assert moved > 0.22 }
+    }
+}
+
+test "settle drops a box without adding mechanical energy" {
+    let cube = settle_test_box(0.15,0.15,0.15)
+    let bodies = [settle_body(cube,Put { at: v3(0.0,0.0,2.0),turn: v3(13.0,22.0,15.0) },false)?].to_vec()
+    let before: f32 = 2.0*9.81
+    for _ in 0..24 {
+        settle_run(mut bodies,[],10,0.6)
+        let b = bodies[0]
+        let local = settle_local(b,b.spin)
+        let inertia = v3(1.0/b.inv_inertia.x,1.0/b.inv_inertia.y,1.0/b.inv_inertia.z)
+        let energy = 9.81*b.pos.z+0.5*dot(b.vel,b.vel)+0.5*b.inv_mass*dot(local,times(local,inertia))
+        assert energy <= before+0.025
+        before = energy
+    }
+    assert (bodies[0].pos.z-0.15).abs() < 0.005
+    assert length(bodies[0].vel) < 0.01
+}
+
+test "settle hinge holds its pivot and lets its arm swing" {
+    let cube = settle_test_box(0.1,0.1,0.1)
+    let arm = settle_test_box(0.45,0.08,0.08)
+    let at = v3(0.0,0.0,1.8)
+    let bodies = [settle_body(cube,Put { at },true)?,settle_body(arm,Put { at: add(at,v3(0.45,0.0,0.0)) },false)?].to_vec()
+    let h = settle_hinge(bodies,0,1,at,SETTLE_AXES[1])?
+    settle_run(mut bodies,[h.clone()],75,0.6)
+    let pivot = add(bodies[1].pos,settle_world(bodies[1],h.rb))
+    assert length(sub(pivot,at)) < 0.015
+    assert bodies[1].pos.z < at.z-0.20
+    assert dot(bodies[1].basis[1],SETTLE_AXES[1]) > 0.999
+}
+
+test "settle CLI preserves scene metadata and fixed piece transforms" {
+    provide { std.sys.MemFs } {
+        let piece = new_piece("box")
+        let _ = piece.stuff(Stuff { name: "box" })
+        piece.solid = settle_test_box(0.2,0.2,0.1)
+        save_piece("box.pm",piece)?
+        std.sys.write_text("pieces.txt","piece box.pm at=0,0,0.1\npiece box.pm at=0,0,1 size=1,1,2 views=front\n")?
+        std.sys.write_text("in.txt","view front w=320\nuse pieces.txt\n")?
+        settle_cli(["settle","in.txt","out.txt","fixed=1","seconds=2"])?
+        let read = read_scene("out.txt")?
+        assert read.views[0].w == 320 && read.items[0].put.at.z == 0.1
+        assert read.items[1].views == "front" && read.items[1].put.size.z == 2.0
+        assert (read.items[1].put.at.z-0.4).abs() < 0.005
+    }
+}

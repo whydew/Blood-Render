@@ -6,7 +6,7 @@ namespace blood_render
 // the skin until it comes out again, half of the steps steered back to the surface), closure/bssrdf.h (how far it goes for
 // a colour) and closure/bsdf_principled_hair_chiang.h (one hair, lit and passed on). Changes: skin scatters alike in all
 // directions and thin parts are not steered to their far side; skin seen by way of something else is plain; lamps
-// are the studio's, found by chance only, as they are wide, and so is the dimmer shine of its hair.
+// are the studio's. Diffuse cloth samples the key explicitly as well as bouncing.
 
 const WALK_STEPS: u64 = 256
 const PATH_STEPS: u64 = 40
@@ -33,6 +33,10 @@ priv fn roll(mut d: Dice) -> f32 {
     let w = ((d.at >> ((d.at >> 28) + 4)) ^ d.at) * 277803737
     (((w >> 22) ^ w) >> 8).to_f32() / 16777216.0
 }
+
+const EVEN_STEPS: u64 = 3             // places on a path whose chances are spread evenly; further on it no longer pays
+
+priv fn trace_rolls(e: EvenDraw) -> [f32; 4] { [even_read(e, 0), even_read(e, 1), even_read(e, 2), even_read(e, 3)] }
 
 /// `shown` says which triangles are there.
 pub fn make_tracer(s: Studio, shown: [bool]) -> Tracer needs { std.tasks.Tasks } {
@@ -92,7 +96,7 @@ priv fn walk_numbers(color: f32, path: f32) -> (f32, f32) {
 }
 
 /// Light goes in at `p` against `n` and wanders: where it comes out, and what is left of each colour. `.None` if it does not.
-priv fn walk_skin(t: Tracer, p: Vec3, n: Vec3, start: u32, color: Vec3, mut dice: Dice) -> Option<(RayHit, Vec3)> {
+priv fn walk_skin(t: Tracer, p: Vec3, n: Vec3, start: u32, color: Vec3, tip: f32, turn: f32, mut dice: Dice) -> Option<(RayHit, Vec3)> {
     let col: [f32; 3] = [std.f32.max(0.004, color.x), std.f32.max(0.004, color.y), std.f32.max(0.004, color.z)]
     let on: [f32; 3] = [0.0; 3]
     let dense: [f32; 3] = [0.0; 3]
@@ -109,7 +113,7 @@ priv fn walk_skin(t: Tracer, p: Vec3, n: Vec3, start: u32, color: Vec3, mut dice
     if reach <= 1.0001 { return .None }
     let log = ((reach + 1.0) / (reach - 1.0)).ln()
     let at = p
-    let d = toward(v_scale(n, -1.0), roll(mut dice).sqrt(), roll(mut dice))
+    let d = toward(v_scale(n, -1.0), tip.sqrt(), turn)
     for step in 0..WALK_STEPS {
         // one colour says how far; the others weigh in
         let share: [f32; 3] = [left[0] * on[0], left[1] * on[1], left[2] * on[2]]
@@ -192,7 +196,7 @@ priv fn mirrored(c: f32, ior: f32) -> f32 {
 
 /// One hair along `x`, looked at from `v`, met `h` (-1..1) off its middle: where the light comes from, and what of it gets here.
 /// `sum` is what all directions together would bring, for a check.
-priv fn through_hair(x: Vec3, v: Vec3, h: f32, dark: Vec3, rough: f32, rough_round: f32, mut dice: Dice) -> (Vec3, Vec3) {
+priv fn through_hair(x: Vec3, v: Vec3, h: f32, dark: Vec3, rough: f32, rough_round: f32, by: [f32; 3]) -> (Vec3, Vec3) {
     let y = v_norm(v_cross(x, v))
     let z = v_norm(v_cross(x, y))
     let wide = 0.726 * rough + 0.812 * rough * rough + 3.7 * std.f32.pow(rough, 20.0)
@@ -223,21 +227,21 @@ priv fn through_hair(x: Vec3, v: Vec3, h: f32, dark: Vec3, rough: f32, rough_rou
     let tilt: [f32; 4] = [2.0 * HAIR_TILT, -HAIR_TILT, -4.0 * HAIR_TILT, 0.0]
     let spread: [f32; 4] = [wide, 0.25 * wide, 4.0 * wide, 4.0 * wide]
 
-    let u = roll(mut dice)
+    let u = by[0]
     let p: u64 = 0
     while p < 3 && u >= odds[p] { u -= odds[p]; p += 1 }
     let w = std.f32.max(1e-5, std.f32.min(1.0, u / std.f32.max(1e-9, odds[p])))
     let to = so.asin() + tilt[p]
     let k = 1.0 + spread[p] * (w + (1.0 - w) * (-2.0 / spread[p]).exp()).ln()
-    let si = -k * to.sin() + std.f32.max(0.0, 1.0 - k * k).sqrt() * (6.2831853 * roll(mut dice)).cos() * to.cos().abs()
+    let si = -k * to.sin() + std.f32.max(0.0, 1.0 - k * k).sqrt() * (6.2831853 * by[1]).cos() * to.cos().abs()
     si = std.f32.max(-1.0, std.f32.min(1.0, si))
     let ci = (1.0 - si * si).sqrt()
     let phi = if p < 3 {
         let c = logistic_to(-PI, s)
-        let q = std.f32.max(1e-6, std.f32.min(0.999999, roll(mut dice) * (1.0 - 2.0 * c) + c))
+        let q = std.f32.max(1e-6, std.f32.min(0.999999, by[2] * (1.0 - 2.0 * c) + c))
         let x = std.f32.max(-PI, std.f32.min(PI, -s * (1.0 / q - 1.0).ln()))
         2.0 * p.to_f32() * gt - 2.0 * go + p.to_f32() * PI + x
-    } else { 6.2831853 * roll(mut dice) }
+    } else { 6.2831853 * by[2] }
 
     let sum = v3(0.0, 0.0, 0.0)
     let pdf: f32 = 0.0
@@ -253,11 +257,51 @@ priv fn through_hair(x: Vec3, v: Vec3, h: f32, dark: Vec3, rough: f32, rough_rou
     (l, if pdf > 1e-9 { v_scale(sum, 1.0 / pdf) } else { v3(0.0, 0.0, 0.0) })
 }
 
+// PathIntegrator MIS adapted from mmp/pbrt-v4 src/pbrt/cpu/integrators.cpp
+// Copyright (c) 1998-2020 Matt Pharr, Wenzel Jakob and Greg Humphreys.
+// Apache-2.0. One conditional sample of each distribution on diffuse cloth.
+// Approximate soft_box(sharp=7) with a normalized cos^7 lobe. PDFs below
+// both omit 1/pi. Evaluate the actual full environment on both paths.
+priv fn key_pdf(c: f32) -> f32 {
+    if c <= 0.0 { return 0.0 }
+    let c2 = c * c
+    4.0 * c2 * c2 * c2 * c
+}
+
+priv fn power_weight(a: f32, b: f32) -> f32 {
+    if a <= 0.0 { return 0.0 }
+    a * a / (a * a + b * b)
+}
+
+priv fn path_wall(t: Tracer, s: Studio, from: Vec3, d: Vec3, initial: u32) -> RayHit {
+    let skip = initial
+    let far: f32 = 0.0
+    let wall = RayHit { far: BVH_FAR, id: NONE, b: 0.0, c: 0.0 }
+    let o = from
+    for _ in 0..4 {
+        let w = hit_wall(t.all, o, d, BVH_FAR, skip)
+        if w.far == BVH_FAR { break }
+        let r = s.surf.tris[t.all_id[w.id.to_u64()].to_u64()]
+        let face = s.surf.verts[r.a.to_u64()].n
+        if r.kind == SURF_SKIN && v_dot(face, d) > 0.0 {
+            // the inside of skin: cloth has sunk into it a little here
+            o = v_add(o, v_scale(d, w.far))
+            far += w.far
+            skip = w.id
+            continue
+        }
+        wall = RayHit { far: far + w.far, ..w }
+        break
+    }
+    wall
+}
+
 /// What reaches the eye from a place the camera sees: `hit` on the figure (`id` is a triangle), or on a hair (`strand` is its point).
 /// `known` is the light of every point of the hair where the studio has worked it out already; then paths end there.
-/// `turn` (0..1) shares the paths of one place out between shine and colour.
+/// `turn` (0..1) shares the paths of one place out between shine and colour. `look` counts the paths of a pixel and `own` is the pixel's
+/// own number: the first places on a path take their chances spread evenly over the looks.
 @overflow(wrap)
-pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool)>, seed: u64, turn: f32, known: [Vec3]) -> Vec3 {
+pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool)>, seed: u64, look: u32, own: u32, turn: f32, known: [Vec3]) -> Vec3 {
     let dice = Dice { at: seed.to_u32() * 0x9E3779B1 + 0x1234567 }
     for _ in 0..3 { roll(mut dice) }
     let got = v3(0.0, 0.0, 0.0)
@@ -278,17 +322,21 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
         hair_a = v_add(a, v_scale(e, b))
         hair_t = v_norm(e)
         tone = if h.1 { s.lashes.tone[h.0 / k] } else { tone_along(s.hair, h.0 / k, ((h.0 % k).to_f32() + b) / (k - 1).to_f32()) }
-        c = 1.9 * roll(mut dice) - 0.95
+        c = 1.9 * even_read(even_group(look, 0, own), 0) - 0.95
         on_hair = true
     }
     for step in 0..PATH_STEPS {
+        // the next way (0, 1) and the way to the key (2, 3); where light goes into skin (0, 1), and which shine or lobe (2)
+        let ways = if step < EVEN_STEPS { trace_rolls(even_group(look, 1 + step.to_u32() * 2, own)) } else { [roll(mut dice), roll(mut dice), roll(mut dice), roll(mut dice)] }
+        let picks = if step < EVEN_STEPS { trace_rolls(even_group(look, 2 + step.to_u32() * 2, own)) } else { [roll(mut dice), roll(mut dice), roll(mut dice), roll(mut dice)] }
         let from = hair_a
         let skip = NONE
         let d = eye
         let least: f32 = 0.0
+        let sky_weight: f32 = 1.0
         if on_hair {
             let f = fiber(tone, HAIR_ROUGH, HAIR_ROUGH_ROUND, HAIR_SHINE)
-            let g = through_hair(hair_t, eye, std.f32.max(-0.999, std.f32.min(0.999, c)), f.dark, HAIR_ROUGH, HAIR_ROUGH_ROUND, mut dice)
+            let g = through_hair(hair_t, eye, std.f32.max(-0.999, std.f32.min(0.999, c)), f.dark, HAIR_ROUGH, HAIR_ROUGH_ROUND, [picks[2], ways[0], ways[1]])
             d = g.0
             left = v_mul(left, g.1)
             least = 0.02                // out of this hair
@@ -306,12 +354,12 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
             // a dull surface never turns into a mirror at its edge
             let f = l.f0 + (std.f32.max(1.0 - l.rough, l.f0) - l.f0) * m * m * m * m * m
             let q = if l.f0 <= 0.0 { 0.0 } else { std.f32.max(0.1, std.f32.min(0.9, f / (f + std.f32.max(l.alb.x, l.alb.y)))) }
-            if (if step == 0 { turn } else { roll(mut dice) }) < q {
+            if (if step == 0 { turn } else { picks[2] }) < q {
                 // shine: off a small facet
                 let a = l.rough * l.rough
-                let u = roll(mut dice)
+                let u = ways[0]
                 let cm = ((1.0 - u) / (1.0 + (a * a - 1.0) * u)).sqrt()
-                let h = toward(n, cm, roll(mut dice))
+                let h = toward(n, cm, ways[1])
                 let vh = v_dot(eye, h)
                 if vh <= 0.0 { break }
                 d = v_sub(v_scale(h, 2.0 * vh), eye)
@@ -327,7 +375,7 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
                 let walked = false
                 if tri.kind == SURF_SKIN && step == 0 {
                     // in here, out over there
-                    if walk_skin(t, from, ng, t.skin_at[id.to_u64()], l.alb, mut dice) is .Some(w) {
+                    if walk_skin(t, from, ng, t.skin_at[id.to_u64()], l.alb, picks[0], picks[1], mut dice) is .Some(w) {
                         let at = t.skin_id[w.0.id.to_u64()]
                         let o = surface_look(s, s.surf.tris[at.to_u64()], w.0.b, w.0.c, v3(0.0, 0.0, 0.0))
                         from = o.p
@@ -339,32 +387,29 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
                     }
                 }
                 if !walked { left = v_mul(left, l.alb) }
-                d = toward(n, roll(mut dice).sqrt(), roll(mut dice))
+                d = toward(n, ways[0].sqrt(), ways[1])
+                if tri.kind == SURF_CLOTH {
+                    let key = v_norm(v_add(v_add(v_scale(v.r, -0.50), v_scale(v.u, 0.52)), v_scale(v.d, 0.69)))
+                    let cosine = ways[2].sqrt().sqrt().sqrt()
+                    let wi = toward(key, cosine, ways[3])
+                    let pl = key_pdf(cosine)
+                    let pb = v_dot(n, wi)
+                    if pl > 0.0 && pb > 0.0 && v_dot(ng, wi) > 0.0 {
+                        if path_wall(t, s, from, wi, skip).far == BVH_FAR && hit_thread(t.hair, from, wi, 0.0, BVH_FAR).far == BVH_FAR {
+                            let light = studio_light(v_dot(wi, v.r), v_dot(wi, v.u), v_dot(wi, v.d))
+                            got = v_add(got, v_scale(v_mul(left, light), t.sky * pb * pl / (pl * pl + pb * pb)))
+                        }
+                    }
+                    sky_weight = power_weight(v_dot(n, d), key_pdf(v_dot(key, d)))
+                }
                 if v_dot(ng, d) <= 0.0 { break }
             }
         }
         // what lies that way?
-        let far: f32 = 0.0
-        let wall = RayHit { far: BVH_FAR, id: NONE, b: 0.0, c: 0.0 }
-        let o = from
-        for _ in 0..4 {
-            let w = hit_wall(t.all, o, d, BVH_FAR, skip)
-            if w.far == BVH_FAR { break }
-            let r = s.surf.tris[t.all_id[w.id.to_u64()].to_u64()]
-            let face = s.surf.verts[r.a.to_u64()].n
-            if r.kind == SURF_SKIN && v_dot(face, d) > 0.0 {
-                // the inside of skin: cloth has sunk into it a little here
-                o = v_add(o, v_scale(d, w.far))
-                far += w.far
-                skip = w.id
-                continue
-            }
-            wall = RayHit { far: far + w.far, ..w }
-            break
-        }
+        let wall = path_wall(t, s, from, d, skip)
         let h = hit_thread(t.hair, from, d, least, wall.far)
         if h.far == BVH_FAR && wall.far == BVH_FAR {
-            let l = v_scale(studio_light(v_dot(d, v.r), v_dot(d, v.u), v_dot(d, v.d)), t.sky)
+            let l = v_scale(studio_light(v_dot(d, v.r), v_dot(d, v.u), v_dot(d, v.d)), t.sky * sky_weight)
             let add = v_mul(left, l)
             let top = std.f32.max(add.x, std.f32.max(add.y, add.z))
             got = v_add(got, if top > BRIGHTEST { v_scale(add, BRIGHTEST / top) } else { add })
@@ -409,14 +454,14 @@ test "light in skin comes back in the colour asked for, and a hair keeps none" {
         let want = v3(0.6, 0.35, 0.2)
         let sum = v3(0.0, 0.0, 0.0)
         let n: u64 = 20000
-        for _ in 0..n { if walk_skin(t, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0, want, mut dice) is .Some(r) { sum = v_add(sum, r.1) } }
+        for _ in 0..n { if walk_skin(t, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0, want, roll(mut dice), roll(mut dice), mut dice) is .Some(r) { sum = v_add(sum, r.1) } }
         let mean = v_scale(sum, 1.0 / n.to_f32())
         assert (mean.x - want.x).abs() < 0.03 && (mean.y - want.y).abs() < 0.03 && (mean.z - want.z).abs() < 0.03
 
         // a hair that swallows nothing passes everything on
         let all = v3(0.0, 0.0, 0.0)
         for i in 0..n {
-            let g = through_hair(v3(1.0, 0.0, 0.0), v_norm(v3(0.3, 0.2, 1.0)), 2.0 * (i.to_f32() + 0.5) / n.to_f32() - 1.0, v3(0.0, -0.1, -1.0), 0.3, 0.2, mut dice)
+            let g = through_hair(v3(1.0, 0.0, 0.0), v_norm(v3(0.3, 0.2, 1.0)), 2.0 * (i.to_f32() + 0.5) / n.to_f32() - 1.0, v3(0.0, -0.1, -1.0), 0.3, 0.2, [roll(mut dice), roll(mut dice), roll(mut dice)])
             assert (v_len(g.0) - 1.0).abs() < 1e-3
             all = v_add(all, g.1)
         }
@@ -424,4 +469,20 @@ test "light in skin comes back in the colour asked for, and a hair keeps none" {
         // but for the shine the studio takes away
         assert m.x > 0.9 && m.x < 1.0 && m.y < m.x && m.z < m.y
     }
+}
+
+test "cloth MIS conserves a uniform environment and key pdf integrates to one" {
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    for i in 0..4096 {
+        let u = (i.to_f32() + 0.5) / 4096.0
+        norm += 2.0 * key_pdf(u)
+        let c = u.sqrt()
+        let l = c.sqrt().sqrt()
+        let p = key_pdf(l)
+        sum += power_weight(c, key_pdf(c)) + l * p / (p * p + l * l)
+    }
+    assert (sum / 4096.0 - 1.0).abs() < 0.001
+    assert (norm / 4096.0 - 1.0).abs() < 0.001
+    assert power_weight(0.4, key_pdf(-0.1)) == 1.0
 }

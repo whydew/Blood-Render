@@ -1,0 +1,80 @@
+namespace blood_render
+
+// Chance that spreads itself out: numbers 0..1 for look `i` of a pixel that cover every field of every 1, 2, 4, 8 .. looks alike.
+//
+// Ported from Andrew-Helmer/stochastic-generation at 54be4df (MIT licence, Copyright 2021 Andrew Helmer): the first four rows of
+// sz_xors of sampling/xor_values.h (the SZ sequence after Ahmed 2025: each pair of the four is a (0,2)-sequence, all four together a
+// (0,4)-sequence in base 4) and the progressive shuffle. Changes: whole numbers up to 65536 looks; the rows are worked out into what
+// each four bits of a look add to all four numbers, so a look costs four table reads in place of a walk back to look 0; Owen's
+// scrambling is a hash on the turned round number (Laine and Karras 2011, with Vegdahl's constants), which the repo does by walking;
+// instead of 64 long dimensions, groups of four whose looks are shuffled against each other by the same hash.
+// skills/place/engine/even.blood is the same file for the other package.
+
+// four numbers of 16 bits, the coarsest bit lowest, for each value of each four bits of the look
+const EVEN_ROWS: [u64; 64] = [
+    0x0000000000000000, 0x0001000100010001, 0x0003000200030002, 0x0002000300020003,
+    0x0006000600050004, 0x0007000700040005, 0x0005000400060006, 0x0004000500070007,
+    0x000d000b000f0008, 0x000c000a000e0009, 0x000e0009000c000a, 0x000f0008000d000b,
+    0x000b000d000a000c, 0x000a000c000b000d, 0x0008000f0009000e, 0x0009000e0008000f,
+    0x0000000000000000, 0x0013001300110010, 0x0032002100330020, 0x0021003200220030,
+    0x006d006d00550040, 0x007e007e00440050, 0x005f004c00660060, 0x004c005f00770070,
+    0x00db00b600ff0080, 0x00c800a500ee0090, 0x00e9009700cc00a0, 0x00fa008400dd00b0,
+    0x00b600db00aa00c0, 0x00a500c800bb00d0, 0x008400fa009900e0, 0x009700e9008800f0,
+    0x0000000000000000, 0x0102010201010100, 0x0301020303030200, 0x0203030102020300,
+    0x060b060b05050400, 0x0709070904040500, 0x050a040806060600, 0x0408050a07070700,
+    0x0d060b0d0f0f0800, 0x0c040a0f0e0e0900, 0x0e07090e0c0c0a00, 0x0f05080c0d0d0b00,
+    0x0b0d0d060a0a0c00, 0x0a0f0c040b0b0d00, 0x080c0f0509090e00, 0x090e0e0708080f00,
+    0x0000000000000000, 0x1321132111111000, 0x3213213233332000, 0x2132321322223000,
+    0x6db66db655554000, 0x7e977e9744445000, 0x5fa54c8466666000, 0x4c845fa577777000,
+    0xdb6db6dbffff8000, 0xc84ca5faeeee9000, 0xe97e97e9cccca000, 0xfa5f84c8ddddb000,
+    0xb6dbdb6daaaac000, 0xa5fac84cbbbbd000, 0x84c8fa5f9999e000, 0x97e9e97e8888f000,
+]
+
+@overflow(wrap)
+@inline
+priv fn even_hash(i: u32, seed: u32) -> u32 {
+    let r = (i ^ seed) * 0xb36534e5
+    r = (r ^ (r >> 15)) * 0x93fc4795
+    r ^ (r >> 16)
+}
+
+@inline
+priv fn even_turned(v: u32) -> u32 {
+    let x = ((v >> 1) & 0x55555555) | ((v & 0x55555555) << 1)
+    x = ((x >> 2) & 0x33333333) | ((x & 0x33333333) << 2)
+    x = ((x >> 4) & 0x0F0F0F0F) | ((x & 0x0F0F0F0F) << 4)
+    x = ((x >> 8) & 0x00FF00FF) | ((x & 0x00FF00FF) << 8)
+    (x >> 16) | (x << 16)
+}
+
+/// Turns each bit over or not by the bits below it alone: Owen's scrambling for a number whose coarsest bit is the lowest.
+@overflow(wrap)
+@inline
+priv fn even_owen(v: u32, seed: u32) -> u32 {
+    let x = v ^ (v * 0x3d20adea)
+    x = (x + seed) * ((seed >> 16) | 1)
+    x ^= x * 0x05526c56
+    x ^ (x * 0x53a22864)
+}
+
+/// The four numbers of group `group` for look `i` (0..65535), to be read with `even_read`.
+/// Groups are each well spread and know nothing of one another.
+@derive(Copy)
+pub struct EvenDraw { bits: u64, seed: u32 }
+@overflow(wrap)
+@inline
+pub fn even_group(i: u32, group: u32, seed: u32) -> EvenDraw {
+    let s = even_hash(group * 2 + 1, seed)
+    let k = (even_turned(even_owen(even_turned(i), s)) & 65535).to_u64()
+    EvenDraw {
+        bits: EVEN_ROWS[k & 15] ^ EVEN_ROWS[16 + ((k >> 4) & 15)] ^ EVEN_ROWS[32 + ((k >> 8) & 15)] ^ EVEN_ROWS[48 + (k >> 12)],
+        seed: even_hash(s, seed),
+    }
+}
+/// Number `dim` (0..3).
+@overflow(wrap)
+@inline
+pub fn even_read(e: EvenDraw, dim: u32) -> f32 {
+    let v = ((e.bits >> (dim * 16)) & 65535).to_u32()
+    (even_turned(even_owen(v, even_hash(dim, e.seed))) >> 8).to_f32() / 16777216.0
+}

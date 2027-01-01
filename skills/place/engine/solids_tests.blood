@@ -1,0 +1,208 @@
+namespace place
+
+test "solids angled through cut" {
+    let a = block(v3(-1.0,-1.0,-0.5),v3(1.0,1.0,0.5),0.0,0,0)
+    let b = new_solid()
+    b.join(block(v3(-0.25,-0.25,-2.0),v3(0.25,0.25,2.0),0.0,0,1),Put { turn: v3(0.0,30.0,0.0) })
+    assert solid_closed(a)
+    if solid_boolean(a,b,"difference") is .Some(c) {
+        assert solid_closed(c)
+        assert (solid_volume(c) - (4.0 - 0.25/deg(30.0).cos())).abs() < 0.0001
+    } else { assert false }
+}
+
+test "solids coplanar overlap and rejection" {
+    let a = block(v3(0.0,0.0,0.0),v3(2.0,1.0,1.0),0.0,0,0)
+    let b = block(v3(1.0,0.0,0.0),v3(3.0,1.0,1.0),0.0,0,0)
+    for op in ["union","intersection","difference"] {
+        if solid_boolean(a,b,op) is .Some(c) {
+            let expected: f32 = if op == "union" { 3.0 } else { 1.0 }
+            assert (solid_volume(c)-expected).abs() < 0.0001
+        } else { assert false }
+    }
+    a.tri[0] = a.tri[1]
+    assert !solid_closed(a)
+    assert solid_boolean(a,b,"difference") is .None
+    assert collision_boxes(a,0.0) is .None
+}
+
+test "solids chair probe clears legs and hits seat" {
+    let s = block(v3(0.0,0.0,1.0),v3(2.0,2.0,1.25),0.0,0,0)
+    for x in [0.125f32,1.625] { for y in [0.125f32,1.625] {
+        s.join(block(v3(x,y,0.0),v3(x+0.25,y+0.25,1.0),0.0,0,0),Put {})
+    } }
+    if collision_boxes(s,0.0) is .Some(parts) {
+        let volume: f32 = 0.0
+        let hit = false
+        for box in parts {
+            assert solid_closed(box)
+            volume += solid_volume(box)
+            let lo = v3(9.0,9.0,9.0)
+            let hi = v3(-9.0,-9.0,-9.0)
+            for p in box.pos {
+                lo = v3(least(lo.x,p.x),least(lo.y,p.y),least(lo.z,p.z))
+                hi = v3(most(hi.x,p.x),most(hi.y,p.y),most(hi.z,p.z))
+            }
+            if lo.x < 1.05 && hi.x > 0.95 {
+                assert lo.z >= 1.0
+                if lo.y <= 1.0 && hi.y >= 1.0 { hit = true }
+            }
+        }
+        assert hit
+        assert (volume-1.25).abs() < 0.0001
+    } else { assert false }
+    if collision_boxes(s,1.0) is .Some(parts) { assert parts.len() == 1 } else { assert false }
+}
+
+test "solids connected notched wall preserves opening" {
+    let wall = block(v3(0.0,0.0,0.0),v3(3.0,0.25,3.0),0.0,0,0)
+    let door = block(v3(1.0,-1.0,-1.0),v3(2.0,1.0,2.0),0.0,0,0)
+    if solid_boolean(wall,door,"difference") is .Some(c) {
+        assert solid_closed(c)
+        if collision_boxes(c,0.001) is .Some(parts) {
+            let volume: f32 = 0.0
+            for box in parts { volume += solid_volume(box) }
+            assert (volume-1.75).abs() < 0.0001
+        } else { assert false }
+    } else { assert false }
+}
+
+/// An L, 2 x 2 x 1 with a 1 x 1 corner missing. 3 cubic metres.
+priv fn test_ell() -> Solid {
+    sweep([v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)], [v2(0.0, 0.0), v2(2.0, 0.0), v2(2.0, 1.0), v2(1.0, 1.0), v2(1.0, 2.0), v2(0.0, 2.0)], true, v3(0.0, 0.0, 1.0), true, 0, { _ => v2(1.0, 1.0) })
+}
+/// A ring round z: a doughnut with a hole, `n` and `m` sides.
+priv fn test_ring(r: f32, q: f32, n: u64, m: u64) -> Solid {
+    let line: Vec<V2> = []
+    for i in 0..=m { let a = num(i) / num(m) * TAU; line.push(v2(r + q * a.cos(), q * a.sin())) }
+    lathe(line, n, 1)
+}
+priv fn test_put(s: Solid, at: Vec3, turn: Vec3) -> Solid { let o = new_solid(); o.join(s, Put { at, turn }); o }
+priv fn test_parts_closed(s: Solid) -> bool {
+    let .Some(p) = solid_parts(s) else { return false }
+    for q in p { if !solid_closed(q) { return false } }
+    true
+}
+/// The share of a grid of points that is in both, either or only the first, times the box: a volume found without the cut.
+priv fn test_counted(a: Solid, b: Solid, op: str, lo: Vec3, hi: Vec3, n: u64) -> f32 {
+    let pa: Vec<D3> = []
+    let pb: Vec<D3> = []
+    for p in a.pos { pa.push(d3_of(p)) }
+    for p in b.pos { pb.push(d3_of(p)) }
+    let c: u64 = 0
+    for i in 0..n { for j in 0..n { for k in 0..n {
+        let p = d3_of(v3(mix(lo.x, hi.x, (num(i) + 0.5) / num(n)), mix(lo.y, hi.y, (num(j) + 0.5) / num(n)), mix(lo.z, hi.z, (num(k) + 0.5) / num(n))))
+        let x = sol_turns(pa, a.tri, p) > 0.5
+        let y = sol_turns(pb, b.tri, p) > 0.5
+        if (if op == "union" { x || y } else if op == "intersection" { x && y } else { x && !y }) { c += 1 }
+    } } }
+    let e = sub(hi, lo)
+    e.x * e.y * e.z * num(c) / num(n * n * n)
+}
+
+test "solids concave and ring cuts match counted volumes" {
+    let a = test_ell()
+    assert solid_closed(a) && (solid_volume(a) - 3.0).abs() < 1e-4
+    let ring = test_ring(0.6, 0.25, 24, 10)
+    assert solid_closed(ring) && solid_volume(ring) > 0.0
+    let b = test_put(ring, v3(1.0, 0.5, 0.9), v3(20.0, 50.0, 10.0))
+    let u = solid_combine(a, b, "union")?
+    let d = solid_combine(a, b, "difference")?
+    let i = solid_combine(a, b, "intersection")?
+    for s in [u.clone(), d.clone(), i.clone()] { assert test_parts_closed(s) }
+    let lo = v3(-0.5, -0.5, -0.5)
+    let hi = v3(2.5, 1.5, 2.5)
+    assert (solid_volume(u) - test_counted(a, b, "union", lo, hi, 24)).abs() < 0.05
+    assert (solid_volume(d) - test_counted(a, b, "difference", lo, hi, 24)).abs() < 0.05
+    assert (solid_volume(i) - test_counted(a, b, "intersection", lo, hi, 24)).abs() < 0.03
+    assert (solid_volume(u) + solid_volume(i) - solid_volume(a) - solid_volume(b)).abs() < 1e-3
+    assert (solid_volume(d) + solid_volume(i) - solid_volume(a)).abs() < 1e-3
+}
+
+test "solids many turned pairs stay closed and add up" {
+    let ell = test_ell()
+    let ring = test_ring(0.7, 0.3, 20, 8)
+    let round = block(v3(-0.5, -0.5, -0.5), v3(0.5, 0.5, 0.5), 0.1, 2, 1)
+    let refused: u64 = 0
+    let met: u64 = 0
+    for k in 0..60 {
+        let at = v3(chance(k, 1) * 2.0, chance(k, 2), chance(k, 3) * 2.0)
+        // a third of them square on, where faces and edges fall together
+        let turn = if k % 3 == 0 { v3(90.0 * num(k % 4), 0.0, 45.0 * num(k % 5)) } else { scale(v3(chance(k, 4), chance(k, 5), chance(k, 6)), 360.0) }
+        if k % 3 == 0 { at = v3((at.x * 4.0).round() * 0.25, (at.y * 4.0).round() * 0.25, (at.z * 4.0).round() * 0.25) }
+        let b = test_put(if k % 2 == 0 { ring } else { round }, at, turn)
+        let va = solid_volume(ell)
+        let vb = solid_volume(b)
+        let .Some(u) = solid_boolean(ell, b, "union") else { refused += 1; dbg(k); continue }
+        let .Some(d) = solid_boolean(ell, b, "difference") else { refused += 1; dbg(k); continue }
+        let .Some(i) = solid_boolean(ell, b, "intersection") else { refused += 1; dbg(k); continue }
+        if solid_volume(i) > 0.01 && solid_volume(i) < 0.99 * vb { met += 1 }
+        assert (solid_volume(u) + solid_volume(i) - va - vb).abs() < 1e-3
+        assert (solid_volume(d) + solid_volume(i) - va).abs() < 1e-3
+    }
+    assert refused == 0 && met > 35
+}
+
+test "solids in several parts keep their boards, uv, tint and stuff" {
+    // two boards face to face, and a third loose one
+    let s = block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 2, 0)
+    s.join(block(v3(1.0, 0.0, 0.0), v3(2.0, 1.0, 1.0), 0.0, 2, 1), Put {})
+    s.join(block(v3(4.0, 0.0, 0.0), v3(5.0, 1.0, 1.0), 0.0, 2, 2), Put {})
+    s.paint({ p, _ => v3(0.5 + 0.1 * p.x, 1.0, 1.0) })
+    let .Some(parts) = solid_parts(s) else { assert false; return }
+    assert parts.len() == 3
+    // two drills that overlap each other, across the joint of the first two
+    let bit = block(v3(0.5, 0.25, -1.0), v3(1.5, 0.5, 2.0), 0.0, 2, 3)
+    bit.join(block(v3(0.75, 0.25, -1.0), v3(1.25, 0.75, 2.0), 0.0, 2, 3), Put {})
+    let d = solid_combine(s, bit, "difference")?
+    assert test_parts_closed(d) && (solid_volume(d) - 2.625).abs() < 1e-4
+    let i = solid_combine(s, bit, "intersection")?
+    assert test_parts_closed(i) && (solid_volume(i) - 0.375).abs() < 1e-4
+    let u = solid_combine(s, bit, "union")?
+    assert test_parts_closed(u) && (solid_volume(u) - 3.75).abs() < 1e-4
+    let seen: [bool; 4] = [false, false, false, false]
+    for f in 0..d.tri.len() {
+        let m = d.mat[f].to_u64()
+        seen[m] = true
+        for k in d.tri[f] {
+            let q = k.to_u64()
+            if m == 3 { continue }
+            let p = d.pos[q]
+            let n = d.nrm[q]
+            assert (d.tint[q].x - 0.5 - 0.1 * p.x).abs() < 1e-5
+            // block lays uv along x and z, or y and z, or x and y
+            let uv = if n.x.abs() > 0.9 { v2(p.y, p.z) } else if n.y.abs() > 0.9 { v2(p.x, p.z) } else { v2(p.x, p.y) }
+            assert v2_far(uv, d.uv[q]) < 1e-5
+        }
+    }
+    assert seen[0] && seen[1] && seen[2] && seen[3]
+}
+
+test "solids hollow, touching and open inputs" {
+    let shell = block(v3(0.0, 0.0, 0.0), v3(3.0, 3.0, 3.0), 0.0, 2, 0)
+    let core = block(v3(1.0, 1.0, 1.0), v3(2.0, 2.0, 2.0), 0.0, 2, 1)
+    let hollow = solid_combine(shell, core, "difference")?
+    assert (solid_volume(hollow) - 26.0).abs() < 1e-3
+    let .Some(one) = solid_parts(hollow) else { assert false; return }
+    assert one.len() == 1
+    let pipe = solid_combine(hollow, block(v3(1.25, 1.25, -1.0), v3(1.75, 1.75, 4.0), 0.0, 2, 1), "difference")?
+    assert (solid_volume(pipe) - 25.5).abs() < 1e-3 && solid_closed(pipe)
+    // a shared face melts, a shared edge or nothing does not
+    let a = block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 2, 0)
+    let face = solid_combine(a, block(v3(1.0, 0.25, 0.25), v3(2.0, 0.75, 0.75), 0.0, 2, 1), "union")?
+    assert solid_closed(face) && (solid_volume(face) - 1.25).abs() < 1e-4
+    let edge = solid_combine(a, block(v3(1.0, 1.0, 0.0), v3(2.0, 2.0, 1.0), 0.0, 2, 1), "union")?
+    assert test_parts_closed(edge) && !solid_closed(edge) && (solid_volume(edge) - 2.0).abs() < 1e-4
+    let same = solid_combine(a, block(v3(1.0, 0.0, 0.0), v3(2.0, 1.0, 1.0), 0.0, 2, 1), "difference")?
+    assert (solid_volume(same) - 1.0).abs() < 1e-5
+    assert solid_combine(a, a, "difference")?.tri.len() == 0
+    assert (solid_volume(solid_combine(a, a, "union")?) - 1.0).abs() < 1e-5
+    // open, and inside out
+    let open = a.clone()
+    let _ = open.tri.pop() catch { _ => [0u32, 0, 0] }
+    let _ = open.mat.pop() catch { _ => 0u32 }
+    assert solid_boolean(open, core, "union") is .None
+    let back = a.clone()
+    back.turn_out()
+    assert solid_boolean(back, core, "union") is .None
+}

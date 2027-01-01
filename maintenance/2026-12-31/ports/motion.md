@@ -1,0 +1,2 @@
+Checking Khronos Fox and the Blood external glTF path for static pose export.
+Implemented motion and --fox-test. Passed actual Khronos Survey/Walk/Run (0 vs 0.25 seconds, 1728 positions within 0.00001 m after OBJ reload, 576 triangles), indexed fauna Idle/Walk (6908 triangles, rgb names) and interpolation tests. One TRS skin, external dense .bin, LINEAR/STEP, four weights. No reference-viewer comparison.

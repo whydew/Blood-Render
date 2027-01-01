@@ -1,0 +1,138 @@
+namespace place
+
+// Original Blood tests for the straight-skeleton d68f08a interface (MIT).
+
+priv fn sk_plan(raw: [[f32; 2]]) -> Vec<V2> { let r: Vec<V2> = []; for p in raw { r.push(v2(p[0], p[1])) }; r }
+priv fn sk_turned(rings: [Vec<V2>], a: f32, by: V2) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    for r in rings { let q: Vec<V2> = []; for p in r { q.push(v2(p.x * a.cos() - p.y * a.sin() + by.x, p.x * a.sin() + p.y * a.cos() + by.y)) }; out.push(q) }
+    out
+}
+/// Every corner lies as far in from its own eave's line as its time says; faces meet edge to edge; none of it lies higher
+/// than the nearest eave is away.
+priv fn sk_sound(rings: [Vec<V2>]) -> Skeleton fails { Err } {
+    let s = skeleton_of(rings)?
+    let sides: Map<(u32, u32), bool> = Map.new()
+    let eaves: u64 = 0
+    for f in s.faces {
+        let a = s.nodes[f[0].to_u64()]
+        let b = s.nodes[f[1].to_u64()]
+        let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        for i in 0..f.len() {
+            let p = s.nodes[f[i].to_u64()]
+            let d = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / l
+            assert (d - p.t).abs() < 1e-5
+            let near: f64 = 1e300
+            for r in rings { for k in 0..r.len() { near = std.f64.min(near, to_line(p.x.to_f32(), p.y.to_f32(), r[k], r[(k + 1) % r.len()]).0.to_f64()) } }
+            assert p.t <= near + 1e-4
+            let key = (f[i], f[(i + 1) % f.len()])
+            assert !sides.contains(key)
+            sides.insert(key, true)
+        }
+        eaves += 1
+    }
+    let open: u64 = 0
+    for k in sides.keys_view() { if !sides.contains((k.1, k.0)) { open += 1; assert s.nodes[k.0.to_u64()].t == 0.0 && s.nodes[k.1.to_u64()].t == 0.0 } }
+    assert open == eaves
+    s
+}
+/// How high the roof is over `p`, in the turned plan's own axes.
+priv fn sk_high(s: Skeleton, p: V2) -> f32 {
+    for f in s.faces {
+        let ring: Vec<V2> = []
+        for k in f { ring.push(v2(s.nodes[k.to_u64()].x.to_f32(), s.nodes[k.to_u64()].y.to_f32())) }
+        if in_outline(p.x, p.y, ring) >= 0.0 { let a = ring[0]; let b = ring[1]; return ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / v2_far(a, b) }
+    }
+    -1.0
+}
+/// For square-cut plans the height is the distance to the nearest eave, measured along the larger of x and y.
+priv fn sk_square(rings: [Vec<V2>], looks: u64) fails { Err } {
+    for turn in 0..3 {
+        let a = num(turn) * 0.61
+        let t = sk_turned(rings, a, v2(3.0, -7.0))
+        let s = sk_sound(plan_tidy(t)?)?
+        let seen: u64 = 0
+        for k in 0..looks {
+            let p = v2(16.0 * chance(2 * k, 3), 16.0 * chance(2 * k + 1, 3))
+            if !plan_holds(rings, p) { continue }
+            let near: f32 = 1e9
+            for r in rings { for i in 0..r.len() {
+                let u = r[i]
+                let v = r[(i + 1) % r.len()]
+                let dx = most(0.0, most(least(u.x, v.x) - p.x, p.x - most(u.x, v.x)))
+                let dy = most(0.0, most(least(u.y, v.y) - p.y, p.y - most(u.y, v.y)))
+                near = least(near, most(dx, dy))
+            } }
+            let q = sk_turned([[p]], a, v2(3.0, -7.0))
+            assert (sk_high(s, q[0][0]) - near).abs() < 1e-3
+            seen += 1
+        }
+        assert seen > looks / 5
+    }
+}
+
+test "skeleton roof height is the distance to the nearest eave on square-cut plans with courtyards" {
+    let l = sk_plan([[0.0, 0.0], [9.0, 0.0], [9.0, 4.0], [3.5, 4.0], [3.5, 10.0], [0.0, 10.0]])
+    sk_square([l], 400)?
+    // an even cross and an even H: everything meets at once
+    sk_square([sk_plan([[4.0, 0.0], [8.0, 0.0], [8.0, 4.0], [12.0, 4.0], [12.0, 8.0], [8.0, 8.0], [8.0, 12.0], [4.0, 12.0], [4.0, 8.0], [0.0, 8.0], [0.0, 4.0], [4.0, 4.0]])], 400)?
+    sk_square([sk_plan([[0.0, 0.0], [4.0, 0.0], [4.0, 5.0], [9.0, 5.0], [9.0, 0.0], [13.0, 0.0], [13.0, 12.0], [9.0, 12.0], [9.0, 8.0], [4.0, 8.0], [4.0, 12.0], [0.0, 12.0]])], 400)?
+    // one court in the middle, two courts off centre
+    let box = sk_plan([[0.0, 0.0], [15.0, 0.0], [15.0, 12.0], [0.0, 12.0]])
+    sk_square([box.clone(), sk_plan([[4.0, 4.0], [11.0, 4.0], [11.0, 8.0], [4.0, 8.0]])], 400)?
+    sk_square([box, sk_plan([[2.0, 3.0], [5.0, 3.0], [5.0, 9.0], [2.0, 9.0]]), sk_plan([[8.0, 2.5], [13.0, 2.5], [13.0, 6.0], [10.0, 6.0], [10.0, 7.0], [8.0, 7.0]])], 400)?
+    // a comb whose teeth differ in width
+    sk_square([sk_plan([[0.0, 0.0], [14.0, 0.0], [14.0, 9.0], [11.0, 9.0], [11.0, 3.0], [9.5, 3.0], [9.5, 8.0], [5.0, 8.0], [5.0, 2.0], [3.0, 2.0], [3.0, 11.0], [0.0, 11.0]])], 400)?
+}
+
+test "skeleton of a convex plan has the height of the nearest eave, and a square comes to one point" {
+    let seven: Vec<V2> = []
+    for i in 0..7 { let a = TAU * num(i) / 7.0 + 0.3 * chance(i, 8); seven.push(v2(5.0 * a.cos(), 3.0 * a.sin())) }
+    let plan = plan_tidy([seven])?
+    let s = sk_sound(plan)?
+    for k in 0..500 {
+        let p = v2(10.0 * chance(2 * k, 5) - 5.0, 6.0 * chance(2 * k + 1, 5) - 3.0)
+        if !plan_holds(plan, p) { continue }
+        assert (sk_high(s, p) - in_outline(p.x, p.y, plan[0])).abs() < 1e-4
+    }
+    let q = sk_sound(plan_tidy([sk_plan([[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]])])?)?
+    assert q.nodes.len() == 5 && (q.nodes[4].t - 1.0).abs() < 1e-9
+}
+
+test "skeleton holds on crooked plans with slanting courts and on stars" {
+    for seed in 0..40 {
+        // a star with spikes of changing length, a turned court inside every second one
+        let star: Vec<V2> = []
+        let n = 5 + seed % 9
+        for i in 0..(2 * n) {
+            let a = TAU * num(i) / num(2 * n)
+            let r = if i % 2 == 0 { 6.0 + 5.0 * chance(i, 70 + seed.to_u32()) } else { 3.0 + 1.5 * chance(i, 170 + seed.to_u32()) }
+            star.push(v2(r * a.cos(), r * a.sin()))
+        }
+        let rings: Vec<Vec<V2>> = [star]
+        if seed % 2 == 0 { let w = num(seed) * 0.7; let c: Vec<V2> = []; for i in 0..3 { let a = w + TAU * num(i) / 3.0; c.push(v2(1.9 * a.cos(), 1.9 * a.sin())) }; rings.push(c) }
+        let _ = sk_sound(plan_tidy(rings)?)?
+    }
+}
+
+test "plans that cross themselves are refused" {
+    for r in [[[0.0f32, 0.0], [2.0, 2.0], [2.0, 0.0], [0.0, 2.0]], [[0.0f32, 0.0], [4.0, 0.0], [4.0, 1.0], [4.0, 0.00001]]] {
+        let ok = true
+        try { let _ = plan_tidy([sk_plan(r)])? } catch { Err { .. } => { ok = false } }
+        assert !ok
+    }
+}
+
+test "plan filling covers rings with many holes once" {
+    let rings: Vec<Vec<SolV2>> = [[SolV2 { x: 0.0, y: 0.0 }, SolV2 { x: 20.0, y: 0.0 }, SolV2 { x: 20.0, y: 9.0 }, SolV2 { x: 10.0, y: 3.5 }, SolV2 { x: 0.0, y: 9.0 }]]
+    let want: f64 = 180.0 - 55.0
+    for i in 0..6 { let x = 1.0 + 3.1 * num(i).to_f64(); rings.push([SolV2 { x, y: 1.0 }, SolV2 { x, y: 2.5 }, SolV2 { x: x + 1.5, y: 2.5 }, SolV2 { x: x + 1.5, y: 1.0 }]); want -= 2.25 }
+    let .Some(t) = plan_fill(rings) else { assert false; return }
+    let p: Vec<SolV2> = []
+    for r in rings { for q in r { p.push(q) } }
+    let sum: f64 = 0.0
+    for f in t { let a = sol_turn(p[f[0].to_u64()], p[f[1].to_u64()], p[f[2].to_u64()]); assert a > 0.0; sum += a * 0.5 }
+    assert (sum - want).abs() < 1e-9
+    // as many as Euler allows: corners + 2 holes - 2
+    assert t.len() == p.len() + 2 * 6 - 2
+}

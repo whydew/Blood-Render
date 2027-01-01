@@ -1,0 +1,221 @@
+namespace place
+
+// Bolts, nuts and gears from their standard sizes.
+// Ported from deadsy/sdfx 350f100 (sdf/screw.go, obj/hex.go, obj/bolt.go, obj/nut.go, obj/gear.go).
+// MIT, Copyright (c) 2017-2019 Jason T. Harris.
+// Changed: metres instead of millimetres. The source marches through a field of distances. Here only the
+// hexagon is found from its distance shape. Thread and head are laid out with a row of points along every edge, so that
+// crests stay sharp with a tenth of the faces. The parts are joined by solid_combine.
+
+/// name, major diameter, pitch and width across flats, in millimetres. sdf/screw.go, ISO coarse.
+priv const THREADS: str = "M2 2 0.4 4|M2.5 2.5 0.45 5|M3 3 0.5 6|M4 4 0.7 7|M5 5 0.8 8|M6 6 1 10|M8 8 1.25 13|M10 10 1.5 17|M12 12 1.75 19|M16 16 2 24|M20 20 2.5 30|M24 24 3 36|M30 30 3.5 46|M36 36 4 55|M42 42 4.5 65|M48 48 5 75|M56 56 5.5 85|M64 64 6 95"
+@derive(Copy)
+pub struct ThreadSize { pub r: f32, pub pitch: f32, pub flats: f32 }
+pub fn thread_named(name: str) -> ThreadSize fails { Err } {
+    for l in THREADS.split("|") {
+        let q = l.split(" ")
+        if q[0] == name { return ThreadSize { r: f_of(q[1]) * 0.0005, pitch: f_of(q[2]) * 0.001, flats: f_of(q[3]) * 0.001 } }
+    }
+    fail Err { msg: "no thread $name: M2, M2.5, M3, M4, M5, M6, M8, M10, M12, M16, M20, M24, M30, M36, M42, M48, M56 or M64" }
+}
+priv fn ThreadSize.hex(t: ThreadSize) -> f32 { t.flats / (2.0 * deg(30.0).cos()) }
+/// Height of a head or a nut, from experience.
+priv fn ThreadSize.high(t: ThreadSize) -> f32 { 2.0 * t.hex() * 5.0 / 12.0 }
+
+/// One pitch of an ISO thread: how far along, and the radius there. Roots, and the crests of an inner thread, are round.
+pub fn iso_profile(r: f32, pitch: f32, outer: bool) -> Vec<V2> {
+    let half = deg(30.0)
+    let h = pitch / (2.0 * (half.sin() / half.cos()))
+    let r0 = r - 7.0 / 8.0 * h
+    let out: Vec<V2> = []
+    if outer {
+        out.push(v2(-pitch / 16.0, r))
+        out.push(v2(pitch / 16.0, r))
+        let q = pitch / 8.0 / half.cos()
+        for i in 0..6 { let a = deg(-60.0 + 24.0 * num(i)); out.push(v2(pitch * 0.5 + q * a.sin(), r0 + 2.0 * q - q * a.cos())) }
+    } else {
+        let q = pitch / 16.0 / half.cos()
+        for i in 0..6 { let a = deg(-60.0 + 24.0 * num(i)); out.push(v2(q * a.sin(), r0 + h - 2.0 * q + q * a.cos())) }
+        out.push(v2(pitch * 3.0 / 8.0, r0 + 0.25 * h))
+        out.push(v2(pitch * 5.0 / 8.0, r0 + 0.25 * h))
+    }
+    out
+}
+/// A right-hand thread round z that covers at least `lo` to `hi`. Its ends are ragged: cut them off.
+pub fn thread_rod(profile: [V2], pitch: f32, lo: f32, hi: f32, around: u64, mat: u32) -> Solid {
+    let s = new_solid()
+    let m = profile.len()
+    let rows = ((hi - lo) / pitch).ceil().to_u64() * m + 3 * m
+    let from = lo - 1.5 * pitch
+    for i in 0..around { for j in 0..rows {
+        let q = profile[j % m]
+        let a = num(i) / num(around) * TAU
+        s.point(v3(q.y * a.cos(), q.y * a.sin(), from + pitch * (num(j / m) + num(i) / num(around)) + q.x), v2(q.y * a, pitch * num(j) / num(m)))
+    } }
+    for i in 0..around {
+        // once round is one pitch higher
+        let last = i + 1 == around
+        for j in 0..(if last { rows - 1 - m } else { rows - 1 }) {
+            let a = (i * rows + j).to_u32()
+            let b = (if last { j + m } else { (i + 1) * rows + j }).to_u32()
+            s.quad(a, b, b + 1, a + 1, mat)
+        }
+    }
+    // the two ends, each a fan from the axis to its ragged rim
+    let low: Vec<u32> = []
+    for j in 0..m { low.push((m - j).to_u32()) }
+    for i in 0..around { low.push((i * rows).to_u32()) }
+    let top: Vec<u32> = []
+    for i in 0..around { top.push((i * rows + rows - 1).to_u32()) }
+    for j in 0..m { top.push(((around - 1) * rows + rows - 2 - j).to_u32()) }
+    for end in 0..2 {
+        let rim = if end == 0 { low.clone() } else { top.clone() }
+        let z: f32 = 0.0
+        for k in rim { z += s.pos[k.to_u64()].z / num(rim.len()) }
+        let c = s.point(v3(0.0, 0.0, z), v2(0.0, 0.0))
+        for k in 0..rim.len() {
+            let a = rim[k]
+            let b = rim[(k + 1) % rim.len()]
+            if end == 0 { s.face(c, b, a, mat) } else { s.face(c, a, b, mat) }
+        }
+    }
+    s.smooth(35.0)
+    s
+}
+
+/// How far `p` is from a hexagon with round corners: below 0 inside.
+priv fn hex_far(x: f32, y: f32, radius: f32, round: f32) -> f32 {
+    // to one sixth, then to half of that
+    let a = atan2f(y, x)
+    let s = TAU / 6.0
+    let b = (a - s * ((a / s).floor() + 0.5)).abs()
+    let r = (x * x + y * y).sqrt()
+    let flat = (radius - 2.0 * round / 1.7320508) * deg(30.0).cos()
+    let u = r * b.cos() - flat
+    let v = r * b.sin() - flat * deg(30.0).sin() / deg(30.0).cos()
+    let d = if v <= 0.0 { u } else if u <= 0.0 { most(u, v * 0.5) } else { (u * u + v * v).sqrt() }
+    d - round
+}
+/// A hexagon from z 0 to `high`, its ends turned off by a ball: obj/hex.go HexHead3D. A row of points follows the
+/// line where ball and flats meet.
+pub fn hex_head(radius: f32, high: f32, low: bool, top: bool, mat: u32) -> Solid {
+    let around: u64 = 96
+    let ball_r = radius * 1.6
+    // the ball leaves a round face a little narrower than the flats
+    let face = radius * deg(30.0).cos() * 0.985
+    let drop = (ball_r * ball_r - face * face).sqrt()
+    let s = new_solid()
+    let rows: u64 = (if low { 5u64 } else { 1 }) + (if top { 5 } else { 1 })
+    for i in 0..=around {
+        let a = num(i % around) / num(around) * TAU
+        let lo: f32 = 0.0
+        let hi = radius * 1.1
+        for _ in 0..40 { let r = 0.5 * (lo + hi); if hex_far(r * a.cos(), r * a.sin(), radius, radius * 0.08) <= 0.0 { lo = r } else { hi = r } }
+        // how far from the end the ball is as wide as the hexagon
+        let deep = drop - (ball_r * ball_r - lo * lo).sqrt()
+        for k in 0..rows {
+            let from_low = low && k < 5
+            let j = if from_low { k } else { rows - 1 - k }
+            let round = from_low || (top && j < 5)
+            let z = if round { deep * num(j) / 4.0 } else { 0.0 }
+            let r = if round && j < 4 { (ball_r * ball_r - (drop - z) * (drop - z)).sqrt() } else { lo }
+            s.point(v3(r * a.cos(), r * a.sin(), if from_low || (!low && k == 0) { z } else { high - z }), v2(num(i) / num(around) * TAU * radius, if k * 2 < rows { z } else { high - z }))
+        }
+    }
+    let w = rows.to_u32()
+    for i in 0..around { for k in 1..rows { let a = (i * rows + k - 1).to_u32(); s.quad(a, a + w, a + w + 1, a + 1, mat) } }
+    for end in 0..2 {
+        let c = s.point(v3(0.0, 0.0, if end == 0 { 0.0 } else { high }), v2(0.0, 0.0))
+        for i in 0..around { let p = s.pos[i * rows + (if end == 0 { 0 } else { rows - 1 })]; s.point(p, v2(p.x, p.y)) }
+        for i in 0..around {
+            let a = c + 1 + i.to_u32()
+            let b = c + 1 + ((i + 1) % around).to_u32()
+            if end == 0 { s.face(c, b, a, mat) } else { s.face(c, a, b, mat) }
+        }
+    }
+    s.smooth(12.0)
+    s
+}
+
+/// Head down on z 0, `long` metres of stem above it, the last `long - plain` of it threaded.
+pub fn part_bolt(t: ThreadSize, long: f32, plain: f32, mat: u32) -> Solid fails { Err } {
+    if !(long >= 2.0 * t.pitch) || !(plain >= 0.0) || long - plain < 2.0 * t.pitch { fail Err { msg: "the thread must be at least two pitches long" } }
+    if long > 100.0 * t.pitch { fail Err { msg: "at most 100 pitches long" } }
+    let high = t.high()
+    let end = high + long
+    let n: u64 = 48
+    // the stem reaches into the head, and where it is plain the thread starts above
+    let from = if plain > 0.0 { high + plain } else { high * 0.5 }
+    let over = t.r * 1.1
+    let tip = t.pitch * 0.75
+    let cutter = lathe([v2(0.0, from), v2(over, from), v2(over, end - tip - (over - t.r)), v2(t.r - tip, end), v2(0.0, end)], n, mat)
+    let stem = solid_combine(thread_rod(iso_profile(t.r, t.pitch, true), t.pitch, from, end, n, mat), cutter, "intersection")?
+    if plain > 0.0 {
+        // a hair thinner than the crests, as rolled stems are
+        let r = t.r - 0.04 * t.pitch
+        stem = solid_combine(stem, lathe([v2(0.0, high * 0.5), v2(r, high * 0.5), v2(r, from), v2(0.0, from)], n, mat), "union")?
+    }
+    solid_combine(hex_head(t.hex(), high, true, false, mat), stem, "union")?
+}
+/// On z 0. `slack` widens the thread so that a bolt of the same name fits, in metres.
+pub fn part_nut(t: ThreadSize, slack: f32, mat: u32) -> Solid fails { Err } {
+    let high = t.high()
+    let hole = thread_rod(iso_profile(t.r + slack, t.pitch, false), t.pitch, 0.0, high, 48, mat)
+    solid_combine(hex_head(t.hex(), high, true, true, mat), hole, "difference")?
+}
+
+/// The outline of an involute gear: `m` is the module, the pitch circle's width for each tooth, in metres. Pressure angle 20 degrees.
+pub fn gear_outline(teeth: u64, m: f32) -> Vec<V2> {
+    let z = num(teeth)
+    let pitch = z * m * 0.5
+    let base = pitch * deg(20.0).cos()
+    let tip = pitch + m
+    let root = pitch - 1.25 * m
+    let p = involute(base, involute_at(base, pitch))
+    let centre = PI / (2.0 * z) + atan2f(p.y, p.x)
+    let from = involute_at(base, most(base, root))
+    let to = involute_at(base, tip)
+    // one flank, as angle from the middle of the tooth and radius
+    let flank: Vec<V2> = []
+    if base > root { flank.push(v2(centre, root)) }
+    for i in 0..=8 { let q = involute(base, mix(from, to, num(i) / 8.0)); flank.push(v2(centre - atan2f(q.y, q.x), (q.x * q.x + q.y * q.y).sqrt())) }
+    let out: Vec<V2> = []
+    let step = TAU / z
+    for k in 0..teeth {
+        let a = step * num(k)
+        for q in flank { out.push(v2(q.y * (a - q.x).cos(), q.y * (a - q.x).sin())) }
+        out.push(v2(tip * a.cos(), tip * a.sin()))
+        for i in 0..flank.len() { let q = flank[flank.len() - 1 - i]; out.push(v2(q.y * (a + q.x).cos(), q.y * (a + q.x).sin())) }
+        out.push(v2(root * (a + 0.5 * step).cos(), root * (a + 0.5 * step).sin()))
+    }
+    out
+}
+priv fn involute(r: f32, a: f32) -> V2 { v2(r * (a.cos() + a * a.sin()), r * (a.sin() - a * a.cos())) }
+priv fn involute_at(r: f32, d: f32) -> f32 { most(0.0, (d / r) * (d / r) - 1.0).sqrt() }
+/// A spur gear on z 0 with a round hole, its rims eased.
+pub fn part_gear(teeth: u64, m: f32, thick: f32, bore: f32, mat: u32) -> Solid fails { Err } {
+    if teeth < 6 || teeth > 200 { fail Err { msg: "expected 6 to 200 teeth" } }
+    if !(m > 0.0) || !(thick > 0.3 * m) { fail Err { msg: "expected a positive module and a gear thicker than 0.3 of it" } }
+    let root = (num(teeth) * 0.5 - 1.25) * m
+    if !(bore >= 0.0) || bore * 0.5 > root - 0.5 * m { fail Err { msg: "the hole leaves no rim" } }
+    let g = rounded_slab(gear_outline(teeth, m), 0.0, thick, 0.06 * m, 0.06 * m, mat)
+    if bore == 0.0 { return g }
+    solid_combine(g, lathe([v2(0.0, -thick), v2(bore * 0.5, -thick), v2(bore * 0.5, 2.0 * thick), v2(0.0, 2.0 * thick)], 48, mat), "difference")?
+}
+
+/// place part bolt out.pm M8 length [plain] | nut out.pm M8 | gear out.pm teeth module thickness [hole]    sizes in millimetres
+pub fn part_cli(a: [str]) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let usage = "part bolt out.pm M8 length [plain] | part nut out.pm M8 | part gear out.pm teeth module thickness [hole], in millimetres"
+    if a.len() < 4 || !a[2].ends_with(".pm") { fail Err { msg: usage } }
+    let p = new_piece(stem_of(a[2]))
+    let m = p.stuff(Stuff { name: "steel", color: rgb(190.0, 190.0, 188.0), rough: 0.32, metal: 1.0 })
+    if a[1] == "bolt" && (a.len() == 5 || a.len() == 6) {
+        p.solid = part_bolt(thread_named(a[3])?, pick_number(a[4])? * 0.001, if a.len() == 6 { pick_number(a[5])? * 0.001 } else { 0.0 }, m)?
+    } else if a[1] == "nut" && a.len() == 4 {
+        let t = thread_named(a[3])?
+        p.solid = part_nut(t, 0.05 * t.pitch, m)?
+    } else if a[1] == "gear" && (a.len() == 6 || a.len() == 7) {
+        p.solid = part_gear(std.num.parse_u64(a[3]) ?? 0, pick_number(a[4])? * 0.001, pick_number(a[5])? * 0.001, if a.len() == 7 { pick_number(a[6])? * 0.001 } else { 0.0 }, m)?
+    } else { fail Err { msg: usage } }
+    save_piece(a[2], p)?
+}
