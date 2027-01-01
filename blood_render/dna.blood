@@ -9,10 +9,12 @@ namespace blood_render
 pub struct DnaPart {
     pub name: str
     pub mesh: Mesh
-    pub held: Vec<Held>
+    pub held: Vec<Held>     // the four strongest bones of each vertex
     pub morphs: Vec<Morph>
     pub fine: bool          // of the finest level of detail
     pub spot: Vec<u32>
+    pulls: Vec<(u32, f32)>  // every bone of each point, together 1
+    pull_at: Vec<u64>       // where those of a point start; one more than there are points
     turn: Vec<u32>
     spots: u64
     turns: u64
@@ -241,6 +243,8 @@ priv fn dna_part(b: [u8], from: u64, name: str, nb: u64, shapes: [str], axes: [V
     dna_u16(b, mut at)?                    // most bones a point has
     let by_spot: Vec<Held> = []
     let w: Vec<f32> = Vec.filled(nb, 0.0)
+    let pulls: Vec<(u32, f32)> = []
+    let pull_at: Vec<u64> = [0]
     for _ in 0..dna_len(b, mut at, 8)? {
         let weights = dna_f32s(b, mut at)?
         let joints = dna_u16s(b, mut at)?
@@ -248,8 +252,13 @@ priv fn dna_part(b: [u8], from: u64, name: str, nb: u64, shapes: [str], axes: [V
         for j in joints { if j.to_u64() >= nb { fail Err { msg: "$name in the DNA file hangs on a bone that is not there" } } }
         for k in 0..joints.len() { w[joints[k].to_u64()] = weights[k] }
         by_spot.push(held_strongest(w))
+        let all: f32 = 0.0
+        for x in weights { all += x }
+        if all > 0.0 { for k in 0..joints.len() { pulls.push((joints[k], weights[k] / all)) } } else { pulls.push((0, 1.0)) }
+        pull_at.push(pulls.len())
         for j in joints { w[j.to_u64()] = 0.0 }
     }
+    while pull_at.len() <= pos.0.len() { pulls.push((0, 1.0)); pull_at.push(pulls.len()) }
     let held: Vec<Held> = []
     for s in spot { held.push(if s.to_u64() < by_spot.len() { by_spot[s.to_u64()] } else { held_by(0, 1.0, 0, 0.0) }) }
 
@@ -267,7 +276,7 @@ priv fn dna_part(b: [u8], from: u64, name: str, nb: u64, shapes: [str], axes: [V
         }
         morphs.push(one)
     }
-    DnaPart { name: name.clone(), mesh: m, held, morphs, fine: false, spot, turn, spots: pos.0.len(), turns: nrm.0.len(), spot_at: pos.1, turn_at: nrm.1 }
+    DnaPart { name: name.clone(), mesh: m, held, morphs, fine: false, spot, pulls, pull_at, turn, spots: pos.0.len(), turns: nrm.0.len(), spot_at: pos.1, turn_at: nrm.1 }
 }
 
 /// Clear shells over the eyes and in the mouth: they need Unreal's materials, and hide what is under them without.

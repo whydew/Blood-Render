@@ -1,0 +1,111 @@
+namespace blood_render
+
+// Rhubarb JSON, seconds. Silence between cues and after the last cue is X.
+priv fn mouth_weight(shape: str, cue: str) -> f32 {
+    if cue == "X" { return 0.0 }
+    if shape == "jawOpen" {
+        if cue == "D" { return 0.42 }
+        if cue == "C" { return 0.28 }
+        if cue == "E" || cue == "H" { return 0.18 }
+        if cue == "B" || cue == "F" || cue == "G" { return 0.07 }
+    }
+    if shape == "mouthClose" && cue == "A" { return 0.10 }
+    if shape.starts_with("mouthStretch") && cue == "B" { return 0.45 }
+    if shape == "mouthFunnel" && cue == "E" { return 0.7 }
+    if shape == "mouthPucker" && cue == "F" { return 0.8 }
+    if shape == "mouthRollLower" && cue == "G" { return 0.6 }
+    if shape.starts_with("mouthUpperUp") && cue == "H" { return 0.25 }
+    0.0
+}
+
+priv fn cue_time(v: view std.json.Value, key: str) -> f32 fails { Err } {
+    let bad = "invalid Rhubarb $key"
+    let x = (v.get_view(key) ?? fail Err { msg: bad }).as_f64() ?? fail Err { msg: bad }
+    if !(x >= 0.0 && x <= 3600.0) { fail Err { msg: bad } }
+    x.to_f32()
+}
+
+priv fn speech_clip(raw: str, shapes: [Morph]) -> Clip fails { Err } {
+    let jaw = false
+    for s in shapes { if s.name == "jawOpen" { jaw = true } }
+    if !jaw { fail Err { msg: "--cues needs --faces with a jawOpen shape" } }
+    let bad = "expected Rhubarb JSON with ordered mouthCues A-H or X"
+    let doc = std.json.Value.parse(strip_bom(raw)) catch { _ => fail Err { msg: bad } }
+    let cues = doc.get_view("mouthCues") ?? fail Err { msg: bad }
+    let ends: Vec<f32> = []
+    let names: Vec<str> = []
+    let end: f32 = 0.0
+    for i in 0..cues.len() {
+        let cue = cues.at_view(i) ?? fail Err { msg: bad }
+        let a = cue_time(cue,"start")?
+        let b = cue_time(cue,"end")?
+        let name = check_field(cue,"value")
+        if a < end || b <= a || name.len() != 1 || !"ABCDEFGHX".contains(name) { fail Err { msg: bad } }
+        if a > end { ends.push(a); names.push("X") }
+        ends.push(b); names.push(name); end = b
+    }
+    if doc.get_view("metadata") is .Some(meta) {
+        let duration = cue_time(meta,"duration")?
+        if duration < end { fail Err { msg: bad } }
+        if duration > end { ends.push(duration); names.push("X"); end = duration }
+    }
+    if end <= 0.0 { fail Err { msg: bad } }
+    let frames = (end * 60.0).to_u64() + 1
+    let weights: Vec<f32> = []
+    let j: u64 = 0
+    for f in 0..=frames {
+        let t = end * f.to_f32() / frames.to_f32()
+        // Crossfade around each boundary, capped at half either cue.
+        while j + 1 < ends.len() && t > (ends[j]+ends[j+1])*0.5 { j += 1 }
+        let next = if j+1 < ends.len() { j+1 } else { j }
+        let start = if j == 0 { 0.0 } else { ends[j-1] }
+        let w = std.f32.min(0.04,0.5*std.f32.min(ends[j]-start,ends[next]-ends[j]))
+        let u = if w == 0.0 { 0.0f32 } else { std.f32.min(1.0,std.f32.max(0.0,0.5+(t-ends[j])/(2.0*w))) }
+        let blend = u*u*(3.0-2.0*u)
+        for s in shapes {
+            weights.push((1.0-blend)*mouth_weight(s.name,names[j])+blend*mouth_weight(s.name,names[next]))
+        }
+    }
+    Clip { name: "Speech", seconds: end, turns: [], root: [], first: .None, looped: false, weights }
+}
+
+priv fn load_speech(path: str, shapes: [Morph]) -> Vec<Clip> needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    if path == "" { return [] }
+    if path.lower().ends_with(".wav") {
+        let (x, rate) = lips_wav(std.sys.Fs.read(path)?)?
+        return [speech_clip(lips_cues(x,rate),shapes)?]
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 $path" }
+    }
+    [speech_clip(raw,shapes)?]
+}
+
+test "glTF loops, strides, held poses and Rhubarb weights round trip" {
+    let zero = v3(0.0,0.0,0.0)
+    let rig = Rig { names: ["root"], bones: [Bone { parent: -1, rest: zero }], held: Vec.filled(3,held_by(0,1.0,0,0.0)) }
+    let m = Mesh { pos: [zero,v3(1.0,0.0,0.0),v3(0.0,1.0,0.0)], nrm: Vec.filled(3,v3(0.0,0.0,1.0)), uv: Vec.filled(3,(0.0,0.0)), tris: [Tri { a: 0, b: 1, c: 2, mat: 0 }] }
+    let mats: Vec<GltfMaterial> = [GltfMaterial { name: "face", r: 1.0, g: 1.0, b: 1.0, rough: 0.5, color: "", normal: "", metal: false, cut: false }]
+    let shapes: Vec<Morph> = [Morph { name: "jawOpen", at: [0], by: [v3(0.0,0.0,-1.0)] }, Morph { name: "mouthPucker", at: [], by: [] }]
+    assert mouth_weight("mouthClose","A") == 0.10 && mouth_weight("jawOpen","A") == 0.0
+    let speech = speech_clip("{\"mouthCues\":[{\"start\":0,\"end\":0.5,\"value\":\"D\"},{\"start\":0.5,\"end\":1,\"value\":\"F\"}]}",shapes)?
+    let clips: Vec<Clip> = [speech]
+    for name in ["Idle","Stride","Sit"] {
+        let travel = if name == "Stride" { v3(1.0,0.0,0.0) } else { zero }
+        let mid = if name == "Sit" { v3(0.0,0.0,-0.4) } else { v3(0.5,0.0,0.0) }
+        clips.push(Clip { name: name.clone(), seconds: 1.0, turns: [[q_none()],[q_none()]], root: [zero,mid], first: .None, looped: name != "Sit", travel })
+    }
+    let dir = "test_run/clip"
+    let path = std.path.join(dir,"a.gltf")
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all(dir)?
+        write_gltf_with(path,"a.bin",std.path.join(dir,"a.bin"),"a",mats,m,rig,[],shapes,clips)?
+        assert motion_pose(path,"Idle",1.0,1.0)?.0.pos[0].x.abs() < 0.0001
+        assert (motion_pose(path,"Stride",0.999,1.0)?.0.pos[0].x-0.999).abs() < 0.0001
+        assert (motion_pose(path,"Stride",1.0,1.0)?.0.pos[0].x-1.0).abs() < 0.0001
+        assert (motion_pose(path,"Sit",1.0,1.0)?.0.pos[0].z+0.4).abs() < 0.0001
+        assert (motion_pose(path,"Speech",0.5,1.0)?.0.pos[0].z+0.245).abs() < 0.001
+        assert (motion_pose(path,"Speech",1.0,1.0)?.0.pos[0].z+0.07).abs() < 0.001
+    }
+}

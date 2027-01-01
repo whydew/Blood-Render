@@ -1,0 +1,84 @@
+namespace place
+
+/// The radius of a solid's surface seen from the axis at angle `a` and height `z`, from outside.
+priv fn surface_at(s: Solid, a: f32, z: f32, far: f32) -> f32 {
+    let lo: f32 = 0.0
+    let hi = far
+    for _ in 0..24 { let r = 0.5 * (lo + hi); if solid_holds(s, v3(r * a.cos(), r * a.sin(), z)) { lo = r } else { hi = r } }
+    lo
+}
+
+test "fasteners an M8 bolt has its diameter, pitch, hand and head" {
+    let t = thread_named("M8")?
+    let b = part_bolt(t, 0.03, 0.01, 0)?
+    assert solid_closed(b)
+    let high: f32 = 0.0
+    let wide: f32 = 0.0
+    let head: f32 = 0.0
+    for p in b.pos { high = most(high, p.z); let r = (p.x * p.x + p.y * p.y).sqrt(); if p.z > 0.02 { wide = most(wide, r) }; head = most(head, r) }
+    assert (wide - 0.004).abs() < 2e-6
+    let under = 2.0 * 0.013 / (2.0 * deg(30.0).cos()) * 5.0 / 12.0
+    assert (high - under - 0.03).abs() < 1e-6
+    // 13 mm across flats, corners eased
+    assert (surface_at(b, 0.5 * TAU / 6.0, under * 0.5, 0.02) - 0.0065).abs() < 2e-5
+    // crests along one line up the stem, counted by where the surface comes through the pitch radius
+    let mid: f32 = 0.004 - 0.000406
+    let angle = [0.0f32, TAU * 0.25]
+    let first: [f32; 2] = [0.0, 0.0]
+    for k in 0..2 {
+        let up: Vec<f32> = []
+        let was = true
+        for i in 0..1200 {
+            let z = under + 0.012 + 0.00001 * num(i)
+            let is = solid_holds(b, v3(mid * angle[k].cos(), mid * angle[k].sin(), z))
+            if is && !was { up.push(z) }
+            was = is
+        }
+        assert up.len() >= 9
+        for i in 1..up.len() { assert (up[i] - up[i - 1] - 0.00125).abs() < 2.1e-5 }
+        first[k] = up[0]
+    }
+    // right-hand: a quarter turn against the clock is a quarter pitch up
+    let rise = (first[1] - first[0]) / 0.00125
+    assert ((rise - rise.floor()) - 0.25).abs() < 0.03
+}
+
+test "fasteners a nut takes its bolt without touching" {
+    for name in ["M3", "M12"] {
+        let t = thread_named(name)?
+        let n = part_nut(t, 0.05 * t.pitch, 0)?
+        assert solid_closed(n)
+        // a length of the same thread in step with it
+        let rod = solid_combine(thread_rod(iso_profile(t.r, t.pitch, true), t.pitch, -6.0 * t.pitch, 0.02, 48, 1), block(v3(-0.1, -0.1, -0.002), v3(0.1, 0.1, 0.014), 0.0, 2, 1), "intersection")?
+        let i = solid_combine(n, rod, "intersection")?
+        assert solid_volume(i) < 1e-4 * solid_volume(n)
+        assert surface_at(n, 0.1, 0.001, 0.05) > t.r
+    }
+}
+
+test "fasteners a gear has its teeth, closes, and two of them run together" {
+    let g = part_gear(18, 0.002, 0.006, 0.008, 0)?
+    assert solid_closed(g)
+    let far: f32 = 0.0
+    for p in g.pos { far = most(far, (p.x * p.x + p.y * p.y).sqrt()) }
+    assert (far - 0.02).abs() < 1e-5
+    // tooth and gap are equally wide on the pitch circle
+    let inside: u64 = 0
+    let teeth: u64 = 0
+    let was = solid_holds(g, v3(0.018, 0.0, 0.003))
+    for i in 1..=3600 { let a = TAU * num(i) / 3600.0; let is = solid_holds(g, v3(0.018 * a.cos(), 0.018 * a.sin(), 0.003)); if is { inside += 1; if !was { teeth += 1 } }; was = is }
+    assert teeth == 18 && (num(inside) / 3600.0 - 0.5).abs() < 0.01
+    // two at the right distance, one turned by half a tooth, at several moments: no more overlap than the flats of the flanks
+    let small = part_gear(12, 0.002, 0.006, 0.0, 0)?
+    for k in 0..3 {
+        let a = 20.0 * num(k) / 7.0
+        let x = new_solid()
+        x.join(small, Put { turn: v3(0.0, 0.0, a) })
+        let y = new_solid()
+        y.join(g, Put { at: v3(0.03, 0.0, 0.0), turn: v3(0.0, 0.0, 180.0 - a * 12.0 / 18.0 + 10.0) })
+        let i = solid_combine(x, y, "intersection")?
+        assert solid_volume(i) < 2e-4 * solid_volume(small)
+    }
+    let few = part_gear(4, 0.002, 0.006, 0.0, 0) catch { Err { .. } => new_solid() }
+    assert few.tri.len() == 0
+}

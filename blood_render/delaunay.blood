@@ -1,0 +1,464 @@
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Flat triangulations: points, and outlines with holes and islands.
+//
+// Points: after delaunator-cpp, github.com/delfrrr/delaunator-cpp at c1521f6 (include/delaunator.hpp), MIT licence,
+// Copyright (c) 2018 Volodymyr Bilonenko: points join a growing hull from the middle outwards, the edge they see is found
+// through a table of angles, and edges are flipped until no circle holds a fourth point.
+// Outlines: after CDT, github.com/artem-ogre/CDT at ee27e5f (CDT/include/Triangulation.hpp, CDTUtils.hpp), MPL-2.0: edges
+// are split at points that lie on them, outlines that cross are refused by name, and what is inside is found by peeling
+// from the rim, where an edge used twice counts twice.
+// Changed: coordinates are rounded to a grid of 2^24 steps, on which every test is exact without the expansion arithmetic
+// CDT uses. The triangulation starts at the point nearest the middle, so with exact distances each new point is outside
+// the hull and none is ever skipped. An outline edge is put in by flipping what crosses it, where CDT cuts out and refills.
+// Left out: new points where outlines cross, and refinement.
+namespace blood_render
+
+priv struct Flat {
+    t: Topo             // `pos` is not used
+    x: Vec<f64>         // on the grid: whole numbers from 0 to 2^24
+    y: Vec<f64>
+    name: Vec<u32>      // the first input point on the same grid place
+    fixed: Map<(u32, u32), u32>     // outline edges, lower point first, and how many outlines use them
+}
+
+/// Above zero when a, b, c turn left. Exact.
+@inline
+priv fn flat_turn(f: Flat, a: u32, b: u32, c: u32) -> f64 {
+    let i = a.to_u64()
+    let j = b.to_u64()
+    let k = c.to_u64()
+    (f.x[j] - f.x[i]) * (f.y[k] - f.y[i]) - (f.y[j] - f.y[i]) * (f.x[k] - f.x[i])
+}
+
+/// Is d within the circle through a, b, c (which turn left)? Exact: products of two 49 bit numbers, kept in two halves.
+priv fn flat_in_circle(f: Flat, a: u32, b: u32, c: u32, d: u32) -> bool {
+    let px = f.x[d.to_u64()]
+    let py = f.y[d.to_u64()]
+    let hi: [f64; 3] = [0.0, 0.0, 0.0]
+    let rest: f64 = 0.0
+    let p = [a.to_u64(), b.to_u64(), c.to_u64()]
+    for k in 0..3 {
+        let x = f.x[p[k]] - px
+        let y = f.y[p[k]] - py
+        let ux = f.x[p[(k + 1) % 3]] - px
+        let uy = f.y[p[(k + 1) % 3]] - py
+        let vx = f.x[p[(k + 2) % 3]] - px
+        let vy = f.y[p[(k + 2) % 3]] - py
+        let square = x * x + y * y
+        let cross = ux * vy - uy * vx
+        hi[k] = square * cross
+        rest += std.f64.fma(square, cross, -hi[k])
+    }
+    let sum = hi[0]
+    for k in 1..3 {
+        let s = sum + hi[k]
+        let back = s - sum
+        rest += (sum - (s - back)) + (hi[k] - back)
+        sum = s
+    }
+    sum > -rest
+}
+
+priv fn flat_far(f: Flat, a: u32, b: u32) -> f64 {
+    let x = f.x[a.to_u64()] - f.x[b.to_u64()]
+    let y = f.y[a.to_u64()] - f.y[b.to_u64()]
+    x * x + y * y
+}
+
+priv fn flat_add(mut f: Flat, a: u32, b: u32, c: u32, across: [u32; 3]) -> u32 {
+    let h = f.t.v.len().to_u32()
+    for p in [a, b, c] { f.t.v.push(p); f.t.opp.push(NO_HALF) }
+    f.t.mat.push(0)
+    for k in 0u32..3 { topo_join(mut f.t, h + k, across[k.to_u64()]); f.t.out[f.t.v[(h + k).to_u64()].to_u64()] = h + k }
+    h
+}
+
+/// Triangulate the points. Fewer than three places, or all on one line, give no triangles.
+priv fn flat_of(pts: [(f64, f64)]) -> Flat {
+    let f = Flat { t: topo_of([], []), x: [], y: [], name: [], fixed: Map.new<(u32, u32), u32>() }
+    let n = pts.len()
+    f.t.out = Vec.filled(n, NO_HALF)
+    if n == 0 { return f }
+    let lo = pts[0]
+    let hi = lo
+    for p in pts { lo = (std.f64.min(lo.0, p.0), std.f64.min(lo.1, p.1)); hi = (std.f64.max(hi.0, p.0), std.f64.max(hi.1, p.1)) }
+    let size = std.f64.max(hi.0 - lo.0, hi.1 - lo.1)
+    let scale = if size > 0.0 { 16777216.0 / size } else { 0.0 }
+    let seen: Map<(u64, u64), u32> = Map.new<(u64, u64), u32>()
+    let ids: Vec<u32> = []
+    for i in 0..n {
+        let x = ((pts[i].0 - lo.0) * scale).round()
+        let y = ((pts[i].1 - lo.1) * scale).round()
+        f.x.push(x)
+        f.y.push(y)
+        let hit = seen.lookup((x.to_u64(), y.to_u64()))
+        if hit is .Some(j) { f.name.push(j); continue }
+        seen.insert((x.to_u64(), y.to_u64()), i.to_u32())
+        f.name.push(i.to_u32())
+        ids.push(i.to_u32())
+    }
+    if ids.len() < 3 { return f }
+
+    // from the point nearest the middle outwards
+    let mx = (hi.0 - lo.0) * scale * 0.5
+    let my = (hi.1 - lo.1) * scale * 0.5
+    let mid = ids[0]
+    let best: f64 = 1e300
+    for i in ids { let x = f.x[i.to_u64()] - mx; let y = f.y[i.to_u64()] - my; let d = x * x + y * y; if d < best { best = d; mid = i } }
+    let order: Vec<(u64, u32)> = [(flat_far(f, mid, i).to_u64(), i) for i in ids]
+    order.sort_by_key({ o => o })
+
+    // the first points may lie on one line: the next one off it makes a fan with them
+    let first: u64 = 2
+    while first < order.len() && flat_turn(f, order[0].1, order[1].1, order[first].1) == 0.0 { first += 1 }
+    if first == order.len() { return f }
+    let a = order[0].1
+    let b = order[1].1
+    let line: Vec<(f64, u32)> = []
+    let bx = f.x[b.to_u64()] - f.x[a.to_u64()]
+    let by = f.y[b.to_u64()] - f.y[a.to_u64()]
+    for k in 0..first { let i = order[k].1; line.push(((f.x[i.to_u64()] - f.x[a.to_u64()]) * bx + (f.y[i.to_u64()] - f.y[a.to_u64()]) * by, i)) }
+    line.sort_by({ (p, q) -> Ordering => if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { .Equal } })
+    let p = order[first].1
+    if flat_turn(f, line[0].1, line[1].1, p) < 0.0 { line.reverse() }
+    let ahead: Vec<u32> = Vec.filled(n, NO_HALF)
+    let back: Vec<u32> = Vec.filled(n, NO_HALF)
+    let rim: Vec<u32> = Vec.filled(n, NO_HALF)      // the half-edge of the hull that leaves each point on it
+    let last = NO_HALF
+    for k in 0..(line.len() - 1) {
+        let h = flat_add(mut f, line[k].1, line[k + 1].1, p, [NO_HALF, NO_HALF, last])
+        rim[line[k].1.to_u64()] = h
+        if k == 0 { rim[p.to_u64()] = h + 2 }
+        last = h + 1
+    }
+    rim[line[line.len() - 1].1.to_u64()] = last
+    let hull: Vec<u32> = [l.1 for l in line]
+    hull.push(p)
+    for k in 0..hull.len() {
+        let q = hull[(k + 1) % hull.len()]
+        ahead[hull[k].to_u64()] = q
+        back[q.to_u64()] = hull[k]
+    }
+
+    let slots = ids.len().to_f64().sqrt().ceil().to_u64()
+    let table: Vec<u32> = Vec.filled(slots, NO_HALF)
+    let slot: fn(Flat, u32, u32, u64) -> u64 = { f, mid, i, slots =>
+        let x = f.x[i.to_u64()] - f.x[mid.to_u64()]
+        let y = f.y[i.to_u64()] - f.y[mid.to_u64()]
+        if x == 0.0 && y == 0.0 { return 0 }
+        let q = x / (x.abs() + y.abs())
+        ((if y > 0.0 { 3.0 - q } else { 1.0 + q }) / 4.0 * slots.to_f64()).to_u64() % slots
+    }
+    for i in hull { table[slot(f, mid, i, slots)] = i }
+    let todo: Vec<u32> = []
+    for k in (first + 1)..order.len() {
+        let i = order[k].1
+        // a point of the hull at about this angle, then along the hull to the first edge seen from outside
+        let start = NO_HALF
+        let key = slot(f, mid, i, slots)
+        for j in 0..slots { let s = table[(key + j) % slots]; if s != NO_HALF && ahead[s.to_u64()] != NO_HALF { start = s; break } }
+        if start == NO_HALF { start = hull[0]; while ahead[start.to_u64()] == NO_HALF { start = order[k - 1].1 } }
+        start = back[start.to_u64()]
+        let e = start
+        while flat_turn(f, e, ahead[e.to_u64()], i) >= 0.0 { e = ahead[e.to_u64()] }
+        let q = ahead[e.to_u64()]
+        todo.clear()
+        let h = flat_add(mut f, q, e, i, [rim[e.to_u64()], NO_HALF, NO_HALF])
+        rim[e.to_u64()] = h + 1
+        rim[i.to_u64()] = h + 2
+        todo.push(h)
+        while true {
+            let r = ahead[q.to_u64()]
+            if flat_turn(f, q, r, i) >= 0.0 { break }
+            let g = flat_add(mut f, r, q, i, [rim[q.to_u64()], rim[i.to_u64()], NO_HALF])
+            rim[i.to_u64()] = g + 2
+            todo.push(g)
+            ahead[q.to_u64()] = NO_HALF
+            q = r
+        }
+        if e == start {
+            while true {
+                let r = back[e.to_u64()]
+                if flat_turn(f, r, e, i) >= 0.0 { break }
+                let g = flat_add(mut f, e, r, i, [rim[r.to_u64()], NO_HALF, rim[e.to_u64()]])
+                rim[r.to_u64()] = g + 1
+                todo.push(g)
+                ahead[e.to_u64()] = NO_HALF
+                e = r
+            }
+        }
+        ahead[e.to_u64()] = i
+        back[i.to_u64()] = e
+        ahead[i.to_u64()] = q
+        back[q.to_u64()] = i
+        table[key] = i
+        table[slot(f, mid, e, slots)] = e
+
+        // edges opposite the new point
+        while todo.len() > 0 {
+            let h = todo[todo.len() - 1]
+            todo.truncate(todo.len() - 1)
+            let o = f.t.opp[h.to_u64()]
+            if o == NO_HALF { continue }
+            if !flat_in_circle(f, f.t.v[h.to_u64()], topo_to(f.t, h), i, f.t.v[topo_prev(o).to_u64()]) { continue }
+            topo_flip(mut f.t, h)
+            for x in [topo_next(h), topo_prev(h), topo_next(o), topo_prev(o)] { if f.t.opp[x.to_u64()] == NO_HALF { rim[f.t.v[x.to_u64()].to_u64()] = x } }
+            todo.push(topo_next(h))
+            todo.push(topo_prev(o))
+        }
+    }
+    f
+}
+
+/// Put in the edge from a to b, in pieces where points lie on it.
+priv fn flat_edge(mut f: Flat, a: u32, b: u32) fails { Err } {
+    let todo: Vec<(u32, u32)> = [(a, b)]
+    while todo.len() > 0 {
+        let e = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let a = e.0
+        let b = e.1
+        if a == b { continue }
+        let key = (std.num.min(a, b), std.num.max(a, b))
+        if topo_joined(f.t, a, b) { f.fixed.insert(key, (f.fixed.lookup(key) ?? 0) + 1); continue }
+        // the triangle at a through which the way to b leads
+        let ring: Vec<u32> = []
+        let _ = topo_ring(f.t, a, mut ring)
+        let near: Vec<u32> = []
+        let _ = topo_near(f.t, a, mut near)
+        let on = NO_HALF
+        for p in near { if flat_turn(f, a, b, p) == 0.0 && flat_far(f, p, b) < flat_far(f, a, b) + flat_far(f, a, p) { on = p } }
+        if on != NO_HALF { todo.push((on, b)); todo.push((a, on)); continue }
+        let at = NO_HALF
+        for h in ring { if flat_turn(f, a, b, topo_to(f.t, h)) < 0.0 && flat_turn(f, a, b, f.t.v[topo_prev(h).to_u64()]) > 0.0 { at = topo_next(h) } }
+        if at == NO_HALF { fail Err { msg: "no way from point ${a + 1} to point ${b + 1}" } }
+        let cross: Vec<(u32, u32)> = []
+        while true {
+            let p = f.t.v[at.to_u64()]
+            let q = topo_to(f.t, at)
+            if f.fixed.contains((std.num.min(p, q), std.num.max(p, q))) { fail Err { msg: "outlines cross: the edge from point ${a + 1} to ${b + 1} and the one from ${p + 1} to ${q + 1}" } }
+            cross.push((p, q))
+            let o = f.t.opp[at.to_u64()]
+            let r = f.t.v[topo_prev(o).to_u64()]
+            if r == b { break }
+            let side = flat_turn(f, a, b, r)
+            if side == 0.0 { on = r; break }
+            // o runs from the left point to the right one; go on through the edge that has b beyond it
+            at = if side > 0.0 { topo_next(o) } else { topo_prev(o) }
+        }
+        if on != NO_HALF { todo.push((on, b)); todo.push((a, on)); continue }
+        // turn the crossing edges out of the way; one in a hollow corner waits for its neighbours
+        let new: Vec<(u32, u32)> = []
+        let k: u64 = 0
+        while k < cross.len() {
+            let c = cross[k]
+            k += 1
+            let h = topo_find(f.t, c.0, c.1)
+            let p = f.t.v[topo_prev(h).to_u64()]
+            let q = f.t.v[topo_prev(f.t.opp[h.to_u64()]).to_u64()]
+            if flat_turn(f, q, c.1, p) <= 0.0 || flat_turn(f, p, c.0, q) <= 0.0 { cross.push(c); continue }
+            topo_flip(mut f.t, h)
+            if p != a && p != b && q != a && q != b && (flat_turn(f, a, b, p) > 0.0) != (flat_turn(f, a, b, q) > 0.0) { cross.push((p, q)) } else { new.push((p, q)) }
+        }
+        f.fixed.insert(key, 1)
+        let any = true
+        while any {
+            any = false
+            for i in 0..new.len() {
+                let c = new[i]
+                if f.fixed.contains((std.num.min(c.0, c.1), std.num.max(c.0, c.1))) { continue }
+                let h = topo_find(f.t, c.0, c.1)
+                let o = f.t.opp[h.to_u64()]
+                if o == NO_HALF { continue }
+                let p = f.t.v[topo_prev(h).to_u64()]
+                let q = f.t.v[topo_prev(o).to_u64()]
+                if !flat_in_circle(f, c.0, c.1, p, q) { continue }
+                topo_flip(mut f.t, h)
+                new[i] = (p, q)
+                any = true
+            }
+        }
+    }
+}
+
+/// Triangles between points, turning left, with no point within the circle round any triangle.
+/// Points nearer than about a ten-millionth of the whole count as one.
+pub fn delaunay(pts: [(f64, f64)]) -> Vec<(u32, u32, u32)> {
+    let f = flat_of(pts)
+    [(f.t.v[i * 3], f.t.v[i * 3 + 1], f.t.v[i * 3 + 2]) for i in 0..f.t.mat.len()]
+}
+
+/// Triangles inside outlines: what lies within an odd number of them. So an outline within another is a hole and one
+/// within a hole is an island. Each outline closes by itself and may turn either way. Points are numbered through all
+/// outlines in order. Fails when outlines cross.
+pub fn delaunay_filled(outlines: [Vec<(f64, f64)>]) -> Vec<(u32, u32, u32)> fails { Err } {
+    let pts: Vec<(f64, f64)> = []
+    for o in outlines { for p in o { pts.push(p) } }
+    let f = flat_of(pts)
+    if f.t.mat.len() == 0 { return [] }
+    let base: u64 = 0
+    for o in outlines {
+        for i in 0..o.len() { flat_edge(mut f, f.name[base + i], f.name[base + (i + 1) % o.len()])? }
+        base += o.len()
+    }
+    // from the rim inwards; every outline crossed changes sides
+    let inside: Vec<u8> = Vec.filled(f.t.mat.len(), 2)
+    let todo: Vec<u32> = []
+    let uses: fn(Flat, u32) -> u8 = { f, h =>
+        let a = f.t.v[h.to_u64()]
+        let b = topo_to(f.t, h)
+        ((f.fixed.lookup((std.num.min(a, b), std.num.max(a, b))) ?? 0) % 2).to_u8()
+    }
+    for h in 0..f.t.v.len() { if f.t.opp[h] == NO_HALF && inside[h / 3] == 2 { inside[h / 3] = uses(f, h.to_u32()); todo.push((h / 3).to_u32()) } }
+    while todo.len() > 0 {
+        let t = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        for h in [t * 3, t * 3 + 1, t * 3 + 2] {
+            let o = f.t.opp[h.to_u64()]
+            if o == NO_HALF || inside[(o / 3).to_u64()] != 2 { continue }
+            inside[(o / 3).to_u64()] = (inside[t.to_u64()] + uses(f, h)) % 2
+            todo.push(o / 3)
+        }
+    }
+    [(f.t.v[i * 3], f.t.v[i * 3 + 1], f.t.v[i * 3 + 2]) for i in 0..f.t.mat.len() if inside[i] == 1]
+}
+
+// ---- Tests ----
+
+priv fn flat_area(pts: [(f64, f64)], t: [(u32, u32, u32)]) -> f64 {
+    let sum: f64 = 0.0
+    for c in t {
+        let a = pts[c.0.to_u64()]
+        let b = pts[c.1.to_u64()]
+        let d = pts[c.2.to_u64()]
+        let s = (b.0 - a.0) * (d.1 - a.1) - (b.1 - a.1) * (d.0 - a.0)
+        assert s > 0.0
+        sum += s * 0.5
+    }
+    sum
+}
+
+test "triangles between random points cover their hull, use every point and leave every circle empty" {
+    let pts: Vec<(f64, f64)> = []
+    let seed: u64 = 11
+    for _ in 0..400 {
+        seed = seed * 48271 % 2147483647
+        let x = (seed % 10007).to_f64() / 10007.0
+        seed = seed * 48271 % 2147483647
+        pts.push((x * 3.0, (seed % 10007).to_f64() / 10007.0))
+    }
+    let t = delaunay(pts)
+    let _ = flat_area(pts, t)
+    let used: Set<u32> = Set.new<u32>()
+    for c in t {
+        for i in [c.0, c.1, c.2] { let _ = used.insert(i) }
+        // by hand, in floating point
+        let a = pts[c.0.to_u64()]
+        let b = pts[c.1.to_u64()]
+        let d = pts[c.2.to_u64()]
+        let bx = b.0 - a.0
+        let by = b.1 - a.1
+        let dx = d.0 - a.0
+        let dy = d.1 - a.1
+        let k = 0.5 / (bx * dy - by * dx)
+        let ux = k * (dy * (bx * bx + by * by) - by * (dx * dx + dy * dy))
+        let uy = k * (bx * (dx * dx + dy * dy) - dx * (bx * bx + by * by))
+        let r = (ux * ux + uy * uy).sqrt()
+        for p in pts { let x = p.0 - a.0 - ux; let y = p.1 - a.1 - uy; assert (x * x + y * y).sqrt() > r * (1.0 - 1e-5) - 1e-6 }
+    }
+    assert used.len() == 400
+    // triangles of a set with h points on its hull: 2 n - 2 - h
+    let edges: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+    for c in t { for e in [(c.0, c.1), (c.1, c.2), (c.2, c.0)] { edges.insert(e, 1) } }
+    let rim: u64 = 0
+    for c in t { for e in [(c.0, c.1), (c.1, c.2), (c.2, c.0)] { if !edges.contains((e.1, e.0)) { rim += 1 } } }
+    assert t.len() == 800 - 2 - rim
+}
+
+test "points on a raster, on one line, on a circle and twice in one place" {
+    let pts: Vec<(f64, f64)> = []
+    for y in 0..23 { for x in 0..31 { pts.push((x.to_f64() * 0.1, y.to_f64() * 0.1)) } }
+    let t = delaunay(pts)
+    assert t.len() == 2 * 22 * 30 && (flat_area(pts, t) - 6.6).abs() < 1e-9
+    assert delaunay([(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (0.5, 0.5)]).len() == 0
+    // three on a line before the first point off it
+    assert delaunay([(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (1.5, 9.0)]).len() == 3
+    let ring: Vec<(f64, f64)> = []
+    for i in 0..64 { let a = i.to_f64() * std.f64.TAU / 64.0; ring.push((a.cos(), a.sin())); ring.push((a.cos(), a.sin())) }
+    assert delaunay(ring).len() == 62
+}
+
+priv fn flat_square(x: f64, y: f64, half: f64) -> Vec<(f64, f64)> { [(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half)] }
+
+test "a plate with several holes, an island and a notch is filled right, and every outline edge is there" {
+    let outline: Vec<(f64, f64)> = [(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (6.0, 6.0), (5.0, 2.5), (4.0, 6.0), (0.0, 6.0)]
+    let hole = flat_square(2.0, 3.0, 1.5)
+    hole.reverse()
+    // a long thin outline whose edges cut through many triangles, and one hole that touches another along an edge
+    let loops = [outline, hole, flat_square(2.0, 3.0, 0.5), flat_square(7.5, 2.0, 0.5), flat_square(8.5, 2.0, 0.5), [(0.2, 0.2), (9.8, 0.25), (9.8, 0.3)]]
+    let t = delaunay_filled(loops)?
+    let pts: Vec<(f64, f64)> = []
+    for l in loops { for p in l { pts.push(p) } }
+    let notch = 2.0 * 3.5 * 0.5
+    assert (flat_area(pts, t) - (60.0 - notch - 9.0 + 1.0 - 1.0 - 1.0 - 0.24)).abs() < 1e-4
+    // each outline edge belongs to exactly one triangle, but the shared one between the two holes to none
+    let edges: Map<((u64, u64), (u64, u64)), u32> = Map.new<((u64, u64), (u64, u64)), u32>()
+    let at: fn((f64, f64)) -> (u64, u64) = { p => (p.0.to_bits(), p.1.to_bits()) }
+    for c in t { for e in [(c.0, c.1), (c.1, c.2), (c.2, c.0)] { edges.insert((at(pts[e.0.to_u64()]), at(pts[e.1.to_u64()])), 1) } }
+    for l in loops { for i in 0..l.len() {
+        let a = l[i]
+        let b = l[(i + 1) % l.len()]
+        let one = edges.contains((at(a), at(b)))
+        let other = edges.contains((at(b), at(a)))
+        if a.0 == 8.0 && b.0 == 8.0 { assert !one && !other } else { assert one != other }
+    } }
+    // no triangle has its middle in a hole
+    for c in t {
+        let x = (pts[c.0.to_u64()].0 + pts[c.1.to_u64()].0 + pts[c.2.to_u64()].0) / 3.0
+        let y = (pts[c.0.to_u64()].1 + pts[c.1.to_u64()].1 + pts[c.2.to_u64()].1) / 3.0
+        let off = std.f64.max((x - 2.0).abs(), (y - 3.0).abs())
+        assert !(off < 1.5 && off > 0.5) && !((x - 8.0).abs() < 1.0 && (y - 2.0).abs() < 0.5)
+    }
+}
+
+test "an outline through points on its own edges is split there, and crossing outlines are named" {
+    // the island's corners lie on the outline's edge and its diagonal passes through a point
+    let t = delaunay_filled([[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.0, 2.0), (0.0, 4.0)], [(1.0, 0.0), (3.0, 0.0), (2.0, 1.0)]])?
+    let pts: Vec<(f64, f64)> = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.0, 2.0), (0.0, 4.0), (1.0, 0.0), (3.0, 0.0), (2.0, 1.0)]
+    assert (flat_area(pts, t) - 11.0).abs() < 1e-6
+    let said = try { let _ = delaunay_filled([flat_square(0.0, 0.0, 1.0), flat_square(1.0, 1.0, 1.0)])?; "" } catch { Err { msg } => msg }
+    assert said.contains("outlines cross") && said.contains("point")
+}
+
+test "rough random outlines with many holes come out whole" {
+    for turn in 1u64..13 {
+        let seed = turn * 7919
+        let loops: Vec<Vec<(f64, f64)>> = []
+        let want: f64 = 0.0
+        // spiky stars: one large, and small ones on a raster within
+        for k in 0..10 {
+            let star: Vec<(f64, f64)> = []
+            let n: u64 = if k == 0 { 90 } else { 17 }
+            let size: f64 = if k == 0 { 1.0 } else { 0.1 }
+            let x: f64 = if k == 0 { 0.0 } else { ((k - 1) % 3).to_f64() * 0.3 - 0.3 }
+            let y: f64 = if k == 0 { 0.0 } else { ((k - 1) / 3).to_f64() * 0.3 - 0.3 }
+            for i in 0..n {
+                seed = seed * 48271 % 2147483647
+                let r = size * (if k == 0 { 0.75 } else { 0.2 } + (seed % 1000).to_f64() * (if k == 0 { 0.0005 } else { 0.001 }))
+                let a = std.f64.TAU * i.to_f64() / n.to_f64()
+                star.push((x + r * a.cos(), y + r * a.sin()))
+            }
+            let area: f64 = 0.0
+            for i in 0..n { let p = star[i]; let q = star[(i + 1) % n]; area += (p.0 * q.1 - p.1 * q.0) * 0.5 }
+            want += if k == 0 { area } else { -area }
+            loops.push(star)
+        }
+        let pts: Vec<(f64, f64)> = []
+        for l in loops { for p in l { pts.push(p) } }
+        let t = delaunay_filled(loops)?
+        // triangles of an outline with h holes: points - 2 + 2 h
+        assert t.len() == pts.len() - 2 + 18 && (flat_area(pts, t) - want).abs() < 1e-5
+    }
+}

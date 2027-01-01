@@ -1,0 +1,320 @@
+namespace blood_render
+
+// Evaluate a glTF skin in world space, keeping glTF's axes until the last step.
+// No humanoid name remapping. A joint may have non-joint parents.
+@derive(Copy)
+priv struct MotionLocal { shift: Vec3, turn: Quat, size: Vec3 }
+
+priv fn motion_triple(a: [f32], i: u64) -> Vec3 { v3(a[i], a[i+1], a[i+2]) }
+
+priv fn motion_turn(a: [f32], i: u64) -> Quat {
+    q_unit(Quat { x: a[i], y: a[i+1], z: a[i+2], w: a[i+3] })
+}
+
+priv fn motion_sample(mut local: MotionLocal, path: str, mode: str, times: [f32], data: [f32], seconds: f32) fails { Err } {
+    if mode != "LINEAR" && mode != "STEP" { fail Err { msg: "unsupported animation interpolation $mode" } }
+    if path != "rotation" && path != "translation" && path != "scale" { fail Err { msg: "unsupported animation target $path" } }
+    let width: u64 = if path == "rotation" { 4 } else { 3 }
+    if times.len() == 0 || data.len() != times.len() * width { fail Err { msg: "bad animation key count" } }
+    let i: u64 = 0
+    while i + 1 < times.len() && seconds >= times[i+1] { i += 1 }
+    let j = if i + 1 < times.len() && seconds > times[i] && mode == "LINEAR" { i + 1 } else { i }
+    let t: f32 = if i == j { 0.0 } else { (seconds - times[i]) / (times[j] - times[i]) }
+    if path == "rotation" {
+        let a = motion_turn(data, i * 4)
+        let b = motion_turn(data, j * 4)
+        // Shortest arc, even when adjacent keys have opposite quaternion signs.
+        let delta = q_mul(q_back(a), b)
+        if delta.w.abs() > 0.999999 {
+            let s: f32 = if delta.w < 0.0 { -1.0 } else { 1.0 }
+            local.turn = q_unit(Quat { x: (1.0-t)*a.x+s*t*b.x, y: (1.0-t)*a.y+s*t*b.y, z: (1.0-t)*a.z+s*t*b.z, w: (1.0-t)*a.w+s*t*b.w })
+        } else {
+            local.turn = q_unit(q_mul(a, q_less(delta, 1.0 - t)))
+        }
+    } else {
+        let p = v_mix(motion_triple(data,i*3), motion_triple(data,j*3), t)
+        if path == "scale" { local.size = p } else { local.shift = p }
+    }
+}
+
+priv fn motion_palette(doc: std.json.Value, bin: [u8], clip: str, seconds: f32) -> Vec<[Vec3; 4]> fails { Err } {
+    let bad = "invalid skeleton or animation"
+    let nodes = doc.get_view("nodes") ?? fail Err { msg: bad }
+    let parents: Vec<u64> = Vec.filled(nodes.len(), nodes.len())
+    let locals: Vec<MotionLocal> = []
+    for i in 0..nodes.len() {
+        let node = nodes.at_view(i) ?? fail Err { msg: bad }
+        if node.get_view("matrix") is .Some(_) { fail Err { msg: "motion requires TRS nodes" } }
+        let local = MotionLocal { shift: v3(0.0,0.0,0.0), turn: q_none(), size: v3(1.0,1.0,1.0) }
+        if node.get_view("translation") is .Some(a) { local.shift = v3(json_f32(a,0),json_f32(a,1),json_f32(a,2)) }
+        if node.get_view("scale") is .Some(a) { local.size = v3(json_f32(a,0),json_f32(a,1),json_f32(a,2)) }
+        if node.get_view("rotation") is .Some(a) { local.turn = q_unit(Quat { x: json_f32(a,0), y: json_f32(a,1), z: json_f32(a,2), w: json_f32(a,3) }) }
+        locals.push(local)
+        if node.get_view("children") is .Some(kids) {
+            for k in 0..kids.len() {
+                let child = check_uint(kids.at_view(k) ?? fail Err { msg: bad }, "children")?
+                if child >= nodes.len() || parents[child] != nodes.len() { fail Err { msg: bad } }
+                parents[child] = i
+            }
+        }
+    }
+    let clips = doc.get_view("animations") ?? fail Err { msg: "missing animations" }
+    let found = false
+    for k in 0..clips.len() {
+        let anim = clips.at_view(k) ?? continue
+        if check_field(anim,"name") != clip { continue }
+        found = true
+        let samplers = anim.get_view("samplers") ?? fail Err { msg: bad }
+        let channels = anim.get_view("channels") ?? fail Err { msg: bad }
+        for j in 0..channels.len() {
+            let channel = channels.at_view(j) ?? fail Err { msg: bad }
+            let target = channel.get_view("target") ?? fail Err { msg: bad }
+            let id = check_number(target,"node","target")?
+            if id >= nodes.len() { fail Err { msg: bad } }
+            if check_field(target,"path") == "weights" { continue }
+            let sampler = samplers.at_view(check_number(channel,"sampler","channel")?) ?? fail Err { msg: bad }
+            let mode = check_field(sampler,"interpolation")
+            let times = accessor_values(doc,bin,check_number(sampler,"input","sampler")?)?
+            let data = accessor_values(doc,bin,check_number(sampler,"output","sampler")?)?
+            motion_sample(mut locals[id], check_field(target,"path"), if mode == "" { "LINEAR" } else { mode }, times, data, seconds)?
+        }
+        break
+    }
+    if !found { fail Err { msg: "no animation named $clip" } }
+    let skins = doc.get_view("skins") ?? fail Err { msg: bad }
+    if skins.len() != 1 { fail Err { msg: "motion requires one skin" } }
+    let skin = skins.at_view(0) ?? fail Err { msg: bad }
+    let joints = skin.get_view("joints") ?? fail Err { msg: bad }
+    let ibm = accessor_values(doc, bin, check_number(skin,"inverseBindMatrices","skin")?)?
+    if ibm.len() != joints.len() * 16 { fail Err { msg: bad } }
+    let palette: Vec<[Vec3; 4]> = []
+    for j in 0..joints.len() {
+        let i = check_uint(joints.at_view(j) ?? fail Err { msg: bad }, "joint")?
+        if i >= nodes.len() { fail Err { msg: bad } }
+        let a = j * 16
+        let m = [motion_triple(ibm,a),motion_triple(ibm,a+4),motion_triple(ibm,a+8),motion_triple(ibm,a+12)]
+        let depth: u64 = 0
+        while i < nodes.len() {
+            if depth >= nodes.len() { fail Err { msg: "cycle in joint parents" } }
+            let l = locals[i]
+            for c in 0..4 { m[c] = q_turned(l.turn, v_mul(l.size,m[c])) }
+            m[3] = v_add(m[3],l.shift)
+            i = parents[i]
+            depth += 1
+        }
+        palette.push(m)
+    }
+    palette
+}
+
+priv fn motion_material(doc: std.json.Value, prim: std.json.Value, index: u64) -> str fails { Err } {
+    let fallback = "part_$index"
+    let id = prim.get_view("material") ?? return fallback
+    let mats = doc.get_view("materials") ?? return fallback
+    let mat = mats.at_view(check_uint(id,"material")?) ?? return fallback
+    let name = check_field(mat,"name")
+    if name == "" { return fallback }
+    let raw = std.bytes.Bytes.with_capacity(name.len())
+    raw.push_str(name)
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let any = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { any = true }
+        else if c != '_' && c != '-' { bytes[i] = '_' }
+    }
+    if !any { return fallback }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fallback }
+}
+
+priv fn motion_pose(path: str, clip: str, seconds: f32, scale: f32) -> (Mesh, Vec<GltfMaterial>) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 $path" }
+    }
+    let doc = std.json.Value.parse(strip_bom(raw)) catch { _ => fail Err { msg: "invalid glTF $path" } }
+    let bad = "motion needs a skinned triangle mesh and one local binary buffer"
+    let buffers = doc.get_view("buffers") ?? fail Err { msg: bad }
+    let uri = check_field(buffers.at_view(0) ?? fail Err { msg: bad },"uri")
+    if buffers.len() != 1 || !uri.lower().ends_with(".bin") || uri.contains(":") || uri.contains("..") || uri.contains("\\") || uri.starts_with("/") { fail Err { msg: bad } }
+    let dir = std.path.parent_in(.Windows, path) catch { std.NotFound => "." }
+    let bin = std.sys.Fs.read(std.path.join(dir,uri))?
+    let layout = check_layout(doc,bin.len(),bin)?
+    let palette = motion_palette(doc,bin,clip,seconds)?
+    if palette.len() == 0 { fail Err { msg: bad } }
+    let meshes = doc.get_view("meshes") ?? fail Err { msg: bad }
+    let nodes = doc.get_view("nodes") ?? fail Err { msg: bad }
+    let result = empty_mesh()
+    let materials: Vec<GltfMaterial> = []
+    check_clips(doc,layout,bin,nodes.len())?
+    for i in 0..nodes.len() {
+        let node = nodes.at_view(i) ?? continue
+        if node.get_view("skin") is .None { continue }
+        if check_number(node,"skin","node")? != 0 { fail Err { msg: bad } }
+        let mesh = meshes.at_view(check_number(node,"mesh","node")?) ?? fail Err { msg: bad }
+        let blend = motion_weights(doc,bin,clip,seconds,i,node,mesh)?
+        let prims = mesh.get_view("primitives") ?? fail Err { msg: bad }
+        for j in 0..prims.len() {
+            let prim = prims.at_view(j) ?? fail Err { msg: bad }
+            let attr = prim.get_view("attributes") ?? fail Err { msg: bad }
+            if attr.get_view("JOINTS_1") is .Some(_) { fail Err { msg: "only four influences per vertex supported" } }
+            check_primitive(prim,layout,bin,"primitive",palette.len())?
+            let xyz = accessor_values(doc,bin,check_number(attr,"POSITION","attributes")?)?
+            if blend.len() > 0 {
+                let targets = prim.get_view("targets") ?? fail Err { msg: "missing morph targets" }
+                if targets.len() != blend.len() { fail Err { msg: "wrong morph weight count" } }
+                for h in 0..blend.len() {
+                    if blend[h] == 0.0 { continue }
+                    let target = targets.at_view(h) ?? fail Err { msg: bad }
+                    if target.get_view("POSITION") is .None { continue }
+                    let at = check_number(target,"POSITION","target")?
+                    if at >= layout.len() || layout[at].count * 3 != xyz.len() || layout[at].shape != "VEC3" { fail Err { msg: "bad morph positions" } }
+                    if layout[at].stride == 0 { continue } // validated sparse zero
+                    let delta = accessor_values(doc,bin,at)?
+                    for k in 0..xyz.len() { xyz[k] += blend[h] * delta[k] }
+                }
+            }
+            let ids = accessor_values(doc,bin,check_number(attr,"JOINTS_0","attributes")?)?
+            let weights = accessor_values(doc,bin,check_number(attr,"WEIGHTS_0","attributes")?)?
+            let n = xyz.len()/3
+            let base = result.pos.len().to_u32()
+            let uv: Vec<f32> = []
+            if attr.get_view("TEXCOORD_0") is .Some(u) { uv = accessor_values(doc,bin,check_uint(u,"uv")?)? }
+            for k in 0..n {
+                let p = motion_triple(xyz, k*3)
+                let sum: f32 = 0.0
+                let q = v3(0.0,0.0,0.0)
+                for h in 0..4 {
+                    let w = weights[k*4+h]
+                    if w == 0.0 { continue }
+                    let m = palette[ids[k*4+h].to_u64()]
+                    let point = v_add(v_add(v_scale(m[0],p.x),v_scale(m[1],p.y)), v_add(v_scale(m[2],p.z),m[3]))
+                    q = v_add(q,v_scale(point,w))
+                    sum += w
+                }
+                if sum <= 0.0 { fail Err { msg: "vertex without joint weights" } }
+                result.pos.push(v_scale(v3(q.x,-q.z,q.y),scale/sum))
+                result.nrm.push(v3(0.0,0.0,1.0))
+                result.uv.push(if uv.len() == n*2 { (uv[k*2],1.0-uv[k*2+1]) } else { (0.0,0.0) })
+            }
+            let mat = materials.len().to_u32()
+            let name = motion_material(doc,prim,materials.len())?
+            materials.push(GltfMaterial { name, r: 1.0, g: 1.0, b: 1.0, rough: 0.5, color: "", normal: "", metal: false, cut: false })
+            if prim.get_view("indices") is .Some(idx) {
+                let tri = accessor_values(doc,bin,check_uint(idx,"indices")?)?
+                for k in 0..(tri.len()/3) {
+                    result.tris.push(Tri { a: base+tri[3*k].to_u32(), b: base+tri[3*k+1].to_u32(), c: base+tri[3*k+2].to_u32(), mat })
+                }
+            } else {
+                for k in 0..(n/3) {
+                    let a = base + (k*3).to_u32()
+                    result.tris.push(Tri { a, b: a+1, c: a+2, mat })
+                }
+            }
+        }
+    }
+    if result.tris.len() == 0 { fail Err { msg: bad } }
+    recompute_normals(mut result)
+    (result, materials)
+}
+
+// Optional fixture from KhronosGroup/glTF-Sample-Assets/Models/Fox/glTF.
+// PixelMannen (CC0), animation by tomkranis, conversion by AsoboStudio and scurest (CC BY 4.0).
+priv fn motion_fox(path: str, dir: str) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for name in ["Survey","Walk","Run"] {
+        let (a, unused) = motion_pose(path,name,0.0,0.01)?
+        let (b, mats) = motion_pose(path,name,0.25,0.01)?
+        let obj = std.path.join(dir,"$name.obj")
+        fauna_obj(obj,b,mats)?
+        let copy = load_obj(obj,0)?
+        if copy.pos.len() != 1728 || copy.tris.len() != 576 || a.pos.len() != 1728 || b.pos.len() != 1728 { fail Err { msg: "$name Fox topology changed" } }
+        let travel: f32 = 0.0
+        for i in 0..copy.pos.len() {
+            travel = std.f32.max(travel,v_len(v_sub(a.pos[i],b.pos[i])))
+            if v_len(v_sub(copy.pos[i],b.pos[i])) > 0.00001 { fail Err { msg: "$name OBJ position mismatch" } }
+        }
+        if travel < 0.001 { fail Err { msg: "$name Fox did not move" } }
+    }
+}
+
+pub fn motion_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
+    if args.len() == 4 && args[1] == "--fox-test" {
+        motion_fox(args[2], args[3])?
+        std.sys.Stdio.write_out("PASS Fox Survey Walk Run at 0 and 0.25 seconds, 1728 vertices and 576 faces per OBJ\n")?
+        return
+    }
+    if args.len() != 5 && !(args.len() == 7 && args[5] == "--scale") { fail Err { msg: "usage: motion input.gltf Clip seconds output.obj [--scale N] | motion --fox-test Fox.gltf directory" } }
+    let seconds = parse_f32_or(args[3],-1.0)
+    let scale: f32 = if args.len() == 7 { parse_f32_or(args[6],0.0) } else { 1.0 }
+    if seconds < 0.0 || scale <= 0.0 || !args[4].lower().ends_with(".obj") || !args[1].lower().ends_with(".gltf") { fail Err { msg: "expected .gltf input, nonnegative seconds, .obj output and positive scale" } }
+    let (m, mats) = motion_pose(args[1],args[2],seconds,scale)?
+    fauna_obj(args[4],m,mats)?
+    std.sys.Stdio.write_out("${args[4]}: ${m.tris.len()} triangles\n")?
+}
+
+test "motion interpolates shortest rotation arc and holds step keys" {
+    let l = MotionLocal { shift: v3(0.0,0.0,0.0), turn: q_none(), size: v3(1.0,1.0,1.0) }
+    motion_sample(mut l,"rotation","LINEAR",[0.0,1.0],[0.0,0.0,0.0,1.0,0.0,0.0,-0.70710678,-0.70710678],0.5)?
+    let p = q_turned(l.turn,v3(1.0,0.0,0.0))
+    assert (p.x-0.70710678).abs() < 0.0001 && (p.y-0.70710678).abs() < 0.0001
+    motion_sample(mut l,"translation","STEP",[0.0,1.0],[1.0,2.0,3.0,4.0,5.0,6.0],0.5)?
+    assert l.shift.y == 2.0
+}
+
+test "motion round trips an indexed Blood animal through a static OBJ" {
+    provide { std.sys.Host } {
+        let dir = "test_run/motion_animal"
+        std.sys.Fs.make_dir_all(dir)?
+        fauna_cli(["fauna","fox",dir.clone(),"--coat","30"])?
+        let (a, unused) = motion_pose("$dir/fox.gltf","Idle",0.12,1.0)?
+        let (b, mats) = motion_pose("$dir/fox.gltf","Walk",0.25,1.0)?
+        fauna_obj("$dir/pose.obj",b,mats)?
+        assert mats[0].name == "rgb_190_84_25"
+        let m = load_obj("$dir/pose.obj",0)?
+        assert m.tris.len() == b.tris.len() && m.pos.len() == a.pos.len() && m.pos.len() == b.pos.len()
+        let travel: f32 = 0.0
+        for i in 0..m.pos.len() {
+            assert v_len(v_sub(m.pos[i],b.pos[i])) < 0.00001
+            travel = std.f32.max(travel,v_len(v_sub(m.pos[i],a.pos[i])))
+        }
+        assert travel > 0.001
+    }
+}
+
+priv fn motion_weights(doc: std.json.Value, bin: [u8], clip: str, seconds: f32, id: u64, node: view std.json.Value, mesh: view std.json.Value) -> Vec<f32> fails { Err } {
+    let bad = "bad morph weight sampler"
+    let clips = doc.get_view("animations") ?? fail Err { msg: bad }
+    let out: Vec<f32> = []
+    for k in 0..clips.len() {
+        let anim = clips.at_view(k) ?? continue
+        if check_field(anim,"name") != clip { continue }
+        let channels = anim.get_view("channels") ?? fail Err { msg: bad }
+        for j in 0..channels.len() {
+            let ch = channels.at_view(j) ?? fail Err { msg: bad }
+            let target = ch.get_view("target") ?? fail Err { msg: bad }
+            if check_field(target,"path") != "weights" || check_number(target,"node","target")? != id { continue }
+            let samplers = anim.get_view("samplers") ?? fail Err { msg: bad }
+            let s = samplers.at_view(check_number(ch,"sampler","channel")?) ?? fail Err { msg: bad }
+            let mode = check_field(s,"interpolation")
+            if mode != "" && mode != "LINEAR" && mode != "STEP" { fail Err { msg: bad } }
+            let times = accessor_values(doc,bin,check_number(s,"input","sampler")?)?
+            let data = accessor_values(doc,bin,check_number(s,"output","sampler")?)?
+            if times.len() == 0 || data.len() == 0 || data.len() % times.len() != 0 { fail Err { msg: bad } }
+            let width = data.len()/times.len()
+            let a: u64 = 0
+            while a+1 < times.len() && times[a+1] <= seconds { a += 1 }
+            let b = if mode != "STEP" && seconds > times[a] && a+1 < times.len() { a+1 } else { a }
+            let u: f32 = if a == b { 0.0 } else { (seconds-times[a])/(times[b]-times[a]) }
+            for h in 0..width { out.push((1.0-u)*data[a*width+h]+u*data[b*width+h]) }
+            return out
+        }
+        break
+    }
+    if node.get_view("weights") is .Some(w) {
+        for i in 0..w.len() { out.push(json_f32(w,i)) }
+    } else if mesh.get_view("weights") is .Some(w) {
+        for i in 0..w.len() { out.push(json_f32(w,i)) }
+    }
+    out
+}

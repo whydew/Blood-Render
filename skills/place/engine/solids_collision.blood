@@ -1,0 +1,127 @@
+namespace place
+
+// CoACD src/cost.cpp ComputeRv / ComputeTotalRv with k=1. For orthogonal
+// props the vertex planes partition space exactly. Use box hulls and a
+// deterministic one-step search over those planes instead of MCTS.
+@derive(Copy)
+priv struct CollisionCell { lo: Vec3, hi: Vec3 }
+priv fn coord3(p: Vec3, k: u64) -> f32 { if k == 0 { p.x } else if k == 1 { p.y } else { p.z } }
+priv fn collision_flat(a: f32, b: f32, c: f32) -> bool {
+    (a-b).abs() <= 0.00001 && (a-c).abs() <= 0.00001
+}
+priv fn cuts3(s: Solid, k: u64) -> Vec<f32> {
+    let cuts: Vec<f32> = []
+    for t in s.tri {
+        let x = coord3(s.pos[t[0].to_u64()],k)
+        if !collision_flat(x,coord3(s.pos[t[1].to_u64()],k),coord3(s.pos[t[2].to_u64()],k)) { continue }
+        let j: u64 = 0
+        while j < cuts.len() && cuts[j] < x - 0.00001 { j += 1 }
+        if j == cuts.len() || cuts[j] > x + 0.00001 {
+            cuts.push(x)
+            let i = cuts.len()-1
+            while i > j { cuts[i] = cuts[i-1]; i -= 1 }
+            cuts[j] = x
+        }
+    }
+    move cuts
+}
+
+// Half-open projected edges count a ray on a triangulation seam once.
+priv fn covers3(a: Vec3, b: Vec3, p: Vec3) -> bool {
+    let d = sub(b,a)
+    let side = cross(d,sub(p,a)).z
+    side > 0.0 || (side == 0.0 && (d.y > 0.0 || (d.y == 0.0 && d.x < 0.0)))
+}
+priv fn filled3(s: Solid, p: Vec3) -> bool {
+    let winding: i32 = 0
+    for i in 0..s.tri.len() {
+        let t = s.tri[i]
+        let a = s.pos[t[0].to_u64()]
+        let b = s.pos[t[1].to_u64()]
+        let c = s.pos[t[2].to_u64()]
+        if a.z <= p.z || !collision_flat(a.z,b.z,c.z) { continue }
+        if covers3(a,b,p) && covers3(b,c,p) && covers3(c,a,p) { winding += 1 }
+        if covers3(a,c,p) && covers3(c,b,p) && covers3(b,a,p) { winding -= 1 }
+    }
+    winding > 0
+}
+priv fn capacity3(cell: CollisionCell) -> f32 {
+    let d = sub(cell.hi,cell.lo)
+    d.x*d.y*d.z
+}
+priv fn bound3(cells: Vec<CollisionCell>) -> (CollisionCell,f32) {
+    let a = cells[0].lo
+    let b = cells[0].hi
+    let volume: f32 = 0.0
+    for cell in cells {
+        a = v3(least(a.x,cell.lo.x),least(a.y,cell.lo.y),least(a.z,cell.lo.z))
+        b = v3(most(b.x,cell.hi.x),most(b.y,cell.hi.y),most(b.z,cell.hi.z))
+        volume += capacity3(cell)
+    }
+    let hull = CollisionCell { lo: a, hi: b }
+    (hull,most(0.0,capacity3(hull)-volume))
+}
+priv fn divide3(mut parts: Vec<Solid>, cells: Vec<CollisionCell>, tolerance: f32) {
+    let info = bound3(cells)
+    let hull = info.0
+    // Compare cubed radii so the split search needs no cube roots.
+    let left: Vec<CollisionCell> = []
+    let right: Vec<CollisionCell> = []
+    let best: f32 = 1e30
+    if info.1 > 4.0*PI*tolerance*tolerance*tolerance/3.0 {
+        for k in 0..3 {
+            let tried: Vec<f32> = []
+            for cell in cells {
+                let cut = coord3(cell.lo,k)
+                if cut <= coord3(hull.lo,k) { continue }
+                let seen = false
+                for x in tried { if x == cut { seen = true; break } }
+                if seen { continue }
+                tried.push(cut)
+                let low: Vec<CollisionCell> = []
+                let high: Vec<CollisionCell> = []
+                for q in cells {
+                    if coord3(q.lo,k) < cut { low.push(q) } else { high.push(q) }
+                }
+                let score = most(bound3(low).1,bound3(high).1)
+                if score < best {
+                    best = score
+                    left = move low
+                    right = move high
+                }
+            }
+        }
+    }
+    if left.len() == 0 {
+        parts.push(block(hull.lo,hull.hi,0.0,0,0))
+    } else {
+        divide3(mut parts,left,tolerance)
+        divide3(mut parts,right,tolerance)
+    }
+}
+
+/// Axis-aligned closed mesh to convex boxes. Radius tolerance in metres.
+pub fn collision_boxes(s: Solid, tolerance: f32) -> Option<Vec<Solid>> {
+    if !(tolerance >= 0.0) || !solid_closed(s) || !(solid_volume(s) > 0.0) { return .None }
+    for t in s.tri {
+        let a = s.pos[t[0].to_u64()]
+        let b = s.pos[t[1].to_u64()]
+        let c = s.pos[t[2].to_u64()]
+        if !collision_flat(a.x,b.x,c.x) && !collision_flat(a.y,b.y,c.y) && !collision_flat(a.z,b.z,c.z) { return .None }
+    }
+    let xs = cuts3(s,0)
+    let ys = cuts3(s,1)
+    let zs = cuts3(s,2)
+    if xs.len() < 2 || ys.len() < 2 || zs.len() < 2 { return .None }
+    if (xs.len()-1)*(ys.len()-1)*(zs.len()-1) > 4096 { return .None }
+    let cells: Vec<CollisionCell> = []
+    for i in 1..xs.len() { for j in 1..ys.len() { for k in 1..zs.len() {
+        let a = v3(xs[i-1],ys[j-1],zs[k-1])
+        let b = v3(xs[i],ys[j],zs[k])
+        if filled3(s,scale(add(a,b),0.5)) { cells.push(CollisionCell { lo: a, hi: b }) }
+    } } }
+    if cells.len() == 0 { return .None }
+    let parts: Vec<Solid> = []
+    divide3(mut parts,cells,tolerance)
+    .Some(move parts)
+}

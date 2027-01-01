@@ -1,14 +1,54 @@
 namespace place.tool
 
 const HELP: str = """
+    place tree out.pm height seed [near|far]
+    place terrain out.pm x y width amplitude tolerance seed [shape=hills|ridges|folds|terraces] [feature=6.25] [drops=60000] [stream=800 water=river.pm]
+          feature: metres across the largest lumps. drops: rain that erodes. stream: square metres that feed a stream, its water is a second piece. Streams end at the tile's border
+    place water pond|sea out.pm x y width seed [pond: height=0.02] [sea: wind=8,0 fetch=100 depth=200 chop=0.9] [time=0]     level z=0. A sea patch repeats
+    place grass out.pm x y width seed [height=0.35] [blades=150] [wind=5,0] [time=0] [ground=land.pm] [water=river.pm] [far]
+          blades a square metre, wind in m/s and degrees. Stands on the ground piece, not on steep slopes or under water
+    place plant birch|pine|willow|shrub|fern|reeds out.pm height seed [near|far]
+    place exr input.film output.exr    or add exr=path.exr to shot or mix
+    daylight on a view: sun=x,y,z turbidity=3 sunlight=4 skylight=0.45
+          or a physical sky with sunsets and distance haze: sun=x,y,z air=1 sunlight=4     air: 1 a clear day, up to 100 hazier
+    place kit panel|facade|roof|elbow|courtyard|stairs|cabinet|bench out.pm width,depth,height [x,z,width,height ... | wing]    panel openings or roof wing, metres
+    place kit window|door|railing|balcony|stoop|turnstairs out.pm width,depth,height [columns,rows | opening degrees | glass]
+    place kit wovenfacade out.pm width,depth,height columns,rows seed
+    place roof hipped|gabled|mansard|gambrel|pyramidal|dome|round|saltbox|skillion|flat out.pm x,y x,y x,y ... [hole x,y ...] [high= pitch= over= rim= along=]
+    place pattern like|tiles|grow input.txt out.txt w,h seed [n=3] [turns=1] [edge=1]
+    place floor folder rooms seed
+    place street extract.osm out.pm
+    place kit paving|stonewall out.pm width,depth,height stones joint seed [x,y x,y x,y ...]    Voronoi stones in mortar, over another outline if given
+    place boolean difference|union|intersection a.pm b.pm out.pm    closed inputs, concave, hollow or in several parts. Keeps uv, tint and stuffs
+    place deform in.pm out.pm [axis=x|y|z] [from= to=] [taper=] [bulge=] [twist=] [bend=]    taper: size at the top, bulge: share, twist and bend: degrees
+    place fracture in.pm out.pm|folder count seed [at=x,y,z] [inside=r,g,b] [spread=metres]    closed chunks, finer round at
+    place part bolt out.pm M8 length [plain] | nut out.pm M8 | gear out.pm teeth module thickness [hole]    millimetres
+    place collision in.pm folder [tolerance|hulls]    boxes for square-cut solids, convex parts for others at a tolerance above 0, or one hull per body
+    place settle in.txt out.txt [seconds=5] [friction=0.6] [fixed=1,2] [hinge=1,2:x,y,z:dx,dy,dz]
+    place solve width,height x1 x2 y1 y2 reference metres    segments are x,y,x,y toward +X or +Y, reference from origin toward +X
+    place pbr in.pm material out.pm <folder|color.jpg|material.mtlx> [tile=width,height] [metal=0..1] [rough=0..1]
+          for a .mtlx also [size=2048] and the inputs of its graph, as in overlay1_density=0.5 base_color_tint=1,.8,.6 uv_rotation=90; a wrong name lists them. What varies is baked beside out.pm
+    place pattern noise|cells|cracks|weave out [count=8] [tile=0.2] [height=0.002] [color=r,g,b] [color2=r,g,b] [rough=0.5] [rough2=0.8] [seed=1] [size=1024]
+          colour, normal and roughness maps that repeat, for pbr. tile and height in metres, count along each side
+    place grow in.pm material out.pm [size=n or w,h] [seed=1]    larger pictures that repeat, grown from the material's own; its tile grows along
+    place surface in.pm material out.pm key=value ...    color=r,g,b rough= metal= spec= coat= coat_rough= fuzz= as light 0..1, and the OpenPBR surface:
+          edge=r,g,b (metal's tint at its edge) coat_color=r,g,b coat_ior= fuzz_color=r,g,b fuzz_rough= dull= (clay)
+          clear=1 ior=1.5 clear_color=r,g,b clear_depth=<metres> (solid glass or water, closed meshes only)
+          abbe=30 (glass spreads colours: crown 60, flint 30, 0 not at all)
+    place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
-    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q]     one piece in studio light, no scene
-    place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1]
+    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q] [curve=film|neutral]     one piece in studio light, no scene
+    place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1] [film=<out.film>]
           part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
           lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
           grid: colours in numbers, of 6 x 6 fields and of each thing, worst first. Whole pictures are kept in .scores beside the scene: WORSE names what an earlier draft of the same width had better
+          film: also keep the light itself, before exposure and tone, for mix
+    place mix <scene.txt> <view> <out.png> <a.film>=r,g,b <b.film>=r,g,b ... [pair=1] [grid=1]     lamps tried without tracing: one film for each lamp, shot with the other lamps and the sky off, each times a colour factor. Tone comes from the scene. A stuff that glows is in every film: `gain all <stuff>!=0,0,0` in all scenes but one
     place metres <scene.txt> <view> <px,py> ... [x=|y=|z=<metres>] [own=<piece>]     pixels of the photograph to metres, and how far apart they are
           with a plane, x=, y= or z=: where they meet it, no model needed. Without: where they meet our model. own: in that piece's own axes, chair#2 is the second chair
+    place points <scene.txt> <view> <points.txt> [now=<picture>] [light=<k or r,g,b>] [<stuff>=<k or r,g,b> ...] [mark=<out.png>]     colours at named points, before any light or paint is changed
+          points.txt, one a line: <name> <px,py> [is=<part of piece/stuff>] [want=r,g,b], pixels of the photograph; without want its own colour. now: our picture of the same view, from Unreal too if it uses this tone curve
+          says what stands at each point, and what its light must be multiplied by. light and stuffs: times what they are now; prints the colour to expect. mark: the photograph with the points numbered
     place pixels <scene.txt> <view> <x,y,z> ... [own=<piece>]     metres to pixels of the photograph
     place check <piece.pm>                   inside-out, broken and loose parts of one piece. Fails when it is not fit to share
     place clash <scene.txt> <folder> [only=<name>] [with=<file.pm>] [accept=<file>] [tol=5] [pics=12]
@@ -38,10 +78,87 @@ pub fn main() -> u8 {
 
 priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
 
+priv fn seed_of(word: str) -> u32 fails { place.Err } {
+    let n = std.num.parse_u64(word) ?? 4294967296
+    if n > 4294967295 { fail place.Err { msg: "expected a 32-bit unsigned seed" } }
+    n.to_u32()
+}
+
 fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
     if a.len() < 2 { say(HELP)?; return }
     let t0 = std.perf.now_ns()
     match a[0] {
+        "exr" => {
+            if a.len() != 3 || !a[2].ends_with(".exr") { fail place.Err { msg: "exr input.film output.exr" } }
+            place.save_exr(a[2],place.load_film(a[1])?)?
+        }
+        "tree" => {
+            if a.len() < 4 || a.len() > 5 || !a[1].ends_with(".pm") || (a.len() == 5 && a[4] != "near" && a[4] != "far") {
+                fail place.Err { msg: "tree out.pm height seed [near|far]" }
+            }
+            let height = number(a[2])?
+            if !(height > 0.0 && height <= 1000.0) { fail place.Err { msg: "tree height must be positive and at most 1000 metres" } }
+            let p = place.grove_tree(seed_of(a[3])?,height,a.len() == 5 && a[4] == "far")
+            p.name = place.stem_of(a[1])
+            place.save_piece(a[1],p)?
+        }
+        "terrain" => { let s = place.terrain_cli(a)?; if s != "" { say(s.trim())? } }
+        "water" => { let s = place.water_cli(a)?; if s != "" { say(s.trim())? } }
+        "grass" => { say(place.meadow_cli(a)?)? }
+        "plant" => { say(place.flora_cli(a)?)? }
+        "roof" => { say(place.roof_cli(a)?)? }
+        "floor" => { say(place.building_floor_cli(a)?)? }
+        "street" => { say(place.street_cli(a)?)? }
+        "kit" => {
+            if a.len() < 4 || !a[2].ends_with(".pm") { fail place.Err { msg: "kit kind out.pm width,depth,height [x,z,width,height ...]" } }
+            let p = place.kit_piece(a[1], a[3], a[4..])?
+            if p.solid.tri.len() == 0 { fail place.Err { msg: "kit produced no faces" } }
+            p.name = place.stem_of(a[2])
+            place.save_piece(a[2], p)?
+        }
+        "boolean" => {
+            if a.len() != 5 || !a[4].ends_with(".pm") { fail place.Err { msg: "boolean operation a.pm b.pm out.pm" } }
+            let p = place.load_piece(a[2])?
+            let b = place.load_piece(a[3])?
+            place.boolean_piece(mut p, mut b, a[1])?
+            p.name = place.stem_of(a[4])
+            place.save_piece(a[4], p)?
+        }
+        "collision" => {
+            if a.len() < 3 || a.len() > 4 { fail place.Err { msg: "collision in.pm folder [tolerance]" } }
+            let p = place.load_piece(a[1])?
+            let hulls = a.len() == 4 && a[3] == "hulls"
+            let tol = if a.len() == 4 && !hulls { number(a[3])? } else { 0.0 }
+            let result = if hulls { place.fracture_hulls(p.solid) } else { place.collision_boxes(p.solid, tol) }
+            if !hulls && result is .None && tol > 0.0 { result = place.collision_convex(p.solid, tol) }
+            let .Some(parts) = result else { fail place.Err { msg: if hulls { "cannot enclose a flat or degenerate component" } else { "expected closed geometry, cut square or with a tolerance above 0 (try 0.01), and not too fine for that tolerance" } } }
+            std.sys.Fs.make_dir_all(a[2])?
+            for i in 0..parts.len() {
+                let h = place.new_piece("UCX_${place.stem_of(a[1])}_$i")
+                let _ = h.stuff(place.Stuff { name: "collision" })
+                h.solid = parts[i].clone()
+                place.save_glb("${a[2]}/${h.name}.glb", h)?
+            }
+            say("${parts.len()} hulls")?
+        }
+        "deform" => { place.deform_cli(a)? }
+        "fracture" => { place.fracture_cli(a)? }
+        "part" => { place.part_cli(a)? }
+        "settle" => { place.settle_cli(a)? }
+        "solve" => { say(place.solve_view(a)?)?; return }
+        "pbr" => { place.pbr_cli(a)? }
+        "pattern" => { say(place.pattern_cli(a)?)? }
+        "grow" => { say(place.grow_cli(a)?)? }
+        "surface" => { place.surface_cli(a)? }
+        "stage" => {
+            if a.len() < 5 || !a[1].ends_with(".obj") || !a[2].ends_with(".pm") || (a[4] != "ground" && a[4] != "keep") {
+                fail place.Err { msg: "stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]" }
+            }
+            let p = place.load_piece(a[1])?
+            p.name = place.stem_of(a[2])
+            place.stage_asset(mut p, a[3], a[4] == "ground", a[5..])?
+            place.save_piece(a[2], p)?
+        }
         "info" => {
             let p = place.load_piece(a[1])?
             say(place.describe(p))?
@@ -51,6 +168,7 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
         "look" => { if a.len() < 3 { fail place.Err { msg: "look <piece.pm> <out.png>" } }; look(a)? }
         "shot" => { if a.len() < 4 { fail place.Err { msg: "shot <scene.txt> <view> <out.png>" } }; shot(a)? }
         "metres" => { if a.len() < 4 { fail place.Err { msg: "metres <scene.txt> <view> <px,py> ..." } }; to_metres(a)? }
+        "points" => { if a.len() < 4 { fail place.Err { msg: "points <scene.txt> <view> <points.txt> [now=<picture>]" } }; points(a)? }
         "pixels" => { if a.len() < 4 { fail place.Err { msg: "pixels <scene.txt> <view> <x,y,z> ..." } }; to_pixels(a)? }
         "mix" => { if a.len() < 5 { fail place.Err { msg: "mix <scene.txt> <view> <out.png> <a.film>=r,g,b <b.film>=r,g,b .. [pair=1] [grid=1]" } }; mixed(a)? }
         "clash" => { if a.len() < 3 { fail place.Err { msg: "clash <scene.txt> <folder>" } }; clashes(a)? }
@@ -132,7 +250,7 @@ fn look(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { p
         world.lamps = [place.Lamp { at: place.add(mid, place.scale(to, r * 5.0)), u: place.scale(u, -big), v: place.scale(v, big), power: place.v3(14.0, 13.5, 13.0), seen: false, shine: true }]
         let f = place.shoot(world, lens, w, [0.0, 0.0, 1.0, 1.0], looks, 4, 4.0, 0.0)
         place.clean(mut f, 0.8)
-        all.push(place.develop(f, place.Tone {}))
+        all.push(place.develop(f, place.Tone { neutral: place.neutral_of(opt(a, "curve", ""), false)? }))
     }
     let out = all[0].clone()
     for i in 1..all.len() { out = place.beside(out, all[i]) }
@@ -168,6 +286,67 @@ fn to_metres(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fail
         } else { say("${a[i]} > nothing there")?; last = .None }
     }
 }
+fn points(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let sc = place.read_scene(a[1])?
+    let v = view_named(sc, a)?
+    let list = place.read_points(std.sys.Fs.read_text(a[3]) catch { _ => fail place.Err { msg: "cannot read ${a[3]}" } })?
+    if list.len() == 0 { fail place.Err { msg: "no points in ${a[3]}" } }
+    if v.photo == "" { fail place.Err { msg: "view has no photo=" } }
+    let photo = place.read_picture(v.photo)?
+    let world = place.build_view(sc, v, "")?
+    let now: Option<place.Image> = if opt(a, "now", "") == "" { .None } else { .Some(place.read_picture(opt(a, "now", ""))?) }
+    if now is .Some(i) { if (place.num(i.h) / place.num(i.w) * v.lens.w / v.lens.h - 1.0).abs() > 0.01 { fail place.Err { msg: "now= is ${i.w} x ${i.h}, not the shape of the whole view: no pair=, no part=" } } }
+    let all: Vec<place.Sample> = []
+    for p in list {
+        let _ = pair_of("${p.at.x},${p.at.y}", v)?
+        // what fills most of the 5 x 5 pixels the colour is taken from: a line one pixel wide under the point itself is not it
+        let names: Vec<str> = []
+        for y in 0..5 { for x in 0..5 { names.push(if place.thing_at(world, v.lens, place.v2(p.at.x + place.num(x) - 2.0, p.at.y + place.num(y) - 2.0)) is .Some(t) { world.names[t.0.to_u64()].clone() } else { "nothing" }) } }
+        let most = place.most_of(names)
+        let thing = most.0.clone()
+        let bad = if p.is != "" && !thing.contains(p.is) { "NOT ${p.is}" } else { "" }
+        if most.1 < 20 { bad = "${if bad == "" { "" } else { "$bad, " }}EDGE, ${most.1} of 25 pixels" }
+        let want = if p.want == "" { place.colour_at(photo, p.at, v.lens.w) } else { place.three(p.want)? }
+        all.push(place.sample(p.name, thing, want, if now is .Some(i) { place.colour_at(i, p.at, v.lens.w) } else { want }, v.tone, bad))
+    }
+    // planned changes: a word that is no option and no stuff at any point is a slip of the pen
+    let light = place.three(opt(a, "light", "1"))?
+    let plan = opt(a, "light", "") != ""
+    let paint: Vec<place.Vec3> = Vec.filled(all.len(), place.v3(1.0, 1.0, 1.0))
+    for w in a[4..] {
+        let q = w.split("=")
+        if q.len() != 2 { fail place.Err { msg: "points does not know $w" } }
+        if q[0] == "now" || q[0] == "light" || q[0] == "mark" { continue }
+        let met = false
+        for i in 0..all.len() { if all[i].thing.ends_with("/${q[0]}") { paint[i] = place.three(q[1])?; met = true } }
+        if !met { fail place.Err { msg: "no point stands on a stuff named ${q[0]}" } }
+        plan = true
+    }
+    if plan && now.is_none() { fail place.Err { msg: "a forecast starts from a picture: now=" } }
+    let shared = place.shared_by(all)
+    for i in 0..all.len() {
+        let s = all[i]
+        let out = "${i + 1} ${s.name} ${place.tenth(list[i].at.x)},${place.tenth(list[i].at.y)} ${s.thing}${if s.bad == "" { "" } else { "  ${s.bad}" }}: wanted ${rgb_of(s.want)}"
+        if now.is_some() {
+            out.push(", now ${rgb_of(s.now)}, light x ${by_of(s.by)}")
+            if shared > 0.0 { out.push(", after the shared factor x ${by_of(place.scale(s.by, 1.0 / shared))}") }
+            if plan { let e = place.expected(s.now, place.times(light, paint[i]), v.tone); out.push(", expect ${rgb_of(e)}, still off ${signed(e.x - s.want.x)},${signed(e.y - s.want.y)},${signed(e.z - s.want.z)}") }
+        }
+        say(out)?
+    }
+    if now.is_some() { say(if shared > 0.0 { "SHARED: half the good points want more than x ${hundredth(shared)}, half less. That is the exposure; cure it first, then lamps, then paint" } else { "SHARED: fewer than three good points, no common factor" })? }
+    let mark = opt(a, "mark", "")
+    if mark != "" {
+        let w = std.num.max(photo.w, 1100)
+        let pic = place.part_of(photo, [0.0, 0.0, 1.0, 1.0], w, (place.num(w) * place.num(photo.h) / place.num(photo.w)).to_u64())
+        for i in 0..list.len() { place.mark_point(mut pic, place.num(w) / v.lens.w * list[i].at.x, place.num(w) / v.lens.w * list[i].at.y, i + 1) }
+        place.write_png(mark, pic)?
+    }
+}
+fn hundredth(x: f32) -> str { let k = (x * 100.0 + 0.5).to_u64(); "${k / 100}.${if k % 100 < 10 { "0" } else { "" }}${k % 100}" }
+fn by_of(c: place.Vec3) -> str { "${hundredth(c.x)},${hundredth(c.y)},${hundredth(c.z)}" }
+fn rgb_of(c: place.Vec3) -> str { "${(c.x + 0.5).to_u64()},${(c.y + 0.5).to_u64()},${(c.z + 0.5).to_u64()}" }
+fn signed(x: f32) -> str { let k = (x.abs() + 0.5).to_u64(); if k == 0 { "0" } else if x < 0.0 { "-$k" } else { "+$k" } }
 fn pair_of(s: str, v: place.View) -> place.V2 fails { place.Err } {
     let q = s.split(",")
     if q.len() != 2 { fail place.Err { msg: "a pixel is px,py, not $s" } }
@@ -234,6 +413,11 @@ fn past_scores(book: str, kind: str) -> str needs { std.sys.Fs } {
     out
 }
 fn finish(a: [str], v: place.View, f: place.Film, part: [f32; 4], world: Option<place.World>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let exr = opt(a,"exr","")
+    if exr != "" {
+        if !exr.ends_with(".exr") || exr == a[3] { fail place.Err { msg: "use a separate exr=output.exr" } }
+        place.save_exr(exr,f)?
+    }
     let ours = place.develop(f, v.tone)
     let lines = opt_f(a, "lines", 0.0) > 0.0
     let grid = opt_f(a, "grid", 0.0) > 0.0

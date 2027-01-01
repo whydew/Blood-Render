@@ -1,0 +1,36 @@
+namespace place.stones
+
+const LENS: place.Vec3 = place.Vec3 { x: 0.0, y: -0.052, z: 0.1931 }
+/// Every table looks at the lens: a few degrees off and half the pattern is gone.
+fn aimed(at: place.Vec3) -> place.Vec3 { place.sub(LENS, at) }
+
+/// Cut stones in gold collets: bash build.sh example/stones.blood example/out/stones.pm example/out/viewer.pm, then shot example/stones.txt stones.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let p = place.new_piece("stones")
+        let gold = p.stuff(place.Stuff { name: "gold", color: place.v3(1.0, 0.71, 0.29), rough: 0.18, metal: 1.0 })
+        let slate = p.stuff(place.Stuff { name: "slate", color: place.rgb(58.0, 60.0, 66.0), rough: 0.6 })
+        // the thickness of each stone goes with it, so that a small one is as red as a big one
+        let diamond = p.stuff(place.gem("diamond", .diamond, 0.006))
+        let ruby = p.stuff(place.gem("ruby", .ruby, 0.006))
+        let emerald = p.stuff(place.gem("emerald", .emerald, 0.007))
+        let sapphire = p.stuff(place.gem("sapphire", .sapphire, 0.007))
+        let amethyst = p.stuff(place.gem("amethyst", .amethyst, 0.007))
+        let out = place.norm(LENS)
+        let up = place.v3(0.0, 1.0, 0.0)
+        p.solid.join(place.block(place.v3(-0.3, -0.3, -0.02), place.v3(0.3, 0.3, 0.0), 0.001, 0, slate), place.Put {})
+        p.solid.seat(place.set_brilliant(0.0055, 0.0055, diamond, gold), place.v3(-0.0150, 0.0070, 0.0018), aimed(place.v3(-0.0150, 0.0070, 0.0018)), up)
+        p.solid.seat(place.set_brilliant(0.0050, 0.0064, ruby, gold), place.v3(-0.0005, 0.0070, 0.0020), aimed(place.v3(-0.0005, 0.0070, 0.0020)), up)
+        // quartz bends light less: cut it deeper, or it shows what lies behind it
+        let deeper = place.new_solid()
+        deeper.join(place.set_brilliant(0.0055, 0.0055, amethyst, gold), place.Put { size: place.v3(1.0, 1.0, 1.09) })
+        p.solid.seat(deeper, place.v3(0.0140, 0.0070, 0.0018), aimed(place.v3(0.0140, 0.0070, 0.0018)), up)
+        p.solid.seat(place.set_step(0.0072, 0.0052, emerald, gold), place.v3(-0.0090, -0.0090, 0.0017), aimed(place.v3(-0.0090, -0.0090, 0.0017)), up)
+        p.solid.seat(place.set_step(0.0072, 0.0052, sapphire, gold), place.v3(0.0085, -0.0090, 0.0017), aimed(place.v3(0.0085, -0.0090, 0.0017)), up)
+        // whoever looks at a stone is the dark in its pattern: a black card behind the lens, 9 cm wide at 20 cm
+        let viewer = place.new_piece("viewer")
+        let black = viewer.stuff(place.Stuff { name: "black", color: place.v3(0.004, 0.004, 0.004), rough: 1.0, spec: 0.0 })
+        viewer.solid.seat(place.block(place.v3(-0.045, -0.045, 0.0), place.v3(0.045, 0.045, 0.002), 0.0, 0, black), place.scale(out, 0.205), out, up)
+        try { place.save_piece(std.os.args()[0], p)?; place.save_piece(std.os.args()[1], viewer)?; 0 } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot write $path"); 1 } }
+    }
+}

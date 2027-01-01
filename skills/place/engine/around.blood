@@ -1,0 +1,122 @@
+namespace place
+
+// Radiance RGBE, scanlines north to south. The middle of the map faces +X.
+pub struct Around {
+    w: u64, h: u64, turn: f32, seen: bool
+    pixels: Vec<Vec3>
+    weight: Vec<f32>        // of each pixel when a direction is drawn: its brightest neighbour, as light is blended over to it
+    rows: Vec<f64>
+    cols: Vec<f64>
+}
+
+fn empty_around() -> Around { Around { w: 0, h: 0, turn: 0.0, seen: true, pixels: [], weight: [], rows: [], cols: [] } }
+
+fn read_around(d: [u8], turn: f32, power: f32, seen: bool) -> Around fails { Err } {
+    let at: u64 = 0
+    let w: u64 = 0
+    let h: u64 = 0
+    let blank = false
+    while at < d.len() && at < 65536 {
+        let start = at
+        while at < d.len() && d[at] != 10 { at += 1 }
+        let line = std.text.from_utf8_slice(d[start..at]) catch { std.Malformed { .. } => fail Err { msg: "bad HDR header" } }
+        at += 1
+        if blank {
+            let s = line.trim().split(" ")
+            if s.len() == 4 && s[0] == "-Y" && s[2] == "+X" {
+                h = std.num.parse_u64(s[1]) ?? 0
+                w = std.num.parse_u64(s[3]) ?? 0
+            }
+            break
+        }
+        if start == 0 && !line.starts_with("#?") { fail Err { msg: "expected Radiance HDR" } }
+        if line.starts_with("FORMAT=") && line.trim() != "FORMAT=32-bit_rle_rgbe" { fail Err { msg: "expected HDR FORMAT=32-bit_rle_rgbe, not ${line.trim()}" } }
+        blank = line.trim() == ""
+    }
+    if w == 0 || h == 0 || w > 32768 || h > 32768 || w * h > 64000000 { fail Err { msg: "expected HDR -Y height +X width up to 64 megapixels" } }
+    let a = Around { w, h, turn: turn / 360.0, seen, pixels: Vec.with_capacity(w * h), weight: Vec.with_capacity(w * h), rows: [0.0], cols: Vec.with_capacity((w + 1) * h) }
+    let ex: Vec<f32> = [0.0]
+    for i in 1..256 { ex.push(power * powf(2.0, num(i) - 136.0)) }
+    let row: Vec<u8> = []
+    for _ in 0..(4 * w) { row.push(0) }
+    for y in 0..h {
+        if at + 4 > d.len() { fail Err { msg: "short HDR row" } }
+        if w >= 8 && w < 32768 && d[at] == 2 && d[at + 1] == 2 && d[at + 2].to_u64() * 256 + d[at + 3].to_u64() == w {
+            at += 4
+            for c in 0..4 {
+                let x: u64 = 0
+                while x < w {
+                    if at >= d.len() { fail Err { msg: "short HDR run" } }
+                    let k = d[at].to_u64()
+                    at += 1
+                    let n = if k > 128 { k - 128 } else { k }
+                    let take = if k > 128 { 1 } else { n }
+                    if n == 0 || x + n > w || at + take > d.len() { fail Err { msg: "bad HDR run" } }
+                    for i in 0..n { row[(x + i) * 4 + c] = d[at + i % take] }
+                    x += n
+                    at += take
+                }
+            }
+        } else {
+            if at + w * 4 > d.len() { fail Err { msg: "short flat HDR" } }
+            for i in 0..(w * 4) { row[i] = d[at + i] }
+            at += w * 4
+        }
+        for x in 0..w {
+            let j = x * 4
+            let p = scale(v3(row[j].to_f32(), row[j + 1].to_f32(), row[j + 2].to_f32()), ex[row[j + 3].to_u64()])
+            a.pixels.push(p)
+        }
+    }
+    let wide: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h { for x in 0..w { wide.push(most(lum(a.pixels[y * w + x]), most(lum(a.pixels[y * w + (x + 1) % w]), lum(a.pixels[y * w + (x + w - 1) % w])))) } }
+    for y in 0..h {
+        let total: f64 = 0.0
+        a.cols.push(total)
+        for x in 0..w {
+            let q = most(wide[y * w + x], most(wide[std.num.min(y + 1, h - 1) * w + x], wide[(if y > 0 { y - 1 } else { 0 }) * w + x]))
+            a.weight.push(q)
+            total += q.to_f64()
+            a.cols.push(total)
+        }
+        a.rows.push(a.rows[y] + total * ((num(y) + 0.5) * PI / num(h)).sin().to_f64())
+    }
+    a
+}
+
+fn outside(a: Around, d: Vec3) -> (Vec3, f32) {
+    let u = 0.5 - atan2f(d.y, d.x) / TAU + a.turn
+    let x = (u - u.floor()) * num(a.w)
+    let sn = (d.x * d.x + d.y * d.y).sqrt()
+    let y = atan2f(sn, d.z) * num(a.h) / PI
+    let i = ((x - 0.5).floor().to_i64() + a.w.to_i64()).to_u64() % a.w
+    let j = (i + 1) % a.w
+    let v = clamp(y - 0.5, 0.0, num(a.h - 1))
+    let b = v.floor().to_u64() * a.w
+    let c = std.num.min(b + a.w, (a.h - 1) * a.w)
+    let f = x - 0.5 - (x - 0.5).floor()
+    let p = mix3(mix3(a.pixels[b + i], a.pixels[b + j], f), mix3(a.pixels[c + i], a.pixels[c + j], f), v - v.floor())
+    let r = std.num.min(y.to_u64(), a.h - 1)
+    let k = r * a.w + std.num.min(x.to_u64(), a.w - 1)
+    let pdf = if a.rows[a.h] > 0.0 { (a.weight[k].to_f64() / a.rows[a.h]).to_f32() * ((num(r) + 0.5) * PI / num(a.h)).sin() * num(a.w * a.h) / (TAU * PI * most(sn, 1e-9)) } else { 0.0 }
+    (p, pdf)
+}
+
+// Return the residual within a bin as jitter, so two random draws suffice.
+fn pick_bin(table: [f64], start: u64, n: u64, u: f32) -> (u64, f32) {
+    let t = u.to_f64() * table[start + n]
+    let lo = start
+    let hi = start + n
+    while hi > lo + 1 {
+        let mid = (lo + hi) / 2
+        if table[mid] > t { hi = mid } else { lo = mid }
+    }
+    (lo - start, ((t - table[lo]) / (table[hi] - table[lo])).to_f32())
+}
+fn around_dir(a: Around, u: f32, v: f32) -> Vec3 {
+    let y = pick_bin(a.rows, 0, a.h, v)
+    let x = pick_bin(a.cols, y.0 * (a.w + 1), a.w, u)
+    let t = (num(y.0) + y.1) * PI / num(a.h)
+    let p = (0.5 + a.turn - (num(x.0) + x.1) / num(a.w)) * TAU
+    v3(t.sin() * p.cos(), t.sin() * p.sin(), t.cos())
+}

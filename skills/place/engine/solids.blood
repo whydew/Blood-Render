@@ -1,0 +1,634 @@
+namespace place
+
+// Union, difference and intersection of closed solids, concave and in several parts.
+// Ported from gkjohnson/three-bvh-csg 7d33b18 (src/core/operations/operations.js, operationsUtils.js and
+// utils/intersectionUtils.js). MIT, Copyright (c) 2022 Garrett Johnson.
+// Changed: cut points are welded across both solids. Faces are sorted into inside and outside by whole regions
+// between cut lines with a winding number, not by one ray a face. Each loose part is worked on by itself, so furniture
+// made of boards that touch or overlap keeps its boards. What does not come out closed is refused.
+
+priv const OUTSIDE: u64 = 0
+priv const INSIDE: u64 = 1
+priv const SAME_FACE: u64 = 2
+priv const BACK_FACE: u64 = 3
+
+priv fn sol_reach(s: Solid) -> (D3, D3) {
+    let lo = d3(1e30, 1e30, 1e30)
+    let hi = d3(-1e30, -1e30, -1e30)
+    for t in s.tri { for k in t { let p = d3_of(s.pos[k.to_u64()]); lo = d3_low(lo, p); hi = d3_high(hi, p) } }
+    (lo, hi)
+}
+/// How near two points of something this big are one point. Well above what a 32-bit number loses there.
+priv fn sol_weld_gap(lo: D3, hi: D3) -> f64 {
+    let e = d3_sub(hi, lo)
+    let far = std.f64.max(std.f64.max(lo.x.abs(), hi.x.abs()), std.f64.max(std.f64.max(lo.y.abs(), hi.y.abs()), std.f64.max(lo.z.abs(), hi.z.abs())))
+    std.f64.max(std.f64.max(e.x, std.f64.max(e.y, e.z)) * 1e-6, far * 5e-7)
+}
+
+/// Signed cubic metres. Indices must be valid.
+pub fn solid_volume(s: Solid) -> f32 {
+    if s.tri.len() == 0 { return 0.0 }
+    let total: f64 = 0.0
+    let o = d3_of(s.pos[s.tri[0][0].to_u64()])
+    for t in s.tri {
+        let a = d3_sub(d3_of(s.pos[t[0].to_u64()]), o)
+        let b = d3_sub(d3_of(s.pos[t[1].to_u64()]), o)
+        let c = d3_sub(d3_of(s.pos[t[2].to_u64()]), o)
+        total += d3_dot(a, d3_cross(b, c))
+    }
+    (total / 6.0).to_f32()
+}
+
+/// One number a place, so that seams in uv, normal and stuff do not count.
+priv fn sol_places(s: Solid) -> Vec<u32> {
+    let (lo, hi) = sol_reach(s)
+    let pool = sol_pool(sol_weld_gap(lo, hi) * 0.5)
+    let ids: Vec<u32> = []
+    for p in s.pos { ids.push(pool.add(d3_of(p))) }
+    ids
+}
+
+/// Every directed edge once, and its reverse once. Parts that touch along an edge are not closed taken together: see solid_parts.
+pub fn solid_closed(s: Solid) -> bool {
+    if s.tri.len() == 0 { return false }
+    for t in s.tri { for k in t { if k.to_u64() >= s.pos.len() { return false } } }
+    let ids = sol_places(s)
+    let edges: Map<(u32, u32), bool> = Map.new()
+    for t in s.tri { for j in 0..3 {
+        let u = ids[t[j].to_u64()]
+        let v = ids[t[(j + 1) % 3].to_u64()]
+        if u == v || edges.contains((u, v)) { return false }
+        edges.insert((u, v), true)
+    } }
+    for e in edges.keys_view() { if !edges.contains((e.1, e.0)) { return false } }
+    true
+}
+
+/// How many times the surface goes round `p`: 1 inside, 0 outside.
+priv fn sol_turns(at: [D3], tri: [[u32; 3]], p: D3) -> f64 {
+    let sum: f64 = 0.0
+    for t in tri {
+        let a = d3_sub(at[t[0].to_u64()], p)
+        let b = d3_sub(at[t[1].to_u64()], p)
+        let c = d3_sub(at[t[2].to_u64()], p)
+        let la = d3_len(a)
+        let lb = d3_len(b)
+        let lc = d3_len(c)
+        sum += std.f64.atan2(d3_dot(a, d3_cross(b, c)), la * lb * lc + d3_dot(a, b) * lc + d3_dot(b, c) * la + d3_dot(c, a) * lb)
+    }
+    sum / std.f64.TAU
+}
+/// Is `p` in the closed solid `s`?
+pub fn solid_holds(s: Solid, p: Vec3) -> bool {
+    let at: Vec<D3> = []
+    for q in s.pos { at.push(d3_of(q)) }
+    sol_turns(at, s.tri, d3_of(p)) > 0.5
+}
+
+fn sol_root(mut up: Vec<u32>, i: u32) -> u32 {
+    let r = i
+    while up[r.to_u64()] != r { r = up[r.to_u64()] }
+    let k = i
+    while up[k.to_u64()] != r { let n = up[k.to_u64()]; up[k.to_u64()] = r; k = n }
+    r
+}
+fn sol_tie(mut up: Vec<u32>, a: u32, b: u32) {
+    let p = sol_root(mut up, a)
+    let q = sol_root(mut up, b)
+    if p < q { up[q.to_u64()] = p } else { up[p.to_u64()] = q }
+}
+
+/// Some of the triangles as a solid of their own.
+priv fn solid_some(s: Solid, which: [u32]) -> Solid {
+    let out = new_solid()
+    let to: Map<u32, u32> = Map.new()
+    for f in which {
+        let t = s.tri[f.to_u64()]
+        for k in 0..3 {
+            let v = t[k]
+            let id = to.get_cloned(v) ?? 0xFFFFFFFF
+            if id == 0xFFFFFFFF {
+                id = out.point(s.pos[v.to_u64()], s.uv[v.to_u64()])
+                out.nrm[id.to_u64()] = s.nrm[v.to_u64()]
+                out.tint[id.to_u64()] = s.tint[v.to_u64()]
+                to.insert(v, id)
+            }
+            t[k] = id
+        }
+        out.tri.push(t)
+        out.mat.push(s.mat[f.to_u64()])
+    }
+    out
+}
+
+/// The separate bodies of a solid, each with the hollows inside it. None when a surface is open or inside out.
+/// Bodies that only touch, at a face, an edge or a point, come out apart.
+pub fn solid_parts(s: Solid) -> Option<Vec<Solid>> {
+    let n = s.tri.len()
+    if n == 0 || s.mat.len() != n { return .None }
+    for t in s.tri { for k in t { if k.to_u64() >= s.pos.len() { return .None } } }
+    let ids = sol_places(s)
+    let sides: Map<(u32, u32), Vec<u32>> = Map.new()
+    let up: Vec<u32> = []
+    let thin: Vec<bool> = []
+    for f in 0..n {
+        up.push(f.to_u32())
+        let t = s.tri[f]
+        let a = ids[t[0].to_u64()]
+        let b = ids[t[1].to_u64()]
+        let c = ids[t[2].to_u64()]
+        let flat = a == b || b == c || c == a
+        thin.push(flat)
+        if flat { continue }
+        for j in 0..3 { sides.push_entry((ids[t[j].to_u64()], ids[t[(j + 1) % 3].to_u64()]), f.to_u32()) }
+    }
+    for e in sides.keys_view() {
+        let .Some(there) = sides.get_cloned(e) else { return .None }
+        let .Some(back) = sides.get_cloned((e.1, e.0)) else { return .None }
+        if there.len() != back.len() { return .None }
+        if e.0 > e.1 { continue }
+        if there.len() == 1 { sol_tie(mut up, there[0], back[0]); continue }
+        // several bodies meet here: a face belongs with the next one round through its own inside
+        for f in there {
+            let t = s.tri[f.to_u64()]
+            let u = d3(0.0, 0.0, 0.0)
+            let v = u
+            let w = u
+            for k in 0..3 { let p = d3_of(s.pos[t[k].to_u64()]); let i = ids[t[k].to_u64()]; if i == e.0 { u = p } else if i == e.1 { v = p } else { w = p } }
+            let along = d3_norm(d3_sub(v, u))
+            let out = d3_norm(d3_cross(along, d3_sub(w, u)))
+            let flat = d3_cross(out, along)
+            let best: f64 = 1e9
+            let mate = back[0]
+            for g in back {
+                let o = s.tri[g.to_u64()]
+                let q = w
+                for k in 0..3 { let i = ids[o[k].to_u64()]; if i != e.0 && i != e.1 { q = d3_of(s.pos[o[k].to_u64()]) } }
+                let d = d3_sub(q, u)
+                let a = std.f64.atan2(-d3_dot(d, out), d3_dot(d, flat))
+                if a < 1e-4 { a += std.f64.TAU }
+                if a < best { best = a; mate = g }
+            }
+            sol_tie(mut up, f, mate)
+        }
+    }
+    let group: Map<u32, u64> = Map.new()
+    let sets: Vec<Vec<u32>> = []
+    for f in 0..n {
+        if thin[f] { continue }
+        let r = sol_root(mut up, f.to_u32())
+        let g = group.get_cloned(r) ?? sets.len()
+        if g == sets.len() { group.insert(r, g); sets.push([]) }
+        sets[g].push(f.to_u32())
+    }
+    let solids: Vec<Solid> = []
+    let hollows: Vec<Solid> = []
+    for q in sets { let b = solid_some(s, q); if solid_volume(b) > 0.0 { solids.push(move b) } else { hollows.push(move b) } }
+    for h in hollows {
+        let best: f32 = 1e30
+        let owner = solids.len()
+        for i in 0..solids.len() { let v = solid_volume(solids[i]); if v < best && solid_holds(solids[i], h.pos[0]) { best = v; owner = i } }
+        if owner == solids.len() { return .None }
+        solids[owner].join(h, Put {})
+    }
+    .Some(move solids)
+}
+
+// ---------- two bodies
+
+priv struct SolMesh { tri: Vec<[u32; 3]>, from: Vec<u32>, n: Vec<D3>, lines: Vec<Vec<(u32, u32)>>, tree: SolTree }
+
+priv fn sol_tri_box(at: [D3], t: [u32; 3], gap: f64) -> (D3, D3) {
+    let a = at[t[0].to_u64()]
+    let b = at[t[1].to_u64()]
+    let c = at[t[2].to_u64()]
+    let g = d3(gap, gap, gap)
+    (d3_sub(d3_low(a, d3_low(b, c)), g), d3_add(d3_high(a, d3_high(b, c)), g))
+}
+priv fn sol_cut_mesh(s: Solid, mut pool: SolPool) -> SolMesh {
+    let m = SolMesh { tri: [], from: [], n: [], lines: [], tree: sol_tree([], []) }
+    let ids: Vec<u32> = []
+    for p in s.pos { ids.push(pool.add(d3_of(p))) }
+    let lo: Vec<D3> = []
+    let hi: Vec<D3> = []
+    for i in 0..s.tri.len() {
+        let t: [u32; 3] = [ids[s.tri[i][0].to_u64()], ids[s.tri[i][1].to_u64()], ids[s.tri[i][2].to_u64()]]
+        if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] { continue }
+        let a = pool.at[t[0].to_u64()]
+        let u = d3_sub(pool.at[t[1].to_u64()], a)
+        let v = d3_sub(pool.at[t[2].to_u64()], a)
+        let c = d3_cross(u, v)
+        // a face no wider than a point is a line: its neighbours meet along it
+        let long = std.f64.max(d3_len(u), std.f64.max(d3_len(v), d3_len(d3_sub(u, v))))
+        if d3_len(c) < long * pool.eps { continue }
+        m.tri.push(t)
+        m.from.push(i.to_u32())
+        m.n.push(d3_norm(c))
+        m.lines.push([])
+        let (l, h) = sol_tri_box(pool.at, t, pool.eps)
+        lo.push(l)
+        hi.push(h)
+    }
+    m.tree = sol_tree(lo, hi)
+    m
+}
+
+@derive(Copy)
+priv struct SolReach { n: u64, a: D3, b: D3, ta: f64, tb: f64 }
+/// Where the sides of a triangle meet a plane: two points and their places along `dir`. `d`: how far each corner is from it.
+priv fn sol_meets(at: [D3], t: [u32; 3], d: [f64; 3], dir: D3) -> SolReach {
+    let r = SolReach { n: 0, a: d3(0.0, 0.0, 0.0), b: d3(0.0, 0.0, 0.0), ta: 1e300, tb: -1e300 }
+    for k in 0..3 {
+        let j = (k + 1) % 3
+        for both in 0..2 {
+            let p = at[t[k].to_u64()]
+            if both == 0 { if d[k] != 0.0 { continue } } else {
+                if !((d[k] > 0.0 && d[j] < 0.0) || (d[k] < 0.0 && d[j] > 0.0)) { continue }
+                // from the lower number, so that the neighbour finds the very same point
+                let (x, y, dx, dy) = if t[k] < t[j] { (t[k], t[j], d[k], d[j]) } else { (t[j], t[k], d[j], d[k]) }
+                let u = at[x.to_u64()]
+                p = d3_add(u, d3_by(d3_sub(at[y.to_u64()], u), dx / (dx - dy)))
+            }
+            let s = d3_dot(p, dir)
+            r.n += 1
+            if s < r.ta { r.ta = s; r.a = p }
+            if s > r.tb { r.tb = s; r.b = p }
+        }
+    }
+    r
+}
+/// The part of the line u-v inside a triangle in the same plane, both ends welded.
+priv fn sol_clip_line(mut pool: SolPool, u: u32, v: u32, t: [u32; 3], n: D3) -> Option<(u32, u32)> {
+    let p = pool.at[u.to_u64()]
+    let d = d3_sub(pool.at[v.to_u64()], p)
+    let far = d3_len(d)
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    for k in 0..3 {
+        let a = pool.at[t[k].to_u64()]
+        let inward = d3_norm(d3_cross(n, d3_sub(pool.at[t[(k + 1) % 3].to_u64()], a)))
+        let s = d3_dot(inward, d3_sub(p, a))
+        let g = d3_dot(inward, d)
+        if g.abs() < pool.eps { if s < -pool.eps { return .None }; continue }
+        let x = -s / g
+        if g > 0.0 { from = std.f64.max(from, x) } else { to = std.f64.min(to, x) }
+    }
+    if (to - from) * far < pool.eps { return .None }
+    let a = pool.add(d3_add(p, d3_by(d, from)))
+    let b = pool.add(d3_add(p, d3_by(d, to)))
+    if a == b { .None } else { .Some((a, b)) }
+}
+priv fn sol_cut_pair(mut pool: SolPool, mut a: SolMesh, mut b: SolMesh, i: u64, j: u64) {
+    let ta = a.tri[i]
+    let tb = b.tri[j]
+    let na = a.n[i]
+    let nb = b.n[j]
+    let da: [f64; 3] = [0.0, 0.0, 0.0]
+    let db: [f64; 3] = [0.0, 0.0, 0.0]
+    let flat_a: u64 = 0
+    let flat_b: u64 = 0
+    for k in 0..3 {
+        let x = d3_dot(nb, d3_sub(pool.at[ta[k].to_u64()], pool.at[tb[0].to_u64()]))
+        let y = d3_dot(na, d3_sub(pool.at[tb[k].to_u64()], pool.at[ta[0].to_u64()]))
+        if x.abs() <= pool.eps { flat_a += 1 } else { da[k] = x }
+        if y.abs() <= pool.eps { flat_b += 1 } else { db[k] = y }
+    }
+    if flat_a == 3 || flat_b == 3 {
+        for k in 0..3 {
+            if sol_clip_line(mut pool, tb[k], tb[(k + 1) % 3], ta, na) is .Some(l) { a.lines[i].push(l); b.lines[j].push(l) }
+            if sol_clip_line(mut pool, ta[k], ta[(k + 1) % 3], tb, nb) is .Some(l) { a.lines[i].push(l); b.lines[j].push(l) }
+        }
+        return
+    }
+    let dir = d3_norm(d3_cross(na, nb))
+    let p = sol_meets(pool.at, ta, da, dir)
+    let q = sol_meets(pool.at, tb, db, dir)
+    if p.n == 0 || q.n == 0 { return }
+    let from = if p.ta > q.ta { p.a } else { q.a }
+    let to = if p.tb < q.tb { p.b } else { q.b }
+    if std.f64.max(p.ta, q.ta) > std.f64.min(p.tb, q.tb) + pool.eps { return }
+    let u = pool.add(from)
+    let v = pool.add(to)
+    if u != v { a.lines[i].push((u, v)); b.lines[j].push((u, v)) }
+}
+
+/// The points that lie on the line u-v, in order, ends included. The same from either end.
+priv fn sol_beads(pool: SolPool, tree: SolTree, u: u32, v: u32, mut found: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let (a, b) = sol_key(u, v)
+    let todo: Vec<(u32, u32)> = [(a, b)]
+    while todo.len() > 0 {
+        let (x, y) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let p = pool.at[x.to_u64()]
+        let d = d3_sub(pool.at[y.to_u64()], p)
+        let l2 = d3_dot(d, d)
+        tree.beside(p, pool.at[y.to_u64()], pool.eps, mut found)
+        let mid: u32 = 0xFFFFFFFF
+        let best: f64 = 1e9
+        for q in found {
+            if q == x || q == y { continue }
+            let e = d3_sub(pool.at[q.to_u64()], p)
+            let t = d3_dot(e, d) / l2
+            if t <= 0.0 || t >= 1.0 || d3_len(d3_sub(e, d3_by(d, t))) > pool.eps { continue }
+            let off = (t - 0.5).abs()
+            if off < best || (off == best && q < mid) { best = off; mid = q }
+        }
+        if mid == 0xFFFFFFFF { out.push(x) } else { todo.push((mid, y)); todo.push((x, mid)) }
+    }
+    out.push(b)
+    if u > v { let k = out.len(); for i in 0..(k / 2) { let w = out[i]; out[i] = out[k - 1 - i]; out[k - 1 - i] = w } }
+    out
+}
+
+priv struct SolBits { tri: Vec<[u32; 3]>, from: Vec<u32>, whole: Vec<bool> }
+/// Every face of a mesh in pieces that no cut line crosses. None: lines crossed, and the crossings are in the pool now, or stuck.
+priv fn sol_shatter(mut pool: SolPool, tree: SolTree, m: SolMesh, mut lines: Map<(u32, u32), bool>, mut stuck: bool) -> Option<SolBits> {
+    let out = SolBits { tri: [], from: [], whole: [] }
+    let found: Vec<u32> = []
+    let strings: Map<(u32, u32), Vec<u32>> = Map.new()
+    let again = false
+    for i in 0..m.tri.len() {
+        let t = m.tri[i]
+        let rim: Vec<u32> = []
+        for k in 0..3 {
+            let u = t[k]
+            let v = t[(k + 1) % 3]
+            let key = sol_key(u, v)
+            if !strings.contains(key) { strings.insert(key, sol_beads(pool, tree, key.0, key.1, mut found)) }
+            let .Some(s) = strings.get_view(key) else { continue }
+            let n = s.len() - 1
+            for j in 0..n { rim.push(if u < v { s[j] } else { s[n - j] }) }
+        }
+        let inner: Vec<(u32, u32)> = []
+        for l in m.lines[i] {
+            let s = sol_beads(pool, tree, l.0, l.1, mut found)
+            for j in 1..s.len() { inner.push((s[j - 1], s[j])); lines.insert(sol_key(s[j - 1], s[j]), true) }
+        }
+        if rim.len() == 3 && inner.len() == 0 { out.tri.push(t); out.from.push(i.to_u32()); out.whole.push(true); continue }
+        let o = pool.at[t[0].to_u64()]
+        let ex = d3_norm(d3_sub(pool.at[t[1].to_u64()], o))
+        let ey = d3_cross(m.n[i], ex)
+        let own: Map<u32, u32> = Map.new()
+        let names: Vec<u32> = []
+        let flat: Vec<SolV2> = []
+        let ring: Vec<u32> = []
+        let bars: Vec<(u32, u32)> = []
+        for v in rim { ring.push(sol_local(pool, mut own, mut names, mut flat, v, o, ex, ey)) }
+        for l in inner { bars.push((sol_local(pool, mut own, mut names, mut flat, l.0, o, ex, ey), sol_local(pool, mut own, mut names, mut flat, l.1, o, ex, ey))) }
+        match sol_fill_face(flat, ring, bars) {
+            .Done(f) => { for q in f {
+                out.tri.push([names[q[0].to_u64()], names[q[1].to_u64()], names[q[2].to_u64()]])
+                out.from.push(i.to_u32())
+                out.whole.push(false)
+            } }
+            .Cross { a, b, c, d } => {
+                let pa = flat[a.to_u64()]
+                let pb = flat[b.to_u64()]
+                let x = sol_turn(flat[c.to_u64()], flat[d.to_u64()], pa)
+                let y = sol_turn(flat[c.to_u64()], flat[d.to_u64()], pb)
+                let u = pool.at[names[a.to_u64()].to_u64()]
+                let before = pool.at.len()
+                let _ = pool.add(d3_add(u, d3_by(d3_sub(pool.at[names[b.to_u64()].to_u64()], u), x / (x - y))))
+                if pool.at.len() == before { stuck = true }
+                again = true
+            }
+            .Stuck => { stuck = true; return .None }
+        }
+    }
+    if again { .None } else { .Some(move out) }
+}
+priv fn sol_local(pool: SolPool, mut own: Map<u32, u32>, mut names: Vec<u32>, mut flat: Vec<SolV2>, v: u32, o: D3, ex: D3, ey: D3) -> u32 {
+    if own.get_cloned(v) is .Some(k) { return k }
+    let k = names.len().to_u32()
+    let p = d3_sub(pool.at[v.to_u64()], o)
+    own.insert(v, k)
+    names.push(v)
+    flat.push(SolV2 { x: d3_dot(p, ex), y: d3_dot(p, ey) })
+    k
+}
+
+/// For each bit, on which side of the other body it lies. Decided once for each region between cut lines.
+priv fn sol_sides(pool: SolPool, bits: SolBits, lines: Map<(u32, u32), bool>, m: SolMesh, other: SolMesh) -> Vec<u64> {
+    let up: Vec<u32> = []
+    let first: Map<(u32, u32), u32> = Map.new()
+    for i in 0..bits.tri.len() {
+        up.push(i.to_u32())
+        for k in 0..3 {
+            let key = sol_key(bits.tri[i][k], bits.tri[i][(k + 1) % 3])
+            if lines.contains(key) { continue }
+            if first.get_cloned(key) is .Some(j) { sol_tie(mut up, i.to_u32(), j) } else { first.insert(key, i.to_u32()) }
+        }
+    }
+    // ask at the middle of the roundest bit of the region
+    let best: Vec<f64> = Vec.filled(bits.tri.len(), -1.0)
+    let who: Vec<u32> = Vec.filled(bits.tri.len(), 0)
+    for i in 0..bits.tri.len() {
+        let t = bits.tri[i]
+        let a = pool.at[t[0].to_u64()]
+        let u = d3_sub(pool.at[t[1].to_u64()], a)
+        let v = d3_sub(pool.at[t[2].to_u64()], a)
+        let round = d3_len(d3_cross(u, v)) / (d3_len(u) + d3_len(v) + d3_len(d3_sub(u, v)))
+        let r = sol_root(mut up, i.to_u32()).to_u64()
+        if round > best[r] { best[r] = round; who[r] = i.to_u32() }
+    }
+    let side: Vec<u64> = Vec.filled(bits.tri.len(), OUTSIDE)
+    let found: Vec<u32> = []
+    let g = d3(pool.eps, pool.eps, pool.eps)
+    for i in 0..bits.tri.len() {
+        if sol_root(mut up, i.to_u32()) != i.to_u32() { continue }
+        let k = who[i].to_u64()
+        let t = bits.tri[k]
+        let p = d3_by(d3_add(pool.at[t[0].to_u64()], d3_add(pool.at[t[1].to_u64()], pool.at[t[2].to_u64()])), 1.0 / 3.0)
+        let n = m.n[bits.from[k].to_u64()]
+        let answer: u64 = 9
+        other.tree.near(d3_sub(p, g), d3_add(p, g), mut found)
+        for j in found {
+            let o = other.n[j.to_u64()]
+            let q = other.tri[j.to_u64()]
+            let c = d3_dot(n, o)
+            if c.abs() < 0.99 || d3_dot(o, d3_sub(p, pool.at[q[0].to_u64()])).abs() > pool.eps { continue }
+            let within = true
+            for e in 0..3 {
+                let a = pool.at[q[e].to_u64()]
+                let inward = d3_norm(d3_cross(o, d3_sub(pool.at[q[(e + 1) % 3].to_u64()], a)))
+                if d3_dot(inward, d3_sub(p, a)) < -pool.eps { within = false }
+            }
+            if within { answer = if c > 0.0 { SAME_FACE } else { BACK_FACE }; break }
+        }
+        if answer == 9 { answer = if sol_turns(pool.at, other.tri, p) > 0.5 { INSIDE } else { OUTSIDE } }
+        side[i] = answer
+    }
+    for i in 0..side.len() { side[i] = side[sol_root(mut up, i.to_u32()).to_u64()] }
+    side
+}
+
+/// Add the wanted bits, with uv, normal, tint and stuff of the faces they come from.
+priv fn sol_keep(mut out: Solid, s: Solid, pool: SolPool, m: SolMesh, bits: SolBits, side: [u64], take: [u64], turn: bool) {
+    let whole: Map<u32, u32> = Map.new()
+    let split: Map<(u32, u32), u32> = Map.new()
+    for i in 0..bits.tri.len() {
+        let wanted = false
+        for w in take { if w == side[i] { wanted = true } }
+        if !wanted { continue }
+        let f = m.from[bits.from[i].to_u64()]
+        let src = s.tri[f.to_u64()]
+        let corner = m.tri[bits.from[i].to_u64()]
+        let t = bits.tri[i]
+        let ids: [u32; 3] = [0, 0, 0]
+        for k in 0..3 {
+            let v = t[k]
+            let own: u64 = 3
+            for c in 0..3 { if corner[c] == v { own = c } }
+            let at = if own < 3 { whole.get_cloned(src[own]) } else { split.get_cloned((f, v)) }
+            if at is .Some(id) { ids[k] = id; continue }
+            let p = pool.at[v.to_u64()]
+            let w: [f32; 3] = [0.0, 0.0, 0.0]
+            if own < 3 { w[own] = 1.0 } else {
+                let a = pool.at[corner[0].to_u64()]
+                let b = pool.at[corner[1].to_u64()]
+                let c = pool.at[corner[2].to_u64()]
+                let n = d3_cross(d3_sub(b, a), d3_sub(c, a))
+                let l = d3_dot(n, n)
+                let y = std.f64.clamp(d3_dot(n, d3_cross(d3_sub(p, a), d3_sub(c, a))) / l, 0.0, 1.0)
+                let z = std.f64.clamp(d3_dot(n, d3_cross(d3_sub(b, a), d3_sub(p, a))) / l, 0.0, 1.0)
+                w = [(1.0 - y - z).to_f32(), y.to_f32(), z.to_f32()]
+            }
+            let uv = v2(0.0, 0.0)
+            let nrm = v3(0.0, 0.0, 0.0)
+            let tint = v3(0.0, 0.0, 0.0)
+            for c in 0..3 {
+                let q = src[c].to_u64()
+                uv = v2(uv.x + s.uv[q].x * w[c], uv.y + s.uv[q].y * w[c])
+                nrm = add(nrm, scale(s.nrm[q], w[c]))
+                tint = add(tint, scale(s.tint[q], w[c]))
+            }
+            if length(nrm) < 1e-6 { nrm = d3_vec(m.n[bits.from[i].to_u64()]) }
+            let id = out.point(d3_vec(p), uv)
+            out.nrm[id.to_u64()] = scale(norm(nrm), if turn { -1.0 } else { 1.0 })
+            out.tint[id.to_u64()] = tint
+            if own < 3 { whole.insert(src[own], id) } else { split.insert((f, v), id) }
+            ids[k] = id
+        }
+        if turn { out.face(ids[0], ids[2], ids[1], s.mat[f.to_u64()]) } else { out.face(ids[0], ids[1], ids[2], s.mat[f.to_u64()]) }
+    }
+}
+
+priv fn sol_bodies_at(a: Solid, b: Solid, op: str, much: f64) -> Option<Solid> {
+    let (al, ah) = sol_reach(a)
+    let (bl, bh) = sol_reach(b)
+    let pool = sol_pool(sol_weld_gap(d3_low(al, bl), d3_high(ah, bh)) * much)
+    let ma = sol_cut_mesh(a, mut pool)
+    let mb = sol_cut_mesh(b, mut pool)
+    let found: Vec<u32> = []
+    for i in 0..ma.tri.len() {
+        let (lo, hi) = sol_tri_box(pool.at, ma.tri[i], pool.eps)
+        mb.tree.near(lo, hi, mut found)
+        for j in found { sol_cut_pair(mut pool, mut ma, mut mb, i, j.to_u64()) }
+    }
+    for _ in 0..5 {
+        let tree = sol_tree(pool.at, pool.at)
+        let lines: Map<(u32, u32), bool> = Map.new()
+        let stuck = false
+        let x = sol_shatter(mut pool, tree, ma, mut lines, mut stuck)
+        let y = sol_shatter(mut pool, tree, mb, mut lines, mut stuck)
+        if stuck { return .None }
+        let .Some(ba) = x else { continue }
+        let .Some(bb) = y else { continue }
+        let sa = sol_sides(pool, ba, lines, ma, mb)
+        let sb = sol_sides(pool, bb, lines, mb, ma)
+        let out = new_solid()
+        if op == "union" {
+            sol_keep(mut out, a, pool, ma, ba, sa, [OUTSIDE, SAME_FACE], false)
+            sol_keep(mut out, b, pool, mb, bb, sb, [OUTSIDE], false)
+        } else if op == "intersection" {
+            sol_keep(mut out, a, pool, ma, ba, sa, [INSIDE, SAME_FACE], false)
+            sol_keep(mut out, b, pool, mb, bb, sb, [INSIDE], false)
+        } else {
+            sol_keep(mut out, a, pool, ma, ba, sa, [OUTSIDE, BACK_FACE], false)
+            sol_keep(mut out, b, pool, mb, bb, sb, [INSIDE], true)
+        }
+        return .Some(move out)
+    }
+    .None
+}
+/// The result in separate bodies, each closed. None when it does not come out so.
+priv fn sol_bodies(a: Solid, b: Solid, op: str) -> Option<Vec<Solid>> {
+    for much in [1.0f64, 0.3, 4.0] {
+        let .Some(out) = sol_bodies_at(a, b, op, much) else { continue }
+        if out.tri.len() == 0 { return .Some([]) }
+        let .Some(parts) = solid_parts(out) else { continue }
+        let good = true
+        for p in parts { if !solid_closed(p) { good = false } }
+        if good { return .Some(move parts) }
+    }
+    .None
+}
+priv fn sol_apart(a: Solid, b: Solid) -> bool {
+    let (al, ah) = sol_reach(a)
+    let (bl, bh) = sol_reach(b)
+    let g = sol_weld_gap(d3_low(al, bl), d3_high(ah, bh)) * 4.0
+    al.x > bh.x + g || al.y > bh.y + g || al.z > bh.z + g || bl.x > ah.x + g || bl.y > ah.y + g || bl.z > ah.z + g
+}
+/// One body of everything in `rest` that `one` runs into. What only touches at an edge stays apart.
+priv fn sol_melt(mut rest: Vec<Solid>, move one: Solid) -> bool {
+    let keep: Vec<Solid> = []
+    for r in rest {
+        if sol_apart(r, one) { keep.push(r.clone()); continue }
+        let .Some(u) = sol_bodies(r, one, "union") else { return false }
+        if u.len() == 2 && (solid_volume(u[0]) + solid_volume(u[1]) - solid_volume(r) - solid_volume(one)).abs() <= 1e-5 * (solid_volume(r) + solid_volume(one)) { keep.push(r.clone()); continue }
+        one = u[0].clone()
+        for i in 1..u.len() { one.join(u[i], Put {}) }
+    }
+    keep.push(move one)
+    rest = move keep
+    true
+}
+
+/// Union, difference or intersection of two closed solids in the same coordinates. Both may be concave, hollow and in
+/// several parts. Uv, normal, tint and stuff come from the face each piece was cut from.
+/// Parts of `a` are cut one by one and stay separate. A union melts together what overlaps or shares a face.
+pub fn solid_combine(a: Solid, b: Solid, op: str) -> Solid fails { Err } {
+    if op != "difference" && op != "intersection" && op != "union" { fail Err { msg: "expected difference, union or intersection" } }
+    let .Some(pa) = solid_parts(a) else { fail Err { msg: "the first solid is open or inside out" } }
+    let .Some(pb) = solid_parts(b) else { fail Err { msg: "the second solid is open or inside out" } }
+    for p in pa { if !solid_closed(p) { fail Err { msg: "the first solid touches itself along an edge" } } }
+    for p in pb { if !solid_closed(p) { fail Err { msg: "the second solid touches itself along an edge" } } }
+    let lost = "the surfaces meet too closely to cut cleanly: move one by a tenth of a millimetre"
+    let done: Vec<Solid> = []
+    if op == "union" {
+        for p in pa { done.push(p.clone()) }
+        for q in pb { if !sol_melt(mut done, q.clone()) { fail Err { msg: lost } } }
+    } else if op == "difference" {
+        for p in pa {
+            let left: Vec<Solid> = [p.clone()]
+            for q in pb {
+                let next: Vec<Solid> = []
+                for c in left {
+                    if sol_apart(c, q) { next.push(c.clone()); continue }
+                    let .Some(r) = sol_bodies(c, q, op) else { fail Err { msg: lost } }
+                    for w in r { next.push(w.clone()) }
+                }
+                left = move next
+            }
+            for c in left { done.push(c.clone()) }
+        }
+    } else {
+        // overlapping parts of b count once
+        let whole: Vec<Solid> = []
+        for q in pb { if !sol_melt(mut whole, q.clone()) { fail Err { msg: lost } } }
+        for p in pa { for q in whole {
+            if sol_apart(p, q) { continue }
+            let .Some(r) = sol_bodies(p, q, op) else { fail Err { msg: lost } }
+            for w in r { done.push(w.clone()) }
+        } }
+    }
+    let out = new_solid()
+    for p in done { out.join(p, Put {}) }
+    out
+}
+/// The same, None where it is refused.
+pub fn solid_boolean(a: Solid, b: Solid, op: str) -> Option<Solid> {
+    let r = solid_combine(a, b, op) catch { Err { .. } => return .None }
+    .Some(move r)
+}

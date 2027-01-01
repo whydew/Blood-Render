@@ -1,0 +1,201 @@
+namespace place
+
+priv fn ot_way(c: f32, turn: f32) -> Vec3 { let s = (1.0 - c * c).sqrt(); v3(s * turn.cos(), s * turn.sin(), c) }
+
+priv fn ot_lit(t: OpenTable, s: OpenSpot, v: Vec3, l: Vec3) -> (Vec3, f32) {
+    let q = open_view(t, s, most(1e-3, v.z))
+    let h = norm(add(v, l))
+    let f = open_lit(t, q, open_shares(q), l.z, sat(h.z), sat(dot(v, h)))
+    (add(f.0, f.1), f.2)
+}
+
+/// All light that leaves towards `v` under an even white sky, looked for the way the picture does; and the sum of the odds.
+priv fn ot_back(t: OpenTable, s: OpenSpot, v: Vec3, looks: u32) -> (Vec3, f32) {
+    let q = open_view(t, s, most(1e-3, v.z))
+    let sh = open_shares(q)
+    let sum = v3(0.0, 0.0, 0.0)
+    let odds: f32 = 0.0
+    for i in 0..looks {
+        let e = even_group(i, 0, 3)
+        let pick = even_read(e, 0)
+        let r1 = even_read(e, 1)
+        let turn = even_read(e, 2)
+        let l = v3(0.0, 0.0, 1.0)
+        if pick < sh.coat + sh.spec {
+            let r = if pick < sh.coat { q.s.coat_rough } else { q.s.rough }
+            let h = facet_seen(v, most(r * r, 0.0009), r1, turn * TAU)
+            l = sub(scale(h, 2.0 * dot(v, h)), v)
+        } else {
+            l = ot_way((1.0 - r1).sqrt(), turn * TAU)
+            if pick >= 1.0 - sh.back { l.z = -l.z }
+        }
+        // a facet that sends the look below the surface gives nothing
+        let f = if pick < sh.coat + sh.spec && l.z <= 0.0 { (v3(0.0, 0.0, 0.0), 0.0f32) } else { ot_lit(t, s, v, l) }
+        if f.1 > 1e-9 { sum = add(sum, scale(f.0, 1.0 / f.1)) }
+        // the odds over the whole sphere, by even directions
+        let z = 2.0 * r1 - 1.0
+        odds += ot_lit(t, s, v, ot_way(z, turn * TAU)).1 * 4.0 * PI
+    }
+    (scale(sum, 1.0 / looks.to_f32()), odds / looks.to_f32())
+}
+priv fn ot_white(rough: f32, metal: f32, coat: f32, sheen: f32, dull: f32) -> OpenSpot {
+    OpenSpot { base: v3(1.0, 1.0, 1.0), rough, metal, spec: 0.5, coat, coat_rough: 0.2, sheen, through: 0.0, o: Open { dull } }
+}
+
+test "open: a white thing in a white room is not seen, whatever lies on it" {
+    let t = open_table()
+    let bad = ""
+    for c in [0.08f32, 0.3, 0.7, 1.0] { for rough in [0.1f32, 0.35, 0.7, 1.0] {
+        let v = ot_way(c, 0.0)
+        for s in [ot_white(rough, 0.0, 0.0, 0.0, 0.0), ot_white(rough, 1.0, 0.0, 0.0, 0.0), ot_white(rough, 0.0, 0.0, 0.0, 1.0)] {
+            let b = ot_back(t, s, v, 2048).0.x
+            if (b - 1.0).abs() > 0.02 { bad.push("plain c $c rough $rough metal ${s.metal} dull ${s.o.dull}: $b\n") }
+        }
+        for s in [ot_white(rough, 0.0, 1.0, 0.0, 0.0), ot_white(rough, 1.0, 1.0, 0.0, 0.0), ot_white(rough, 0.0, 0.0, 1.0, 0.0), ot_white(rough, 0.0, 1.0, 1.0, 1.0)] {
+            let b = ot_back(t, s, v, 2048).0.x
+            if b > 1.02 || b < 0.9 { bad.push("layered c $c rough $rough metal ${s.metal} coat ${s.coat} fuzz ${s.sheen}: $b\n") }
+        }
+    } }
+    assert bad == ""
+}
+
+priv fn ot_rich() -> OpenSpot {
+    OpenSpot { base: v3(0.8, 0.4, 0.2), rough: 0.45, metal: 0.4, spec: 0.5, coat: 0.7, coat_rough: 0.3, sheen: 0.5, through: 0.3, o: Open {
+        edge: v3(0.9, 0.6, 0.5), coat_color: v3(0.9, 0.7, 0.5), fuzz_color: v3(0.3, 0.5, 0.9), fuzz_rough: 0.6, dull: 0.7 } }
+}
+
+test "open: light goes either way alike, and the odds it is looked for with are true" {
+    let t = open_table()
+    let s = ot_rich()
+    for i in 0..400u32 {
+        let e = even_group(i, 0, 5)
+        let v = ot_way(0.05 + 0.95 * even_read(e, 0), 0.0)
+        let l = ot_way(0.05 + 0.95 * even_read(e, 1), TAU * even_read(e, 2))
+        let a = scale(ot_lit(t, s, v, l).0, 1.0 / l.z)
+        let b = scale(ot_lit(t, s, l, v).0, 1.0 / v.z)
+        assert (a.x - b.x).abs() < 1e-3 * (a.x + b.x) + 1e-5 && (a.z - b.z).abs() < 1e-3 * (a.z + b.z) + 1e-5
+    }
+    for c in [0.2f32, 0.6, 1.0] {
+        let got = ot_back(t, s, ot_way(c, 0.0), 8192)
+        // some facets send the look below the surface: a little under 1, never over
+        assert got.1 > 0.93 && got.1 < 1.01
+        // the same light found with even directions, no odds at all
+        let sum = v3(0.0, 0.0, 0.0)
+        for i in 0..16384u32 {
+            let e = even_group(i, 0, 11)
+            sum = add(sum, ot_lit(t, s, ot_way(c, 0.0), ot_way(2.0 * even_read(e, 0) - 1.0, TAU * even_read(e, 1))).0)
+        }
+        sum = scale(sum, 4.0 * PI / 16384.0)
+        assert (sum.x - got.0.x).abs() < 0.01 && (sum.y - got.0.y).abs() < 0.01 && (sum.z - got.0.z).abs() < 0.01
+    }
+}
+
+test "open: an edge tint shows at the edge of metal only, varnish darkens and colours, dust is flat" {
+    let t = open_table()
+    let gold = OpenSpot { base: v3(0.9, 0.6, 0.3), rough: 0.1, metal: 1.0, ..ot_white(0.1, 1.0, 0.0, 0.0, 0.0) }
+    let plain = [ot_back(t, gold, ot_way(1.0, 0.0), 2048).0, ot_back(t, gold, ot_way(0.1392, 0.0), 2048).0]
+    gold.o.edge = v3(0.5, 1.0, 1.0)
+    let tinted = [ot_back(t, gold, ot_way(1.0, 0.0), 2048).0, ot_back(t, gold, ot_way(0.1392, 0.0), 2048).0]
+    assert (plain[0].x - tinted[0].x).abs() < 0.01 && (plain[1].y - tinted[1].y).abs() < 1e-4
+    // half as bright at 82 degrees, as the tint says
+    assert (tinted[1].x / plain[1].x - 0.5).abs() < 0.08
+
+    let clay = OpenSpot { base: v3(0.4, 0.4, 0.4), ..ot_white(0.6, 0.0, 0.0, 0.0, 0.0) }
+    let bare = ot_back(t, clay, ot_way(0.8, 0.0), 2048).0
+    clay.coat = 1.0
+    let wet = ot_back(t, clay, ot_way(0.8, 0.0), 2048).0
+    assert wet.x < bare.x - 0.05
+    clay.o.coat_color = v3(1.0, 0.5, 0.2)
+    let amber = ot_back(t, clay, ot_way(0.8, 0.0), 2048).0
+    assert (amber.x - wet.x).abs() < 1e-4 && amber.y < amber.x && amber.z < amber.y
+
+    // dust sends light back where it came from
+    let dust = ot_white(0.6, 0.0, 0.0, 0.0, 1.0)
+    dust.spec = 0.0
+    let side = ot_way(0.4, 0.0)
+    assert ot_lit(t, dust, side, side).0.x > 1.5 * ot_lit(t, dust, side, ot_way(0.4, PI)).0.x
+}
+
+test "open: rough glass loses little light, its odds are true, and light goes either way alike" {
+    for eta in [1.5f32, 1.0 / 1.5] { for rough in [0.1f32, 0.35, 0.6] { for c in [0.3f32, 0.8, 1.0] {
+        let n = v3(0.0, 0.0, 1.0)
+        let v = ot_way(c, 0.0)
+        let kept: f32 = 0.0
+        let odds: f32 = 0.0
+        for i in 0..4096u32 {
+            let e = even_group(i, 0, 3)
+            let g = glass_lit(n, v, glass_way(n, v, rough, eta, even_read(e, 2), even_read(e, 0), even_read(e, 1)), rough, eta)
+            if g.1 > 1e-9 { kept += g.0 / g.1 / 4096.0 }
+        }
+        for i in 0..65536u32 {
+            let e = even_group(i, 0, 9)
+            odds += glass_lit(n, v, ot_way(2.0 * even_read(e, 0) - 1.0, TAU * even_read(e, 1)), rough, eta).1 * 4.0 * PI / 65536.0
+        }
+        assert kept < 1.001 && kept > (if rough < 0.2 { 0.98 } else if rough < 0.5 { 0.9 } else { 0.72 })
+        if rough > 0.2 { assert odds < 1.01 && odds > 0.85 }
+    } } }
+    // straight through smooth glass bends by Snell; from inside at a slant nothing leaves
+    let v = ot_way(0.6, 0.0)
+    let l = glass_way(v3(0.0, 0.0, 1.0), v, 0.0, 1.5, 1.0, 0.0, 0.0)
+    assert l.z < 0.0 && ((1.0 - l.z * l.z).sqrt() * 1.5 - 0.8).abs() < 0.01
+    assert (glass_mirror(1.0, 1.5) - 0.04).abs() < 1e-5 && glass_mirror(0.5, 1.0 / 1.5) == 1.0
+    // the way back: brightness inside is counted without eta squared, so the far side carries it
+    for i in 0..200u32 {
+        let e = even_group(i, 0, 21)
+        let a = ot_way(0.1 + 0.9 * even_read(e, 0), 0.0)
+        let b = scale(ot_way(0.1 + 0.9 * even_read(e, 1), TAU * even_read(e, 2)), -1.0)
+        let there = glass_lit(v3(0.0, 0.0, 1.0), a, b, 0.5, 1.5).0 / -b.z
+        let back = glass_lit(v3(0.0, 0.0, -1.0), b, a, 0.5, 1.0 / 1.5).0 / a.z
+        assert (there - back * 2.25).abs() < 2e-3 * there + 1e-5
+    }
+}
+
+// A ball of a stuff in an even white room, with a lamp too if asked: how bright its middle is.
+priv fn ot_ball(s: Stuff, lamp: bool) -> Vec3 needs { std.sys.Fs, std.tasks.Tasks } fails { Err, std.sys.IoError } {
+    let p = new_piece("ball")
+    let m = p.stuff(s.clone())
+    p.solid = ball(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 96, m)
+    let w = new_world()
+    w.place(p, Put {}, Map.new(), mut Map.new())?
+    w.sky = if lamp { v3(0.0, 0.0, 0.0) } else { v3(1.0, 1.0, 1.0) }
+    if lamp { w.lamps.push(Lamp { at: v3(0.0, 20.0, 0.0), u: v3(900.0, 0.0, 0.0), v: v3(0.0, 0.0, 900.0), power: v3(1.0, 1.0, 1.0), seen: true, shine: true }) }
+    w.ready()
+    let c = Lens { at: v3(0.0, -10.0, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 100.0, cx: 5.0, cy: 5.0, w: 10.0, h: 10.0, open: 0.0, focus: 1.0 }
+    let f = shoot(w, c, 10, [0.0, 0.0, 1.0, 1.0], 2048, 4, 100.0, 0.0)
+    scale(add(add(f.light[44], f.light[45]), add(f.light[54], f.light[55])), 0.25)
+}
+
+test "open: in a picture of a white room a glass ball vanishes, coloured glass dims by its depth and a piece keeps its surface" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let glass = Stuff { name: "g", rough: 0.0, open: .Some(Open { clear: 1.0 }) }
+        let a = ot_ball(glass, false)?
+        assert (a.x - 1.0).abs() < 0.02
+        glass.open = .Some(Open { clear: 1.0, clear_color: v3(0.25, 1.0, 1.0), clear_depth: 2.0 })
+        let b = ot_ball(glass, false)?
+        // straight through two metres: a quarter of red, 4% mirrored at either side
+        assert (b.y - 1.0).abs() < 0.02 && (b.x - (0.04 + 0.9216 * 0.25)).abs() < 0.03
+        glass.open = .Some(Open { clear: 1.0, clear_color: v3(0.25, 1.0, 1.0) })
+        let d = ot_ball(glass, false)?
+        assert (d.x - (0.04 + 0.9216 * 0.25)).abs() < 0.04
+        // the wall behind it is a lamp: counted once, not once by chance and once straight
+        glass.open = .Some(Open { clear: 1.0 })
+        let e = ot_ball(glass, true)?
+        assert e.x > 0.88 && e.x < 1.02
+        let rough = Stuff { name: "g", rough: 0.3, open: .Some(Open { clear: 1.0 }) }
+        let f = ot_ball(rough, true)?
+        assert f.x > 0.8 && f.x < 1.02
+
+        let td = std.r#test.TempDir.with_prefix("place-open-")?
+        defer { let _ = try { td.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let p = new_piece("t")
+        let m = p.stuff(Stuff { name: "a" })
+        let _ = p.stuff(Stuff { name: "b" })
+        p.solid = block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 0, m)
+        save_piece("${td.path()}/a.pm", p)?
+        surface_cli(["surface", "${td.path()}/a.pm", "a", "${td.path()}/b.pm", "clear=1", "ior=1.33", "clear_color=.5,.6,.7", "clear_depth=.25", "rough=0", "coat=.5"])?
+        let q = load_piece("${td.path()}/b.pm")?
+        let .Some(o) = q.stuffs[0].open else { assert false; return }
+        assert o.clear == 1.0 && o.ior == 1.33 && o.clear_color.y == 0.6 && o.clear_depth == 0.25 && o.coat_ior == 1.6 && q.stuffs[0].rough == 0.0 && q.stuffs[0].coat == 0.5
+        assert q.stuffs[1].open is .None
+    }
+}

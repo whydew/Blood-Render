@@ -1,0 +1,30 @@
+namespace place.architecture_demo
+
+// bash build.sh example/architecture_demo.blood example/out
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.len() == 0 { std.sys.Stdio.eprintln("architecture_demo <output folder>"); return 1 }
+        try {
+            let d = a[0].clone()
+            place.save_piece("$d/facade.pm", place.facade(4.0, 3.0, 0.2))?
+            place.save_piece("$d/cabinet.pm", place.cabinet(0.84, 0.42, 0.84))?
+            place.save_piece("$d/bench.pm", place.bench(1.2, 0.45, 0.46))?
+            let roof = place.new_piece("roof")
+            let tile = roof.stuff(place.Stuff { name: "slate", color: place.rgb(82.0, 91.0, 106.0), rough: 0.74 })
+            roof.solid.join(place.hip_roof(4.0, 3.2, 0.46875, tile), place.Put {})
+            place.save_piece("$d/roof.pm", roof)?
+            let stairs = place.new_piece("stairs")
+            let wood = stairs.stuff(place.Stuff { name: "oak", color: place.rgb(157.0, 107.0, 78.0), rough: 0.48 })
+            stairs.solid.join(place.stairs(4, 0.3, 0.18, 0.9, wood), place.Put {})
+            place.save_piece("$d/stairs.pm", stairs)?
+            let floor = place.new_piece("floor")
+            let stone = floor.stuff(place.Stuff { name: "limestone", color: place.rgb(192.0, 179.0, 158.0), rough: 0.58 })
+            floor.solid.join(place.block(place.v3(0.0, -3.0, -0.1), place.v3(4.0, 0.0, 0.0), 0.0, 1, stone), place.Put {})
+            place.save_piece("$d/floor.pm", floor)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot write $path"); 1 },
+        }
+    }
+}

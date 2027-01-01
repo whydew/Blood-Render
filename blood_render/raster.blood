@@ -6,6 +6,7 @@ pub struct Camera {
     pub target: Vec3
     pub half_h: f32
     pub orbit_yaw: Option<f32> = .None
+    pub panels: bool = false        // lit by three soft boxes (panels.blood) in place of one sun
 }
 
 pub fn mat_for(c: Character, id: u32) -> Material {
@@ -164,6 +165,20 @@ priv fn shade(mat: Material, n: Vec3, view_dir: Vec3) -> Vec3 {
     v3(r, g, b)
 }
 
+/// The same material under lamps with a size: soft boxes for what the sun, the fill and the rim are above. They cast no shadows either.
+priv fn shade_panels(mat: Material, n: Vec3, view_dir: Vec3, p: Vec3, lamps: [SoftBox; 3]) -> Vec3 {
+    let sky = clamp01(n.z * 0.5 + 0.5)
+    let dull = v3(0.11 + 0.13 * sky, 0.11 + 0.16 * sky, 0.12 + 0.22 * sky)
+    let shine = v3(0.0, 0.0, 0.0)
+    let f0 = 0.04 + mat.spec * 0.06
+    for l in lamps {
+        let g = panel_light(l, p, n, view_dir, mat.rough)
+        dull = v_add(dull, v_scale(l.power, g.0))
+        shine = v_add(shine, v_scale(l.power, f0 * g.1 + (1.0 - f0) * g.2))
+    }
+    v3(mat.r * dull.x + shine.x, mat.g * dull.y + shine.y, mat.b * dull.z + shine.z)
+}
+
 priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
@@ -186,6 +201,8 @@ pub fn render_panel_depth(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m:
     let half_w = cam.half_h * aspect
 
     let zbuf: Vec<f32> = Vec.filled(pw * ph, 1e9)
+    let whole = auto_frame(m)
+    let lamps = studio_panels(whole.0, whole.1)
 
     for y in 0..ph {
         let t = y.to_f32() / ph.to_f32()
@@ -303,7 +320,9 @@ pub fn render_panel_depth(mut img: Image, ox: u64, oy: u64, pw: u64, ph: u64, m:
                         }
                     }
 
-                    let col = shade(mat, n_vec, view_dir)
+                    let col = if cam.panels {
+                        shade_panels(mat, n_vec, view_dir, v_add(v_scale(pa, w0), v_add(v_scale(pb, w1), v_scale(pc, w2))), lamps)
+                    } else { shade(mat, n_vec, view_dir) }
                     let p = ((oy + y) * img.w + (ox + x)) * 3
                     img.data[p] = to_srgb_u8(col.x)
                     img.data[p + 1] = to_srgb_u8(col.y)
@@ -376,29 +395,29 @@ priv fn draw_dividers(mut img: Image, pw: u64, ph: u64, count: u64) {
     }
 }
 
-pub fn render_single(m: Mesh, c: Character, view_name: str, height: u64) -> Image {
+pub fn render_single(m: Mesh, c: Character, view_name: str, height: u64, panels: bool = false) -> Image {
     let img = make_image(height, height, 24, 26, 30)
-    render_panel(mut img, 0, 0, height, height, m, c, cam_for_view(m, c, view_name))
+    render_panel(mut img, 0, 0, height, height, m, c, Camera { panels, ..cam_for_view(m, c, view_name) })
     img
 }
 
 /// 4-panel turnaround sheet rendered with optional PBR textures & 2x2 SSAA antialiasing.
-pub fn render_turnaround_tex(m: Mesh, c: Character, tex: TextureSet, panel_h: u64, ssaa: bool) -> Image {
+pub fn render_turnaround_tex(m: Mesh, c: Character, tex: TextureSet, panel_h: u64, ssaa: bool, panels: bool = false) -> Image {
     let h = if ssaa { panel_h * 2 } else { panel_h }
     let pw = (h * 5) / 8
     let ph = h
     let img = make_image(pw * 4, ph, 24, 26, 30)
-    render_panel_tex(mut img, 0, 0, pw, ph, m, c, tex, cam_for_view(m, c, "front"))
-    render_panel_tex(mut img, pw, 0, pw, ph, m, c, tex, cam_for_view(m, c, "side"))
-    render_panel_tex(mut img, pw * 2, 0, pw, ph, m, c, tex, cam_for_view(m, c, "back"))
-    render_panel_tex(mut img, pw * 3, 0, pw, ph, m, c, tex, cam_for_view(m, c, "head"))
+    render_panel_tex(mut img, 0, 0, pw, ph, m, c, tex, Camera { panels, ..cam_for_view(m, c, "front") })
+    render_panel_tex(mut img, pw, 0, pw, ph, m, c, tex, Camera { panels, ..cam_for_view(m, c, "side") })
+    render_panel_tex(mut img, pw * 2, 0, pw, ph, m, c, tex, Camera { panels, ..cam_for_view(m, c, "back") })
+    render_panel_tex(mut img, pw * 3, 0, pw, ph, m, c, tex, Camera { panels, ..cam_for_view(m, c, "head") })
     draw_dividers(mut img, pw, ph, 4)
     if ssaa { downsample_2x(img) } else { img }
 }
 
 /// 4-panel turnaround sheet (Front, Right Profile, Back, Head 3/4 Closeup).
-pub fn render_turnaround(m: Mesh, c: Character, panel_h: u64) -> Image {
-    render_turnaround_tex(m, c, empty_textures(), panel_h, false)
+pub fn render_turnaround(m: Mesh, c: Character, panel_h: u64, panels: bool = false) -> Image {
+    render_turnaround_tex(m, c, empty_textures(), panel_h, false, panels)
 }
 
 /// 4-panel side-by-side comparison sheet (A Front | B Front | A Profile | B Profile).
