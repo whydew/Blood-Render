@@ -14,3 +14,9 @@ Branch t3/port-71-repos, stacked on t3/find-renderer-repos-additions (PR #21). T
 | 2 | materials (after rendering) | MaterialX, texture-synthesis, procedural-tileable-shaders, webgl-noise, rgb2spec | waiting |
 | 2 | buildings (after props) | straight-skeleton, WaveFunctionCollapse, DeBroglie, MarkovJunior, procthor, building_tools, streets-gl, Elements | waiting |
 | 2 | cloth (any time) | Gaia, ipc-toolkit, freesewing, avbd-demo3d, box3d | running |
+
+## To do at integration
+
+- Speech opens the mouth too far: `mouth_weight` in `speech.blood` gives cue D 0.85 of `jawOpen`, close to a full yawn, and the chin bulges. Lower the jaw weights, adjust the tests in `act.blood`/`speech.blood`, render a speaking head again.
+- Join the coat direction from `flow` to the animals.
+- README Modules rows: outdoors (see outdoors.md), eight from meshes.md, nine from animation.md, and later packages.
