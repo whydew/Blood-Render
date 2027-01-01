@@ -115,12 +115,12 @@ priv fn say_grid(grid: (str, Vec<str>)) needs { std.sys.Stdio } fails { std.sys.
     for line in grid.1 { std.sys.Stdio.write_out("  $line\n")? }
 }
 
-priv fn do_render(c: blood_render.Character, path: str, out_path: str, view_name: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, blood_render.Err } {
+priv fn do_render(c: blood_render.Character, path: str, out_path: str, view_name: str, size: u64, panels: bool = false) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, blood_render.Err } {
     let m = blood_render.build_character(c)?
     let img = if view_name == "turnaround" {
-        blood_render.render_turnaround(m, c, size)
+        blood_render.render_turnaround(m, c, size, panels)
     } else {
-        blood_render.render_single(m, c, view_name, size)
+        blood_render.render_single(m, c, view_name, size, panels)
     }
     blood_render.write_png(out_path, img)?
     std.sys.Stdio.write_out("rendered $out_path (${img.w}x${img.h}, view=$view_name)\n")?
@@ -520,13 +520,14 @@ pub fn main() -> u8 {
             }
 
             if cmd == "render" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: render <file.json> [--out file.png] [--size PX] [--view NAME] [--tex-dir DIR] [--ssaa]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: render <file.json> [--out file.png] [--size PX] [--view NAME] [--tex-dir DIR] [--ssaa] [--lamps sun|panels]" } }
                 let path = args[1]
                 let out_path = default_preview_path(path)
                 let size: u64 = 512
                 let view_name = "turnaround"
                 let tex_dir = ""
                 let ssaa = false
+                let panels = false
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--ssaa" { ssaa = true; i += 1; continue }
@@ -535,6 +536,10 @@ pub fn main() -> u8 {
                         if args[i] == "--size" { size = blood_render.parse_u64_or(args[i + 1], 512); i += 2; continue }
                         if args[i] == "--view" { view_name = args[i + 1].clone(); i += 2; continue }
                         if args[i] == "--tex-dir" { tex_dir = args[i + 1].clone(); i += 2; continue }
+                        if args[i] == "--lamps" {
+                            if args[i + 1] != "sun" && args[i + 1] != "panels" { fail blood_render.Err { msg: "--lamps is sun or panels" } }
+                            panels = args[i + 1] == "panels"; i += 2; continue
+                        }
                     }
                     i += 1
                 }
@@ -542,12 +547,12 @@ pub fn main() -> u8 {
                 if tex_dir.len() > 0 && view_name == "turnaround" {
                     let m = blood_render.build_character(c)?
                     let tex = blood_render.load_textures_from_dir(tex_dir, c.name)
-                    let img = blood_render.render_turnaround_tex(m, c, tex, size, ssaa)
+                    let img = blood_render.render_turnaround_tex(m, c, tex, size, ssaa, panels)
                     blood_render.write_png(out_path, img)?
                     std.sys.Stdio.write_out("rendered textured $out_path (${img.w}x${img.h}, ssaa=$ssaa)\n")?
                     say_grid(preview_grid(m, c, resolve_person(path), out_path))?
                 } else {
-                    do_render(c, resolve_person(path), out_path, view_name, size)?
+                    do_render(c, resolve_person(path), out_path, view_name, size, panels)?
                 }
                 return 0
             }
