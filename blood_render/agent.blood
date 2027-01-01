@@ -33,6 +33,8 @@ pub fn schema_json() -> str {
     sb.push("    \"pose\": \"pose <who|file> --pose idle|tpose|walk|run [--phase 0.25] [--out pose.png] [--size PX]\",\n")
     sb.push("    \"trials\": \"trials <who|file|rigged.gltf> [--pose NAME] [--out trials.png] [--size PX]\",\n")
     sb.push("    \"frames\": \"frames <who|file> --anim idle|walk|run|turntable [--count 6] --out DIR [--size PX]\",\n")
+    sb.push("    \"tracks\": \"tracks check <in.csv> [frames a second, 30] | tracks steady <in.csv> <rules.txt> <out.csv> | tracks demo <out.csv>\",\n")
+    sb.push("    \"skin-detail\": \"skin-detail pores <out.png> | skin-detail mask <out.png> | skin-detail ink <roots.txt> <out.png>\",\n")
     sb.push("    \"measure\": \"measure <who|file> [--json]\",\n")
     sb.push("    \"bake\": \"bake <who|file> --out DIR [--size 256]\",\n")
     sb.push("    \"sculpt\": \"sculpt <gnm_pack.bin> [--id i:w,...] [--expr j:w,...] [--hair short|bob|long|wavy|curly] [--out sculpt.png] [--size 480]\",\n")

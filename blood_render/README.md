@@ -237,6 +237,24 @@ Move a face with its own rig: bones, corrections where controls meet, and wrinkl
 - Only the finest level of detail is read and changed. Files of version 2.2 and later work; older ones are refused.
 - In Unreal, attach the new file with `unreal.DNAImporterLibrary.import_and_attach_dna(file, skeletal_mesh, True)`. The engine's own files are in `Plugins/MetaHuman/MetaHumanCoreTechLib/Content/ArchetypeDNA`.
 
+## Captured movement without the tremble
+
+```powershell
+.\blood_render.exe tracks check speech.csv 30                       # wobble, worst seconds and fastest turns of each part
+.\blood_render.exe tracks steady speech.csv rules.txt calm.csv      # stops the shaking; nods, quick looks and blinks stay
+.\blood_render.exe tracks demo try.csv                              # made-up movement to try both on
+```
+
+The table and starting values for `rules.txt` are in the [human skill](../skills/human/references/motion.md).
+
+## Skin detail
+
+```powershell
+.\blood_render.exe skin-detail pores pores.png          # a 25 mm tile that repeats: slope in red and green, height in blue
+.\blood_render.exe skin-detail mask mask.png            # for a GNM head: oily, flushed, dark round the eyes
+.\blood_render.exe skin-detail ink roots.txt ink.png    # shade under brow hairs, from their roots: u v a line
+```
+
 ## People from sliders
 
 ```powershell
@@ -470,6 +488,8 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `stubble.blood` | Short beard hairs over jaw, chin, lip and throat |
 | `lids.blood` | Eyelids opened to match drawings and lashes along their edges |
 | `mould.blood` | Shapes a MetaHuman head after drawings using landmarks and outlines |
+| `steady.blood` | Takes the tremble out of captured movement, and measures it |
+| `pores.blood` | Pores, skin mask and shade under brows |
 | `person.blood` | MetaHuman head and body loaded from Unreal 5.9 DNA files |
 | `skinpaint.blood` | Carries drawing shading/colour back onto a surface's texture map |
 | `tailor.blood` | Clothes cut from a body's own surface with ease, folds and copied weights |

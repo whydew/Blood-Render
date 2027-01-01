@@ -1,0 +1,177 @@
+namespace blood_render
+
+// The fine things a head's own pictures are too coarse for: about 500 pixels across a face cannot hold a pore.
+
+priv const PORE_N: u64 = 1024
+priv const PORE_TILE: f64 = 25.0
+
+@inline
+@overflow(wrap)
+priv fn pore_dice(x: u64, y: u64, k: u64) -> f64 {
+    let h: u64 = (x * 374761393 + y * 668265263 + k * 2147483647 + 1274126177)
+    h = ((h ^ (h >> 13)) * 1274126177)
+    h = h ^ (h >> 16)
+    (h % 65536).to_f64() / 65536.0
+}
+
+@derive(Copy)
+priv struct PoreNear { first: f64, second: f64, size: f64 }
+
+/// The nearest and second nearest of points strewn one to a cell, `n` cells a side, in cells. The tile repeats.
+priv fn pore_near(u: f64, v: f64, n: u64, k: u64) -> PoreNear {
+    let x = u * n.to_f64()
+    let y = v * n.to_f64()
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let r = PoreNear { first: 9.0, second: 9.0, size: 0.0 }
+    for b in 0..3 {
+        for a in 0..3 {
+            let p = (i + n + a - 1) % n
+            let q = (j + n + b - 1) % n
+            let dx = i.to_f64() + a.to_f64() - 1.0 + pore_dice(p, q, k) - x
+            let dy = j.to_f64() + b.to_f64() - 1.0 + pore_dice(p, q, k + 1) - y
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if d < r.first {
+                r.second = r.first
+                r.first = d
+                r.size = pore_dice(p, q, k + 2)
+            } else if d < r.second { r.second = d }
+        }
+    }
+    r
+}
+
+/// Soft noise, -1 to 1, `n` cells a side.
+priv fn pore_soft(u: f64, v: f64, n: u64, k: u64) -> f64 {
+    let x = u * n.to_f64()
+    let y = v * n.to_f64()
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let f = x - i.to_f64()
+    let g = y - j.to_f64()
+    let s = f * f * (3.0 - 2.0 * f)
+    let t = g * g * (3.0 - 2.0 * g)
+    let i0 = i % n
+    let j0 = j % n
+    let i1 = (i + 1) % n
+    let j1 = (j + 1) % n
+    let top = pore_dice(i0, j0, k) * (1.0 - s) + pore_dice(i1, j0, k) * s
+    let low = pore_dice(i0, j1, k) * (1.0 - s) + pore_dice(i1, j1, k) * s
+    (top * (1.0 - t) + low * t) * 2.0 - 1.0
+}
+
+@inline
+priv fn pore_bell(x: f64, w: f64) -> f64 { std.f64.exp(0.0 - (x / w) * (x / w)) }
+
+/// The height of the skin in millimetres.
+priv fn pore_height(u: f64, v: f64) -> f64 {
+    let a = pore_near(u, v, 30, 11)
+    let b = pore_near(u, v, 58, 23)
+    let p = pore_near(u, v, 19, 37)
+    let lines = 0.026 * pore_bell(a.second - a.first, 0.17) * (0.7 + 0.3 * pore_soft(u, v, 5, 5)) + 0.011 * pore_bell(b.second - b.first, 0.2)
+    let holes = 0.055 * p.size * pore_bell(p.first, 0.10 + 0.08 * p.size)
+    0.014 * pore_soft(u, v, 12, 71) + 0.004 * pore_soft(u, v, 90, 72) - lines - holes
+}
+
+@inline
+priv fn pore_byte(x: f64) -> u8 { std.f64.min(255.0, std.f64.max(0.0, x + 0.5)).to_u64().to_u8() }
+
+/// A tile of 25 mm: R and G the slope of the skin (128 level, 255 one up in one), B its height: pores, the net of fine lines, unevenness.
+pub fn pore_tile() -> Image {
+    let h = Vec.with_capacity<f64>(PORE_N * PORE_N)
+    for y in 0..PORE_N {
+        for x in 0..PORE_N { h.push(pore_height((x.to_f64() + 0.5) / PORE_N.to_f64(), (y.to_f64() + 0.5) / PORE_N.to_f64())) }
+    }
+    let img = make_image(PORE_N, PORE_N, 128, 128, 128)
+    let step = 2.0 * PORE_TILE / PORE_N.to_f64()
+    for y in 0..PORE_N {
+        for x in 0..PORE_N {
+            let i = y * PORE_N + x
+            let dx = (h[y * PORE_N + (x + 1) % PORE_N] - h[y * PORE_N + (x + PORE_N - 1) % PORE_N]) / step
+            let dy = (h[((y + 1) % PORE_N) * PORE_N + x] - h[((y + PORE_N - 1) % PORE_N) * PORE_N + x]) / step
+            img.data[i * 3] = pore_byte(128.0 + 127.0 * dx)
+            img.data[i * 3 + 1] = pore_byte(128.0 + 127.0 * dy)
+            img.data[i * 3 + 2] = pore_byte(200.0 + h[i] * 1800.0)
+        }
+    }
+    img
+}
+
+/// A soft spot of the mask: channel, middle, half widths, strength. Places are shares of the picture, y down; `twin` puts one on each side of the nose.
+@derive(Copy)
+priv struct SkinSpot { channel: u64, x: f64, y: f64, w: f64, h: f64, much: f64, twin: bool }
+
+priv fn skin_spots() -> Vec<SkinSpot> {
+    let s: Vec<SkinSpot> = []
+    s.push(SkinSpot { channel: 0, x: 0.5, y: 0.255, w: 0.085, h: 0.05, much: 0.8, twin: false })
+    s.push(SkinSpot { channel: 0, x: 0.5, y: 0.42, w: 0.022, h: 0.07, much: 1.0, twin: false })
+    s.push(SkinSpot { channel: 0, x: 0.032, y: 0.455, w: 0.02, h: 0.02, much: 0.7, twin: true })
+    s.push(SkinSpot { channel: 0, x: 0.105, y: 0.43, w: 0.035, h: 0.022, much: 0.45, twin: true })
+    s.push(SkinSpot { channel: 0, x: 0.5, y: 0.595, w: 0.03, h: 0.022, much: 0.55, twin: false })
+    s.push(SkinSpot { channel: 1, x: 0.5, y: 0.455, w: 0.032, h: 0.03, much: 0.8, twin: false })
+    s.push(SkinSpot { channel: 1, x: 0.115, y: 0.47, w: 0.05, h: 0.045, much: 0.7, twin: true })
+    s.push(SkinSpot { channel: 1, x: 0.295, y: 0.4, w: 0.04, h: 0.08, much: 0.9, twin: true })
+    s.push(SkinSpot { channel: 1, x: 0.5, y: 0.6, w: 0.03, h: 0.02, much: 0.4, twin: false })
+    s.push(SkinSpot { channel: 2, x: 0.045, y: 0.352, w: 0.018, h: 0.018, much: 0.9, twin: true })
+    s.push(SkinSpot { channel: 2, x: 0.074, y: 0.348, w: 0.036, h: 0.012, much: 0.55, twin: true })
+    s.push(SkinSpot { channel: 2, x: 0.066, y: 0.396, w: 0.032, h: 0.012, much: 0.6, twin: true })
+    s.push(SkinSpot { channel: 2, x: 0.026, y: 0.325, w: 0.022, h: 0.012, much: 0.45, twin: true })
+    s
+}
+
+/// In the head UV of Google's GNM: R where skin is oily, G where blood shows, B where it is dark round the eyes and between the brows.
+pub fn skin_mask() -> Image {
+    let list = skin_spots()
+    let img = make_image(PORE_N, PORE_N, 0, 0, 0)
+    for y in 0..PORE_N {
+        for x in 0..PORE_N {
+            let u = (x.to_f64() + 0.5) / PORE_N.to_f64()
+            let v = (y.to_f64() + 0.5) / PORE_N.to_f64()
+            let left = Vec.filled(3, 1.0f64)
+            for k in 0..list.len() {
+                let s = list[k]
+                let a = if s.twin { std.f64.abs(u - 0.5) - s.x } else { u - s.x }
+                left[s.channel] *= 1.0 - s.much * pore_bell(a, s.w) * pore_bell(v - s.y, s.h)
+            }
+            for c in 0..3 { img.data[(y * PORE_N + x) * 3 + c] = pore_byte(255.0 * (1.0 - left[c])) }
+        }
+    }
+    img
+}
+
+priv const INK_N: u64 = 2048
+
+/// Every point leaves a soft spot; where many lie close the skin goes dark, as it does under a real brow.
+/// `spots` are the roots of brow hairs in the UV of the head, v up.
+pub fn brow_ink(spots: [(f64, f64)]) -> Image {
+    let sum: Vec<f64> = Vec.filled(INK_N * INK_N, 0.0)
+    let far: u64 = 9
+    for s in spots {
+        let x = std.num.min(std.num.max(s.0, 0.0), 1.0) * INK_N.to_f64()
+        let y = (1.0 - std.num.min(std.num.max(s.1, 0.0), 1.0)) * INK_N.to_f64()
+        let i = std.num.clamp(x.to_u64(), far, INK_N - far - 1)
+        let j = std.num.clamp(y.to_u64(), far, INK_N - far - 1)
+        for q in j - far..j + far + 1 {
+            for p in i - far..i + far + 1 {
+                let a = p.to_f64() + 0.5 - x
+                let b = q.to_f64() + 0.5 - y
+                sum[q * INK_N + p] += std.f64.exp((a * a + b * b) / -14.0)
+            }
+        }
+    }
+    let img = make_image(INK_N, INK_N, 0, 0, 0)
+    for i in 0..INK_N * INK_N {
+        let c = pore_byte(255.0 * (1.0 - std.f64.exp(sum[i] * -0.16)))
+        for k in 0..3 { img.data[i * 3 + k] = c }
+    }
+    img
+}
+
+test "the tile repeats without a seam" {
+    let e = 0.0000001
+    for i in 0..20 {
+        let v = i.to_f64() / 20.0
+        assert(std.f64.abs(pore_height(e, v) - pore_height(1.0 - e, v)) < 0.001)
+        assert(std.f64.abs(pore_height(v, e) - pore_height(v, 1.0 - e)) < 0.001)
+    }
+}
