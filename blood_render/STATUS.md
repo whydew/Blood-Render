@@ -1,5 +1,9 @@
 # Status
 
+## 2026-12-31 repo survey
+
+Ranked [100 further repos](REPOS.md). Licence, last push and archive state were checked on GitHub, code was not run.
+
 ## 2026-12-31 materials and animation
 
 Added [PBR import](SCENES.md#photographed-and-materialx-materials), [captured people](SCENES.md#captured-people), speech and animal gaits. All 129 native tests passed. [Verification](../maintenance/2026-12-31/performance/STATUS.md).

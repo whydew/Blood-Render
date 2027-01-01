@@ -1,6 +1,6 @@
 # Repos worth porting to Blood
 
-The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports.
+The December 31 entries cover selected algorithms and original Blood implementations. See [STATUS.md](STATUS.md) for verification and previous ports. [REPOS.md](REPOS.md) ranks 100 more that are not covered here.
 
 ## PBR material libraries
 
