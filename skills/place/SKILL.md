@@ -1,6 +1,6 @@
 ---
 name: place
-description: Build a room, a place or a prop in Blood and hold it against a photograph, without Blender or Unreal. Path-traced pictures, shapes from code, hung cloth, outlines and colour numbers over the photograph, pixels to metres, clash check between pieces, export to glb and Unreal. Use when asked to model, light, render or check a room, furniture or a scene made of several pieces. For people, use blood_render.
+description: Build a room, a place or a prop in Blood and hold it against a photograph, without Blender or Unreal. Path-traced pictures, shapes from code, hung cloth, cut gemstones, outlines and colour numbers over the photograph, pixels to metres, clash check between pieces, export to glb and Unreal. Use when asked to model, light, render or check a room, furniture, jewellery or a scene made of several pieces. For people, use blood_render.
 ---
 
 # Place
@@ -42,6 +42,28 @@ The numbers find faults, they do not judge. A contrast change once cut a chair's
 
 With several builders: one owner for each piece and one for the light. Hand in with `share`, which refuses broken parts and another owner's piece, and checks the new piece for clashes.
 
+## Cut stones
+
+[engine/gems.blood](engine/gems.blood) cuts stones from facets, and the renderer bends and mirrors light inside them. See them: [example/stones.blood](example/stones.blood).
+
+```bash
+bash build.sh example/stones.blood example/out/stones.pm example/out/viewer.pm
+./place.exe shot example/stones.txt stones example/out/stones.png looks=128
+```
+
+1. **Stuff:** `p.stuff(gem("ruby", .ruby, 0.006))`. The last number is how thick this stone is, in metres: it keeps a 2 mm and a 20 mm ruby equally red. Give each size its own stuff. Kinds: diamond, sapphire, ruby, emerald, amethyst, garnet, topaz, aquamarine, citrine, crystal.
+2. **Cut:** `brilliant(a, b, mat)` is round, or oval when `a` and `b` differ; `step_cut` is the emerald cut. `a` and `b` are half widths. Another cut: list its planes with `facet(turn, lean, point)` and hand them to `ground`.
+3. **Setting:** `set_brilliant` and `set_step` stand the stone in a collet. `solid.seat(stone, at, out, up)` puts it on a curved surface.
+4. **Light:** a stone shows its cut only in broad light. Use a light tent, as in the example: a bright `sky` all round, a black card behind the lens, and one or two small lamps for sparks. The dark of the card draws the facets: eight arrows in a round brilliant, nested steps in a step cut. A few lamps in a dark room give random glints and no cut.
+5. **Aim:** turn the table to the lens first (`seat` with `out` towards it) and check that the pattern is even. Only then tip the stone. A wider card gives more black, no card gives flat grey.
+6. **Too dark or see-through:** quartz and glass (index under 1.6) bend less and leak: make the stone about a tenth deeper with `Put` `size`. Facets of your own under the girdle need about 40 to 43 degrees at the bottom. If only the colour is too dark, raise `deep` in `gem`.
+
+A stone is ordinary solid glass, the `open` of its stuff: `Open { clear: 1.0, ior, clear_color, clear_depth, abbe }` in [engine/openpbr.blood](engine/openpbr.blood), for any closed shape (water 1.33, glass 1.5). `glass` is for thin panes. The stone must be closed, with its faces outward; don't let it share a face with another stone.
+
+Fire, the colours a stone splits light into, comes from `abbe`, which `gem` sets to 33. It shows best from a small lamp, and needs more `looks` than the rest.
+
+Not there: stars and silk inside a stone, frosted stones. In glb and Unreal a stone is still a thin tinted pane.
+
 ## Learned
 
 - `noise` and `fbm` run from -1 to 1, not 0 to 1.
@@ -50,6 +72,7 @@ With several builders: one owner for each piece and one for the light. Hand in w
 - Try a colour with a `gain` line before rebuilding a piece.
 - Textures over about 1000 px: `make_big_picture`, which uses all cores.
 - Sawtooth shadows on cloth in low light: finer net or softer folds.
+- Polished metal mirrors what it stands on: a gold globe on dark velvet has a black lower half. Put something pale under it or in front of it.
 - A stored closure can't use anything from outside itself; make it a `fn`.
 
 ## Work on the engine
