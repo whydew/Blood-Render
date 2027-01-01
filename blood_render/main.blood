@@ -1198,6 +1198,14 @@ pub fn main() -> u8 {
                 if who == "" { fail blood_render.Err { msg: "studio: --who is needed, the name the fitted parts start with" } }
                 if sheet != "bust" && sheet != "body" { fail blood_render.Err { msg: "studio: --sheet is bust or body" } }
                 if ss == 0 || lights == 0 || scale <= 0.0 { fail blood_render.Err { msg: "studio: --scale, --ss and --lights must be above zero" } }
+                if blood_render.is_person(args[1], who)? {
+                    if given != "" || only != "" { fail blood_render.Err { msg: "studio: --look and --only are for fitted parts, and $who is a finished person" } }
+                    let pic = provide { std.tasks.PoolTasks } { blood_render.photograph_person(args[1], who, sheet == "body", scale, ss, lights, hair, paths)? }
+                    blood_render.write_png(out_path, pic)?
+                    open_review(out_path)
+                    std.sys.Stdio.write_out("photographed $who ($sheet) -> $out_path (${pic.w}x${pic.h})\n")?
+                    return 0
+                }
                 let at = blood_render.find_look(args[1], who, given)?
                 let look = blood_render.load_look(at, sheet == "body")?
                 std.sys.Stdio.write_out("look: ${if at == "" { "none, neutral" } else { at }}\n")?

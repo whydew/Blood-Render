@@ -1,5 +1,11 @@
 # Status
 
+## 2027-01-01: people of ue5-human-kit in the studio
+
+- `studio` photographs a finished person from another tool (`people.blood`). ue5-human-kit uses it to show a person in seconds, before Unreal.
+- Checked: a woman and a man of the kit, face and figure, laid beside their Unreal pictures.
+- Open: clear glass is not drawn and metal is lit like cloth.
+
 ## 2026-12-31: the MetaHuman face rig
 
 | Source, commit, licence | Now in | What it does here |

@@ -1034,6 +1034,8 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
     let off = v_sub(v_scale(flat, e.r), v_scale(vt, 0.10))
     let rho = v_len(off) / ri
     let front = v_dot(n, e.gaze) > 0.3
+    // no iris of its own: the picture has it
+    if s.iris.len() == 0 { return (color_at(s.sclera, s.lin, u, w), if front { rho } else { 9.0 }) }
     let white = v_scale(color_at(s.sclera, s.lin, u, w), 1.0)
     let lum = (white.x + white.y + white.z) * 0.3333
     // the stored white is painted dim for another shader; keep its veins, set its level
