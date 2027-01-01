@@ -1,0 +1,1036 @@
+namespace place.wheel
+
+// A car wheel for close pictures: tyre, cast rim, brakes. Axle along z, outside at +z, middle of the tyre at z = 0.
+// All shaped parts are made the same way: a flat net is cut exactly along the lines where its height changes (Sheet),
+// then lifted. Edges are therefore as smooth as the formulas, and the net can stay coarse between them.
+//   wheel.exe <folder> [names]     writes test wheels (see `tests`) and close_<name>.txt, a scene with close views
+
+pub struct WheelStuffs { pub tyre: u32, pub rim: u32, pub rim_dark: u32, pub disc: u32, pub caliper: u32, pub black: u32, pub chrome: u32 }
+/// `r` outer radius of the tyre, `rim` the rim's share of it (.50 to .80), `tread` 0 road to 1 all-terrain.
+/// `style`: 0 twin spokes, 1 Y spokes, 2 wide machined blades, 3 rugged with a bolted ring, 4 cross-laced with a deep lip.
+/// 5 muscle, 6 slotted aero disc, 7 deep mesh, 8 pressed steel. Fine defaults to 1, use 2-4 for distant wheels.
+pub struct WheelSize { pub r: f32, pub width: f32, pub rim: f32, pub spokes: u64, pub tread: f32, pub style: u64, pub brakes: bool, pub fine: f32 = 1.0 }
+
+fn xy(x: f32, y: f32) -> place.V2 { place.v2(x, y) }
+fn xyz(x: f32, y: f32, z: f32) -> place.Vec3 { place.v3(x, y, z) }
+fn hypot(p: place.V2) -> f32 { (p.x * p.x + p.y * p.y).sqrt() }
+fn spin(p: place.V2, a: f32) -> place.V2 { xy(p.x * a.cos() - p.y * a.sin(), p.x * a.sin() + p.y * a.cos()) }
+/// The larger of two distances, with a fillet about `k` wide where they meet.
+fn blend(a: f32, b: f32, k: f32) -> f32 { let h = place.most(k - (a - b).abs(), 0.0) / k; place.most(a, b) + h * h * k * 0.25 }
+
+// ---------- a flat net, cut and lifted
+
+struct Sheet { at: Vec<place.V2>, tri: Vec<[u32; 3]> }
+fn sheet(xs: [f32], ys: [f32]) -> Sheet {
+    let s = Sheet { at: [], tri: [] }
+    for y in ys { for x in xs { s.at.push(xy(x, y)) } }
+    let n = xs.len()
+    for j in 0..(ys.len() - 1) { for i in 0..(n - 1) {
+        let a = (j * n + i).to_u32()
+        let c = a + n.to_u32()
+        if (i + j) % 2 == 0 { s.tri.push([a, a + 1, c + 1]); s.tri.push([a, c + 1, c]) } else { s.tri.push([a, a + 1, c]); s.tri.push([a + 1, c + 1, c]) }
+    } }
+    s
+}
+fn even(a: f32, b: f32, n: u64) -> Vec<f32> { let v: Vec<f32> = []; for i in 0..=n { v.push(place.mix(a, b, place.num(i) / place.num(n))) }; v }
+/// A square net over -r..r.
+fn field(r: f32, cell: f32) -> Sheet { let n = (2.0 * r / cell).ceil().to_u64(); let a = even(-r, r, n); sheet(a, a) }
+
+/// Cut every triangle where `f` passes one of the levels.
+fn Sheet.cut(mut s: Sheet, levels: [f32], f: place.V2 -> f32) {
+    let val: Vec<f32> = Vec.with_capacity(s.at.len())
+    for p in s.at { val.push(f(p)) }
+    for lev in levels {
+        let made: Map<(u32, u32), u32> = Map.new()
+        let out: Vec<[u32; 3]> = Vec.with_capacity(s.tri.len())
+        for t in s.tri {
+            let g: [i32; 3] = [0, 0, 0]
+            for k in 0..3 { let d = val[t[k].to_u64()] - lev; g[k] = if d > 2e-5 { 1 } else if d < -2e-5 { -1 } else { 0 } }
+            let hi = g[0] > 0 || g[1] > 0 || g[2] > 0
+            let lo = g[0] < 0 || g[1] < 0 || g[2] < 0
+            if !(hi && lo) { out.push(t); continue }
+            let zero: u64 = 3
+            for k in 0..3 { if g[k] == 0 { zero = k } }
+            if zero < 3 {
+                let a = t[zero]
+                let b = t[(zero + 1) % 3]
+                let c = t[(zero + 2) % 3]
+                let m = s.mid(mut val, mut made, b, c, lev, f)
+                out.push([a, b, m])
+                out.push([a, m, c])
+                continue
+            }
+            let lone: u64 = if g[1] == g[2] { 0 } else if g[0] == g[2] { 1 } else { 2 }
+            let a = t[lone]
+            let b = t[(lone + 1) % 3]
+            let c = t[(lone + 2) % 3]
+            let m = s.mid(mut val, mut made, a, b, lev, f)
+            let n = s.mid(mut val, mut made, a, c, lev, f)
+            out.push([a, m, n])
+            if place.v2_far(s.at[m.to_u64()], s.at[c.to_u64()]) < place.v2_far(s.at[n.to_u64()], s.at[b.to_u64()]) { out.push([m, b, c]); out.push([m, c, n]) } else { out.push([m, b, n]); out.push([b, c, n]) }
+        }
+        s.tri = out
+    }
+}
+fn Sheet.mid(mut s: Sheet, mut val: Vec<f32>, mut made: Map<(u32, u32), u32>, a: u32, b: u32, lev: f32, f: place.V2 -> f32) -> u32 {
+    let i = std.num.min(a, b)
+    let j = std.num.max(a, b)
+    if made.get_view((i, j)) is .Some(q) { return q }
+    let p = s.at[i.to_u64()]
+    let q = s.at[j.to_u64()]
+    let x = val[i.to_u64()] - lev
+    let y = val[j.to_u64()] - lev
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let t: f32 = 0.5
+    for _ in 0..4 {
+        t = place.clamp(lo + (hi - lo) * x / (x - y), lo + (hi - lo) * 0.02, hi - (hi - lo) * 0.02)
+        let m = f(xy(place.mix(p.x, q.x, t), place.mix(p.y, q.y, t))) - lev
+        if m.abs() < 1e-6 { break }
+        if (m > 0.0) == (x > 0.0) { lo = t; x = m } else { hi = t; y = m }
+    }
+    s.at.push(xy(place.mix(p.x, q.x, t), place.mix(p.y, q.y, t)))
+    val.push(lev)
+    let id = s.at.len().to_u32() - 1
+    made.insert((i, j), id)
+    id
+}
+/// Keep what lies where `f` is above 0.
+fn Sheet.keep(mut s: Sheet, f: place.V2 -> f32) {
+    let out: Vec<[u32; 3]> = []
+    for t in s.tri { if f(s.middle(t)) > 0.0 { out.push(t) } }
+    s.tri = out
+}
+fn Sheet.middle(s: Sheet, t: [u32; 3]) -> place.V2 {
+    let a = s.at[t[0].to_u64()]
+    let b = s.at[t[1].to_u64()]
+    let c = s.at[t[2].to_u64()]
+    xy((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0)
+}
+/// Put the sheet into space: `how` gives place and normal of a point, `mat` the stuff from a face's middle.
+fn Sheet.lift(s: Sheet, mut out: place.Solid, mat: place.V2 -> u32, how: place.V2 -> (place.Vec3, place.Vec3)) {
+    let name: Vec<u32> = Vec.filled(s.at.len(), 0xFFFFFFFF)
+    for t in s.tri {
+        let q: [u32; 3] = [0, 0, 0]
+        for k in 0..3 {
+            let i = t[k].to_u64()
+            if name[i] == 0xFFFFFFFF {
+                let r = how(s.at[i])
+                name[i] = out.point(r.0, s.at[i])
+                out.nrm[name[i].to_u64()] = r.1
+            }
+            q[k] = name[i]
+        }
+        out.face(q[0], q[1], q[2], mat(s.middle(t)))
+    }
+}
+/// A height over the x y plane.
+fn Sheet.raise(s: Sheet, mut out: place.Solid, mat: place.V2 -> u32, z: place.V2 -> f32) {
+    let e: f32 = 0.00005
+    s.lift(mut out, mat, { p =>
+        let gx = (z(xy(p.x + e, p.y)) - z(xy(p.x - e, p.y))) / (2.0 * e)
+        let gy = (z(xy(p.x, p.y + e)) - z(xy(p.x, p.y - e))) / (2.0 * e)
+        (xyz(p.x, p.y, z(p)), place.norm(xyz(-gx, -gy, 1.0)))
+    })
+}
+
+/// How a face turns down at its rim: radius `r`, a 45 degree chamfer `c` wide, radius `r`, then a wall as steep as `k`, `deep` in all.
+@derive(Copy)
+struct Edge { r: f32, c: f32, k: f32, deep: f32 }
+fn Edge.marks(e: Edge) -> [f32; 4] {
+    let n = e.k / (1.0 + e.k * e.k).sqrt()
+    let a = e.r * 0.70711
+    let b = a + e.c
+    let c = b + e.r * (n - 0.70711)
+    let h = e.r * 0.29289 + e.c + e.r * (0.70711 - n / e.k)
+    [a, b, c, c + place.most(e.deep - h, 0.0) / e.k]
+}
+/// Levels for `cut`, for a distance that is 0 at the top of the edge and falls outwards.
+fn Edge.levels(e: Edge) -> [f32; 5] { let m = e.marks(); [0.0, -m[0], -m[1], -m[2], -m[3]] }
+/// The same for small things: top, chamfer's end, foot.
+fn Edge.few(e: Edge) -> [f32; 3] { let m = e.marks(); [0.0, -m[2], -m[3]] }
+fn Edge.drop(e: Edge, x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    let m = e.marks()
+    if x < m[0] { return e.r - (e.r * e.r - x * x).sqrt() }
+    let h = e.r * 0.29289
+    if x < m[1] { return h + x - m[0] }
+    h += e.c
+    if x < m[2] { let q = x - m[1] + e.r * 0.70711; return h + e.r * 0.70711 - (e.r * e.r - q * q).sqrt() }
+    let n = (1.0 + e.k * e.k).sqrt()
+    place.least(h + e.r * (0.70711 - 1.0 / n) + (x - m[2]) * e.k, e.deep)
+}
+
+// ---------- turned parts
+
+/// A lathe line with rounded corners: x radius, y height, z the corner's own radius.
+fn round_line(p: [place.Vec3], closed: bool) -> Vec<place.V2> {
+    let out: Vec<place.V2> = []
+    let n = p.len()
+    for i in 0..n {
+        let b = xy(p[i].x, p[i].y)
+        if (!closed && (i == 0 || i == n - 1)) || p[i].z <= 0.0 { out.push(b); continue }
+        let a = p[(i + n - 1) % n]
+        let c = p[(i + 1) % n]
+        let la = place.v2_far(xy(a.x, a.y), b)
+        let lc = place.v2_far(xy(c.x, c.y), b)
+        let ua = xy((a.x - b.x) / la, (a.y - b.y) / la)
+        let uc = xy((c.x - b.x) / lc, (c.y - b.y) / lc)
+        let half = (place.clamp(ua.x * uc.x + ua.y * uc.y, -0.9999, 0.9999)).acos() * 0.5
+        let t = place.least(p[i].z / half.tan(), place.least(la, lc) * 0.48)
+        let r = t * half.tan()
+        let m = xy(ua.x + uc.x, ua.y + uc.y)
+        let lm = hypot(m)
+        let o = xy(b.x + m.x / lm * r / half.sin(), b.y + m.y / lm * r / half.sin())
+        let s = xy(b.x + ua.x * t - o.x, b.y + ua.y * t - o.y)
+        let sweep = place.PI - 2.0 * half
+        let way: f32 = if ua.x * uc.y - ua.y * uc.x > 0.0 { -1.0 } else { 1.0 }
+        let k = std.num.max((sweep / 0.28).ceil().to_u64(), 2)
+        for j in 0..=k { let q = spin(s, way * sweep * place.num(j) / place.num(k)); out.push(xy(o.x + q.x, o.y + q.y)) }
+    }
+    if closed { out.push(out[0]) }
+    out
+}
+fn turn(mut s: place.Solid, p: [place.Vec3], closed: bool, around: u64, mat: u32) { s.join(place.lathe(round_line(p, closed), around, mat), place.Put {}) }
+fn in_hex(q: place.V2, r: f32, turned: f32) -> f32 {
+    let p = spin(q, turned)
+    place.least(r * 0.866 - place.most(p.x.abs(), place.most((p.x * 0.5 + p.y * 0.866).abs(), (p.x * 0.5 - p.y * 0.866).abs())), r * 0.985 - hypot(p))
+}
+/// A six-sided head with a turned chamfer, standing at `at`.
+fn hex(mut s: place.Solid, at: place.Vec3, r: f32, tall: f32, turned: f32, mat: u32) {
+    let e = Edge { r: r * 0.08, c: r * 0.10, k: 12.0, deep: tall }
+    let n = field(r * 1.2, r * 0.6)
+    let lip = e.marks()[3]
+    n.cut(e.few(), { p => in_hex(p, r, turned) - lip })
+    n.keep({ p => in_hex(p, r, turned) })
+    let one = place.new_solid()
+    n.raise(mut one, { _ => mat }, { p => tall - e.drop(lip - in_hex(p, r, turned)) })
+    s.join(one, place.Put { at })
+}
+
+// ---------- letters
+
+/// Strokes on a field 4 wide and 6 high: two figures a point, a space lifts the pen.
+fn glyph(c: u8) -> str {
+    match c {
+        'A' => "002640 1232"
+        'D' => "00062644422000"
+        'E' => "46060040 0333"
+        'G' => "45361605011030414323"
+        'K' => "0006 4603 1440"
+        'O' => "103041453616050110"
+        'P' => "00063645443303"
+        'R' => "00063645443303 2340"
+        'S' => "453616050413334241301001"
+        'T' => "0646 2620"
+        'V' => "062046"
+        'X' => "0046 0640"
+        '0' => "103041453616050110"
+        '1' => "152620"
+        '2' => "05163645440040"
+        '3' => "0516364544334241301001 1333"
+        '4' => "30360242"
+        '5' => "460604344341301001"
+        '6' => "36160501103041423303"
+        '7' => "064610"
+        '8' => "133344453616050413 1302011030414233"
+        '9' => "10304145361605041343"
+        '/' => "0046"
+        _ => ""
+    }
+}
+/// A line of writing, strokes ready; x from its middle, letters 1 high.
+struct Words { lines: Vec<(place.V2, place.V2)>, half: f32 }
+fn words(t: str) -> Words {
+    let w = Words { lines: [], half: 0.0 }
+    let n = t.len()
+    let step: f32 = 0.98
+    w.half = (place.num(n) * step - 0.31) * 0.5
+    for i in 0..n {
+        let g = glyph(t.byte(i))
+        let k: u64 = 0
+        let pen = false
+        let last = xy(0.0, 0.0)
+        while k + 1 < g.len() {
+            if g.byte(k) == ' ' { pen = false; k += 1; continue }
+            let p = xy((g.byte(k) - '0').to_f32() / 6.0 + place.num(i) * step - w.half, (g.byte(k + 1) - '0').to_f32() / 6.0)
+            if pen { w.lines.push((last, p)) }
+            last = p
+            pen = true
+            k += 2
+        }
+    }
+    w
+}
+fn Words.far(w: Words, x: f32, y: f32) -> f32 {
+    let best: f32 = 9.0
+    for l in w.lines { if x > place.least(l.0.x, l.1.x) - best && x < place.most(l.0.x, l.1.x) + best { best = place.least(best, place.to_line(x, y, l.0, l.1).0) } }
+    best
+}
+
+/// Above 0 in the strokes, `heavy` half wide (in letter heights): middle of the line at `o`, `by` turns metres into letter heights.
+fn Words.ink(w: Words, p: place.V2, o: place.V2, by: place.V2, heavy: f32) -> f32 { (heavy - w.far((p.x - o.x) * by.x, (p.y - o.y) * by.y + 0.5)) / by.y.abs() }
+
+// ---------- tyre
+
+/// The tyre's outline by its length from the middle of the tread, + towards the outside.
+struct Section { p: Vec<place.V2>, n: Vec<place.V2>, ds: f32, half: f32 }
+fn section(pts: [place.V2]) -> Section {
+    let c = place.curve2(pts, 3000)
+    let far: Vec<f32> = [0.0]
+    for i in 1..c.len() { far.push(far[i - 1] + place.v2_far(c[i], c[i - 1])) }
+    let all = far[c.len() - 1]
+    let m: u64 = 800
+    let s = Section { p: [], n: [], ds: all / place.num(m), half: all * 0.5 }
+    let j: u64 = 0
+    for i in 0..=m {
+        let want = all * place.num(i) / place.num(m)
+        while j + 2 < c.len() && far[j + 1] < want { j += 1 }
+        let t = place.sat((want - far[j]) / place.most(far[j + 1] - far[j], 1e-9))
+        s.p.push(xy(place.mix(c[j].x, c[j + 1].x, t), place.mix(c[j].y, c[j + 1].y, t)))
+    }
+    for i in 0..=m {
+        let a = s.p[if i > 1 { i - 2 } else { 0 }]
+        let b = s.p[std.num.min(i + 2, m)]
+        let l = place.v2_far(a, b)
+        s.n.push(xy((b.y - a.y) / l, (a.x - b.x) / l))
+    }
+    s
+}
+fn Section.of(s: Section, v: f32) -> (place.V2, place.V2) {
+    let t = place.clamp((v + s.half) / s.ds, 0.0, place.num(s.p.len() - 1) - 0.001)
+    let i = t.to_u64()
+    let f = t - place.num(i)
+    (xy(place.mix(s.p[i].x, s.p[i + 1].x, f), place.mix(s.p[i].y, s.p[i + 1].y, f)), xy(place.mix(s.n[i].x, s.n[i + 1].x, f), place.mix(s.n[i].y, s.n[i + 1].y, f)))
+}
+/// Where the outside (or inside, `way` -1) of the tyre has this radius.
+fn Section.at_radius(s: Section, r: f32, way: f32) -> f32 {
+    let v: f32 = 0.0
+    while v < s.half && s.of(v * way).0.x > r { v += 0.0005 }
+    v * way
+}
+/// A sheet of (length round the tread in metres, length along the section), raised by `h`. `r` turns metres into an angle.
+fn Section.wrap(c: Section, s: Sheet, mut out: place.Solid, mat: u32, r: f32, h: place.V2 -> f32) {
+    let e: f32 = 0.00005
+    s.lift(mut out, { _ => mat }, { p =>
+        let q = c.of(p.y)
+        let a = p.x / r
+        let k = h(p)
+        let gu = (h(xy(p.x + e, p.y)) - h(xy(p.x - e, p.y))) / (2.0 * e) * r / q.0.x
+        let gv = (h(xy(p.x, p.y + e)) - h(xy(p.x, p.y - e))) / (2.0 * e)
+        let w = q.0.x + q.1.x * k
+        // tangent along the section: (-n.y, n.x) in (radius, height)
+        let nr = q.1.x + gv * q.1.y
+        let nz = q.1.y - gv * q.1.x
+        (xyz(w * a.cos(), w * a.sin(), q.0.y + q.1.y * k), place.norm(xyz(nr * a.cos() + gu * a.sin(), nr * a.sin() - gu * a.cos(), nz)))
+    })
+}
+/// A groove `a` half wide with steep walls `w` wide: 1 in it, 0 outside.
+fn slot(d: f32, a: f32, w: f32) -> f32 { place.sat((a + w * 0.5 - d.abs()) / w) }
+
+fn tyre(s: WheelSize, m: WheelStuffs, rr: f32, hb: f32, mirror: bool) -> place.Solid {
+    let out = place.new_solid()
+    let r = s.r
+    let h = s.width * 0.5
+    let side = r - rr
+    let rough = s.tread > 0.5
+    let sh: f32 = if rough { 0.90 } else { 0.84 }
+    let front = [xy(r, 0.0), xy(r - 0.0008, h * 0.42), xy(r - 0.0035, h * sh * 0.88), xy(r - 0.010, h * (sh + 0.07)), xy(r - 0.010 - side * 0.20, h * 1.0), xy(rr + side * 0.44, h * 1.045), xy(rr + 0.021, hb + 0.0085), xy(rr + 0.010, hb + 0.0035), xy(rr + 0.0020, hb - 0.0035), xy(rr - 0.006, hb - 0.006)]
+    let pts: Vec<place.V2> = []
+    for i in 0..9 { let q = front[9 - i]; pts.push(xy(q.x, -q.y)) }
+    for q in front { pts.push(q) }
+    let c = section(pts)
+    if s.fine >= 2.0 {
+        // Follow the same carcass and retain the four channels. No individual blocks or lettering.
+        let rows: Vec<f32> = []
+        for i in 0..=14 { rows.push(place.mix(-c.half, -h * 0.72, place.num(i) / 14.0)) }
+        for k in MAIN {
+            let a = main_half(h)
+            for d in [-a - 0.001, -a + 0.001, a - 0.001, a + 0.001] { rows.push(k * h + d) }
+        }
+        for i in 0..=14 { rows.push(place.mix(h * 0.72, c.half, place.num(i) / 14.0)) }
+        let net = sheet(even(0.0, r * place.TAU, (384.0 / place.least(s.fine, 4.0)).to_u64()), rows)
+        c.wrap(net, mut out, m.tyre, r, { p =>
+            let depth: f32 = 0.0
+            for k in MAIN { depth = place.most(depth, slot(p.y - k * h, main_half(h), 0.0012)) }
+            -depth * 0.0072
+        })
+        return out
+    }
+    // tread, one pitch of it, repeated
+    let low = c.at_radius(r - (if rough { side * 0.48 } else { place.least(0.030, side * 0.36) }), 1.0)
+    let n: u64 = if rough { (r * place.TAU / 0.124).round().to_u64() * 2 } else { (r * place.TAU / 0.037).round().to_u64() }
+    let pitch = r * place.TAU / place.num(n)
+    let piece = place.new_solid()
+    let other = place.new_solid()
+    if rough {
+        for k in 0..2 {
+            let one = place.new_solid()
+            let short = k == 1
+            c.wrap(rough_sheet(pitch, low, h, short), mut one, m.tyre, r, { p => rough_height(p, pitch, low, h, short) })
+            if short { other = one } else { piece = one }
+        }
+    } else { c.wrap(road_sheet(pitch, low, h), mut piece, m.tyre, r, { p => road_height(p, pitch, low, h) }) }
+    for i in 0..n { out.join(if rough && i % 2 == 1 { other } else { piece }, place.Put { turn: xyz(0.0, 0.0, 360.0 * place.num(i) / place.num(n)) }) }
+    let centre = c.of(0.0).0.x
+    for i in 0..out.pos.len() { let q = out.pos[i]; let d = centre - hypot(xy(q.x, q.y)); let k = if q.z.abs() > h * 0.90 { 1.0 } else { 1.5 - 1.15 * place.step(0.0015, 0.0055, d - place.most(0.0, q.z.abs() / h - 0.5) * 0.012) }; out.tint[i] = xyz(k, k * 0.985, k * 0.96) }
+    // side walls: fine steps near the bead and the shoulder, writing between them
+    let guard_at = c.at_radius(rr + 0.0135, 1.0)
+    let big = place.clamp(side * 0.23, 0.012, 0.030)
+    let small = place.clamp(side * 0.075, 0.0052, 0.009)
+    let mid = c.at_radius(rr + side * (if rough { 0.335 } else { 0.475 }), 1.0)
+    let lowt = c.at_radius(rr + 0.020 + small, 1.0)
+    let edge = place.least(big * 0.5 + 0.004, mid - low - 0.002)
+    for way in [1.0f32, -1.0] {
+        let rows: Vec<f32> = [low - 0.003]
+        let v = low + 0.0003
+        let stop = c.half - 0.0005
+        while v < stop { rows.push(v); v += if (v - mid).abs() < edge || v > c.half - 0.006 { 0.004 } else if v < mid { if rough { 0.0010 } else { 0.0007 } } else { if rough { 0.0022 } else { 0.0012 } } }
+        rows.push(c.half)
+        if way < 0.0 { rows = []; for i in 0..26 { rows.push(-c.half + (c.half - low + 0.003) * place.num(i) / 25.0) } }
+        let net = sheet(even(0.0, place.TAU * r, 224), rows)
+        c.wrap(net, mut out, m.tyre, r, { p =>
+            let v = p.y.abs()
+            let dip: f32 = place.step(low + 0.0012, low - 0.0012, v) * -0.0012
+            if way < 0.0 { return dip }
+            // a raised ring on each side of the writing, fine ribs next to the shoulder, a step by the bead
+            let ring = 0.0007 * slot(v - mid + edge + 0.0012, 0.0010, 0.0006) + 0.0006 * slot(v - mid - edge - 0.0012, 0.0008, 0.0006)
+            let a = v - low - 0.0022
+            let b = mid - edge - 0.004 - v
+            let fine = if a > 0.0 && b > 0.0 { 0.00035 * (0.5 - 0.5 * (a / 0.0026 * place.TAU).cos()) * place.sat(b / 0.001) } else { 0.0 }
+            let guard = 0.0016 * place.bell(v - guard_at, 0.0042)
+            dip + ring + fine + guard
+        })
+    }
+    // writing, standing on the wall: each line its own small net
+    let inch = (rr * 2.0 - 0.030) / 0.0254
+    let size = "${(s.width * 100.0 - 0.5).round().to_u64() * 10 + 5}/${((side + 0.008) / s.width * 20.0).round().to_u64() * 5} R${inch.round().to_u64()}"
+    let lines: [(str, f32, f32, f32); 8] = [("TARVOK", 90.0, mid, big), (if rough { "TERRA X" } else { "GT SPORT" }, 205.0, mid, big * 0.62), ("TARVOK", 270.0, mid, big), (size.clone(), 335.0, mid, big * 0.62), (size.clone(), 25.0, lowt, small), ("TARVOK", 150.0, lowt, small), (size.clone(), 205.0, lowt, small), ("TARVOK", 330.0, lowt, small)]
+    for l in lines {
+        let w = words(l.0)
+        let tall = l.3
+        let rad = c.of(l.2).0.x
+        let heavy: f32 = if tall > 0.010 { 0.105 } else { 0.085 }
+        let ramp = place.least(0.0004, tall * 0.05)
+        let e = Edge { r: ramp * 0.5, c: 0.0, k: 5.0, deep: 0.00085 + tall * 0.008 }
+        let cell = heavy * tall * 0.95
+        let wide = (w.half + 0.2) * tall
+        let mid_u = place.deg(l.1) * r
+        let k = r / rad
+        let net = sheet(even(mid_u - wide * k, mid_u + wide * k, (wide * 2.0 / cell).to_u64()), even(l.2 - tall * 0.62, l.2 + tall * 0.62, (tall * 1.24 / cell).to_u64()))
+        let q = e.few()
+        let sx = (if mirror { 1.0f32 } else { -1.0f32 }) / k / tall
+        let o = xy(mid_u, l.2)
+        let by = xy(sx, -1.0 / tall)
+        net.cut(q, { p => w.ink(p, o, by, heavy) })
+        net.keep({ p => w.ink(p, o, by, heavy) - q[2] })
+        let a = out.pos.len()
+        c.wrap(net, mut out, m.tyre, r, { p => e.deep - 0.00005 - e.drop(-w.ink(p, o, by, heavy)) })
+        for i in a..out.pos.len() { out.tint[i] = xyz(1.35, 1.35, 1.35) }
+    }
+    out
+}
+
+/// Columns that catch a groove at `c`, `a` half wide with walls `w`.
+fn lines_of(c: f32, a: f32, w: f32) -> [f32; 6] { [c - a - w, c - a - w * 0.5, c - a + w * 0.55, c + a - w * 0.55, c + a + w * 0.5, c + a + w] }
+const MAIN: [f32; 4] = [-0.60, -0.21, 0.21, 0.60]
+/// Half a main groove, wider on a wide tyre.
+fn main_half(h: f32) -> f32 { place.clamp(h * 0.040, 0.0042, 0.0062) }
+fn slant(v: f32, h: f32) -> f32 { let x = v.abs() / h; 0.34 * h * x * x.sqrt() }
+fn road_sheet(pitch: f32, low: f32, h: f32) -> Sheet {
+    let xs: Vec<f32> = [0.0]
+    for q in lines_of(pitch * 0.25, 0.0016, 0.0008) { xs.push(q) }
+    xs.push(pitch * 0.5)
+    for q in lines_of(pitch * 0.75, 0.0006, 0.0005) { xs.push(q) }
+    xs.push(pitch)
+    let ys: Vec<f32> = [-low]
+    for i in 1..6 { ys.push(-low + (low - h * 0.66) * place.num(i) / 6.0) }
+    for k in 0..4 {
+        for q in lines_of(MAIN[k] * h, main_half(h), 0.0012) { ys.push(q) }
+        if k < 3 { ys.push((MAIN[k] * 0.72 + MAIN[k + 1] * 0.28) * h); ys.push((MAIN[k] * 0.35 + MAIN[k + 1] * 0.65) * h) }
+    }
+    for i in 1..6 { ys.push(h * 0.66 + (low - h * 0.66) * place.num(i) / 6.0) }
+    ys.push(low)
+    let s = sheet(xs, ys)
+    for i in 0..s.at.len() { let p = s.at[i]; s.at[i] = xy(p.x + slant(p.y, h), p.y) }
+    s
+}
+fn road_height(p: place.V2, pitch: f32, low: f32, h: f32) -> f32 {
+    let main: f32 = 0.0
+    for k in MAIN { main = place.most(main, slot(p.y - k * h, main_half(h), 0.0012)) }
+    let t = (p.x - slant(p.y, h)) / pitch
+    let x = (t - t.floor()) * pitch
+    let v = p.y.abs() / h
+    let outer = place.step(0.58, 0.62, v) * place.step(low - 0.002, low - 0.010, p.y.abs())
+    let inner = place.step(0.30, 0.48, v) * place.step(0.62, 0.58, v)
+    let centre = place.step(0.19, 0.10, v) * 0.0
+    let wide = slot(x - pitch * 0.25, 0.0016, 0.0008) * (outer * 0.0055 + inner * 0.0042 + centre)
+    let thin = slot(x - pitch * 0.75, 0.0006, 0.0005) * (outer * 0.0035 + inner * 0.0030)
+    -place.most(main * 0.0072, place.most(wide, thin))
+}
+
+const ROUGH: Edge = Edge { r: 0.0011, c: 0.0, k: 5.0, deep: 0.0110 }
+fn rough_blocks(p: place.V2, pitch: f32, low: f32, h: f32, short: bool) -> f32 {
+    // (place round, place across, half long, half wide, lean), in shares of the pitch and of half the width
+    let lug = (low / h - 0.47) * 0.5 - (if short { 0.055 } else { 0.0 })
+    let list: [(f32, f32, f32, f32, f32); 4] = [(0.25, -0.215, 0.385, 0.140, 0.42), (0.75, 0.215, 0.385, 0.140, 0.42), (0.02, -0.47 - lug, 0.375, lug, -0.20), (0.52, 0.47 + lug, 0.375, lug, -0.20)]
+    let best: f32 = -9.0
+    for k in 0..4 {
+        let b = list[k]
+        let y = p.y - b.1 * h
+        let t = (p.x - b.4 * y * (if k > 1 { if y > 0.0 { 1.0 } else { -1.0 } } else { 1.0 }) * (if k == 3 { -1.0 } else { 1.0 })) / pitch - b.0
+        let x = (t - t.round()) * pitch
+        // a step in the block's side, so that neighbours lock into each other
+        let jog = (if x > 0.0 { 1.0 } else { -1.0 }) * (if k == 0 || k == 3 { 1.0 } else { -1.0 }) * place.step(-0.004, 0.004, y) * (if k < 2 { 0.0045 } else { 0.0 })
+        let wide = b.3 * h + (if k < 2 { 0.055 * h * place.step(-0.002, 0.004, (if k == 0 { x } else { -x })) } else { 0.0 })
+        best = place.most(best, place.in_box(x, y, 0.0, 0.0, b.2 * pitch + jog * 0.5, wide, 0.003))
+    }
+    best
+}
+fn rough_sipe(p: place.V2, pitch: f32, h: f32) -> f32 {
+    let w = 0.0022 * (p.y / h * 22.0).sin()
+    ((p.x - w - 0.10 * p.y) / pitch * place.TAU).sin() * pitch / place.TAU
+}
+fn rough_sheet(pitch: f32, low: f32, h: f32, short: bool) -> Sheet {
+    let s = sheet(even(0.0, pitch, 5), even(-low, low, (low * 2.0 / 0.0120).to_u64()))
+    let q = ROUGH.levels()
+    s.cut([q[0], q[3], q[4]], { p => rough_blocks(p, pitch, low, h, short) })
+    s.cut([-0.0010, 0.0, 0.0010], { p => rough_sipe(p, pitch, h) })
+    s
+}
+fn rough_height(p: place.V2, pitch: f32, low: f32, h: f32, short: bool) -> f32 {
+    let d = rough_blocks(p, pitch, low, h, short)
+    let v = p.y.abs()
+    // the lugs grow flatter down the side wall
+    let much = place.mix(1.0, 0.42, place.step(h * 0.98, low, v))
+    let sipe = place.sat(1.0 - rough_sipe(p, pitch, h).abs() / 0.0010) * place.step(0.0030, 0.0060, d) * 0.004 * place.step(h * 1.05, h * 0.95, v)
+    -ROUGH.drop(-d) * much - sipe + (1.0 - much) * ROUGH.deep * 0.75
+}
+
+// ---------- rim
+
+const STYLES: u64 = 9
+struct Face { style: u64, n: f32, rr: f32, hub: f32, lugs: f32, pcd: f32, set: f32, dish: f32, top: f32, edge: Edge, fat: f32 }
+fn face(s: WheelSize, rr: f32, hb: f32) -> Face {
+    let style = s.style % STYLES
+    let n = place.num(std.num.clamp(s.spokes, 5, 10))
+    let sets: [f32; 9] = [0.014, 0.013, 0.011, 0.020, 0.030, 0.024, 0.011, 0.041, 0.022]
+    let dishes: [f32; 9] = [1.0, 0.72, 0.68, 0.95, 0.62, 0.18, 0.0, 0.36, 0.0]
+    let chamfers: [f32; 9] = [0.0022, 0.0018, 0.0026, 0.0030, 0.0014, 0.0026, 0.0007, 0.0007, 0.0004]
+    let powers: [f32; 9] = [0.55, 0.45, 0.6, 0.6, 0.45, 0.9, 0.6, 0.3, 0.5]
+    let set = sets[style]
+    let dish = place.clamp(s.width * 0.19, 0.030, 0.058) * dishes[style]
+    Face { style, n, rr, hub: if style == 3 { 0.088 } else { 0.077 }, lugs: if style == 3 { 6.0 } else { 5.0 }, pcd: if style == 3 { 0.066 } else { 0.057 }, set, dish, top: hb - set, edge: Edge { r: 0.0013, c: chamfers[style], k: 9.0, deep: if style == 6 || style == 8 { 0.010 } else if style == 7 { 0.020 } else if style == 2 { 0.030 } else { 0.034 } }, fat: rr / 0.27 * place.powf(5.0 / n, powers[style]) }
+}
+/// Half a spoke's width less the way to its middle line: wide at the hub, slim, wide again at the rim.
+fn limb(p: place.V2, a: place.V2, b: place.V2, wa: f32, wm: f32, wb: f32) -> f32 {
+    let q = place.to_line(p.x, p.y, a, b)
+    let t = q.1
+    let w = wm + (wa - wm) * (1.0 - t) * (1.0 - t) * place.step(0.75, 0.0, t) + (wb - wm) * t * t * place.step(0.25, 1.0, t)
+    w - q.0
+}
+fn polar(r: f32, a: f32) -> place.V2 { xy(r * a.cos(), r * a.sin()) }
+/// Fold the angle onto one spoke, slot or ventilation hole.
+fn sector(a: f32, n: f32) -> f32 {
+    let step = place.TAU / n
+    a - (a / step).round() * step
+}
+fn Face.pattern(f: Face, q: f32, a: f32) -> f32 {
+    let r = f.rr
+    if f.style == 5 {
+        let g = polar(q, sector(a, f.n))
+        let wide = place.mix(0.047, 0.029, place.sat((g.x - f.hub) / (r - f.hub - 0.025))) * f.fat
+        return blend(blend(wide - g.y.abs(), f.hub - q, 0.026), q - r + 0.031, 0.026)
+    }
+    if f.style == 6 {
+        let t = (q - r * 0.78) / r
+        let d = sector(a - t * 0.78, f.n + 15.0)
+        return -place.in_box(t * r, d * q, 0.0, 0.0, r * 0.095, r * 0.041, r * 0.028)
+    }
+    if f.style == 7 {
+        // Opposite sweeps intersect in a diamond lattice. The lands widen at the hub and bolt shelf.
+        let angle = (q - f.hub) / r * 1.25
+        let left = sector(a - angle, f.n + 9.0).abs()
+        let right = sector(a + angle, f.n + 9.0).abs()
+        let web = 0.0048 * f.fat - place.least(left, right) * q * 0.80
+        return blend(blend(web, f.hub - q, 0.010), q - r + 0.040, 0.011)
+    }
+    let g = polar(q, sector(a, f.n + 6.0))
+    hypot(xy(g.x - r * 0.756, g.y * 0.85)) - r * 0.096
+}
+/// Above 0 in the metal.
+fn Face.metal(f: Face, p: place.V2) -> f32 {
+    let q = hypot(p)
+    let part = place.TAU / f.n
+    let a = place.atan2f(p.y, p.x)
+    if f.style >= 5 { return f.pattern(q, a) }
+    let near = (a / part).round()
+    let best: f32 = -9.0
+    let w = f.fat
+    for k in 0..3 {
+        let g = spin(p, -(near + place.num(k) - 1.0) * part)
+        if g.x < -0.02 { continue }
+        let d: f32 = match f.style {
+            0 => {
+                let y = xy(g.x, g.y.abs())
+                limb(y, xy(0.050, 0.015), xy(f.rr - 0.025, 0.040 * w + 0.010), 0.0160 * w, 0.0074 * w, 0.0150 * w)
+            }
+            1 => {
+                let y = xy(g.x, g.y.abs())
+                let fork = f.rr * 0.50
+                blend(limb(y, xy(0.05, 0.0), xy(fork, 0.0), 0.021 * w, 0.0125 * w, 0.0135 * w), limb(y, xy(fork - 0.012, 0.0022), polar(f.rr - 0.022, part * 0.235), 0.0095 * w, 0.0080 * w, 0.0145 * w), 0.016)
+            }
+            2 => { let t = place.sat((g.x - 0.04) / (f.rr - 0.06)); (0.0270 * w + 0.0270 * w * t * t - g.y.abs()) * 0.98 }
+            3 => limb(g, xy(0.05, 0.0), xy(f.rr - 0.02, 0.0), 0.040 * w, 0.0215 * w, 0.044 * w)
+            _ => place.most(limb(g, polar(0.062, part * -0.5), polar(f.rr - 0.02, part * 0.5), 0.0095 * w, 0.0064 * w, 0.0115 * w), limb(g, polar(0.062, part * 0.5), polar(f.rr - 0.02, part * -0.5), 0.0095 * w, 0.0064 * w, 0.0115 * w))
+        }
+        best = if k == 0 { d } else { blend(best, d, if f.style == 4 { 0.009 } else { 0.014 }) }
+    }
+    best = blend(best, f.hub - q, 0.020)
+    blend(best, q - (f.rr - (if f.style == 3 { 0.040 } else if f.style == 0 { 0.0290 } else { 0.0325 })), if f.style == 2 { 0.020 } else { 0.016 }) - 0.001
+}
+/// The thin dark spokes set back between the blades.
+fn Face.helper(f: Face, p: place.V2) -> f32 {
+    let part = place.TAU / f.n
+    let g = spin(p, -((place.atan2f(p.y, p.x) / part - 0.5).round() + 0.5) * part)
+    blend(limb(xy(g.x, g.y.abs()), xy(0.055, 0.0), xy(f.rr - 0.018, 0.026 * f.fat), 0.016, 0.0052, 0.0110), hypot(p) - (f.rr - 0.031), 0.014)
+}
+/// Above 0 in the pockets let into the face.
+fn Face.pocket(f: Face, p: place.V2) -> f32 {
+    if (f.style != 2 && f.style != 3) || f.rr < 0.19 { return -1.0 }
+    let part = place.TAU / f.n
+    let g = spin(p, -(place.atan2f(p.y, p.x) / part).round() * part)
+    if f.style == 2 {
+        // a long wedge with round corners
+        let a = f.rr * 0.47
+        let b = f.rr - 0.050
+        let k: f32 = 0.0060
+        let y = g.y.abs() + k
+        let wide = place.mix(0.0045, 0.0230, (g.x - a) / (b - a)) * f.fat + k
+        let ox = place.most(g.x - b + k, 0.0)
+        let oy = place.most((y - wide) * 0.98 + k, 0.0)
+        place.least(k - (ox * ox + oy * oy).sqrt() - place.least(place.most(g.x - b + k, (y - wide) * 0.98 + k), 0.0), g.x - a)
+    } else { limb(g, xy(f.hub + 0.020, 0.0), xy(f.rr - 0.056, 0.0), 0.0085 * f.fat, 0.0080 * f.fat, 0.0150 * f.fat) }
+}
+fn Face.lug(f: Face, p: place.V2) -> f32 {
+    let part = place.TAU / f.lugs
+    let a = place.atan2f(p.y, p.x) - part * 0.5
+    let g = spin(p, -((a / part).round() + 0.5) * part)
+    hypot(xy(g.x - f.pcd, g.y))
+}
+/// The face as it was turned, before spokes, bores and pockets were cut.
+fn Face.base(f: Face, q: f32) -> f32 {
+    if f.style == 6 { return f.top + 0.014 * (1.0 - q * q / (f.rr * f.rr)) }
+    if f.style == 8 {
+        let x = q / f.rr
+        return f.top + 0.011 * place.bell(x - 0.52, 0.13) - 0.012 * place.bell(x - 0.82, 0.11)
+    }
+    let t = place.most((q - f.hub * 0.80) / (f.rr - 0.02 - f.hub * 0.80), 0.0)
+    f.top - f.dish * (1.0 - (if f.style == 2 { t * t * (1.6 - 0.6 * t) } else { t * t * (1.25 - 0.25 * t) }))
+}
+const BORE: Edge = Edge { r: 0.0008, c: 0.0008, k: 5.0, deep: 0.017 }
+const CAP: f32 = 0.0315
+fn Face.z(f: Face, p: place.V2) -> f32 {
+    let q = hypot(p)
+    let d = f.metal(p)
+    let z = f.base(q)
+    // a little round across the spoke, so that light travels over it
+    if f.style != 2 { let c = place.sat(1.0 - d / f.crown()); z -= 0.14 * f.crown() * c * c * c }
+    if f.style == 6 || f.style == 8 { return z - f.edge.drop(-d) }
+    let pit = f.pocket(p)
+    let low = Edge { r: 0.0009, c: 0.0006, k: 4.0, deep: if f.style == 2 { 0.011 } else { 0.009 } }
+    let sunk = low.drop(pit)
+    sunk = place.most(sunk, BORE.drop(f.bore() - f.lug(p)))
+    sunk = place.most(sunk, CAPHOLE.drop(CAP + 0.0022 - q))
+    z - place.most(f.edge.drop(-d), sunk)
+}
+const CAPHOLE: Edge = Edge { r: 0.0007, c: 0.0005, k: 6.0, deep: 0.008 }
+/// How far in from the edge a spoke is rounded: always less than half its slimmest width.
+fn Face.crown(f: Face) -> f32 { let w: [f32; 9] = [0.0060, 0.0062, 0.0, 0.0120, 0.0046, 0.0020, 0.003, 0.0032, 0.006]; w[f.style] * f.fat }
+fn Face.bore(f: Face) -> f32 { if f.style == 3 { 0.0160 } else { 0.0148 } }
+
+fn rim(s: WheelSize, m: WheelStuffs, rr: f32, hb: f32, f: Face) -> place.Solid {
+    let out = place.new_solid()
+    // flange, ledge, deep barrel, back flange
+    turn(mut out, [xyz(rr, -hb - 0.004, 0.002), xyz(rr, -hb + 0.003, 0.002), xyz(rr - 0.013, -hb + 0.009, 0.004), xyz(rr - 0.015, hb - 0.010, 0.004), xyz(rr - 0.001, hb - 0.005, 0.0015), xyz(rr - 0.0005, hb + 0.0030, 0.0022), xyz(rr - 0.0075, hb + 0.0036, 0.0026), xyz(rr - 0.0105, hb - 0.004, 0.003), xyz(rr - 0.0190, hb - 0.0085, 0.003), xyz(rr - 0.0215, hb - f.set - 0.025, 0.006), xyz(rr - 0.030, hb * 0.1, 0.02), xyz(rr - 0.030, -hb + 0.030, 0.01), xyz(rr - 0.014, -hb + 0.006, 0.004), xyz(rr - 0.010, -hb - 0.004, 0.002)], true, 208, if f.style == 5 || f.style == 7 { m.chrome } else { m.rim })
+    let ro = rr - 0.0168
+    let grain = place.clamp(s.fine, 1.0, 4.0)
+    let net = field(ro + 0.001, place.least(0.0042 * grain, if f.style == 7 { 0.005 } else { 0.010 }))
+    let e = f.edge.levels()
+    let q = BORE.levels()
+    let c = CAPHOLE.levels()
+    net.cut([ro], { p => hypot(p) })
+    if grain >= 2.0 { net.cut(f.edge.few(), { p => f.metal(p) }) } else { net.cut(e, { p => f.metal(p) }) }
+    net.keep({ p => place.least(f.metal(p) - e[4], ro - hypot(p)) })
+    if f.style == 2 { net.cut([rr - 0.0300], { p => hypot(p) }) } else if grain < 2.0 { net.cut([f.crown() * 0.4, f.crown()], { p => f.metal(p) }) }
+    let b = f.bore()
+    if f.style != 6 && f.style != 8 {
+        net.cut([b, b + q[1], b + q[2], b + q[3], b + q[4]], { p => f.lug(p) })
+        net.cut([CAP + 0.0022, CAP + 0.0022 + c[1], CAP + 0.0022 + c[2], CAP + 0.0022 + c[3], CAP + 0.0022 + c[4], CAP + 0.0019 + c[4]], { p => hypot(p) })
+    }
+    let low = Edge { r: 0.0009, c: 0.0006, k: 4.0, deep: if f.style == 2 { 0.011 } else { 0.009 } }
+    let w = low.marks()
+    if f.style == 2 || f.style == 3 { net.cut([0.0, w[0], w[1], w[2], w[3] - 0.0002, w[3] + 0.0003], { p => f.pocket(p) }) }
+    let back = e[2]
+    net.raise(mut out, { p =>
+        if f.style == 3 || f.style == 8 || (f.style >= 5 && f.metal(p) < back) { m.rim_dark } else if f.style != 2 { m.rim } else if f.metal(p) < back || f.pocket(p) > w[1] || hypot(p) > rr - 0.0300 { m.rim_dark } else { m.rim }
+    }, { p => f.z(p) })
+    // the blades' dark helpers, set back between them
+    if f.style == 2 {
+        let h = Edge { r: 0.0010, c: 0.0010, k: 8.0, deep: 0.020 }
+        let k = h.levels()
+        let more = field(ro + 0.001, place.least(0.0050 * grain, 0.009))
+        more.cut([ro], { p => hypot(p) })
+        more.cut(k, { p => f.helper(p) })
+        more.keep({ p => place.least(place.least(f.helper(p) - k[4], ro - hypot(p)), hypot(p) - 0.058) })
+        more.raise(mut out, { _ => m.rim_dark }, { p => f.base(hypot(p)) - 0.015 - h.drop(-f.helper(p)) })
+    }
+    if f.style == 7 { mesh_lip(mut out, m, f) }
+    if f.style == 6 || f.style == 8 { hub_cover(mut out, m, f); return out }
+    // nuts in their bores
+    let zl = f.base(f.pcd) - BORE.deep
+    for i in 0..f.lugs.to_u64() {
+        let a = (place.num(i) + 0.5) / f.lugs * place.TAU
+        let at = polar(f.pcd, a)
+        let one = place.new_solid()
+        turn(mut one, [xyz(0.0110, -0.002, 0.0), xyz(0.0108, 0.0022, 0.0008), xyz(0.0085, 0.0034, 0.0), xyz(0.0060, 0.0034, 0.0)], false, 28, m.chrome)
+        let extra: f32 = if f.style == 5 { 0.007 } else { 0.0 }
+        hex(mut one, xyz(0.0, 0.0, 0.0028), 0.0098, 0.0092 + extra, a * 3.0, m.chrome)
+        turn(mut one, [xyz(0.0076, 0.0110 + extra, 0.0), xyz(0.0074, 0.0145 + extra, 0.0022), xyz(0.0002, 0.0158 + extra, 0.0)], false, 28, m.chrome)
+        out.join(one, place.Put { at: xyz(at.x, at.y, zl) })
+    }
+    if f.style >= 5 { hub_cover(mut out, m, f); return out }
+    // centre cap: a rim, a dark field and a plain emblem
+    let zc = f.base(0.0)
+    turn(mut out, [xyz(CAP, zc - 0.0085, 0.0), xyz(CAP, zc + 0.0016, 0.0014), xyz(CAP - 0.0042, zc + 0.0022, 0.0012), xyz(CAP - 0.0052, zc + 0.0004, 0.0004), xyz(CAP - 0.0060, zc + 0.0004, 0.0)], false, 72, if f.style == 3 { m.rim_dark } else { m.rim })
+    turn(mut out, [xyz(CAP - 0.0055, zc + 0.0003, 0.0), xyz(CAP * 0.5, zc + 0.0011, 0.05), xyz(0.0002, zc + 0.0014, 0.0)], false, 60, m.black)
+    let me = Edge { r: 0.0004, c: 0.0, k: 4.0, deep: 0.0016 }
+    let mn = field(0.018, 0.0016)
+    let ml = me.few()
+    mn.cut(ml, { p => mark(p) })
+    mn.keep({ p => mark(p) - ml[2] })
+    mn.raise(mut out, { _ => m.chrome }, { p => zc + 0.0024 - me.drop(-mark(p)) })
+    // valve, leaning in from the barrel
+    let va = (if f.style == 2 { 0.27 } else { 0.5 }) / f.n * place.TAU
+    let vz = f.top - 0.018
+    let foot = xyz(rr - 0.021, 0.0, vz - 0.010)
+    let tip = xyz(rr - 0.040, 0.0, vz + 0.016)
+    let stem = place.new_solid()
+    stem.join(place.rod([foot, place.mix3(foot, tip, 0.35), place.mix3(foot, tip, 0.36), place.mix3(foot, tip, 0.62)], 20, true, m.black, { t => if t < 0.4 { 0.0052 } else { 0.0036 } }), place.Put {})
+    stem.join(place.rod([place.mix3(foot, tip, 0.60), place.mix3(foot, tip, 0.63), place.mix3(foot, tip, 0.96), tip], 20, true, m.chrome, { t => if t < 0.1 || t > 0.9 { 0.0034 } else { 0.0042 } }), place.Put {})
+    out.join(stem, place.Put { turn: xyz(0.0, 0.0, va * 57.29578) })
+    if f.style == 3 { bead_ring(mut out, m, rr, hb) }
+    out
+}
+fn hub_cover(mut out: place.Solid, m: WheelStuffs, f: Face) {
+    let steel = f.style == 8
+    let a = if steel { f.rr * 0.51 } else if f.style == 6 { f.rr * 0.27 } else { CAP }
+    let z = f.base(a)
+    let rise: f32 = if steel { 0.036 } else if f.style == 6 { 0.003 } else { 0.012 }
+    turn(mut out, [xyz(a + 0.0015, z - 0.008, 0.0), xyz(a + 0.0015, z + 0.001, 0.0007), xyz(a - 0.003, z + 0.001, 0.0)], false, 96, m.rim_dark)
+    let profile: Vec<place.Vec3> = [xyz(a, z - 0.008, 0.0), xyz(a, z + 0.003, 0.002), xyz(a * 0.94, z + 0.004, 0.0015)]
+    for i in 0..=16 {
+        let t = place.num(i) * 1.568 / 16.0
+        profile.push(xyz(a * 0.92 * t.cos(), z + 0.004 + rise * t.sin(), 0.0))
+    }
+    turn(mut out, profile, false, 112, if f.style == 6 { m.rim } else { m.chrome })
+}
+fn mesh_lip(mut out: place.Solid, m: WheelStuffs, f: Face) {
+    let r = f.rr
+    let z = f.top
+    turn(mut out, [xyz(r - 0.017, z + 0.034, 0.0), xyz(r - 0.022, z + 0.028, 0.002), xyz(r - 0.023, z + 0.012, 0.003), xyz(r - 0.026, z + 0.005, 0.002), xyz(r - 0.039, z + 0.005, 0.001), xyz(r - 0.040, z - 0.003, 0.0)], false, 192, m.chrome)
+    let bolt = place.new_solid()
+    turn(mut bolt, [xyz(0.0053, -0.001, 0.0), xyz(0.0053, 0.001, 0.0004), xyz(0.003, 0.001, 0.0)], false, 16, m.rim_dark)
+    hex(mut bolt, xyz(0.0, 0.0, 0.0008), 0.004, 0.004, 0.0, m.chrome)
+    for i in 0..32 {
+        let p = polar(r - 0.0325, place.num(i) * place.TAU / 32.0)
+        out.join(bolt, place.Put { at: xyz(p.x, p.y, z + 0.005) })
+    }
+}
+/// A plain emblem: two chevrons, one in the other.
+fn mark(p: place.V2) -> f32 {
+    let y = p.x.abs()
+    0.0017 - place.least(place.to_line(y, p.y, xy(0.0, -0.0115), xy(0.0125, 0.0095)).0, place.to_line(y, p.y, xy(0.0, 0.0010), xy(0.0043, 0.0082)).0)
+}
+/// A clamp ring over the flange with its bolts.
+fn bead_ring(mut out: place.Solid, m: WheelStuffs, rr: f32, hb: f32) {
+    let z = hb + 0.0035
+    turn(mut out, [xyz(rr + 0.0060, z - 0.006, 0.0), xyz(rr + 0.0060, z + 0.0050, 0.0022), xyz(rr + 0.0010, z + 0.0092, 0.0020), xyz(rr - 0.0170, z + 0.0092, 0.0022), xyz(rr - 0.0220, z + 0.0055, 0.0015), xyz(rr - 0.0225, z - 0.010, 0.0)], false, 208, m.rim)
+    let n: u64 = 24
+    for i in 0..n {
+        let a = (place.num(i) + 0.5) / place.num(n) * place.TAU
+        let p = polar(rr - 0.0080, a)
+        let one = place.new_solid()
+        turn(mut one, [xyz(0.0072, -0.001, 0.0), xyz(0.0070, 0.0013, 0.0004), xyz(0.0040, 0.0014, 0.0)], false, 24, m.chrome)
+        hex(mut one, xyz(0.0, 0.0, 0.0010), 0.0058, 0.0050, a * 7.0, m.chrome)
+        out.join(one, place.Put { at: xyz(p.x, p.y, z + 0.0092) })
+    }
+}
+
+// ---------- brakes
+
+/// How far to the middle of the nearest drilled hole; p is (radius, angle).
+fn drilled(p: place.V2, ri: f32, ro: f32, part: f32) -> f32 {
+    let best: f32 = 1.0
+    for k in 0..3 {
+        let t = (place.num(k) + 0.5) / 3.0
+        let c = xy(place.mix(ri + 0.006, ro - 0.006, t), part * (0.2 + 0.3 * place.num(k)))
+        best = place.least(best, hypot(xy(p.x - c.x, (p.y - c.y) * c.x)))
+    }
+    best
+}
+fn brakes(fine: f32, m: WheelStuffs, rr: f32, hb: f32, f: Face, mirror: bool) -> place.Solid {
+    let out = place.new_solid()
+    let ro = place.least(rr - 0.056, 0.205)
+    let ri = ro * 0.60
+    let back_hub = f.base(0.0) - f.edge.deep
+    let z = place.least(back_hub - 0.030, f.base(ro) - f.edge.deep - 0.036)       // the disc's outer face
+    let plate: f32 = 0.0095
+    let gap: f32 = 0.0110
+    if fine >= 2.0 {
+        turn(mut out, [xyz(ri, z - plate * 2.0 - gap, 0.0), xyz(ro, z - plate * 2.0 - gap, 0.001), xyz(ro, z, 0.001), xyz(ri, z, 0.0)], false, 96, m.disc)
+    } else {
+        // outer plate, drilled: one sector, repeated
+        let n: u64 = 36
+        let part = place.TAU / place.num(n)
+        let hr: f32 = 0.0030
+        let rings = even(ri, ro - 0.0012, ((ro - ri) / 0.0048).to_u64())
+        let net = sheet(rings, even(0.0, part, 7))
+        net.cut([hr + 0.0012], { p => drilled(p, ri, ro, part) })
+        net.keep({ p => drilled(p, ri, ro, part) - hr - 0.0012 })
+        let one = place.new_solid()
+        net.lift(mut one, { _ => m.disc }, { p =>
+            let q = polar(p.x, p.y)
+            (xyz(q.x, q.y, z), xyz(0.0, 0.0, 1.0))
+        })
+        // walls of the holes and the vanes behind them
+        for k in 0..3 {
+            let t = (place.num(k) + 0.5) / 3.0
+            let c = polar(place.mix(ri + 0.006, ro - 0.006, t), part * (0.2 + 0.3 * place.num(k)))
+            let w = place.lathe([xy(hr, z - plate), xy(hr, z - 0.0007), xy(hr + 0.0013, z + 0.00006)], 22, m.disc)
+            w.turn_out()
+            one.join(w, place.Put { at: xyz(c.x, c.y, 0.0) })
+        }
+        let va = polar(ri + 0.004, part * 0.9)
+        let vb = polar(ro - 0.004, part * 0.3)
+        one.join(place.sweep([xyz(va.x, va.y, z - plate - gap * 0.5), xyz(vb.x, vb.y, z - plate - gap * 0.5)], [xy(-0.0024, -gap * 0.52), xy(0.0024, -gap * 0.52), xy(0.0024, gap * 0.52), xy(-0.0024, gap * 0.52)], true, xyz(0.0, 0.0, 1.0), true, m.disc, { _ => xy(1.0, 1.0) }), place.Put {})
+        for i in 0..n { out.join(one, place.Put { turn: xyz(0.0, 0.0, 360.0 * place.num(i) / place.num(n)) }) }
+        turn(mut out, [xyz(ri, z - plate, 0.0), xyz(ro, z - plate, 0.0006), xyz(ro, z, 0.0009), xyz(ro - 0.0013, z, 0.0)], false, 160, m.disc)
+        turn(mut out, [xyz(ri, z - plate * 2.0 - gap, 0.0), xyz(ro, z - plate * 2.0 - gap, 0.0006), xyz(ro, z - plate - gap, 0.0009), xyz(ri, z - plate - gap, 0.0)], false, 160, m.disc)
+    }
+    // bell up to the hub, with its bolts
+    turn(mut out, [xyz(ri + 0.002, z - plate, 0.0), xyz(ri + 0.002, z - 0.0015, 0.0008), xyz(ri - 0.016, z - 0.0015, 0.0025), xyz(ri - 0.024, back_hub - 0.001, 0.004), xyz(0.030, back_hub - 0.001, 0.0), xyz(0.0002, back_hub - 0.001, 0.0)], false, 96, m.black)
+    for i in 0..10 { let p = polar(ri - 0.0075, (place.num(i) + 0.3) / 10.0 * place.TAU); hex(mut out, xyz(p.x, p.y, z - 0.002), 0.0058, 0.006, 0.4 * place.num(i), m.chrome) }
+    // backing plate and the dark well behind
+    let zb = place.most(z - 0.048, -hb + 0.030)
+    turn(mut out, [xyz(rr - 0.026, zb, 0.0), xyz(ro * 0.9, zb + 0.003, 0.01), xyz(0.0002, zb + 0.003, 0.0)], false, 96, m.black)
+    caliper(mut out, m, ro, ri, z, place.least(f.base(ro - 0.02) - f.edge.deep - 0.005, z + 0.052), mirror)
+    out
+}
+/// The caliper laid flat: x along the disc, y outwards.
+struct Caliper { hx: f32, hy: f32, top: f32, e: Edge }
+fn Caliper.body(c: Caliper, p: place.V2) -> f32 {
+    let b = place.in_box(p.x, p.y, 0.0, 0.0, c.hx, c.hy, 0.016)
+    // waisted between the pistons at the inner side, cut off at the ends
+    b = place.least(b, (c.hx * 1.16 - p.x.abs() - (p.y.abs() * 0.55)) * 0.87)
+    b - 0.0075 - 0.0035 * place.step(-c.hy * 0.2, -c.hy, p.y) * (0.5 - 0.5 * (p.x / c.hx * 3.0 * place.PI).cos())
+}
+fn Caliper.dome(c: Caliper, p: place.V2) -> f32 {
+    let rs: [f32; 3] = [c.hx * 0.20, c.hx * 0.165, c.hx * 0.145]
+    let cx: [f32; 3] = [-c.hx * 0.52, 0.0, c.hx * 0.49]
+    let b: f32 = -1.0
+    for k in 0..3 { b = place.most(b, rs[k] - hypot(xy(p.x - cx[k], p.y + c.hy * 0.25))) }
+    b
+}
+fn Caliper.high(c: Caliper, p: place.V2) -> f32 {
+    let d = c.dome(p)
+    let up = 0.0080 * place.step(-0.0035, 0.0035, d) - 0.0028 * place.step(0.0065, 0.0080, d)
+    // the back of the body falls away to the rim side
+    let fall = 0.010 * place.sat((p.y - c.hy * 0.62) / (c.hy * 0.5)) + 0.006 * place.sat((p.x.abs() - c.hx * 0.72) / (c.hx * 0.25))
+    c.top - 0.0060 + up - fall - c.e.drop(-c.body(p))
+}
+/// Fixed caliper over the disc: body, piston domes, bridge bolts, pads, name.
+fn caliper(mut out: place.Solid, m: WheelStuffs, ro: f32, ri: f32, z: f32, top: f32, mirror: bool) {
+    let mid = ro - 0.021
+    let tall = top - z
+    let hx = place.clamp(ro * 0.66, 0.088, 0.128)
+    let hy = place.least(0.039, (ro - ri) * 0.5 + 0.004)
+    let c = Caliper { hx, hy, top, e: Edge { r: 0.0035, c: 0.0030, k: 7.0, deep: tall + 0.030 } }
+    let e = c.e
+    let net = sheet(even(-hx, hx, (hx * 2.0 / 0.0042).to_u64()), even(-hy, hy, (hy * 2.0 / 0.0042).to_u64()))
+    let q = e.levels()
+    net.cut(q, { p => c.body(p) })
+    net.keep({ p => c.body(p) - q[4] })
+    net.cut([-0.0035, -0.0012, 0.0012, 0.0035, 0.0065, 0.0080], { p => c.dome(p) })
+    net.cut([hy * 0.62], { p => p.y })
+    net.cut([-hx * 0.72, hx * 0.72], { p => p.x })
+    let a0: f32 = 180.0
+    let flat = place.new_solid()
+    net.raise(mut flat, { _ => m.caliper }, { p => c.high(p) })
+    let le = Edge { r: 0.0002, c: 0.0, k: 4.0, deep: 0.0009 }
+    let lq = le.few()
+    let w = words("TARVOK")
+    let o = xy(0.0, hy * 0.56)
+    let by = xy((if mirror { -80.0f32 } else { 80.0f32 }), 80.0)
+    let ln = sheet(even(-0.045, 0.045, 80), even(hy * 0.56 - 0.009, hy * 0.56 + 0.009, 16))
+    ln.cut(lq, { p => w.ink(p, o, by, 0.10) })
+    ln.keep({ p => w.ink(p, o, by, 0.10) - lq[2] })
+    ln.raise(mut flat, { _ => m.chrome }, { p => c.high(p) + 0.0007 - le.drop(-w.ink(p, o, by, 0.10)) })
+    // pads and their pins show under the inner side
+    flat.join(place.block(xyz(-hx * 0.80, -hy - 0.005, z - 0.0305), xyz(hx * 0.80, hy * 0.5, z + 0.010), 0.0015, 0, m.black), place.Put {})
+    for k in [-1.0f32, 1.0] {
+        hex(mut flat, xyz(k * hx * 0.80, hy * 0.05, top - 0.018), 0.0070, 0.016, 0.3, m.chrome)
+        turn_at(mut flat, xyz(k * hx * 0.80, hy * 0.05, top - 0.0135), 0.0098, 0.003, m.chrome)
+    }
+    // round the axle, normals turned with it
+    for i in 0..flat.pos.len() {
+        let p = flat.pos[i]
+        let g = place.deg(a0) - p.x / mid - place.PI * 0.5
+        let k = flat.nrm[i]
+        flat.pos[i] = xyz((mid + p.y) * (g + place.PI * 0.5).cos(), (mid + p.y) * (g + place.PI * 0.5).sin(), p.z)
+        flat.nrm[i] = place.norm(xyz(k.x * g.cos() - k.y * g.sin(), k.x * g.sin() + k.y * g.cos(), k.z))
+    }
+    out.join(flat, place.Put {})
+}
+fn turn_at(mut s: place.Solid, at: place.Vec3, r: f32, tall: f32, mat: u32) { s.join(place.lathe(round_line([xyz(r, -0.004, 0.0), xyz(r, tall, 0.0008), xyz(0.0002, tall, 0.0)], false), 28, mat), place.Put { at }) }
+
+// ---------- all of it
+
+/// The wheel for the left side, and for the right side if it is turned there and not mirrored.
+pub fn wheel(s: WheelSize, m: WheelStuffs) -> place.Solid { whole(s, m, false) }
+/// The wheel to be placed with size z = -1: the same, but its writing is laid the other way round, so that the mirror sets it right.
+pub fn wheel_mirrored(s: WheelSize, m: WheelStuffs) -> place.Solid { whole(s, m, true) }
+fn whole(s: WheelSize, m: WheelStuffs, mirror: bool) -> place.Solid {
+    let rr = s.r * s.rim
+    let hb = s.width * 0.5 * (if s.tread > 0.5 { 0.84 } else { 0.90 })
+    let f = face(s, rr, hb)
+    let out = tyre(s, m, rr, hb, mirror)
+    out.join(rim(s, m, rr, hb, f), place.Put {})
+    if s.brakes { out.join(brakes(s.fine, m, rr, hb, f, mirror), place.Put {}) } else { turn(mut out, [xyz(rr - 0.030, -hb * 0.3, 0.0), xyz(0.0002, -hb * 0.3, 0.0)], false, 96, m.black) }
+    out
+}
+
+fn grey(k: f32) -> place.Vec3 { xyz(k, k, k) }
+fn test_stuffs(mut p: place.Piece, name: str) -> WheelStuffs {
+    let dark = name == "offroad"
+    WheelStuffs {
+        tyre: p.stuff(place.Stuff { name: "tyre", color: grey(0.016), rough: 0.62 })
+        rim: p.stuff(place.Stuff { name: "rim", color: grey(if dark { 0.38 } else { 0.50 }), rough: 0.27, metal: 1.0, coat: 0.5, coat_rough: 0.06 })
+        rim_dark: p.stuff(place.Stuff { name: "rim_dark", color: grey(0.022), rough: 0.34, metal: 0.3, coat: 0.6, coat_rough: 0.12 })
+        disc: p.stuff(place.Stuff { name: "disc", color: grey(0.42), rough: 0.33, metal: 1.0 })
+        caliper: p.stuff(place.Stuff { name: "caliper", color: place.rgb(196.0, 24.0, 18.0), rough: 0.35, coat: 0.8, coat_rough: 0.08 })
+        black: p.stuff(place.Stuff { name: "black", color: grey(0.010), rough: 0.6 })
+        chrome: p.stuff(place.Stuff { name: "chrome", color: grey(0.68), rough: 0.18, metal: 1.0 })
+    }
+}
+fn tests() -> [(str, WheelSize); 9] {
+    [("supercar", WheelSize { r: 0.352, width: 0.300, rim: 0.765, spokes: 5, tread: 0.0, style: 0, brakes: true })
+     ("sedan", WheelSize { r: 0.338, width: 0.245, rim: 0.725, spokes: 8, tread: 0.0, style: 1, brakes: true })
+     ("crossover", WheelSize { r: 0.365, width: 0.235, rim: 0.690, spokes: 5, tread: 0.0, style: 2, brakes: true })
+     ("offroad", WheelSize { r: 0.420, width: 0.290, rim: 0.570, spokes: 6, tread: 1.0, style: 3, brakes: true })
+     ("wagon", WheelSize { r: 0.335, width: 0.235, rim: 0.700, spokes: 10, tread: 0.0, style: 4, brakes: true })
+     ("muscle", WheelSize { r: 0.345, width: 0.265, rim: 0.64, spokes: 5, tread: 0.0, style: 5, brakes: true })
+     ("aero", WheelSize { r: 0.355, width: 0.225, rim: 0.735, spokes: 7, tread: 0.0, style: 6, brakes: true })
+     ("mesh", WheelSize { r: 0.34, width: 0.255, rim: 0.72, spokes: 7, tread: 0.0, style: 7, brakes: true })
+     ("steel", WheelSize { r: 0.36, width: 0.205, rim: 0.59, spokes: 6, tread: 0.0, style: 8, brakes: true })]
+}
+/// Odd sizes, and a mirrored right-hand wheel, for `check` only.
+fn odd_tests() -> Vec<(str, WheelSize)> {
+    let v: Vec<(str, WheelSize)> = []
+    for k in 0..STYLES { for n in [5u64, 10] { v.push(("odd_$k", WheelSize { r: if n == 5 { 0.29 } else { 0.46 }, width: if n == 5 { 0.175 } else { 0.34 }, rim: if n == 5 { 0.50 } else { 0.80 }, spokes: n, tread: if n == 5 { 1.0 } else { 0.0 }, style: k, brakes: k % 2 == 0 })) } }
+    v
+}
+fn view(name: str, from: place.Vec3, to: place.Vec3, f: f32) -> str {
+    let d = place.norm(place.sub(to, from))
+    let r = place.norm(place.cross(d, xyz(0.0, 0.0, 1.0)))
+    let u = place.cross(r, d)
+    "view $name w=1100 pw=1600 ph=1200 f=$f at=${v_of(from)} right=${v_of(r)} up=${v_of(u)} ahead=${v_of(d)} bounces=6\n"
+}
+fn v_of(p: place.Vec3) -> str { "${p.x},${p.y},${p.z}" }
+fn per(p: place.Piece) -> str {
+    let n: Vec<u64> = Vec.filled(p.stuffs.len(), 0)
+    for m in p.solid.mat { n[m.to_u64()] += 1 }
+    let t: Vec<str> = []
+    for i in 0..n.len() { t.push("${p.stuffs[i].name} ${n[i]}") }
+    std.text.join(t, ", ")
+}
+fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, place.Err } {
+    let dir = if a.len() > 0 { a[0].clone() } else { "." }
+    if dir == "help" {
+        std.sys.Stdio.write_out("wheel.exe <existing folder> [names ...] [fine=1|2|3|4]\n0 supercar, 1 sedan, 2 crossover, 3 offroad, 4 wagon, 5 muscle, 6 aero, 7 mesh, 8 steel\nOmit names for all. Writes <name>.pm and close_<name>.txt (whole, tread, close). Use odd for boundary and mirror checks.\n")?
+        return
+    }
+    if dir == "bench" {
+        for i in 0..6 { for t in tests() {
+            if t.1.style >= 5 { continue }
+            let p = place.new_piece(t.0)
+            let m = test_stuffs(mut p, t.0)
+            let s = t.1
+            if i >= 3 { s.fine = 3.0 }
+            let start = std.sys.Clock.wall().ns
+            let out = wheel(s, m)
+            let us = (std.sys.Clock.wall().ns - start) / 1000
+            std.sys.Stdio.write_out("${t.0} fine=${s.fine} ${out.tri.len()} triangles $us us\n")?
+        } }
+        return
+    }
+    let fine: f32 = 1.0
+    let all = true
+    for i in 1..a.len() {
+        match a[i] {
+            "fine=1" => fine = 1.0
+            "fine=2" => fine = 2.0
+            "fine=3" => fine = 3.0
+            "fine=4" => fine = 4.0
+            _ => all = false
+        }
+    }
+    for w in a { if w == "odd" {
+        let i: u64 = 0
+        for t in odd_tests() {
+            let p = place.new_piece("${t.0}_${t.1.spokes}")
+            let m = test_stuffs(mut p, t.0)
+            let s = t.1
+            s.fine = fine
+            let right = s.spokes == 10
+            let part = if right { wheel_mirrored(s, m) } else { wheel(s, m) }
+            p.solid.join(part, place.Put { at: xyz(0.0, 0.0, s.r), turn: xyz(-90.0, 0.0, 0.0), size: xyz(1.0, 1.0, if right { -1.0 } else { 1.0 }) })
+            place.save_piece("$dir/odd$i.pm", p)?
+            i += 1
+        }
+        let p = place.new_piece("right")
+        let m = test_stuffs(mut p, "right")
+        let s = tests()[0].1
+        p.solid.join(wheel_mirrored(s, m), place.Put { at: xyz(0.0, 0.0, s.r), turn: xyz(-90.0, 0.0, 0.0), size: xyz(1.0, 1.0, -1.0) })
+        place.save_piece("$dir/right.pm", p)?
+    } }
+    for t in tests() {
+        let wanted = all
+        for w in a { if w == t.0 { wanted = true } }
+        if !wanted { continue }
+        let p = place.new_piece(t.0)
+        let m = test_stuffs(mut p, t.0)
+        let size = t.1
+        size.fine = fine
+        p.solid.join(wheel(size, m), place.Put { at: xyz(0.0, 0.0, t.1.r), turn: xyz(-90.0, 0.0, 0.0) })
+        place.save_piece("$dir/${t.0}.pm", p)?
+        // the same three views of each: whole, tread, close
+        let r = t.1.r
+        let sc = view("whole", xyz(0.95, 1.75, 0.62), xyz(0.0, 0.03, r), 960.0 / r)
+        sc.push(view("tread", xyz(1.75, 0.85, 0.55), xyz(0.0, 0.0, r), 2600.0))
+        sc.push(view("close", xyz(0.45, 0.95, 0.60), xyz(-0.04, 0.08, r + 0.07), 2600.0))
+        sc.push("piece $dir/floor.pm\npiece $dir/${t.0}.pm\n")
+        sc.push("lamp all at=0,0.6,3.2 u=2.6,0,0 v=0,-0.5,0 power=7,7,7.1\nlamp all at=2.9,2.2,1.5 u=-0.5,0.66,0 v=-0.15,-0.1,1.1 power=5,5,5.1\nlamp all at=-3.0,2.6,1.3 u=0.3,0.3,0 v=0.1,-0.1,1.2 power=3.5,3.5,3.7\nlamp all at=-2.5,4.1,1.2 u=0.50,0.27,0 v=0,0,1.5 power=5,5,5.1\nlamp all at=0.4,4.4,2.5 u=2.4,0,0 v=0,0.10,0.24 power=6,6,6.1\n")
+        sc.push("tone all exposure=1.0 contrast=1.15 sky=.20,.21,.23 back=.20,.21,.23\n")
+        std.sys.Fs.write("$dir/close_${t.0}.txt", std.bytes.of_str(sc))?
+        std.sys.Stdio.write_out("${t.0}: ${p.solid.tri.len()} triangles (${per(p)})\n")?
+    }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())?; 0 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot write $path"); 1 }
+            place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 }
+        }
+    }
+}
