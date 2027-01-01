@@ -82,8 +82,10 @@ priv fn test_limb(mut pos: Vec<Vec3>, mut tris: Vec<Tri>, a: Vec3, b: Vec3, ra: 
     for i in 0u32..17u32 { for k in 0u32..24u32 {
         let p = base + i * 24 + k
         let q = base + i * 24 + (k + 1) % 24
-        tris.push(Tri { a: p, b: p + 24, c: q, mat: 0 })
-        tris.push(Tri { a: q, b: p + 24, c: q + 24, mat: 0 })
+        // Each pole is a single vertex. A second triangle there has zero
+        // area and its rounding noise can reverse the nearest face normal.
+        if i > 0 { tris.push(Tri { a: p, b: if i == 16 { base + 17 * 24 } else { p + 24 }, c: q, mat: 0 }) }
+        if i < 16 { tris.push(Tri { a: if i == 0 { base } else { q }, b: p + 24, c: q + 24, mat: 0 }) }
     } }
 }
 

@@ -29,14 +29,14 @@ const WEAVE_CREEP: f32 = 0.002      // m/s under which friction holds
 const WEAVE_CLEAR: f32 = 0.005      // metres off the skin
 
 @derive(Copy)
-priv struct Fold { v: [u32; 4], s: [f32; 4] }
+priv struct DrapeFold { v: [u32; 4], s: [f32; 4] }
 
 /// A cut of cloth: its flat shape, its weight, and who pulls on whom.
 pub struct Drape {
     tris: Vec<Tri>
     inv: Vec<[f32; 4]>              // the flat triangle's two sides, inverted
     area: Vec<f32>
-    folds: Vec<Fold>
+    folds: Vec<DrapeFold>
     edges: Vec<(u32, u32)>
     mass: Vec<f32>
     tri_at: Vec<u32>                // where a point's triangles start in `tri_of`
@@ -122,7 +122,7 @@ pub fn weave(n: u64, tris: [Tri], flat: [[(f32, f32); 3]], bend: f32) -> Drape {
             // takes the whole bend. Cloth mostly rolls one way, so that is what comes out right.
             let k = (bend / sum).sqrt()
             let id = w.folds.len().to_u32()
-            w.folds.push(Fold { v: [a, b, v[e], u[d]], s: [k * (c03 + c04), k * (c01 + c02), -k * (c01 + c03), -k * (c02 + c04)] })
+            w.folds.push(DrapeFold { v: [a, b, v[e], u[d]], s: [k * (c03 + c04), k * (c01 + c02), -k * (c01 + c03), -k * (c02 + c04)] })
             for q in 0..4 { fold_in.push((w.folds[id.to_u64()].v[q], id * 4 + q.to_u32())) }
         }
     }
@@ -389,7 +389,7 @@ priv fn strains_of(w: Drape, x: [Vec3]) -> Strains {
 }
 
 @inline
-priv fn bent_of(f: Fold, x: [Vec3]) -> Vec3 {
+priv fn bent_of(f: DrapeFold, x: [Vec3]) -> Vec3 {
     // the four shares add up to nothing: measure from one of them
     let o = x[f.v[0].to_u64()]
     let sum = v3(0.0, 0.0, 0.0)

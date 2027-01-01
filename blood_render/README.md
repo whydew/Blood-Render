@@ -376,12 +376,16 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `skills/place/engine/openpbr.blood` | Coat, fuzz, metal and glass |
 | `skills/place/engine/even.blood` | Sampling for the Place path tracer |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
+| `body.blood`, `organic.blood` | Joint-linked shapes and smooth animal surfaces for `fauna --surface` |
+| `heat.blood` | Diffuse skin weights from visible bones and anchor soles |
+| `coat.blood`, `hair_file.blood` | Combed strands, shell layers, animated hair snapshots and .hair exchange |
+| `draft.blood`, `drape.blood` | Draft and fit a tee or skirt with `person --wear` |
+| `skills/place/engine/settle.blood`, `skills/place/engine/settle_cli.blood` | Settle scene pieces with hull contacts, friction and hinges |
 | `fauna_motion.blood` | Gaits, turns, flight, swimming, crawling and springy tails and ears |
 | `perform_bvh.blood` | BVH motion capture onto the 17-bone person |
 | `perform.blood` | Foot planting on flat ground, ramps and steps, and transitions between captures |
 | `speech.blood` | Rhubarb mouth cues as face shape weights |
 | Place `pbr.blood` | Poly Haven, ambientCG and Matter Library materials |
-| `organic.blood` | Surface Nets fox body and two-bone fitting from edited Walk poses |
 | Place `daylight.blood` | Preetham sky and sun disk sampling |
 | Place `terrain.blood`, `grove.blood` | Warped cellular terrain, adaptive triangulation and seeded trees |
 | Place `hull.blood`, `exr.blood` | Per-component collision hulls and linear OpenEXR output |

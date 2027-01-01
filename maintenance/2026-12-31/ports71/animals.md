@@ -25,9 +25,7 @@ Create output directories first. Geometry and hair coordinates are in metres, Z 
 
 ## Coat integration
 
-`coat_flow(p, normal, side)` in `coat.blood` returns a tangent to the skin. `coat_grow` calls it at a barycentric strand root in unscaled body coordinates before applying the coat map's comb angle. `coat_shells` calls it at a vertex of the scaled body with `side = 0`. A mesh-based direction field can sample by triangle and barycentrics for strands and by vertex index for shells. Both are already available at the call sites.
-
-The overall README Modules table needs entries for `body`, `coat`, `heat` and `hair_file`. The package brief reserves the shared README for integration.
+`animal_comb` builds a field from the frontmost point of the skin. Strands sample it at unscaled roots before applying the coat map and seeded variation. Shells sample the scaled mesh once per vertex and reuse the direction across all layers.
 
 ## Verification
 

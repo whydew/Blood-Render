@@ -26,12 +26,12 @@ The example uses eight instances, including two copies of one side wall. The man
 
 ## Animals
 
-`fauna fox|deer|bird|fish|lizard|beetle DIR` writes a rigged glTF with an external binary buffer and a static OBJ to an existing directory. Each preset has a species-specific joint layout and Idle. Fox and deer include an in-place Walk driven by two-bone IK. The bodies are articulated primitives with rigid weights. Wings and the fish body bend smoothly over several joints.
+`fauna fox|deer|bird|fish|lizard|beetle DIR` writes a rigged glTF with an external binary buffer and a static OBJ to an existing directory. Each preset has a species-specific joint layout and Idle. Fox and deer include an in-place Walk driven by two-bone IK. By default the bodies are articulated primitives with rigid weights. Wings and the fish body bend smoothly over several joints.
 
 - Land mammals also get WalkTravel, Trot, Gallop, TurnLeft, TurnRight and Accelerate. The lizard has Crawl, the beetle Tripod, the bird Flight and Glide and the fish Swim. These move the root, so loop them with their travel added.
 - --grade from -0.05 to 0.05 tilts the ground for the travelling gaits. --motion-frame Gallop=8 also writes that frame as an OBJ.
 - Set --scale, --spine, --muzzle, --tail and --legs from 0.5 to 2. Features apply where the animal has those parts.
-- Set --coat from 0 to 20000 candidate torso roots. Fox and deer default to 1200, other species to zero. One in five candidates is a longer guard hair. Use --coat-style strands for tapered tubes or cards for clumped, opaque strips. Both are attached to the spine.
+- Set --coat from 0 to 20000 candidate torso roots. Fox and deer default to 1200, other species to zero. One in five candidates is a longer guard hair. Use --coat-style strands for tapered tubes or cards for clumped, opaque strips. On the default body both are attached to the spine. With `--surface`, roots follow the skinned body and fur direction follows the surface. Use `--coat-style shells` for layered glTF fur. See [animal examples](../maintenance/2026-12-31/ports71/animals.md) for hair files and posed snapshots.
 - --coat-map RGB.png uses red for density, green for length (128 is normal), blue for comb rotation (128 is neutral, a full turn across the range). U starts at +X toward +Y, with +Z at the top.
 - `motion file.gltf Clip seconds out.obj [--scale N]` samples one skin with TRS nodes, up to four influences, dense external binary data and LINEAR or STEP keys. For Khronos Fox use --scale 0.01. The input stays intact.
 
@@ -128,7 +128,7 @@ mkdir -p example/out/smooth
 
 ### Fit a fox to corrected poses
 
-`--surface 24..96` fuses the torso, neck and upper legs. Higher resolutions cost more. The paws, lower legs and head remain separate. Without observations the mesh uses distance-based weights. The optional fixed-transform fit adjusts existing two-bone blends using one or more edited Walk frames.
+`--surface 24..128` builds a joined body for any of the six animals. Higher resolutions cost more. Skin weights spread from visible bones by heat diffusion. For the fox, the optional fixed-transform fit adjusts existing two-bone blends using one or more edited Walk frames.
 
 ```bash
 "$br" fauna fox example/out/smooth --surface 48 --walk-frame 8
