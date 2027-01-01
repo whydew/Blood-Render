@@ -42,6 +42,23 @@ The numbers find faults, they do not judge. A contrast change once cut a chair's
 
 With several builders: one owner for each piece and one for the light. Hand in with `share`, which refuses broken parts and another owner's piece, and checks the new piece for clashes.
 
+## Cars
+
+[vehicle/vehicle.blood](vehicle/vehicle.blood) makes a whole car from one slider, 0 a wedge supercar to 1 an off-road SUV, in about a second.
+
+```bash
+bash build.sh vehicle/vehicle.blood vehicle/out name=car slider=0.4
+./place.exe shot vehicle/out/studio.txt front vehicle/out/front.png looks=128 clean=1      # also: rear, side
+```
+
+- `type=` supercar, coupe, sedan, wagon, hatch, crossover, offroad. `mix=sedan,offroad,0.3` goes between any two. `seed=7` makes one up.
+- `front=` executive, sport, track, electric, rugged, classic.
+- Any setting by name: `wheelbase=3.1 lamp_h=0.04 red=20`. `vehicle/.build/vehicle.exe list` shows all with their numbers.
+- Settings are saved in `<name>.txt`; load them with `preset=<file>`.
+- About 1.5 million triangles, for pictures. `fine=4` makes the shell coarser; the tyres and lamps stay fine.
+- Nose at +x, left side +y, ground at z = 0. One solid piece: wheels and doors don't move.
+- To cut another outline into a smooth shell, use `split`, `groove` and `sink` in that file.
+
 ## Learned
 
 - `noise` and `fbm` run from -1 to 1, not 0 to 1.

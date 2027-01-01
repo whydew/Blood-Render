@@ -1,0 +1,1056 @@
+namespace place.vehicle
+
+// Makes cars from one slider: 0 is a wedge supercar, 1 an off-road SUV. `bash build.sh vehicle/vehicle.blood` prints how.
+// A car is a smooth shell drawn from a few lines (bonnet, roof, belt, plan). Windows, lamps, arches and shut lines are then
+// cut exactly along their outlines (`split`) and sunk into it (`sink`). Lengths in metres, nose at +x, left side +y, ground at z = 0.
+// `u` is how far behind the front axle something is.
+
+const HELP: str = """
+    vehicle <folder> [name=car] [slider=0..1 | type=<type> | mix=<type>,<type>,<0..1>] [front=<style>] [seed=<n>] [preset=<file>] [<setting>=<number> ...]
+        writes <name>.pm, <name>.txt (its settings, to load with preset=), floor.pm and studio.txt (views front, rear, side)
+    vehicle list        types, front styles and every setting with its number for each type
+"""
+
+const TYPES: [str; 7] = ["supercar", "coupe", "sedan", "wagon", "hatch", "crossover", "offroad"]
+
+struct Row { name: str, by: [f32; 7] }
+fn xy(x: f32, y: f32) -> place.V2 { place.v2(x, y) }
+fn xyz(x: f32, y: f32, z: f32) -> place.Vec3 { place.v3(x, y, z) }
+fn row(name: str, by: [f32; 7]) -> Row { Row { name: name.clone(), by } }
+
+/// Every setting, for the seven types in the order of TYPES. Between two types the numbers are mixed.
+fn rows() -> Vec<Row> {
+    let r: Vec<Row> = []
+    r.push(row("wheelbase", [2.68, 2.76, 2.90, 2.85, 2.60, 2.72, 2.82]))
+    r.push(row("front_over", [0.98, 0.92, 0.87, 0.87, 0.83, 0.86, 0.74]))
+    r.push(row("rear_over", [0.86, 0.96, 1.05, 1.00, 0.76, 0.88, 0.82]))
+    r.push(row("width", [1.99, 1.93, 1.87, 1.86, 1.80, 1.87, 1.94]))
+    r.push(row("height", [1.14, 1.28, 1.44, 1.46, 1.46, 1.66, 1.90]))
+    r.push(row("clearance", [0.11, 0.12, 0.14, 0.14, 0.14, 0.20, 0.30]))
+    r.push(row("nose_z", [0.60, 0.69, 0.76, 0.76, 0.79, 0.94, 1.13]))
+    r.push(row("hood_z", [0.76, 0.84, 0.90, 0.91, 0.94, 1.06, 1.20]))
+    r.push(row("cowl_z", [0.84, 0.93, 1.00, 1.00, 1.03, 1.15, 1.25]))
+    r.push(row("cowl_u", [0.40, 0.62, 0.54, 0.52, 0.40, 0.44, 0.56]))
+    r.push(row("header_u", [1.17, 1.42, 1.32, 1.26, 1.10, 1.10, 0.90]))
+    r.push(row("roof_end_u", [1.75, 2.05, 2.35, 3.30, 2.80, 3.05, 3.50]))
+    r.push(row("roof_drop", [0.03, 0.05, 0.04, 0.06, 0.07, 0.07, 0.02]))
+    r.push(row("deck_u", [2.95, 3.25, 3.25, 3.84, 3.36, 3.62, 3.90]))
+    r.push(row("deck_z", [0.95, 0.97, 1.06, 1.06, 1.06, 1.18, 1.27]))
+    r.push(row("tail_z", [0.93, 0.95, 1.04, 1.03, 1.04, 1.15, 1.25]))
+    r.push(row("belt_front", [0.76, 0.86, 0.92, 0.93, 0.95, 1.07, 1.19]))
+    r.push(row("belt_rear", [0.87, 0.92, 0.98, 0.99, 1.01, 1.14, 1.22]))
+    r.push(row("cabin", [0.80, 0.82, 0.86, 0.87, 0.87, 0.88, 0.93]))
+    r.push(row("tumblehome", [28.0, 26.0, 22.0, 20.0, 19.0, 16.0, 7.0]))
+    r.push(row("nose_round", [0.55, 0.50, 0.42, 0.42, 0.40, 0.34, 0.20]))
+    r.push(row("nose_square", [2.6, 2.7, 2.9, 2.9, 2.9, 3.4, 5.0]))
+    r.push(row("nose_lean", [0.55, 0.30, 0.12, 0.12, 0.12, 0.06, 0.02]))
+    r.push(row("tail_round", [0.30, 0.32, 0.30, 0.26, 0.28, 0.26, 0.14]))
+    r.push(row("tail_square", [3.4, 3.2, 3.4, 3.8, 3.6, 4.0, 6.0]))
+    r.push(row("tail_lean", [-0.10, 0.00, 0.05, 0.28, 0.24, 0.20, 0.03]))
+    r.push(row("waist", [0.060, 0.045, 0.030, 0.030, 0.030, 0.025, 0.006]))
+    r.push(row("crease", [0.016, 0.014, 0.013, 0.013, 0.014, 0.010, 0.0]))
+    r.push(row("wheel_front", [0.68, 0.69, 0.68, 0.67, 0.65, 0.73, 0.83]))
+    r.push(row("wheel_rear", [0.72, 0.71, 0.68, 0.67, 0.65, 0.73, 0.83]))
+    r.push(row("rim", [0.77, 0.76, 0.72, 0.71, 0.70, 0.67, 0.56]))
+    r.push(row("tyre_width", [0.28, 0.26, 0.23, 0.23, 0.22, 0.24, 0.27]))
+    r.push(row("tread", [0.0, 0.0, 0.0, 0.0, 0.0, 0.35, 1.0]))
+    r.push(row("spokes", [10.0, 10.0, 7.0, 7.0, 5.0, 6.0, 6.0]))
+    r.push(row("arch_gap", [0.025, 0.028, 0.035, 0.035, 0.035, 0.05, 0.08]))
+    r.push(row("cladding", [0.0, 0.0, 0.0, 0.0, 0.0, 0.055, 0.075]))
+    r.push(row("doors", [2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0]))
+    r.push(row("door_end_u", [1.66, 1.92, 1.66, 1.64, 1.46, 1.52, 1.48]))
+    r.push(row("glass_end_u", [2.00, 2.65, 2.88, 3.50, 2.95, 3.22, 3.46]))
+    r.push(row("grille_w", [0.44, 0.42, 0.36, 0.36, 0.40, 0.42, 0.58]))
+    r.push(row("grille_h", [0.045, 0.07, 0.10, 0.10, 0.07, 0.11, 0.11]))
+    r.push(row("grille_z", [0.34, 0.42, 0.57, 0.57, 0.55, 0.71, 0.94]))
+    r.push(row("grille_mesh", [1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+    r.push(row("intake_q", [0.76, 0.74, 0.72, 0.72, 0.72, 0.74, 0.74]))
+    r.push(row("intake_w", [0.19, 0.16, 0.13, 0.13, 0.13, 0.10, 0.07]))
+    r.push(row("intake_h", [0.065, 0.06, 0.05, 0.05, 0.055, 0.045, 0.03]))
+    r.push(row("intake_z", [0.32, 0.33, 0.34, 0.34, 0.35, 0.46, 0.60]))
+    r.push(row("lamp_q", [0.80, 0.80, 0.76, 0.76, 0.74, 0.78, 0.765]))
+    r.push(row("lamp_w", [0.20, 0.19, 0.18, 0.18, 0.17, 0.17, 0.105]))
+    r.push(row("lamp_h", [0.040, 0.048, 0.055, 0.055, 0.070, 0.065, 0.105]))
+    r.push(row("lamp_z", [0.545, 0.61, 0.67, 0.67, 0.69, 0.82, 0.94]))
+    r.push(row("lamp_tilt", [14.0, 12.0, 8.0, 8.0, 10.0, 5.0, 0.0]))
+    r.push(row("lamp_square", [2.8, 2.8, 3.2, 3.2, 3.0, 3.6, 2.0]))
+    r.push(row("tail_q", [0.70, 0.74, 0.76, 0.84, 0.82, 0.86, 0.86]))
+    r.push(row("tail_w", [0.25, 0.22, 0.21, 0.15, 0.14, 0.16, 0.055]))
+    r.push(row("tail_h", [0.032, 0.040, 0.060, 0.090, 0.095, 0.075, 0.120]))
+    r.push(row("tail_lamp_z", [0.79, 0.81, 0.87, 0.89, 0.90, 1.00, 1.00]))
+    r.push(row("light_bar", [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]))
+    r.push(row("exhaust", [0.050, 0.046, 0.040, 0.038, 0.040, 0.0, 0.0]))
+    r.push(row("scoop", [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    r.push(row("rails", [0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]))
+    r.push(row("kit", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+    r.push(row("red", [235.0, 92.0, 150.0, 70.0, 232.0, 222.0, 112.0]))
+    r.push(row("green", [98.0, 42.0, 24.0, 92.0, 178.0, 222.0, 128.0]))
+    r.push(row("blue", [12.0, 92.0, 28.0, 112.0, 28.0, 216.0, 92.0]))
+    r
+}
+/// A front style is a handful of settings over those of the body. Heights follow the nose: `*_z` here are shares of nose_z.
+fn style(name: str) -> Option<Vec<(str, f32)>> {
+    let names: [str; 9] = ["grille_w", "grille_h", "grille_z", "grille_mesh", "lamp_w", "lamp_h", "lamp_tilt", "lamp_square", "intake_w"]
+    let v: [f32; 9] = match name {
+        "executive" => [0.40, 0.120, 0.72, 0.0, 0.18, 0.050, 6.0, 3.6, 0.12]
+        "sport" => [0.44, 0.080, 0.62, 1.0, 0.19, 0.045, 14.0, 2.8, 0.17]
+        "track" => [0.50, 0.100, 0.56, 1.0, 0.20, 0.036, 18.0, 2.6, 0.20]
+        "electric" => [0.30, 0.020, 0.45, 0.0, 0.22, 0.026, 4.0, 4.0, 0.12]
+        "rugged" => [0.56, 0.110, 0.80, 0.0, 0.11, 0.085, 0.0, 6.0, 0.08]
+        "classic" => [0.26, 0.110, 0.70, 0.0, 0.10, 0.100, 0.0, 2.0, 0.07]
+        _ => return .None
+    }
+    let out: Vec<(str, f32)> = []
+    for i in 0..9 { out.push((names[i].clone(), v[i])) }
+    .Some(out)
+}
+
+struct Car { set: Map<str, f32> }
+fn Car.g(c: Car, name: str) -> f32 { c.set.get_cloned(name) ?? 0.0 }
+
+// ---------- lines along the car
+
+/// Numbers at even steps of u.
+struct Line { lo: f32, step: f32, at: Vec<f32> }
+fn Line.of(l: Line, u: f32) -> f32 {
+    let q = place.clamp((u - l.lo) / l.step, 0.0, place.num(l.at.len() - 1) - 0.001)
+    let k = q.to_u64()
+    place.mix(l.at[k], l.at[k + 1], q - place.num(k))
+}
+fn Line.slope(l: Line, u: f32) -> f32 { (l.of(u + 0.02) - l.of(u - 0.02)) / 0.04 }
+/// Straight pieces through the points, every corner rounded over about `soft` metres.
+fn line(p: [place.V2], soft: f32) -> Line {
+    let lo = p[0].x - 0.4
+    let hi = p[p.len() - 1].x + 0.4
+    let n: u64 = 700
+    let step = (hi - lo) / place.num(n - 1)
+    let first = (p[1].y - p[0].y) / (p[1].x - p[0].x)
+    let e = p.len() - 1
+    let last = (p[e].y - p[e - 1].y) / (p[e].x - p[e - 1].x)
+    let raw: Vec<f32> = []
+    for i in 0..n {
+        let u = lo + step * place.num(i)
+        raw.push(if u < p[0].x { p[0].y + (u - p[0].x) * first } else if u > p[e].x { p[e].y + (u - p[e].x) * last } else { place.along(p, u) })
+    }
+    let r = (soft / step).to_u64() + 1
+    for _ in 0..3 {
+        let sum: Vec<f32> = [0.0]
+        for i in 0..n { sum.push(sum[i] + raw[i]) }
+        for i in 0..n {
+            let k = std.num.min(r, std.num.min(i, n - 1 - i))
+            raw[i] = (sum[i + k + 1] - sum[i - k]) / place.num(2 * k + 1)
+        }
+    }
+    Line { lo, step, at: raw }
+}
+
+struct Lines {
+    nose: f32
+    tail: f32
+    half: f32
+    low: Line       // underside
+    belt: Line      // shoulder
+    deck: Line      // bonnet and boot, in the middle
+    roof: Line      // over all, in the middle
+    plan: Line      // half the width
+    cabin: f32
+    lean: f32
+    waist: f32
+}
+fn lines(c: Car) -> Lines {
+    let wb = c.g("wheelbase")
+    let nose = -c.g("front_over")
+    let tail = wb + c.g("rear_over")
+    let half = c.g("width") * 0.5
+    let cl = c.g("clearance")
+    let cu = c.g("cowl_u")
+    let cz = c.g("cowl_z")
+    let hu = c.g("header_u")
+    let h = c.g("height")
+    let re = place.most(c.g("roof_end_u"), hu + 0.35)
+    let du = place.most(c.g("deck_u"), re + 0.1)
+    let low = line([xy(nose, cl + 0.07), xy(-0.35, cl), xy(wb + 0.35, cl), xy(tail, cl + 0.12)], 0.08)
+    let belt = line([xy(nose, c.g("nose_z") - 0.045), xy(0.0, c.g("hood_z") - 0.02), xy(cu + 0.1, c.g("belt_front")), xy(wb, c.g("belt_rear")), xy(tail, c.g("tail_z") - 0.03)], 0.16)
+    let deck = line([xy(nose, c.g("nose_z")), xy(0.0, c.g("hood_z") + 0.01), xy(cu, cz), xy(wb * 0.6, cz), xy(wb, c.g("deck_z")), xy(tail, c.g("tail_z"))], 0.14)
+    let end_z = h - c.g("roof_drop")
+    // the roof comes down at the back to the boot, or past the tail for a van back
+    let p: Vec<place.V2> = [xy(nose, c.g("nose_z")), xy(0.0, c.g("hood_z") + 0.01), xy(cu, cz), xy(hu, h - 0.035), xy(hu * 0.6 + re * 0.4, h), xy(re, end_z), xy(du, c.g("deck_z"))]
+    if du < tail - 0.1 { p.push(xy(tail, c.g("tail_z"))) }
+    Lines { nose, tail, half, low, belt, deck, roof: line(p, 0.045), plan: line([xy(nose, half * 0.93), xy(0.0, half * 0.985), xy(wb * 0.45, half * 0.965), xy(wb, half), xy(tail, half * 0.92)], 0.18), cabin: c.g("cabin"), lean: place.deg(c.g("tumblehome")).tan(), waist: c.g("waist") }
+}
+/// Half the width of the cabin at height z, and of its foot.
+fn Lines.cabin_at(l: Lines, u: f32, z: f32) -> f32 {
+    l.plan.of(u) * l.cabin - l.lean * place.most(0.0, z - l.belt.of(u))
+}
+
+/// Half a slice across the car, from under the middle, out, up and over to the middle of the roof.
+fn slice(l: Lines, u: f32) -> [place.V2; 15] {
+    let w = l.plan.of(u)
+    let lo = l.low.of(u)
+    let zs = l.belt.of(u)
+    let zd = place.most(l.deck.of(u), zs + 0.005)
+    let g = place.most(0.0, l.roof.of(u) - zd)
+    let h = zs - lo
+    let foot = w * l.cabin
+    let top = foot - place.most(l.lean * (g + 0.04), 0.10)
+    // the lid (bonnet, boot) is a little arched; the cabin stands on it
+    let arch = zd - zs
+    [
+        xy(0.0, lo), xy(w * 0.5, lo), xy(w * 0.84, lo), xy(w * 0.955 - l.waist * 0.4, lo + 0.015),
+        xy(w * 0.985 - l.waist * 0.7, lo + h * 0.28), xy(w * 1.004 - l.waist * 0.1, lo + h * 0.66), xy(w * 1.0, zs - h * 0.13), xy(w * 0.965, zs - 0.004),
+        xy(foot + (w * 0.965 - foot) * 0.35, zs + arch * 0.30 + g * 0.01),
+        xy(foot - 0.005, zs + arch * 0.50 + g * 0.10), xy(place.mix(foot, top, 0.55), zs + arch * 0.66 + (g + arch * 0.34) * 0.55), xy(top + 0.01, zs + arch * 0.80 + (g + arch * 0.2) * 0.93), xy(top - 0.09, zs + arch * 0.90 + (g + arch * 0.1) * 0.995),
+        xy(top * 0.45, zd + g - 0.002), xy(0.0, zd + g + 0.006)
+    ]
+}
+/// A smooth line near the 15 points (cubic B-spline), mirrored at both ends so that the halves meet without an edge.
+fn on_slice(p: [place.V2; 15], v: f32) -> place.V2 {
+    let q = place.clamp(v, 0.0, 1.0) * 14.0
+    let k = std.num.min(q.to_u64(), 13)
+    let t = q - place.num(k)
+    let a = if k == 0 { place.v2(-p[1].x, p[1].y) } else { p[k - 1] }
+    let d = if k == 13 { place.v2(-p[13].x, p[13].y) } else { p[k + 2] }
+    let b = p[k]
+    let c = p[k + 1]
+    let s = 1.0 - t
+    let w0 = s * s * s / 6.0
+    let w1 = (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0
+    let w3 = t * t * t / 6.0
+    let w2 = 1.0 - w0 - w1 - w3
+    place.v2(a.x * w0 + b.x * w1 + c.x * w2 + d.x * w3, a.y * w0 + b.y * w1 + c.y * w2 + d.y * w3)
+}
+
+/// The left half of the shell. Nose and tail are the slice at the end of the straight part, drawn together to a point over a rounded box.
+fn shell(c: Car, l: Lines, fine: f32) -> place.Solid {
+    let rf = c.g("nose_round")
+    let rr = c.g("tail_round")
+    let uf = l.nose + rf
+    let ur = l.tail - rr
+    // stations: (u of the slice, how much of it, how far beyond), even along the roof line
+    let st: Vec<[f32; 3]> = []
+    for s in cap(rf, c.g("nose_square"), 0.011 * fine) { st.push([uf, s.x, -s.y]) }
+    let far: f32 = 0.0
+    let u = uf
+    let next = 0.011 * fine
+    while u < ur - 0.004 {
+        let d: f32 = 0.002
+        let dz = l.roof.of(u + d) - l.roof.of(u)
+        far += (d * d + dz * dz).sqrt()
+        u += d
+        if far >= next { st.push([u, 1.0, 0.0]); far = 0.0 }
+    }
+    let back = cap(rr, c.g("tail_square"), 0.011 * fine)
+    for i in 0..back.len() { let s = back[back.len() - 1 - i]; st.push([ur, s.x, s.y]) }
+    let parts: Vec<[place.V2; 15]> = []
+    for s in st { parts.push(slice(l, s[0])) }
+    let nose_mid = (l.low.of(uf) + l.belt.of(uf)) * 0.5
+    let tail_mid = (l.low.of(ur) + place.mix(l.belt.of(ur), l.roof.of(ur), 0.5)) * 0.5
+    let nl = c.g("nose_lean")
+    let tl = c.g("tail_lean")
+    let n = st.len()
+    let mid = c.g("wheelbase") * 0.5
+    let crease = c.g("crease")
+    let hinge = c.g("tail_z") - 0.20
+    let s = place.net(n, (190.0 / fine).to_u64(), false, 0, { a, b =>
+        let i = (a * place.num(n - 1) + 0.5).to_u64()
+        let k = st[i]
+        let p = on_slice(parts[i], b)
+        let zm = if k[2] < 0.0 { nose_mid } else { tail_mid }
+        let z = zm + (p.y - zm) * k[1]
+        let u = k[0] + k[2]
+        u += nl * (z - nose_mid) * place.step(uf + 0.45, l.nose, u) - tl * place.most(z - hinge, -0.04) * place.step(ur - 0.9, l.tail, u)
+        // a line pressed into the side below the shoulder: sharp above, running out below
+        let below = l.belt.of(k[0]) - 0.115 - p.y
+        let press = crease * place.step(-0.006, 0.012, below) * place.step(0.26, 0.0, below) * place.step(0.6, 0.8, p.x / l.half)
+        place.v3(mid - u, (p.x - press) * k[1], z)
+    })
+    s.smooth(180.0)
+    for i in 0..s.pos.len() { if s.pos[i].y < 0.00001 { s.pos[i].y = 0.0; s.nrm[i] = place.norm(place.v3(s.nrm[i].x, 0.0, s.nrm[i].z)) } }
+    s
+}
+/// A quarter of a rounded box, `deep` long: (share of the slice, how far beyond it), from the tip, points about `gap` apart.
+fn cap(deep: f32, square: f32, gap: f32) -> Vec<place.V2> {
+    let out: Vec<place.V2> = []
+    let was = place.v2(-1.0, 0.0)
+    let n: u64 = 4000
+    for i in 0..n {
+        let a = place.num(i) / place.num(n) * place.PI * 0.5
+        let q = place.v2(place.powf(a.sin(), 2.0 / square), deep * place.powf(a.cos(), 2.0 / square))
+        let dx = (q.x - was.x) * 0.9
+        let dy = q.y - was.y
+        if (dx * dx + dy * dy).sqrt() >= gap { out.push(q); was = q }
+    }
+    out
+}
+
+// ---------- cutting
+
+/// Triangles of `from` where `inside` is above 0 become `to`. They are cut where it is 0, so the rim is clean whatever the net.
+fn split(mut s: place.Solid, from: u32, to: u32, inside: place.Vec3 -> f32) {
+    let val: Vec<f32> = Vec.filled(s.pos.len(), 1e30)
+    let cut: Map<(u32, u32), u32> = Map.new()
+    let n = s.tri.len()
+    for i in 0..n {
+        if s.mat[i] != from { continue }
+        let t = s.tri[i]
+        let v: [f32; 3] = [0.0, 0.0, 0.0]
+        let ins: u64 = 0
+        for k in 0..3 {
+            let id = t[k].to_u64()
+            if val[id] > 1e29 { let q = inside(s.pos[id]); val[id] = if q.abs() < 2e-5 { -2e-5 } else { q } }
+            v[k] = val[id]
+            if v[k] > 0.0 { ins += 1 }
+        }
+        if ins == 0 { continue }
+        if ins == 3 { s.mat[i] = to; continue }
+        // turn it so that the odd corner comes first
+        let odd: u64 = 0
+        for k in 0..3 { if (v[k] > 0.0) == (ins == 1) { odd = k } }
+        let a = t[odd]
+        let b = t[(odd + 1) % 3]
+        let c = t[(odd + 2) % 3]
+        let ab = halfway(mut s, mut cut, a, b, v[odd], v[(odd + 1) % 3])
+        let ac = halfway(mut s, mut cut, a, c, v[odd], v[(odd + 2) % 3])
+        while val.len() < s.pos.len() { val.push(-2e-5) }
+        let tip = if ins == 1 { to } else { from }
+        let rest = if ins == 1 { from } else { to }
+        s.tri[i] = [a, ab, ac]
+        s.mat[i] = tip
+        s.face(ab, b, c, rest)
+        s.face(ab, c, ac, rest)
+    }
+}
+fn halfway(mut s: place.Solid, mut cut: Map<(u32, u32), u32>, a: u32, b: u32, va: f32, vb: f32) -> u32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    if cut.get_cloned((lo, hi)) is .Some(k) { return k }
+    let vl = if a < b { va } else { vb }
+    let vh = if a < b { vb } else { va }
+    let t = vl / (vl - vh)
+    let k = s.point(place.mix3(s.pos[lo.to_u64()], s.pos[hi.to_u64()], t), place.v2(0.0, 0.0))
+    s.nrm[k.to_u64()] = place.norm(place.mix3(s.nrm[lo.to_u64()], s.nrm[hi.to_u64()], t))
+    cut.insert((lo, hi), k)
+    k
+}
+/// Each triangle of `mat` in four, for outlines finer than the net.
+fn refine(mut s: place.Solid, mat: u32) {
+    let cut: Map<(u32, u32), u32> = Map.new()
+    for i in 0..s.tri.len() {
+        if s.mat[i] != mat { continue }
+        let t = s.tri[i]
+        let a = halfway(mut s, mut cut, t[0], t[1], 1.0, -1.0)
+        let b = halfway(mut s, mut cut, t[1], t[2], 1.0, -1.0)
+        let c = halfway(mut s, mut cut, t[2], t[0], 1.0, -1.0)
+        s.tri[i] = [a, b, c]
+        s.face(t[0], a, c, mat)
+        s.face(t[1], b, a, mat)
+        s.face(t[2], c, b, mat)
+    }
+}
+fn recolor(mut s: place.Solid, from: u32, to: u32) { for i in 0..s.mat.len() { if s.mat[i] == from { s.mat[i] = to } } }
+/// A groove `half` metres to both sides of where `f` is 0, as far as `only` is above 0.
+fn groove(mut s: place.Solid, from: u32, to: u32, half: f32, f: place.Vec3 -> f32, only: place.Vec3 -> f32) {
+    let t: u32 = 9999
+    split(mut s, from, t, { p => half - f(p) })
+    split(mut s, t, from, { p => -half - f(p) })
+    split(mut s, t, from, { p => -only(p) })
+    recolor(mut s, t, to)
+}
+/// Push all triangles of these stuffs `deep` metres in (out when below 0) and close the step with `wall`.
+fn sink(mut s: place.Solid, mats: [u32], deep: f32, wall: u32) {
+    let twin: Map<u32, u32> = Map.new()
+    let rim: Map<(u32, u32), bool> = Map.new()
+    let n = s.tri.len()
+    for i in 0..n { if one_of(mats, s.mat[i]) { let t = s.tri[i]; for k in 0..3 { rim.insert((t[k], t[(k + 1) % 3]), true) } } }
+    for i in 0..n {
+        if !one_of(mats, s.mat[i]) { continue }
+        let t = s.tri[i]
+        let q = t
+        for k in 0..3 {
+            if twin.get_cloned(t[k]) is .Some(w) { q[k] = w } else {
+                let id = t[k].to_u64()
+                let nn = s.nrm[id]
+                let w = s.point(place.sub(s.pos[id], place.scale(nn, deep)), place.v2(0.0, 0.0))
+                s.nrm[w.to_u64()] = nn
+                twin.insert(t[k], w)
+                q[k] = w
+            }
+        }
+        for k in 0..3 {
+            let a = t[k]
+            let b = t[(k + 1) % 3]
+            if rim.contains((b, a)) || (s.pos[a.to_u64()].y < 1e-5 && s.pos[b.to_u64()].y < 1e-5) { continue }
+            let c = [s.pos[a.to_u64()], s.pos[b.to_u64()], s.pos[q[(k + 1) % 3].to_u64()], s.pos[q[k].to_u64()]]
+            let nn = place.norm(place.cross(place.sub(c[1], c[0]), place.sub(c[2], c[0])))
+            let id: [u32; 4] = [0, 0, 0, 0]
+            for m in 0..4 { id[m] = s.point(c[m], place.v2(0.0, 0.0)); s.nrm[id[m].to_u64()] = nn }
+            s.quad(id[0], id[1], id[2], id[3], wall)
+        }
+        s.tri[i] = q
+    }
+}
+fn one_of(m: [u32], k: u32) -> bool { for q in m { if q == k { return true } }; false }
+/// A copy of some triangles, moved in along their normals.
+fn copy(mut s: place.Solid, mats: [u32], deep: f32, to: u32, only: place.Vec3 -> bool) {
+    let twin: Map<u32, u32> = Map.new()
+    for i in 0..s.tri.len() {
+        if !one_of(mats, s.mat[i]) { continue }
+        let t = s.tri[i]
+        if !only(s.pos[t[0].to_u64()]) { continue }
+        let q = t
+        for k in 0..3 {
+            if twin.get_cloned(t[k]) is .Some(w) { q[k] = w } else {
+                let id = t[k].to_u64()
+                let nn = s.nrm[id]
+                let w = s.point(place.sub(s.pos[id], place.scale(nn, deep)), place.v2(0.0, 0.0))
+                s.nrm[w.to_u64()] = nn
+                twin.insert(t[k], w)
+                q[k] = w
+            }
+        }
+        s.tri.push(q)
+        s.mat.push(to)
+    }
+}
+/// Inside all of these (each above 0 inside), with corners rounded by `r`. Never more than `r`.
+fn all_of(d: [f32], r: f32) -> f32 {
+    let sum: f32 = 0.0
+    for x in d { let q = place.most(0.0, r - x); sum += q * q }
+    r - sum.sqrt()
+}
+/// An oval that grows square with `n`, tilted; above 0 inside.
+fn oval(y: f32, z: f32, w: f32, h: f32, tilt: f32, n: f32) -> f32 {
+    let a = place.deg(tilt)
+    let p = (y * a.cos() + z * a.sin()) / w
+    let q = (z * a.cos() - y * a.sin()) / h
+    (1.0 - place.powf(place.powf(p.abs(), n) + place.powf(q.abs(), n), 1.0 / n)) * place.least(w, h)
+}
+/// The shell's outermost y near (x, z), or its foremost x near (y, z) going `way` (+1 nose, -1 tail).
+fn side_at(s: place.Solid, x: f32, z: f32) -> f32 {
+    let best: f32 = 1e9
+    let y: f32 = 0.0
+    for i in 0..s.pos.len() { let p = s.pos[i]; if s.nrm[i].y > 0.2 { let d = (p.x - x).abs() + (p.z - z).abs(); if d < best { best = d; y = p.y } } }
+    y
+}
+fn end_at(s: place.Solid, y: f32, z: f32, way: f32) -> f32 {
+    let best: f32 = 1e9
+    let x: f32 = 0.0
+    for i in 0..s.pos.len() { let p = s.pos[i]; if s.nrm[i].x * way > 0.2 { let d = (p.y - y).abs() + (p.z - z).abs(); if d < best { best = d; x = p.x } } }
+    x
+}
+
+// ---------- the car
+
+struct Mats { paint: u32, trim: u32, glass: u32, gap: u32, black: u32, grille: u32, chrome: u32, lens: u32, lamp: u32, glow: u32, red: u32, red_glow: u32, tyre: u32, rim: u32, disc: u32, caliper: u32, lining: u32, seat: u32, plate: u32 }
+
+fn grey(k: f32) -> place.Vec3 { place.v3(k, k, k) }
+fn stuffs(mut p: place.Piece, c: Car) -> Mats {
+    Mats {
+        paint: p.stuff(place.Stuff { name: "paint", color: place.rgb(c.g("red"), c.g("green"), c.g("blue")), rough: 0.38, metal: 0.25, coat: 1.0, coat_rough: 0.05 })
+        trim: p.stuff(place.Stuff { name: "trim", color: grey(0.018), rough: 0.55 })
+        glass: p.stuff(place.Stuff { name: "glass", color: place.v3(0.55, 0.60, 0.60), rough: 0.03, glass: 1.0 })
+        gap: p.stuff(place.Stuff { name: "gap", color: grey(0.004), rough: 0.9 })
+        black: p.stuff(place.Stuff { name: "black", color: grey(0.008), rough: 0.7 })
+        grille: p.stuff(place.Stuff { name: "grille", color: grey(0.03), rough: 0.3, coat: 0.5 })
+        chrome: p.stuff(place.Stuff { name: "chrome", color: grey(0.72), rough: 0.14, metal: 1.0 })
+        lens: p.stuff(place.Stuff { name: "lens", color: place.v3(0.96, 0.97, 0.98), rough: 0.03, glass: 1.0 })
+        lamp: p.stuff(place.Stuff { name: "lamp", color: grey(0.16), rough: 0.25, metal: 0.9 })
+        glow: p.stuff(place.Stuff { name: "glow", color: grey(0.8), rough: 0.4, emit: place.v3(5.0, 5.3, 5.8) })
+        red: p.stuff(place.Stuff { name: "red", color: place.v3(0.22, 0.004, 0.006), rough: 0.15, coat: 1.0, coat_rough: 0.03 })
+        red_glow: p.stuff(place.Stuff { name: "red_glow", color: place.v3(0.6, 0.02, 0.02), rough: 0.4, emit: place.v3(3.2, 0.12, 0.08) })
+        tyre: p.stuff(place.Stuff { name: "tyre", color: grey(0.013), rough: 0.8 })
+        rim: p.stuff(place.Stuff { name: "rim", color: grey(if c.g("kit") > 0.5 { 0.05 } else { 0.42 }), rough: 0.28, metal: 0.9 })
+        disc: p.stuff(place.Stuff { name: "disc", color: grey(0.45), rough: 0.35, metal: 1.0 })
+        caliper: p.stuff(place.Stuff { name: "caliper", color: place.rgb(200.0, 30.0, 20.0), rough: 0.35, coat: 0.6 })
+        lining: p.stuff(place.Stuff { name: "lining", color: grey(0.05), rough: 0.9 })
+        seat: p.stuff(place.Stuff { name: "seat", color: place.rgb(112.0, 66.0, 42.0), rough: 0.55 })
+        plate: p.stuff(place.Stuff { name: "plate", color: grey(0.75), rough: 0.4 })
+    }
+}
+
+/// The outlines that are cut into the shell, above 0 inside. Sizes are worked out once.
+struct Form { l: Lines, mid: f32, half: f32, ra: [f32; 2], axle: [f32; 2], gap: f32, cu: f32, cz: f32, hu: f32, hz: f32, screen_k: f32, glass_end: f32, wb: f32, van: bool, from_u: f32, foot_z: f32, top_z: f32, rear_k: f32 }
+fn form(c: Car, l: Lines) -> Form {
+    let wb = c.g("wheelbase")
+    let hu = c.g("header_u")
+    let cu = c.g("cowl_u")
+    let sl = (l.roof.of(hu) - c.g("cowl_z")) / (hu - cu)
+    let re = place.most(c.g("roof_end_u"), hu + 0.35)
+    let end = l.tail - c.g("tail_round")
+    // a van back stands up to the roof at the tail; otherwise the window lies on the slope behind the roof
+    let van = l.roof.of(end) > c.g("tail_z") + 0.2
+    let rs = (l.roof.of(re) - c.g("deck_z")) / (place.most(c.g("deck_u"), re + 0.1) - re)
+    Form { l: l.clone(), mid: wb * 0.5, half: l.half, ra: [c.g("wheel_front") * 0.5, c.g("wheel_rear") * 0.5], axle: [0.0, wb], gap: c.g("arch_gap"), cu, cz: c.g("cowl_z"), hu, hz: l.roof.of(hu), screen_k: sl / (1.0 + sl * sl).sqrt(), glass_end: c.g("glass_end_u"), wb, van,
+        from_u: if van { end - 0.42 } else { re - 0.05 }, foot_z: if van { l.belt.of(wb) + 0.07 } else { c.g("deck_z") + 0.025 }, top_z: l.roof.of(re) - 0.035, rear_k: if van { 1.0 } else { rs / (1.0 + rs * rs).sqrt() } }
+}
+/// How far outside the arch of axle `k`.
+fn Form.arch(o: Form, p: place.Vec3, k: u64) -> f32 {
+    let u = o.mid - p.x - o.axle[k]
+    let z = p.z - o.ra[k]
+    (u * u + z * z).sqrt() - o.ra[k] - o.gap
+}
+fn Form.belt(o: Form, u: f32) -> f32 { o.l.belt.of(u) }
+fn Form.low_door(o: Form, p: place.Vec3) -> f32 { p.z - o.l.low.of(o.mid - p.x) - 0.10 }
+fn Form.under_belt(o: Form, p: place.Vec3) -> f32 { place.least(o.belt(o.mid - p.x) + 0.03 - p.z, p.y - o.half * 0.6) }
+fn Form.side(o: Form, p: place.Vec3, edge: f32) -> f32 {
+    let u = o.mid - p.x
+    if p.y < o.l.cabin_at(u, p.z) * 0.80 || p.z < o.belt(u) - 0.1 { return -0.05 }
+    let sl = o.l.roof.slope(u)
+    let roof = (o.l.roof.of(u) - p.z) / (1.0 + sl * sl).sqrt()
+    all_of([p.z - o.belt(u) - 0.035 - edge, roof - 0.062 - edge, o.glass_end - (p.z - o.belt(u)) * 0.35 - u - edge, u - o.cu - 0.10 - edge], 0.035)
+}
+fn Form.screen(o: Form, p: place.Vec3, edge: f32) -> f32 {
+    let u = o.mid - p.x
+    if u > o.hu + 0.25 || u < o.cu - 0.12 { return -0.05 }
+    all_of([(p.z - o.cz - 0.012) / o.screen_k - edge, (o.hz - 0.012 - p.z) / o.screen_k - edge, o.l.cabin_at(u, p.z) - 0.105 - edge - p.y], 0.05)
+}
+fn Form.rear(o: Form, p: place.Vec3, edge: f32) -> f32 {
+    if o.mid - p.x < o.from_u { return -0.05 }
+    all_of([(p.z - o.foot_z) / o.rear_k - edge, (o.top_z - p.z) / o.rear_k - edge, o.l.cabin_at(o.wb, p.z) - 0.12 - edge - p.y], 0.06)
+}
+/// The same for the nose. `q` runs out from the middle and on round the corner.
+struct Front { mid: f32, limit: f32, nose: f32, lq: f32, lz: f32, tilt: f32, gz: f32, gw: f32, gh: f32 }
+fn Front.q(o: Front, p: place.Vec3) -> f32 { p.y + 0.7 * place.most(0.0, o.mid - p.x - o.nose - 0.06) }
+fn Front.here(o: Front, p: place.Vec3, f: f32) -> f32 { place.least(f, (o.limit - (o.mid - p.x)) * 0.5) }
+fn Front.along(o: Front, p: place.Vec3) -> place.V2 {
+    let y = o.q(p) - o.lq
+    let z = p.z - o.lz
+    place.v2(y * o.tilt.cos() + z * o.tilt.sin(), z * o.tilt.cos() - y * o.tilt.sin())
+}
+fn Front.grille(o: Front, p: place.Vec3, edge: f32) -> f32 {
+    if o.mid - p.x > o.limit { return -0.05 }
+    all_of([o.gw * (0.90 + 0.10 * (p.z - o.gz) / o.gh) - p.y - edge, o.gh - (p.z - o.gz).abs() - edge], place.least(0.05, (o.gh - edge) * 0.8))
+}
+struct Rear { mid: f32, limit: f32, tail: f32, tq: f32, tz: f32, tw: f32, th: f32, bar: bool }
+fn Rear.q(o: Rear, p: place.Vec3) -> f32 { p.y + 0.7 * place.most(0.0, o.tail - 0.05 - (o.mid - p.x)) }
+fn Rear.lamp(o: Rear, p: place.Vec3) -> f32 {
+    let u = o.mid - p.x
+    if u < o.tail - 0.55 { return -0.05 }
+    let a = all_of([o.tw - (o.q(p) - o.tq).abs() + (p.z - o.tz) * 0.4, o.th - (p.z - o.tz).abs()], place.least(0.03, o.th * 0.8))
+    place.least(if o.bar { place.most(a, all_of([o.tq - o.q(p), 0.016 - (p.z - o.tz).abs()], 0.012)) } else { a }, (u - o.limit) * 0.5)
+}
+
+fn body(c: Car, m: Mats, fine: f32) -> place.Solid {
+    let l = lines(c)
+    let wb = c.g("wheelbase")
+    let mid = wb * 0.5
+    let s = shell(c, l, fine)
+    recolor(mut s, 0, 8888)
+    recolor(mut s, 8888, m.paint)
+    let half = l.half
+    let o = form(c, l)
+    let extra = place.new_solid()
+    let whole = place.new_solid()
+    fittings(c, l, m, s, mut extra, mut whole)
+
+    // wheel arches: cut away, then a barrel inwards from the rim of the hole
+    let ra = [c.g("wheel_front") * 0.5, c.g("wheel_rear") * 0.5]
+    let gap = c.g("arch_gap")
+    let axle: [f32; 2] = [0.0, wb]
+    let hole: u32 = 7777
+    let inner = half - c.g("tyre_width") - 0.10
+    for k in 0..2 { split(mut s, m.paint, hole, { p => if p.y < inner * 0.9 { -0.1 } else { place.least(-o.arch(p, k), p.y - inner) } }) }
+
+    // door shut lines, before the cladding so that they run on under it
+    let d0 = c.g("cowl_u") + 0.10
+    let d1 = c.g("door_end_u")
+    let d2 = wb - ra[1] - gap - 0.03
+    groove(mut s, m.paint, m.gap, 0.0028, { p => let u = mid - p.x; all_of([u - d0 - (0.75 - p.z) * 0.10, d1 - u, o.low_door(p)], 0.07) }, { p => o.under_belt(p) })
+    if c.g("doors") >= 3.0 { groove(mut s, m.paint, m.gap, 0.0028, { p => let u = mid - p.x; let dz = place.most(0.0, ra[1] + 0.05 - p.z); all_of([u - d1 - 0.006, d2 + 0.16 - dz * 0.5 - u, o.low_door(p)], 0.07) }, { p => place.least(o.under_belt(p), o.arch(p, 1) - 0.01) }) }
+
+    // the bonnet: along its sides and across in front
+    let cu = c.g("cowl_u")
+    let hood_end = l.nose + c.g("nose_round") * 0.55
+    groove(mut s, m.paint, m.gap, 0.0028, { p => let u = mid - p.x; all_of([half * (0.70 + 0.10 * place.sat((u - hood_end) / (cu - hood_end))) - p.y, u - hood_end - 0.10 * p.y * p.y], 0.10) }, { p => let u = mid - p.x; place.least(place.least(cu + 0.02 - u, p.z - l.belt.of(u) + 0.10), p.z - c.g("nose_z") + 0.12) })
+    // the boot lid or the tailgate, seen from behind
+    let cabin_back = o.van
+    let lid_low = c.g("tail_lamp_z") - c.g("tail_h") - (if cabin_back { 0.16 } else { 0.05 })
+    groove(mut s, m.paint, m.gap, 0.0028, { p => all_of([half * 0.74 - p.y, p.z - lid_low], 0.06) }, { p => let u = mid - p.x; place.least(u - (if cabin_back { l.tail - c.g("tail_round") } else { c.g("deck_u") + 0.02 }), 1.0) })
+
+    // glass, in a black rim. Side windows follow the roof line in front and behind, whatever its shape
+    let hu = c.g("header_u")
+    split(mut s, m.paint, m.trim, { p => o.side(p, 0.0) })
+    split(mut s, m.trim, m.glass, { p => o.side(p, 0.014) })
+    split(mut s, m.glass, m.trim, { p => 0.032 - (mid - p.x - d1 + (p.z - o.belt(d1)) * 0.10).abs() })
+    if c.g("doors") >= 3.0 { let q = place.least(d2 + 0.20, wb - 0.05); split(mut s, m.glass, m.trim, { p => 0.018 - (mid - p.x - q + (p.z - o.belt(q)) * 0.25).abs() }) }
+    split(mut s, m.paint, m.trim, { p => o.screen(p, 0.0) })
+    split(mut s, m.trim, m.glass, { p => o.screen(p, 0.022) })
+    // the back window lies on the slope behind the roof, or stands in the tail
+    split(mut s, m.paint, m.trim, { p => o.rear(p, 0.0) })
+    split(mut s, m.trim, m.glass, { p => o.rear(p, 0.02) })
+    // where the wipers lie
+    split(mut s, m.paint, m.trim, { p => let u = mid - p.x; all_of([u - cu + 0.05, cu + 0.10 - u, half * c.g("cabin") - 0.17 - p.y, p.z - c.g("cowl_z") + 0.06], 0.02) })
+
+    face_front(c, l, m, mut s)
+    face_rear(c, l, m, mut s)
+
+    // an intake behind the door
+    let sc = c.g("scoop")
+    if sc > 0.25 {
+        split(mut s, m.paint, m.black, { p => let u = mid - p.x - d1 - 0.03; let z = p.z - 0.55; if p.y < half * 0.6 { -0.05 } else { all_of([u - z * 0.35 - 0.03, 0.06 + 0.13 * sc - u + z * 0.2, 0.17 * sc - z, z + 0.20 * sc], 0.03) } })
+        sink(mut s, [m.black], 0.05, m.trim)
+    }
+
+    // plastic round the arches and along the sill, standing out a little
+    let cl = c.g("cladding")
+    if cl > 0.008 {
+        let add: u32 = 6666
+        let sill = cl * 1.5
+        for k in 0..2 { split(mut s, m.paint, add, { p => if p.y < half * 0.6 { -0.05 } else { cl - o.arch(p, k) } }) }
+        split(mut s, m.paint, add, { p => l.low.of(mid - p.x) + sill + 0.02 - p.z })
+        sink(mut s, [add], -0.009 * place.sat(cl / 0.03), m.trim)
+        recolor(mut s, add, m.trim)
+    } else {
+        split(mut s, m.paint, m.trim, { p => l.low.of(mid - p.x) + 0.035 - p.z })
+    }
+    sink(mut s, [m.gap], 0.007, m.gap)
+    sink(mut s, [m.glass], 0.004, m.trim)
+    well(mut s, hole, inner - 0.01, m.black)
+    // the inside: what one sees of the shell through the windows
+    copy(mut s, [m.paint, m.trim], 0.022, m.lining, { p => let u = mid - p.x; u > cu + 0.05 && u < l.tail - 0.1 && p.z > l.low.of(u) + 0.24 && (u < wb - 0.5 || p.z > l.belt.of(u) - 0.05) })
+    // both halves
+    let all = place.new_solid()
+    all.join(s, place.Put {})
+    all.join(extra, place.Put {})
+    let both = place.new_solid()
+    both.join(all, place.Put {})
+    both.join(all, place.Put { size: place.v3(1.0, -1.0, 1.0) })
+    both.join(whole, place.Put {})
+    both
+}
+/// Take the hole's triangles away and run its rim straight in to y = `to`, closed there.
+fn well(mut s: place.Solid, hole: u32, to: f32, mat: u32) {
+    let rim: Map<(u32, u32), bool> = Map.new()
+    for i in 0..s.tri.len() { if s.mat[i] == hole { let t = s.tri[i]; for k in 0..3 { rim.insert((t[k], t[(k + 1) % 3]), true) } } }
+    let tri: Vec<[u32; 3]> = []
+    let mats: Vec<u32> = []
+    let edges: Vec<(u32, u32)> = []
+    for i in 0..s.tri.len() {
+        let t = s.tri[i]
+        if s.mat[i] != hole { tri.push(t); mats.push(s.mat[i]); continue }
+        for k in 0..3 { if !rim.contains((t[(k + 1) % 3], t[k])) { edges.push((t[k], t[(k + 1) % 3])) } }
+        // the far wall is the hole itself, pressed flat
+        let q = t
+        for k in 0..3 { let p = s.pos[t[k].to_u64()]; q[k] = s.point(place.v3(p.x, to, p.z), place.v2(0.0, 0.0)); s.nrm[q[k].to_u64()] = place.v3(0.0, 1.0, 0.0) }
+        tri.push(q)
+        mats.push(mat)
+    }
+    s.tri = move tri
+    s.mat = move mats
+    for e in edges {
+        let a = s.pos[e.0.to_u64()]
+        let b = s.pos[e.1.to_u64()]
+        if a.y <= to + 0.02 && b.y <= to + 0.02 { continue }
+        let c = [a, b, place.v3(b.x, to, b.z), place.v3(a.x, to, a.z)]
+        let nn = place.norm(place.cross(place.sub(c[1], c[0]), place.sub(c[2], c[0])))
+        let id: [u32; 4] = [0, 0, 0, 0]
+        for k in 0..4 { id[k] = s.point(c[k], place.v2(0.0, 0.0)); s.nrm[id[k].to_u64()] = nn }
+        s.quad(id[0], id[1], id[2], id[3], mat)
+    }
+}
+
+fn face_front(c: Car, l: Lines, m: Mats, mut s: place.Solid) {
+    let mid = c.g("wheelbase") * 0.5
+    let limit = -c.g("wheel_front") * 0.5 - c.g("arch_gap") - c.g("cladding") - 0.02
+    let o = Front { mid, limit, nose: l.nose, lq: c.g("lamp_q") * l.half / 0.95, lz: c.g("lamp_z"), tilt: place.deg(c.g("lamp_tilt")), gz: c.g("grille_z"), gw: c.g("grille_w"), gh: c.g("grille_h") }
+    // headlamps: a bowl with a light line and projectors, under a clear lens
+    let lq = c.g("lamp_q") * l.half / 0.95
+    let lz = c.g("lamp_z")
+    let lw = c.g("lamp_w")
+    let lh = c.g("lamp_h")
+    let lt = c.g("lamp_tilt")
+    let ln = c.g("lamp_square")
+    split(mut s, m.paint, m.lamp, { p => o.here(p, oval(o.q(p) - lq, p.z - lz, lw, lh, lt, ln)) })
+    copy(mut s, [m.lamp], 0.002, m.lens, { _ => true })
+    sink(mut s, [m.lamp], 0.022, m.trim)
+    refine(mut s, m.lamp)
+    refine(mut s, m.lamp)
+    let round = lw / lh < 1.6
+    if round {
+        groove(mut s, m.lamp, m.glow, 0.006, { p => oval(o.q(p) - lq, p.z - lz, lw * 0.80, lh * 0.80, lt, ln) }, { _ => 1.0 })
+        split(mut s, m.lamp, m.glow, { p => oval(o.q(p) - lq, p.z - lz, lw * 0.36, lh * 0.36, lt, ln) })
+    } else {
+        // the line under the upper rim
+        split(mut s, m.lamp, m.glow, { p => let e = o.along(p); place.least(0.0045 - (e.y - lh * 0.52).abs(), lw * 0.78 - e.x.abs()) })
+        for k in 0..3 { split(mut s, m.lamp, m.glow, { p => let e = o.along(p); place.in_box(e.x, e.y, (place.num(k) - 1.0) * lw * 0.42, -lh * 0.16, lw * 0.13, lh * 0.26, lh * 0.12) }) }
+    }
+    // the grille: bars or a net, over a dark hole
+    let gz = c.g("grille_z")
+    let gw = c.g("grille_w")
+    let gh = c.g("grille_h")
+    split(mut s, m.paint, m.chrome, { p => o.grille(p, 0.0) })
+    split(mut s, m.chrome, m.black, { p => o.grille(p, 0.011) })
+    sink(mut s, [m.black], 0.010, m.trim)
+    // lower intakes share the net
+    let iq = c.g("intake_q") * l.half / 0.95
+    let iw = c.g("intake_w")
+    let ih = c.g("intake_h")
+    let iz = c.g("intake_z")
+    let low: u32 = 5555
+    split(mut s, m.paint, low, { p => let y = o.q(p) - iq; o.here(p, all_of([iw - y + (p.z - iz) * 0.3, iw + y - (p.z - iz) * 0.9, ih * (1.0 + 0.5 * y / iw) - (p.z - iz), ih + (p.z - iz)], 0.018)) })
+    sink(mut s, [low], 0.014, m.trim)
+    recolor(mut s, low, m.black)
+    refine(mut s, m.black)
+    refine(mut s, m.black)
+    if c.g("grille_mesh") > 0.5 {
+        for w in [1.0f32, -1.0] { split(mut s, m.black, m.grille, { p => let t = (o.q(p) + w * p.z * 1.2) / 0.030; let f = t - t.floor(); (0.13 - (f - 0.5).abs()) * 0.030 }) }
+    } else {
+        let bars = (gh * 2.0 / 0.034).round()
+        split(mut s, m.black, m.grille, { p => let t = (p.z - gz + gh) / (gh * 2.0) * bars; let f = t - t.floor(); (0.20 - (f - 0.5).abs()) * 0.034 })
+    }
+    sink(mut s, [m.black], 0.030, m.trim)
+    // a blade along the bottom
+    split(mut s, m.paint, m.trim, { p => let u = mid - p.x; place.least(l.low.of(u) + 0.065 - p.z, (limit - u) * 0.5) })
+}
+fn face_rear(c: Car, l: Lines, m: Mats, mut s: place.Solid) {
+    let wb = c.g("wheelbase")
+    let mid = wb * 0.5
+    let limit = wb + c.g("wheel_rear") * 0.5 + c.g("arch_gap") + c.g("cladding") + 0.02
+    let tq = c.g("tail_q") * l.half / 0.95
+    let tz = c.g("tail_lamp_z")
+    let tw = c.g("tail_w")
+    let th = c.g("tail_h")
+    let bar = c.g("light_bar") > 0.5
+    let o = Rear { mid, limit, tail: l.tail, tq, tz, tw, th, bar }
+    split(mut s, m.paint, m.red, { p => o.lamp(p) })
+    sink(mut s, [m.red], 0.007, m.trim)
+    refine(mut s, m.red)
+    refine(mut s, m.red)
+    split(mut s, m.red, m.red_glow, { p => place.least(0.005 - (p.z - tz - (if th > 0.05 { th * 0.35 } else { 0.0 })).abs(), tq + tw * 0.85 - o.q(p)) })
+    if th > 0.05 { split(mut s, m.red, m.red_glow, { p => place.least(0.005 - (p.z - tz + th * 0.35).abs(), tw * 0.8 - (o.q(p) - tq).abs()) }) }
+    // where the number plate sits, and the dark part below
+    let pz = tz - th - 0.11
+    split(mut s, m.paint, m.trim, { p => if mid - p.x < l.tail - 0.3 { -0.05 } else { all_of([0.29 - p.y, 0.075 - (p.z - pz).abs()], 0.02) } })
+    split(mut s, m.paint, m.trim, { p => let u = mid - p.x; place.least(c.g("clearance") + (if c.g("cladding") > 0.008 { 0.22 } else { 0.15 }) + 0.05 * p.y - p.z, (u - limit) * 0.5) })
+}
+
+/// What is set on or in the left half: mirror, handles, seats, kit.
+fn fittings(c: Car, l: Lines, m: Mats, s: place.Solid, mut e: place.Solid, mut whole: place.Solid) {
+    let wb = c.g("wheelbase")
+    let mid = wb * 0.5
+    let cu = c.g("cowl_u")
+    let hu = c.g("header_u")
+    let none = place.Put {}
+    // mirror
+    let mu = cu + 0.36 * (hu - cu) + 0.12
+    let mz = l.belt.of(mu) + 0.095
+    let my = side_at(s, mid - mu, mz - 0.07)
+    let big: f32 = if c.g("height") > 1.7 { 1.2 } else { 1.0 }
+    let pod = place.net(40, 21, true, m.paint, { a, b =>
+        let t = (b - 0.5) * place.PI
+        let ca = (a * place.TAU).cos()
+        let sa = (a * place.TAU).sin()
+        let x = signed(t.cos(), 0.7) * signed(ca, 0.8)
+        xyz(if x < 0.0 { x * 0.018 } else { x * 0.085 }, signed(t.sin(), 0.8) * 0.095 * big, signed(t.cos(), 0.7) * signed(sa, 0.7) * 0.062 * big)
+    })
+    pod.turn_out()
+    if volume(pod) < 0.0 { pod.turn_out() }
+    e.join(pod, place.Put { at: xyz(mid - mu, my + 0.125, mz) })
+    e.join(place.block(xyz(-0.021, -0.078 * big, -0.046 * big), xyz(-0.016, 0.078 * big, 0.046 * big), 0.002, 1, m.chrome), place.Put { at: xyz(mid - mu, my + 0.125, mz) })
+    e.join(place.rod([xyz(mid - mu + 0.02, my - 0.03, mz - 0.075), xyz(mid - mu + 0.02, my + 0.03, mz - 0.06), xyz(mid - mu + 0.02, my + 0.09, mz - 0.03)], 14, true, m.trim, { _ => 0.016 }), none)
+    // door handles
+    let ends: Vec<f32> = [c.g("door_end_u") - 0.15]
+    if c.g("doors") >= 3.0 { ends.push(wb - c.g("wheel_rear") * 0.5 + 0.02) }
+    for u in ends {
+        let z = l.belt.of(u) - 0.085
+        let y = side_at(s, mid - u, z)
+        e.join(place.block(xyz(mid - u - 0.085, y - 0.02, z - 0.012), xyz(mid - u + 0.085, y + 0.016, z + 0.012), 0.008, 0, if c.g("kit") > 0.5 { m.trim } else { m.paint }), none)
+    }
+    // plates, front and back
+    let fz = place.most(c.g("grille_z") - c.g("grille_h") - 0.075, c.g("clearance") + 0.14)
+    let fx = end_at(s, 0.0, fz, 1.0)
+    if c.g("grille_z") - c.g("grille_h") > c.g("clearance") + 0.27 { whole.join(place.block(xyz(fx - 0.03, -0.26, fz - 0.055), xyz(fx + 0.012, 0.26, fz + 0.055), 0.003, 1, m.plate), none) }
+    let rz = c.g("tail_lamp_z") - c.g("tail_h") - 0.11
+    let rx = end_at(s, 0.0, rz, -1.0)
+    whole.join(place.block(xyz(rx - 0.008, -0.26, rz - 0.055), xyz(rx + 0.03, 0.26, rz + 0.055), 0.003, 1, m.plate), none)
+    // wipers
+    let cz = c.g("cowl_z")
+    let wipe: Vec<place.Vec3> = []
+    for k in 0..6 {
+        let y = 0.06 + 0.10 * place.num(k)
+        let u = cu + 0.085 + 0.012 * place.num(k)
+        wipe.push(xyz(mid - u, y, place.mix(l.roof.of(u), cz, 0.10) + 0.016))
+    }
+    // its foot in the plastic below the screen
+    e.join(place.rod([xyz(wipe[0].x, wipe[0].y, wipe[0].z + 0.004), xyz(wipe[0].x + 0.01, wipe[0].y, wipe[0].z - 0.02), xyz(wipe[0].x + 0.02, wipe[0].y, wipe[0].z - 0.05)], 10, true, m.trim, { _ => 0.011 }), none)
+    e.join(place.rod(wipe, 8, true, m.trim, { _ => 0.007 }), none)
+    // exhausts
+    let ex = c.g("exhaust")
+    if ex > 0.02 {
+        let z = c.g("clearance") + 0.15
+        let x = end_at(s, l.half * 0.58, z, -1.0)
+        for k in 0..2 {
+            let y = l.half * 0.58 + (place.num(k) - 0.5) * ex * 2.4
+            let pipe = place.lathe([place.v2(ex * 0.86, -0.16), place.v2(ex, -0.16), place.v2(ex, 0.012), place.v2(ex * 0.96, 0.018), place.v2(ex * 0.88, 0.012), place.v2(ex * 0.86, -0.16)], 40, m.chrome)
+            e.join(pipe, place.Put { at: xyz(x - 0.01, y, z), turn: xyz(0.0, -90.0, 0.0) })
+            e.join(place.lathe([place.v2(ex * 0.9, -0.10), place.v2(0.0005, -0.10)], 32, m.black), place.Put { at: xyz(x - 0.01, y, z), turn: xyz(0.0, -90.0, 0.0) })
+        }
+    }
+    // inside: floor, dashboard, seats
+    let low = l.low.of(wb * 0.5) + 0.05
+    let roof = c.g("height")
+    let cab = l.half * c.g("cabin")
+    whole.join(place.block(xyz(mid - wb + 0.25, -cab, low), xyz(mid - cu, cab, low + 0.04), 0.0, 0, m.lining), none)
+    // behind the last seats: a bulkhead up to the belt
+    let bulk = place.most(c.g("door_end_u") + 0.25, place.least(wb - 0.10, c.g("glass_end_u") - 0.15))
+    whole.join(place.block(xyz(mid - bulk - 0.03, -cab, low), xyz(mid - bulk, cab, l.belt.of(bulk) - 0.02), 0.0, 1, m.lining), none)
+    whole.join(place.block(xyz(mid - l.tail + 0.25, -cab + 0.04, l.belt.of(bulk) - 0.04), xyz(mid - bulk, cab - 0.04, l.belt.of(bulk) - 0.02), 0.0, 1, m.lining), none)
+    whole.join(place.block(xyz(mid - cu - 0.42, -cab - 0.02, cz - 0.28), xyz(mid - cu - 0.06, cab + 0.02, cz - 0.03), 0.03, 1, m.lining), none)
+    let back_u = place.least(c.g("door_end_u") + 0.02, wb - 0.75)
+    let sit = low + (roof - low) * 0.24
+    let rest = place.least(roof - 0.16 - sit, 0.78)
+    let rows: Vec<f32> = [back_u]
+    if c.g("doors") >= 3.0 { rows.push(back_u + 0.86) }
+    for r in rows {
+        let at = xyz(mid - r, cab * 0.47, sit)
+        e.join(place.block(xyz(mid - r + 0.05, cab * 0.47 - 0.18, low + 0.02), xyz(mid - r + 0.42, cab * 0.47 + 0.18, sit - 0.06), 0.02, 0, m.lining), none)
+        e.join(place.block(xyz(0.0, -0.25, -0.16), xyz(0.50, 0.25, 0.0), 0.05, 0, m.seat), place.Put { at, turn: xyz(0.0, -6.0, 0.0) })
+        e.join(place.block(xyz(-0.07, -0.24, -0.08), xyz(0.06, 0.24, rest - 0.17), 0.05, 2, m.seat), place.Put { at, turn: xyz(0.0, -16.0, 0.0) })
+        e.join(place.block(xyz(-0.04, -0.13, rest - 0.20), xyz(0.05, 0.13, rest), 0.04, 2, m.seat), place.Put { at, turn: xyz(0.0, -14.0, 0.0) })
+    }
+    // rails on the roof
+    let re = c.g("roof_end_u")
+    if c.g("rails") > 0.5 {
+        let r: Vec<place.Vec3> = []
+        for k in 0..30 { let t = place.num(k) / 29.0; let u = place.mix(hu + 0.12, re - 0.12, t); r.push(xyz(mid - u, l.cabin_at(u, roof) - 0.085, l.roof.of(u) - 0.012 + 0.05 * place.step(0.0, 0.07, t) * place.step(1.0, 0.93, t))) }
+        e.join(place.rod(r, 14, true, m.chrome, { _ => 0.012 }), none)
+    }
+    if c.g("kit") > 0.5 {
+        // rack
+        let a = hu + 0.10
+        let b = re - 0.15
+        let wide = l.cabin_at(a, roof) - 0.05
+        let h = roof + 0.11
+        for up in [0.0f32, 0.07] { e.join(place.rod([xyz(mid - a, -0.001, h + up), xyz(mid - a, wide - 0.06, h + up), xyz(mid - a - 0.02, wide - 0.02, h + up), xyz(mid - a - 0.06, wide, h + up), xyz(mid - b + 0.06, wide, h + up), xyz(mid - b + 0.02, wide - 0.02, h + up), xyz(mid - b, wide - 0.06, h + up), xyz(mid - b, -0.001, h + up)], 12, true, m.trim, { _ => 0.014 }), none) }
+        for k in 0..16 { let u = place.mix(a, b, (place.num(k) + 0.5) / 16.0); whole.join(place.block(xyz(mid - u - 0.022, -wide, h - 0.008), xyz(mid - u + 0.022, wide, h + 0.008), 0.003, 1, m.trim), none) }
+        for k in 0..4 { let u = place.mix(a + 0.1, b - 0.1, place.num(k) / 3.0); e.join(place.rod([xyz(mid - u, wide, h + 0.07), xyz(mid - u, wide, h), xyz(mid - u, wide - 0.05, l.roof.of(u) - 0.04)], 10, true, m.trim, { _ => 0.013 }), none) }
+        // lights in front of it
+        for k in 0..3 {
+            let y = 0.11 + 0.22 * place.num(k)
+            let put = place.Put { at: xyz(mid - a + 0.05, y, h + 0.045), turn: xyz(0.0, 90.0, 0.0) }
+            e.join(place.lathe([place.v2(0.0005, -0.05), place.v2(0.05, -0.04), place.v2(0.075, 0.0), place.v2(0.075, 0.02), place.v2(0.068, 0.02)], 36, m.trim), put)
+            e.join(place.lathe([place.v2(0.073, 0.012), place.v2(0.0005, 0.016)], 36, m.glow), put)
+        }
+        // step under the doors
+        let y = l.half + 0.02
+        let z = c.g("clearance") + 0.06
+        let u0 = c.g("wheel_front") * 0.5 + 0.20
+        let u1 = wb - c.g("wheel_rear") * 0.5 - 0.20
+        e.join(place.block(xyz(mid - u1, y - 0.14, z - 0.02), xyz(mid - u0, y + 0.06, z + 0.02), 0.012, 0, m.trim), none)
+        // bumper, front and back: a bar with tow eyes
+        for w in [1.0f32, -1.0] {
+            let bz = c.g("clearance") + 0.24
+            let x = end_at(s, 0.0, bz, w)
+            whole.join(place.block(xyz(-0.16, -l.half * 0.93, -0.09), xyz(0.09, l.half * 0.93, 0.09), 0.045, 1, m.trim), place.Put { at: xyz(x, 0.0, bz), size: xyz(w, 1.0, 1.0) })
+            let eye: Vec<place.Vec3> = []
+            for k in 0..17 { let t = place.num(k) / 16.0 * place.TAU; eye.push(xyz(x + w * (0.115 + 0.032 * t.cos()), 0.42, bz - 0.03 + 0.032 * t.sin())) }
+            e.join(place.rod(eye, 10, false, m.caliper, { _ => 0.010 }), none)
+        }
+    }
+}
+fn signed(x: f32, n: f32) -> f32 { if x < 0.0 { -place.powf(-x, n) } else { place.powf(x, n) } }
+fn volume(s: place.Solid) -> f32 {
+    let sum: f32 = 0.0
+    for t in s.tri { sum += place.dot(s.pos[t[0].to_u64()], place.cross(s.pos[t[1].to_u64()], s.pos[t[2].to_u64()])) }
+    sum
+}
+
+/// A wheel with its axle along z, outside up, middle of the tyre at z = 0.
+fn wheel(c: Car, m: Mats, r: f32, brakes: bool) -> place.Solid {
+    let s = place.new_solid()
+    let w = c.g("tyre_width")
+    let rr = r * c.g("rim")
+    let h = w * 0.5
+    let tread = c.g("tread")
+    let side = r - rr
+    let line = place.curve2([xy(rr - 0.012, -h * 0.80), xy(rr + 0.006, -h * 0.90), xy(rr + side * 0.45, -h * 1.02), xy(r - 0.030, -h * 0.99), xy(r - 0.008, -h * 0.88), xy(r, -h * 0.66), xy(r, 0.0), xy(r, h * 0.66), xy(r - 0.008, h * 0.88), xy(r - 0.030, h * 0.99), xy(rr + side * 0.45, h * 1.02), xy(rr + 0.006, h * 0.90), xy(rr - 0.012, h * 0.80)], 150)
+    let blocks: f32 = (r * place.TAU / 0.055).round()
+    let depth = 0.006 + 0.008 * tread
+    let tyre = place.net((blocks * 6.0).to_u64(), 150, true, m.tyre, { a, b =>
+        let q = line[(b * 149.0 + 0.5).to_u64()]
+        let out = place.step(r - 0.045, r - 0.012, q.x)
+        let x = q.y / h
+        let round = place.most(place.bell(x.abs() - 0.22, 0.035), place.bell(x.abs() - 0.62, 0.035))
+        let t = a * blocks + x.abs() * 1.1 + (if x > 0.0 { 0.5 } else { 0.0 })
+        let f = t - t.floor()
+        let cross = place.step(0.20, 0.12, (f - 0.5).abs()) * place.step(0.20, 0.40, x.abs()) * (if tread > 0.2 { 1.0 } else { 0.35 })
+        let k = q.x - depth * out * place.most(round, cross)
+        place.v3(k * (a * place.TAU).cos(), k * (a * place.TAU).sin(), q.y)
+    })
+    s.join(tyre, place.Put {})
+    // rim: lip and barrel
+    s.join(place.lathe([xy(rr - 0.030, -h * 0.85), xy(rr + 0.004, -h * 0.88), xy(rr + 0.008, h * 0.86), xy(rr + 0.004, h * 0.92), xy(rr - 0.010, h * 0.90), xy(rr - 0.018, h * 0.70), xy(rr - 0.030, h * 0.3), xy(rr - 0.034, -h * 0.85)], 96, m.rim), place.Put {})
+    // spokes, in pairs, dished in towards the hub
+    let n = c.g("spokes").round().to_u64()
+    let rough = c.g("kit") > 0.5
+    let thick: f32 = if rough { 0.030 } else { 0.10 / place.num(n).sqrt() * 0.52 }
+    let top = h * 0.66
+    for i in 0..n { for j in 0..2 {
+        let a = place.num(i) / place.num(n) * place.TAU
+        let sp = (place.num(j) - 0.5) * place.TAU / place.num(n) * 0.52
+        let path: Vec<place.Vec3> = []
+        for k in 0..12 {
+            let t = place.num(k) / 11.0
+            let q = place.mix(0.045, rr - 0.012, t)
+            let an = a + sp * place.step(-0.2, 1.0, t)
+            path.push(place.v3(q * an.cos(), q * an.sin(), top - 0.022 + 0.026 * t * t))
+        }
+        s.join(place.sweep(path, [xy(-0.5, -0.9), xy(0.5, -0.9), xy(0.5, -0.1), xy(0.34, 0.1), xy(-0.34, 0.1), xy(-0.5, -0.1)], true, place.v3(0.0, 0.0, 1.0), true, m.rim, { t => place.v2(thick * (1.0 - 0.35 * t), 0.030) }), place.Put {})
+    } }
+    s.join(place.lathe([xy(0.07, top - 0.07), xy(0.074, top - 0.024), xy(0.066, top - 0.012), xy(0.034, top - 0.012), xy(0.031, top - 0.006), xy(0.0005, top - 0.004)], 48, m.rim), place.Put {})
+    for i in 0..5 { let a = (place.num(i) + 0.5) / 5.0 * place.TAU; s.join(place.lathe([xy(0.008, top - 0.02), xy(0.008, top - 0.004), xy(0.0005, top - 0.002)], 6, m.chrome), place.Put { at: place.v3(0.051 * a.cos(), 0.051 * a.sin(), 0.0) }) }
+    if brakes {
+        let d = rr * 0.80
+        s.join(place.lathe([xy(0.06, -0.030), xy(d, -0.030), xy(d, -0.004), xy(d * 0.55, -0.004), xy(d * 0.52, 0.012), xy(0.0005, 0.012)], 80, m.disc), place.Put {})
+        let arc: Vec<place.Vec3> = []
+        for k in 0..14 { let a = place.deg(150.0 + 4.6 * place.num(k)); arc.push(place.v3((d - 0.022) * a.cos(), (d - 0.022) * a.sin(), -0.006)) }
+        s.join(place.sweep(arc, [xy(-0.036, -0.034), xy(0.030, -0.034), xy(0.036, 0.024), xy(0.028, 0.032), xy(-0.028, 0.032), xy(-0.036, 0.024)], true, place.v3(0.0, 0.0, 1.0), true, m.caliper, { _ => place.v2(1.0, 1.0) }), place.Put {})
+    }
+    s
+}
+
+fn build(c: Car, name: str, fine: f32) -> place.Piece {
+    let p = place.new_piece(name)
+    let m = stuffs(mut p, c)
+    p.solid = body(c, m, fine)
+    let wb = c.g("wheelbase")
+    let tw = c.g("tyre_width")
+    let y = c.g("width") * 0.5 - tw * 0.5 - 0.012
+    let rs = [c.g("wheel_front") * 0.5, c.g("wheel_rear") * 0.5]
+    for k in 0..2 {
+        let w = wheel(c, m, rs[k], true)
+        // the axle carries hub, disc and caliper
+        for side in [1.0f32, -1.0] { p.solid.join(w, place.Put { at: place.v3(wb * (0.5 - place.num(k)), y * side, rs[k]), turn: place.v3(-90.0, 0.0, 0.0), size: place.v3(1.0, 1.0, side) }) }
+    }
+    for k in 0..2 { let x = wb * (0.5 - place.num(k)); p.solid.join(place.rod([xyz(x, -y - 0.02, rs[k]), xyz(x, 0.0, rs[k]), xyz(x, y + 0.02, rs[k])], 20, true, m.black, { _ => 0.045 }), place.Put {}) }
+    if c.g("kit") > 0.5 {
+        let r = rs[1] * 0.92
+        let x = -(wb * 0.5) - c.g("rear_over") - tw * 0.5 - 0.02
+        p.solid.join(wheel(c, m, r, false), place.Put { at: place.v3(x, 0.0, c.g("tail_z") - 0.10), turn: place.v3(0.0, -90.0, 0.0) })
+    }
+    for i in 0..p.solid.pos.len() { let q = p.solid.pos[i]; p.solid.uv[i] = place.v2(q.x, q.z) }
+    p
+}
+
+// ---------- settings in, files out
+
+fn which(name: str) -> u64 fails { place.Err } {
+    for i in 0..7 { if TYPES[i] == name { return i } }
+    fail place.Err { msg: "no type $name. There are ${std.text.join(TYPES.to_vec(), ", ")}" }
+}
+fn word(a: [str], key: str) -> str { for w in a { if w.starts_with("$key=") { return w[(key.len() + 1)..].clone() } }; "" }
+fn number(s: str) -> f32 fails { place.Err } { (std.num.parse_f64(s.trim()) catch { _ => fail place.Err { msg: "not a number: $s" } }).to_f32() }
+
+fn settings(a: [str]) -> Car needs { std.sys.Fs } fails { std.sys.IoError, place.Err } {
+    let all = rows()
+    let c = Car { set: Map.new() }
+    let seed = word(a, "seed")
+    let n: u32 = if seed == "" { 0 } else { number(seed)?.to_u32() }
+    // from type `lo` to type `hi`, `t` of the way
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let t: f32 = 0.0
+    if word(a, "type") != "" { lo = which(word(a, "type"))?; hi = lo }
+    else if word(a, "mix") != "" {
+        let w = word(a, "mix").split(",")
+        if w.len() != 3 { fail place.Err { msg: "mix=<type>,<type>,<0..1>" } }
+        lo = which(w[0])?
+        hi = which(w[1])?
+        t = place.sat(number(w[2])?)
+    } else {
+        let s = if word(a, "slider") != "" { number(word(a, "slider"))? } else if n > 0 { place.chance(999, n) } else { 0.0 }
+        let q = place.sat(s) * 6.0
+        lo = std.num.min(q.to_u64(), 5)
+        hi = lo + 1
+        t = q - place.num(lo)
+    }
+    for i in 0..all.len() {
+        let r = all[i]
+        let x = place.mix(r.by[lo], r.by[hi], t)
+        // a seed moves every size a little, and picks a paint
+        if n > 0 { x = if r.name == "red" || r.name == "green" || r.name == "blue" { 20.0 + 215.0 * place.chance(i, n) } else { x * (1.0 + (place.chance(i, n) - 0.5) * wander(r.name)) } }
+        c.set.insert(r.name.clone(), x)
+    }
+    let over: Vec<str> = []
+    let file = word(a, "preset")
+    if file != "" { for l in (std.sys.Fs.read_text(file) catch { std.Malformed { .. } => fail place.Err { msg: "$file is not text" }, _ => ? }).lines() { let w = l.trim(); if w != "" && !w.starts_with("#") { over.push(w.clone()) } } }
+    let f = word(a, "front")
+    if f != "" {
+        let .Some(st) = style(f) else { fail place.Err { msg: "no front $f. There are executive, sport, track, electric, rugged, classic" } }
+        for s in st { c.set.insert(s.0.clone(), if s.0 == "grille_z" { s.1 * c.g("nose_z") } else { s.1 }) }
+    }
+    for w in a { over.push(w.clone()) }
+    let own: [str; 9] = ["name", "slider", "type", "mix", "front", "seed", "preset", "fine", "w"]
+    for w in over {
+        let k = w.split("=")
+        if k.len() != 2 { fail place.Err { msg: "not <setting>=<number>: $w" } }
+        let key = k[0].trim()
+        let mine = false
+        for q in own { if q == key { mine = true } }
+        if mine { continue }
+        if !c.set.contains(key) { fail place.Err { msg: "no setting $key. `vehicle list` names them all" } }
+        c.set.insert(key.clone(), number(k[1])?)
+    }
+    c
+}
+/// How far a seed may move a setting, as a share of it. Heights and places along the car hang together, so they move little.
+fn wander(name: str) -> f32 {
+    match name {
+        "wheelbase" | "width" | "height" | "wheel_front" | "wheel_rear" | "doors" | "cladding" | "kit" | "rails" | "scoop" | "grille_mesh" | "light_bar" => 0.0
+        "front_over" | "rear_over" | "tumblehome" | "nose_round" | "waist" => 0.16
+        "grille_w" | "grille_h" | "lamp_w" | "lamp_h" | "tail_w" | "tail_h" | "intake_w" | "spokes" => 0.5
+        "lamp_tilt" | "nose_lean" => 0.8
+        _ => 0.02
+    }
+}
+
+fn view(name: str, from: place.Vec3, to: place.Vec3, f: f32) -> str {
+    let d = place.norm(place.sub(to, from))
+    let r = place.norm(place.cross(d, place.v3(0.0, 0.0, 1.0)))
+    let u = place.cross(r, d)
+    "view $name w=1100 pw=1600 ph=900 f=$f at=${v_of(from)} right=${v_of(r)} up=${v_of(u)} ahead=${v_of(d)}\n"
+}
+fn v_of(p: place.Vec3) -> str { "${p.x},${p.y},${p.z}" }
+
+fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, place.Err } {
+    if a.len() == 0 || a[0] == "help" { std.sys.Stdio.write_out(HELP)?; return }
+    if a[0] == "list" {
+        let s = "types: ${std.text.join(TYPES.to_vec(), ", ")}\nfronts: executive, sport, track, electric, rugged, classic\n"
+        for r in rows() { s.push("${r.name}"); for x in r.by { s.push(" $x") }; s.push("\n") }
+        std.sys.Stdio.write_out(s)?
+        return
+    }
+    let dir = a[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..a.len() { rest.push(a[i].clone()) }
+    let c = settings(rest)?
+    let name = word(rest, "name")
+    if name == "" { name = "car" }
+    let fine: f32 = if word(rest, "fine") == "" { 1.0 } else { place.clamp(number(word(rest, "fine"))?, 0.5, 4.0) }
+    std.sys.Fs.make_dir_all(dir)?
+    let p = build(c, name, fine)
+    place.save_piece("$dir/$name.pm", p)?
+    let txt = "# settings of $name, for preset=\n"
+    for r in rows() { txt.push("${r.name}=${c.g(r.name)}\n") }
+    std.sys.Fs.write("$dir/$name.txt", std.bytes.of_str(txt))?
+    let f = place.new_piece("floor")
+    let g = f.stuff(place.Stuff { name: "floor", color: place.v3(0.16, 0.165, 0.17), rough: 0.45 })
+    f.solid.join(place.block(place.v3(-60.0, -60.0, -0.05), place.v3(60.0, 60.0, 0.0), 0.0, 0, g), place.Put {})
+    place.save_piece("$dir/floor.pm", f)?
+    let h = c.g("height")
+    let eye = place.v3(0.0, 0.0, h * 0.44)
+    let sc = view("front", place.v3(5.6, 4.1, 1.55), eye, 2050.0)
+    sc.push(view("rear", place.v3(-5.6, 4.1, 1.75), eye, 2050.0))
+    sc.push(view("side", place.v3(0.0, 9.0, 1.0), eye, 2700.0))
+    sc.push("piece $dir/floor.pm\npiece $dir/$name.pm\n")
+    // a long panel overhead, a strip along each side, one at each end: what car paint wants to mirror
+    sc.push("lamp all at=0,0,4.2 u=3.6,0,0 v=0,-0.8,0 power=9,9,9.2\nlamp all at=0,7.5,3.4 u=-5,0,0 v=0,-0.5,0.8 power=5,5,5.2\nlamp all at=0,-7.5,3.4 u=5,0,0 v=0,0.5,0.8 power=4,4,4.2\nlamp all at=8.5,1,2.6 u=0,2.4,0 v=-0.3,0,0.9 power=5,5,5\nlamp all at=-8.5,1,2.6 u=0,-2.4,0 v=0.3,0,0.9 power=5,5,5.2\n")
+    sc.push("tone all exposure=1.0 contrast=1.15 sky=.24,.25,.27 back=.30,.31,.33\n")
+    std.sys.Fs.write("$dir/studio.txt", std.bytes.of_str(sc))?
+    std.sys.Stdio.write_out("$dir/$name.pm: ${p.solid.tri.len()} triangles, ${c.g("front_over") + c.g("wheelbase") + c.g("rear_over")} m long, ${c.g("width")} wide, $h high\n")?
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())?; 0 } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot open $path"); 1 }, place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 } }
+    }
+}

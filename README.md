@@ -12,3 +12,4 @@ A standalone character creator for Unreal Engine 5, written in Blood and made fo
 ## Rooms and places
 
 - [Place skill](skills/place/SKILL.md): build and render a room or prop in Blood, hold it against a photograph and check the pieces for clashes. A separate program from the character creator.
+- [Car generator](skills/place/SKILL.md#cars): one slider from supercar to off-road SUV, seven types, six fronts, every size a setting.
