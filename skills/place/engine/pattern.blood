@@ -146,6 +146,7 @@ pub fn pattern_at(kind: Weft, p: V2, n: i32, seed: u32) -> Bump {
 
 /// `pattern kind out [key=value ...]`: writes `<out>_Color.png`, `_NormalGL.png` and `_Roughness.png`, which `pbr` takes as a set.
 pub fn pattern_cli(a: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Err, std.sys.IoError } {
+    if a.len() > 1 && (a[1] == "like" || a[1] == "tiles" || a[1] == "grow") { return layout_pattern_cli(a)? }
     if a.len() < 3 { fail Err { msg: "pattern noise|cells|cracks|weave out [count=8] [tile=0.2] [height=0.002] [color=r,g,b] [color2=r,g,b] [rough=0.5] [rough2=0.8] [seed=1] [size=1024]" } }
     let kind = match a[1] { "noise" => Weft.Noise, "cells" => Weft.Cells, "cracks" => Weft.Cracks, "weave" => Weft.Weave, _ => fail Err { msg: "no such pattern: ${a[1]}" } }
     let n: f32 = 8.0

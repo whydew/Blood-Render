@@ -345,6 +345,13 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `skills/place/engine/grow.blood` | Extend a material sample with matching seams across its maps |
 | `skills/place/engine/pattern.blood` | Tileable noise, cells, cracks and weave |
 | `skills/place/engine/spectral.blood` | Wavelength-dependent transmission for dispersive glass |
+| `skills/place/engine/skeleton.blood` | Straight skeletons of floor plans with courtyards |
+| `skills/place/engine/roofs.blood` | Roof profiles and eaves |
+| `skills/place/engine/collapse.blood` | Overlapping patterns and constrained tile layouts |
+| `skills/place/engine/rewrite.blood` | Seeded grid rewrites for `pattern grow` |
+| `skills/place/engine/fittings.blood` | Windows, doors, railings, stairs and facades |
+| `skills/place/engine/floor_plan.blood` | Furnished rooms with a clear passage |
+| `skills/place/engine/street.blood` | Buildings from closed ways in local OSM XML |
 | `topo.blood` | Mesh adjacency and boundaries |
 | `remesh.blood` | Even out triangles, smooth and fill holes |
 | `field.blood` | Signed distance grids and surface fusion |

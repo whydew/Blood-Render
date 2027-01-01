@@ -8,6 +8,7 @@ Each package links to its upstream revisions, command examples, tests and remain
 
 | Package | Where to start |
 |---|---|
+| [Buildings](../maintenance/2026-12-31/ports71/buildings.md) | Use `floor` for furnished rooms, `roof` for a footprint or `street` for closed building ways in a local OSM extract. |
 | [Surface flow](../maintenance/2026-12-31/ports71/flow.md) | Run `mesh quads` on a fused body, `mesh distance` for bands along its surface or `mesh comb` for coat guides. |
 | [Materials](../maintenance/2026-12-31/ports71/materials.md) | Bake a Matter Library graph with `pbr`, extend its maps with `grow` or make a tile with `pattern`. |
 | [Meshes](../maintenance/2026-12-31/ports71/meshes.md) | Use `mesh fill` for holes or `mesh fuse` for overlapping shells. Remove fur before fusing. |
