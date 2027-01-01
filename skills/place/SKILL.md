@@ -54,7 +54,7 @@ bash build.sh vehicle/vehicle.blood vehicle/out name=car slider=0.4
 - `type=` supercar, coupe, sedan, wagon, hatch, crossover, offroad. `mix=sedan,offroad,0.3` goes between any two. `seed=7` makes one up.
 - `front=` executive, sport, track, electric, rugged, classic.
 - Any setting by name: `wheelbase=3.1 lamp_h=0.04 red=20`. `vehicle/.build/vehicle.exe list` shows all with their numbers.
-- Settings are saved in `<name>.txt`; load them with `preset=<file>`.
+- Settings are saved in `<name>.txt`; load them with `preset=<file>`. Order: type, mix or slider, then seed, preset, front, single settings; the later wins.
 - About 1.5 million triangles, for pictures. `fine=4` makes the shell coarser; the tyres and lamps stay fine.
 - Nose at +x, left side +y, ground at z = 0. One solid piece: wheels and doors don't move.
 - To cut another outline into a smooth shell, use `split`, `groove` and `sink` in that file.
