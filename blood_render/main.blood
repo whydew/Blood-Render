@@ -974,7 +974,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "person" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle ..] [--weight ..] [--height ..] [--proportions ..] [--african ..] [--asian ..] [--caucasian ..] [--wear pattern.json ..] [--out person.png] [--size 480]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: person <mpfb2-dir> [--age 0..1] [--gender 0..1] [--muscle ..] [--weight ..] [--height ..] [--proportions ..] [--african ..] [--asian ..] [--caucasian ..] [--wear tee|skirt|pattern.json ..] [--out person.png] [--size 480]" } }
                 let p = blood_render.middling()
                 let out_path = "person.png"
                 let size: u64 = 480
@@ -999,9 +999,10 @@ pub fn main() -> u8 {
                 }
                 open_review(out_path)
                 let made = blood_render.make_person(args[1], p)?
-                for w in worn {
-                    let text = std.sys.Fs.read_text(w) catch { std.Malformed { .. } => fail blood_render.Err { msg: "not text: $w" }, std.sys.IoError { path: at, kind } => fail std.sys.IoError { path: at, kind } }
-                    provide { std.tasks.PoolTasks } { blood_render.wear(mut made.0, mut made.1, text, w != worn[0])? }
+                for i in 0..worn.len() {
+                    let w = worn[i]
+                    let text = if blood_render.is_draft(w) { w.clone() } else { std.sys.Fs.read_text(w) catch { std.Malformed { .. } => fail blood_render.Err { msg: "not text: $w" }, std.sys.IoError { path: at, kind } => fail std.sys.IoError { path: at, kind } } }
+                    provide { std.tasks.PoolTasks } { blood_render.wear(mut made.0, mut made.1, text, i != 0)? }
                 }
                 let dir = std.path.parent_in(.Windows, out_path) catch { std.NotFound => "." }
                 if dir.len() == 0 { dir = "." }

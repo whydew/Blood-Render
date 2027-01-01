@@ -24,6 +24,7 @@ const HELP: str = """
     place fracture in.pm out.pm|folder count seed [at=x,y,z] [inside=r,g,b] [spread=metres]    closed chunks, finer round at
     place part bolt out.pm M8 length [plain] | nut out.pm M8 | gear out.pm teeth module thickness [hole]    millimetres
     place collision in.pm folder [tolerance|hulls]    boxes for square-cut solids, convex parts for others at a tolerance above 0, or one hull per body
+    place settle in.txt out.txt [seconds=5] [friction=0.6] [fixed=1,2] [hinge=1,2:x,y,z:dx,dy,dz]
     place solve width,height x1 x2 y1 y2 reference metres    segments are x,y,x,y toward +X or +Y, reference from origin toward +X
     place pbr in.pm material out.pm <folder|color.jpg|material.mtlx> [tile=width,height] [metal=0..1] [rough=0..1]
           for a .mtlx also [size=2048] and the inputs of its graph, as in overlay1_density=0.5 base_color_tint=1,.8,.6 uv_rotation=90; a wrong name lists them. What varies is baked beside out.pm
@@ -138,6 +139,7 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
         "deform" => { place.deform_cli(a)? }
         "fracture" => { place.fracture_cli(a)? }
         "part" => { place.part_cli(a)? }
+        "settle" => { place.settle_cli(a)? }
         "solve" => { say(place.solve_view(a)?)?; return }
         "pbr" => { place.pbr_cli(a)? }
         "pattern" => { say(place.pattern_cli(a)?)? }

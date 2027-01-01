@@ -1,0 +1,570 @@
+namespace blood_render
+
+// Cloth with self-contact: every point is moved to where the forces on it balance, a few rounds a step.
+//
+// Ported from AnkaChan/Gaia at c229692, Apache-2.0: Modules/VBDCloth (vertex block descent, StVK membrane, quadratic bending, the
+// two-stage contact force, friction, moves kept under 0.45 of the gap) and from ipc-sim/ipc-toolkit at f23d97b, MIT, Copyright (c)
+// 2020-2025 Zachary Ferguson: ogc/trust_region.cpp (look again only when more than 1% of the points are stopped).
+// Changes: the membrane's 6 x 6 second derivative is written out as 3 x 3, and its one term that can turn negative is cut at zero;
+// boxes sorted into a grid instead of trees; the body is a surface that points are kept off, from nearest.blood; no GPU, no Newton.
+
+const WEAVE_HEAVY: f32 = 0.18       // kg a square metre
+const WEAVE_MU: f32 = 130.0         // N/m, against shear
+const WEAVE_LAMBDA: f32 = 90.0      // N/m, against change of area
+const WEAVE_BEND: f32 = 4e-6        // N m, a light cotton
+// Many short steps with few rounds: stiff cloth takes up in a round only a small share of a move all its points make together, and that
+// share grows as the step shrinks. With 120 steps of 14 rounds a towel stood on its end hardly fell.
+const WEAVE_STEP: f32 = 1.0 / 960.0
+const WEAVE_ROUNDS: u64 = 3         // a step
+const WEAVE_AGAIN: u64 = 8          // steps after which to look again at the latest
+const WEAVE_TIRE: f32 = 1.0         // steps over which a stretch or a fold is braked
+const WEAVE_DRAG: f32 = 2.5
+const WEAVE_NEAR: f32 = 0.003       // metres between layers where they begin to push
+const WEAVE_LOOK: f32 = 0.010       // metres to look for other cloth
+const WEAVE_SAFE: f32 = 0.45        // of the gap a point may use up before looking again: two sides, so under a half
+const WEAVE_PUSH: f32 = 60.0        // N/m of contact
+const WEAVE_FIRM: f32 = 1500.0     // N/m of the skin: a tight sleeve must not sink in until its triangles cut through
+const WEAVE_GRIP: f32 = 0.5         // friction
+const WEAVE_CREEP: f32 = 0.002      // m/s under which friction holds
+const WEAVE_CLEAR: f32 = 0.005      // metres off the skin
+
+@derive(Copy)
+priv struct Fold { v: [u32; 4], s: [f32; 4] }
+
+/// A cut of cloth: its flat shape, its weight, and who pulls on whom.
+pub struct Drape {
+    tris: Vec<Tri>
+    inv: Vec<[f32; 4]>              // the flat triangle's two sides, inverted
+    area: Vec<f32>
+    folds: Vec<Fold>
+    edges: Vec<(u32, u32)>
+    mass: Vec<f32>
+    tri_at: Vec<u32>                // where a point's triangles start in `tri_of`
+    tri_of: Vec<u32>                // triangle * 3 + corner
+    fold_at: Vec<u32>
+    fold_of: Vec<u32>
+    colors: Vec<Vec<u32>>           // points that may move at once
+}
+
+/// The flat shape of every triangle of a sheet given as it was made.
+pub fn flat_tris(cut: [Vec3], tris: [Tri]) -> Vec<[(f32, f32); 3]> {
+    let out: Vec<[(f32, f32); 3]> = Vec.with_capacity(tris.len())
+    for t in tris {
+        let b = v_sub(cut[t.b.to_u64()], cut[t.a.to_u64()])
+        let c = v_sub(cut[t.c.to_u64()], cut[t.a.to_u64()])
+        let l = v_len(b)
+        out.push([(0.0, 0.0), (l, 0.0), (v_dot(c, b) / l, v_len(v_cross(b, c)) / l)])
+    }
+    out
+}
+
+/// Starts of each point's list, and the list, from (point, entry) pairs.
+priv fn weave_lists(n: u64, pairs: [(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+    let at: Vec<u32> = Vec.filled(n + 1, 0)
+    for p in pairs { at[p.0.to_u64() + 1] += 1 }
+    for i in 0..n { at[i + 1] += at[i] }
+    let fill = at.clone()
+    let of: Vec<u32> = Vec.filled(pairs.len(), 0)
+    for p in pairs { let i = p.0.to_u64(); of[fill[i].to_u64()] = p.1; fill[i] += 1 }
+    (at, of)
+}
+
+priv fn weave_cot(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    let ux = b.0 - a.0
+    let uy = b.1 - a.1
+    let vx = c.0 - a.0
+    let vy = c.1 - a.1
+    (ux * vx + uy * vy) / std.f32.max((ux * vy - uy * vx).abs(), 1e-12)
+}
+
+/// `flat`: the corners of each triangle on the table, in metres. `bend`: stiffness in N m, `WEAVE_BEND` is usual.
+pub fn weave(n: u64, tris: [Tri], flat: [[(f32, f32); 3]], bend: f32) -> Drape {
+    let w = Drape { tris: tris.to_vec(), inv: [], area: [], folds: [], edges: [], mass: Vec.filled(n, 0.0), tri_at: [], tri_of: [], fold_at: [], fold_of: [], colors: [] }
+    let tri_in: Vec<(u32, u32)> = []
+    let side: Map<u64, (u32, u32)> = Map.new<u64, (u32, u32)>()        // triangle, corner over it
+    let fold_in: Vec<(u32, u32)> = []
+    for t in 0..tris.len() {
+        let f = flat[t]
+        let ax = f[1].0 - f[0].0
+        let ay = f[1].1 - f[0].1
+        let bx = f[2].0 - f[0].0
+        let by = f[2].1 - f[0].1
+        let det = ax * by - bx * ay
+        // a sliver has no shape to keep
+        let good = det.abs() > 1e-9
+        w.inv.push(if good { [by / det, -bx / det, -ay / det, ax / det] } else { [0.0, 0.0, 0.0, 0.0] })
+        w.area.push(if good { det.abs() * 0.5 } else { 0.0 })
+        let v = [tris[t].a, tris[t].b, tris[t].c]
+        for c in 0..3 {
+            w.mass[v[c].to_u64()] += WEAVE_HEAVY * w.area[t] / 3.0
+            tri_in.push((v[c], (t * 3 + c).to_u32()))
+            let a = v[c]
+            let b = v[(c + 1) % 3]
+            let key = (std.num.min(a, b).to_u64() << 32) | std.num.max(a, b).to_u64()
+            let o = side.lookup(key)
+            if o is .None { side.insert(key, (t.to_u32(), c.to_u32())); w.edges.push((a, b)); continue }
+            let .Some(was) = o else { continue }
+            let g = flat[was.0.to_u64()]
+            let u = [tris[was.0.to_u64()].a, tris[was.0.to_u64()].b, tris[was.0.to_u64()].c]
+            let oc = was.1.to_u64()
+            // the same side there: its two ends may come the other way round
+            let oa = if u[oc] == a { oc } else { (oc + 1) % 3 }
+            let ob = if u[oc] == a { (oc + 1) % 3 } else { oc }
+            let d = (oc + 2) % 3
+            let e = (c + 2) % 3
+            let sum = w.area[t] + w.area[was.0.to_u64()]
+            if sum <= 1e-9 || u[d] == v[e] { continue }
+            let c01 = weave_cot(f[c], f[(c + 1) % 3], f[e])
+            let c02 = weave_cot(g[oa], g[ob], g[d])
+            let c03 = weave_cot(f[(c + 1) % 3], f[c], f[e])
+            let c04 = weave_cot(g[ob], g[oa], g[d])
+            // Gaia has 3 here, which makes cloth rolled one way 3 times too stiff: on rows of even triangles one side in three
+            // takes the whole bend. Cloth mostly rolls one way, so that is what comes out right.
+            let k = (bend / sum).sqrt()
+            let id = w.folds.len().to_u32()
+            w.folds.push(Fold { v: [a, b, v[e], u[d]], s: [k * (c03 + c04), k * (c01 + c02), -k * (c01 + c03), -k * (c02 + c04)] })
+            for q in 0..4 { fold_in.push((w.folds[id.to_u64()].v[q], id * 4 + q.to_u32())) }
+        }
+    }
+    for i in 0..n { w.mass[i] = std.f32.max(w.mass[i], 1e-7) }
+    let a = weave_lists(n, tri_in)
+    let b = weave_lists(n, fold_in)
+    w.tri_at = a.0
+    w.tri_of = a.1
+    w.fold_at = b.0
+    w.fold_of = b.1
+    // no two of a colour share a triangle or a fold
+    let color: Vec<u32> = Vec.filled(n, NONE)
+    for i in 0..n {
+        let taken: u64 = 0
+        for k in w.tri_at[i]..w.tri_at[i + 1] { let t = w.tris[w.tri_of[k.to_u64()].to_u64() / 3]; for j in [t.a, t.b, t.c] { if color[j.to_u64()] != NONE { taken = taken | (1u64 << color[j.to_u64()].to_u64()) } } }
+        for k in w.fold_at[i]..w.fold_at[i + 1] { for j in w.folds[w.fold_of[k.to_u64()].to_u64() / 4].v { if color[j.to_u64()] != NONE { taken = taken | (1u64 << color[j.to_u64()].to_u64()) } } }
+        let c: u64 = 0
+        while c < 63 && (taken >> c) & 1 == 1 { c += 1 }
+        color[i] = c.to_u32()
+        while w.colors.len() <= c { w.colors.push([]) }
+        w.colors[c].push(i.to_u32())
+    }
+    w
+}
+
+// --- what is near what
+
+/// Boxes sorted into a grid: box numbers by cell.
+priv struct Bins { lo: Vec3, cell: f32, nx: u64, ny: u64, nz: u64, at: Vec<u32>, of: Vec<u32> }
+
+@inline
+priv fn bins_cell(b: Bins, p: Vec3) -> (u64, u64, u64) {
+    let f = 1.0 / b.cell
+    (std.num.min((std.f32.max(0.0, p.x - b.lo.x) * f).to_u64(), b.nx - 1), std.num.min((std.f32.max(0.0, p.y - b.lo.y) * f).to_u64(), b.ny - 1), std.num.min((std.f32.max(0.0, p.z - b.lo.z) * f).to_u64(), b.nz - 1))
+}
+
+priv fn bins_of(box: [(Vec3, Vec3)], cell: f32) -> Bins {
+    let lo = v3(1e9, 1e9, 1e9)
+    let hi = v3(-1e9, -1e9, -1e9)
+    for q in box { lo = v_least(lo, q.0); hi = v_most(hi, q.1) }
+    let d = v_sub(hi, lo)
+    let c = std.f32.max(cell, std.f32.max(d.x, std.f32.max(d.y, d.z)) / 90.0)
+    let b = Bins { lo, cell: c, nx: (d.x / c).to_u64() + 1, ny: (d.y / c).to_u64() + 1, nz: (d.z / c).to_u64() + 1, at: [], of: [] }
+    let count: Vec<u32> = Vec.filled(b.nx * b.ny * b.nz + 1, 0)
+    for pass in 0..2 {
+        for i in 0..box.len() {
+            let p = bins_cell(b, box[i].0)
+            let q = bins_cell(b, box[i].1)
+            for z in p.2..=q.2 { for y in p.1..=q.1 { for x in p.0..=q.0 {
+                let k = (z * b.ny + y) * b.nx + x
+                if pass == 0 { count[k + 1] += 1 } else { b.of[count[k].to_u64()] = i.to_u32(); count[k] += 1 }
+            } } }
+        }
+        if pass == 0 {
+            for i in 1..count.len() { count[i] += count[i - 1] }
+            b.at = count.clone()
+            b.of = Vec.filled(count[count.len() - 1].to_u64(), 0)
+        }
+    }
+    b
+}
+
+/// Shares along two sides p-q and r-s of the places nearest to each other.
+priv fn sides_near(p: Vec3, q: Vec3, r: Vec3, s: Vec3) -> (f32, f32) {
+    let d1 = v_sub(q, p)
+    let d2 = v_sub(s, r)
+    let o = v_sub(p, r)
+    let a = std.f32.max(v_dot(d1, d1), 1e-14)
+    let e = std.f32.max(v_dot(d2, d2), 1e-14)
+    let f = v_dot(d2, o)
+    let c = v_dot(d1, o)
+    let b = v_dot(d1, d2)
+    let den = a * e - b * b
+    let clip: fn(f32) -> f32 = { x => std.f32.min(1.0, std.f32.max(0.0, x)) }
+    let u = if den > 1e-6 * a * e { clip((b * f - c * e) / den) } else { 0.0 }
+    let t = (b * u + f) / e
+    if t < 0.0 { (clip(-c / a), 0.0) } else if t > 1.0 { (clip((b - c) / a), 1.0) } else { (u, t) }
+}
+
+/// Two bits of cloth near each other: a point over a triangle, or two sides. The first is on the plus side.
+@derive(Copy)
+priv struct Touch { v: [u32; 4], face: bool, far: f32 }
+
+/// How the four points make up the way from one to the other, and that way.
+@inline
+priv fn touch_way(t: Touch, x: [Vec3]) -> ([f32; 4], Vec3) {
+    let a = x[t.v[0].to_u64()]
+    let b = x[t.v[1].to_u64()]
+    let c = x[t.v[2].to_u64()]
+    let d = x[t.v[3].to_u64()]
+    let k: [f32; 4] = if t.face { let w = on_triangle(a, b, c, d); [1.0, -w.x, -w.y, -w.z] } else { let w = sides_near(a, b, c, d); [1.0 - w.0, w.0, w.1 - 1.0, -w.1] }
+    // from b, so that few digits are lost
+    (k, v_add(v_scale(v_sub(a, b), k[0]), v_add(v_scale(v_sub(c, b), k[2]), v_scale(v_sub(d, b), k[3]))))
+}
+
+priv fn near_boxes(w: Drape, x: [Vec3], grow: f32) -> (Vec<(Vec3, Vec3)>, Vec<(Vec3, Vec3)>) {
+    let g = v3(grow, grow, grow)
+    let faces: Vec<(Vec3, Vec3)> = Vec.with_capacity(w.tris.len())
+    for t in w.tris {
+        let a = x[t.a.to_u64()]
+        let b = x[t.b.to_u64()]
+        let c = x[t.c.to_u64()]
+        faces.push((v_sub(v_least(a, v_least(b, c)), g), v_add(v_most(a, v_most(b, c)), g)))
+    }
+    let sides: Vec<(Vec3, Vec3)> = Vec.with_capacity(w.edges.len())
+    for e in w.edges {
+        let a = x[e.0.to_u64()]
+        let b = x[e.1.to_u64()]
+        sides.push((v_sub(v_least(a, b), v_scale(g, 0.5)), v_add(v_most(a, b), v_scale(g, 0.5))))
+    }
+    (faces, sides)
+}
+
+/// Everything of the cloth nearer to other cloth than `WEAVE_LOOK`.
+priv fn find_touches(w: Drape, x: [Vec3]) -> Vec<Touch> needs { std.tasks.Tasks } {
+    let boxes = near_boxes(w, x, WEAVE_LOOK)
+    let faces = bins_of(boxes.0, 0.025)
+    let sides = bins_of(boxes.1, 0.025)
+    let jobs: Vec<u64> = []
+    for k in 0..((x.len() + 255) / 256) { jobs.push(k) }
+    for k in 0..((w.edges.len() + 255) / 256) { jobs.push(1000000 + k) }
+    let box = boxes.1
+    let found = std.tasks.par_map_dynamic(jobs, 1, { job =>
+        let out: Vec<Touch> = []
+        if job < 1000000 { for i in (job * 256)..std.num.min(x.len(), job * 256 + 256) {
+            let c = bins_cell(faces, x[i])
+            let k = (c.2 * faces.ny + c.1) * faces.nx + c.0
+            let me = i.to_u32()
+            for q in faces.at[k]..faces.at[k + 1] {
+                let t = w.tris[faces.of[q.to_u64()].to_u64()]
+                if t.a == me || t.b == me || t.c == me { continue }
+                let one = Touch { v: [me, t.a, t.b, t.c], face: true, far: 0.0 }
+                one.far = v_len(touch_way(one, x).1)
+                if one.far < WEAVE_LOOK { out.push(one) }
+            }
+        } } else { for i in ((job - 1000000) * 256)..std.num.min(w.edges.len(), (job - 1000000) * 256 + 256) {
+            let e = w.edges[i]
+            let lo = bins_cell(sides, box[i].0)
+            let hi = bins_cell(sides, box[i].1)
+            for cz in lo.2..=hi.2 { for cy in lo.1..=hi.1 { for cx in lo.0..=hi.0 {
+                let k = (cz * sides.ny + cy) * sides.nx + cx
+                for q in sides.at[k]..sides.at[k + 1] {
+                    let j = sides.of[q.to_u64()].to_u64()
+                    if j <= i { continue }
+                    let f = w.edges[j]
+                    if e.0 == f.0 || e.0 == f.1 || e.1 == f.0 || e.1 == f.1 { continue }
+                    let m = v_most(box[i].0, box[j].0)
+                    let n = v_least(box[i].1, box[j].1)
+                    if m.x > n.x || m.y > n.y || m.z > n.z { continue }
+                    // two boxes share many cells: only the first counts
+                    let first = bins_cell(sides, m)
+                    if first.0 != cx || first.1 != cy || first.2 != cz { continue }
+                    let one = Touch { v: [e.0, e.1, f.0, f.1], face: false, far: 0.0 }
+                    one.far = v_len(touch_way(one, x).1)
+                    if one.far < WEAVE_LOOK { out.push(one) }
+                }
+            } } }
+        } }
+        out
+    })
+    let all: Vec<Touch> = []
+    for f in found { for t in f { all.push(t) } }
+    all
+}
+
+/// How often sides of the cloth go through its triangles: 0 for cloth as it can be.
+pub fn cloth_crossings(w: Drape, x: [Vec3]) -> u64 {
+    let boxes = near_boxes(w, x, 0.0)
+    let faces = bins_of(boxes.0, 0.025)
+    let sum: u64 = 0
+    for i in 0..w.edges.len() {
+        let e = w.edges[i]
+        let p = x[e.0.to_u64()]
+        let d = v_sub(x[e.1.to_u64()], p)
+        let lo = bins_cell(faces, boxes.1[i].0)
+        let hi = bins_cell(faces, boxes.1[i].1)
+        let seen: Vec<u32> = []
+        for cz in lo.2..=hi.2 { for cy in lo.1..=hi.1 { for cx in lo.0..=hi.0 {
+            let k = (cz * faces.ny + cy) * faces.nx + cx
+            for q in faces.at[k]..faces.at[k + 1] {
+                let j = faces.of[q.to_u64()]
+                let t = w.tris[j.to_u64()]
+                if t.a == e.0 || t.b == e.0 || t.c == e.0 || t.a == e.1 || t.b == e.1 || t.c == e.1 || seen.contains(j) { continue }
+                seen.push(j)
+                let a = x[t.a.to_u64()]
+                let u = v_sub(x[t.b.to_u64()], a)
+                let v = v_sub(x[t.c.to_u64()], a)
+                let h = v_cross(d, v)
+                let det = v_dot(u, h)
+                // in one plane, as far as the digits tell
+                if det.abs() <= 1e-4 * v_len(d) * v_len(v_cross(u, v)) { continue }
+                let s = v_sub(p, a)
+                let m = v_dot(s, h) / det
+                let g = v_cross(s, u)
+                let n = v_dot(d, g) / det
+                let at = v_dot(v, g) / det
+                if m >= 0.0 && n >= 0.0 && m + n <= 1.0 && at >= 0.0 && at <= 1.0 { sum += 1 }
+            }
+        } } }
+    }
+    sum
+}
+
+// --- one point
+
+@derive(Copy)
+priv struct Push { f: Vec3, xx: f32, xy: f32, xz: f32, yy: f32, yz: f32, zz: f32 }
+
+@inline
+priv fn push_way(mut h: Push, v: Vec3, k: f32) {
+    h.xx += k * v.x * v.x
+    h.xy += k * v.x * v.y
+    h.xz += k * v.x * v.z
+    h.yy += k * v.y * v.y
+    h.yz += k * v.y * v.z
+    h.zz += k * v.z * v.z
+}
+@inline
+priv fn push_all(mut h: Push, k: f32) { h.xx += k; h.yy += k; h.zz += k }
+
+/// Where the force would be zero if it went on as it is here.
+priv fn push_solve(h: Push) -> Vec3 {
+    let a = h.yy * h.zz - h.yz * h.yz
+    let b = h.xz * h.yz - h.xy * h.zz
+    let c = h.xy * h.yz - h.xz * h.yy
+    let det = h.xx * a + h.xy * b + h.xz * c
+    if !(det > 1e-20) { return v3(0.0, 0.0, 0.0) }
+    let d = h.xx * h.zz - h.xz * h.xz
+    let e = h.xy * h.xz - h.xx * h.yz
+    let g = h.xx * h.yy - h.xy * h.xy
+    v_scale(v3(a * h.f.x + b * h.f.y + c * h.f.z, b * h.f.x + d * h.f.y + e * h.f.z, c * h.f.x + e * h.f.y + g * h.f.z), 1.0 / det)
+}
+
+/// Friction against a push of `load` along `n`, for a point that went `u` this step; `b` is its share in the contact.
+@inline
+priv fn push_grip(mut h: Push, n: Vec3, u: Vec3, load: f32, b: f32) {
+    let t = v_sub(u, v_scale(n, v_dot(u, n)))
+    let l = v_len(t)
+    if l <= 0.0 { return }
+    let slow = WEAVE_CREEP * WEAVE_STEP
+    let k = WEAVE_GRIP * load * (if l > slow { 1.0 / l } else { (2.0 - l / slow) / slow })
+    h.f = v_sub(h.f, v_scale(t, k * b))
+    push_all(mut h, k * b * b)
+    push_way(mut h, n, -k * b * b)
+}
+
+/// Each triangle's strain and each fold's bend as a step begins.
+priv struct Strains { strain: Vec<Vec3>, bent: Vec<Vec3> }
+
+@inline
+priv fn strain_of(c0: Vec3, c1: Vec3) -> Vec3 { v3(0.5 * (v_dot(c0, c0) - 1.0), 0.5 * (v_dot(c1, c1) - 1.0), 0.5 * v_dot(c0, c1)) }
+
+priv fn strains_of(w: Drape, x: [Vec3]) -> Strains {
+    let s = Strains { strain: Vec.with_capacity(w.tris.len()), bent: Vec.with_capacity(w.folds.len()) }
+    for k in 0..w.tris.len() {
+        let t = w.tris[k]
+        let g = w.inv[k]
+        let d1 = v_sub(x[t.b.to_u64()], x[t.a.to_u64()])
+        let d2 = v_sub(x[t.c.to_u64()], x[t.a.to_u64()])
+        s.strain.push(strain_of(v_add(v_scale(d1, g[0]), v_scale(d2, g[2])), v_add(v_scale(d1, g[1]), v_scale(d2, g[3]))))
+    }
+    for f in w.folds { s.bent.push(bent_of(f, x)) }
+    s
+}
+
+@inline
+priv fn bent_of(f: Fold, x: [Vec3]) -> Vec3 {
+    // the four shares add up to nothing: measure from one of them
+    let o = x[f.v[0].to_u64()]
+    let sum = v3(0.0, 0.0, 0.0)
+    for j in 1..4 { sum = v_add(sum, v_scale(v_sub(x[f.v[j].to_u64()], o), f.s[j])) }
+    sum
+}
+
+/// The pull of the cloth itself on point `i`. What changed since `old` is braked; falling as a whole is not.
+priv fn weave_pull(w: Drape, old: Strains, x: [Vec3], i: u64, mut h: Push) {
+    let more = 1.0 + WEAVE_TIRE
+    for k in w.tri_at[i]..w.tri_at[i + 1] {
+        let q = w.tri_of[k.to_u64()].to_u64()
+        let t = w.tris[q / 3]
+        let g = w.inv[q / 3]
+        let area = w.area[q / 3]
+        let o = x[t.a.to_u64()]
+        let d1 = v_sub(x[t.b.to_u64()], o)
+        let d2 = v_sub(x[t.c.to_u64()], o)
+        let c0 = v_add(v_scale(d1, g[0]), v_scale(d2, g[2]))
+        let c1 = v_add(v_scale(d1, g[1]), v_scale(d2, g[3]))
+        let m0 = if q % 3 == 0 { -g[0] - g[2] } else if q % 3 == 1 { g[0] } else { g[2] }
+        let m1 = if q % 3 == 0 { -g[1] - g[3] } else if q % 3 == 1 { g[1] } else { g[3] }
+        // strain, stress
+        let e = strain_of(c0, c1)
+        e = v_sub(v_scale(e, more), v_scale(old.strain[q / 3], WEAVE_TIRE))
+        let tr = WEAVE_LAMBDA * (e.x + e.y)
+        let s0 = (2.0 * WEAVE_MU * e.x + tr) * m0 + 2.0 * WEAVE_MU * e.z * m1
+        let s1 = 2.0 * WEAVE_MU * e.z * m0 + (2.0 * WEAVE_MU * e.y + tr) * m1
+        h.f = v_sub(h.f, v_scale(v_add(v_scale(c0, s0), v_scale(c1, s1)), area))
+        push_all(mut h, area * std.f32.max(0.0, m0 * s0 + m1 * s1))
+        push_way(mut h, v_add(v_scale(c0, m0), v_scale(c1, m1)), more * area * (WEAVE_MU + WEAVE_LAMBDA))
+        let mm = more * area * WEAVE_MU * (m0 * m0 + m1 * m1)
+        push_way(mut h, c0, mm)
+        push_way(mut h, c1, mm)
+    }
+    for k in w.fold_at[i]..w.fold_at[i + 1] {
+        let q = w.fold_of[k.to_u64()].to_u64()
+        let f = w.folds[q / 4]
+        let sum = v_sub(v_scale(bent_of(f, x), more), v_scale(old.bent[q / 4], WEAVE_TIRE))
+        let s = f.s[q % 4]
+        h.f = v_sub(h.f, v_scale(sum, s))
+        push_all(mut h, more * s * s)
+    }
+}
+
+/// Force and stiffness of two layers `far` apart: even at first, then ever harder as the gap closes.
+@inline
+priv fn layer_push(far: f32) -> (f32, f32) {
+    let half = WEAVE_NEAR * 0.5
+    if far >= half { (WEAVE_PUSH * (WEAVE_NEAR - far), WEAVE_PUSH) } else {
+        let d = std.f32.max(far, 1e-6)
+        let k = 0.5 * half * WEAVE_NEAR * WEAVE_PUSH
+        (k / d, k / (d * d))
+    }
+}
+
+/// Keep off a plane through `p` facing `n`.
+@inline
+priv fn push_off(mut h: Push, x: Vec3, was: Vec3, p: Vec3, n: Vec3) {
+    let deep = WEAVE_CLEAR - v_dot(v_sub(x, p), n)
+    if deep <= 0.0 { return }
+    let load = WEAVE_FIRM * deep
+    h.f = v_add(h.f, v_scale(n, load))
+    push_way(mut h, n, WEAVE_FIRM)
+    push_grip(mut h, n, v_sub(x, was), load, 1.0)
+}
+
+/// The skin nearest to a point as a plane, if it is near.
+priv fn skin_plane(skin: Nearby, p: Vec3) -> (Vec3, Vec3, bool) {
+    let .Some(h) = nearest_spot(skin, p, 0.06) else { return (p, p, false) }
+    let a = skin.pos[h.tri.a.to_u64()]
+    let n = v_norm(v_cross(v_sub(skin.pos[h.tri.b.to_u64()], a), v_sub(skin.pos[h.tri.c.to_u64()], a)))
+    if h.far < 1e-5 { return (h.p, n, true) }
+    // as in cloth.blood: at the open end of a sleeve a point beside it is not inside
+    let under = v_dot(v_sub(p, h.p), n) < -0.5 * h.far
+    (h.p, v_scale(v_sub(p, h.p), (if under { -1.0 } else { 1.0 }) / h.far), true)
+}
+
+/// What was found at the last look: how far each point may go from `from` before the next.
+priv struct Around { from: Vec<Vec3>, room: Vec<f32>, touch: Vec<Touch>, at: Vec<u32>, of: Vec<u32>, skin: Vec<(Vec3, Vec3, bool)> }
+
+priv fn look_round(w: Drape, x: [Vec3], skin: Nearby) -> Around needs { std.tasks.Tasks } {
+    let touch = find_touches(w, x)
+    let room: Vec<f32> = Vec.filled(x.len(), WEAVE_LOOK)
+    let pairs: Vec<(u32, u32)> = Vec.with_capacity(touch.len() * 4)
+    for k in 0..touch.len() { for c in 0..4 {
+        let i = touch[k].v[c].to_u64()
+        room[i] = std.f32.min(room[i], touch[k].far)
+        pairs.push((i.to_u32(), (k * 4 + c).to_u32()))
+    } }
+    for i in 0..room.len() { room[i] = room[i] * WEAVE_SAFE }
+    let l = weave_lists(x.len(), pairs)
+    let on: Vec<(Vec3, Vec3, bool)> = Vec.filled(x.len(), (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), false))
+    std.tasks.par_for_chunks_mut(mut on, 256, { c, mut row => for i in 0..row.len() { row[i] = skin_plane(skin, x[c * 256 + i]) } })
+    Around { from: x.to_vec(), room, touch, at: l.0, of: l.1, skin: on }
+}
+
+@inline
+priv fn in_room(l: Around, i: u64, p: Vec3) -> Vec3 { within(p, l.from[i], l.room[i]) }
+
+/// How far one point has to go to where the forces on it balance. `want`: where it would fly.
+priv fn settle_point(w: Drape, old: Strains, l: Around, x: [Vec3], was: [Vec3], want: [Vec3], i: u64) -> Vec3 {
+    let p = x[i]
+    let m = w.mass[i] / (WEAVE_STEP * WEAVE_STEP)
+    let h = Push { f: v_scale(v_sub(want[i], p), m), xx: m, xy: 0.0, xz: 0.0, yy: m, yz: 0.0, zz: m }
+    weave_pull(w, old, x, i, mut h)
+    for k in l.at[i]..l.at[i + 1] {
+        let q = l.of[k.to_u64()].to_u64()
+        let t = l.touch[q / 4]
+        let c = touch_way(t, x)
+        let far = v_len(c.1)
+        if far >= WEAVE_NEAR || far < 1e-9 { continue }
+        let b = c.0[q % 4]
+        let n = v_scale(c.1, 1.0 / far)
+        let e = layer_push(far)
+        h.f = v_add(h.f, v_scale(n, e.0 * b))
+        push_way(mut h, n, e.1 * b * b)
+        let u = v3(0.0, 0.0, 0.0)
+        for j in 0..4 { let o = t.v[j].to_u64(); u = v_add(u, v_scale(v_sub(x[o], was[o]), c.0[j])) }
+        push_grip(mut h, n, u, e.0, b)
+    }
+    if l.skin[i].2 { push_off(mut h, p, was[i], l.skin[i].0, l.skin[i].1) }
+    push_off(mut h, p, was[i], v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+    push_solve(h)
+}
+
+/// Let cloth lie. The motion bounds require a crossing-free `start`. The first `pull` steps without weight draw it
+/// to its size, then it hangs for `seconds`. `held` points stay. The floor is at z = 0.
+pub fn drape(w: Drape, start: [Vec3], held: [bool], skin: Nearby, pull: u64, seconds: f32) -> Vec<Vec3> needs { std.tasks.Tasks } {
+    let n = start.len()
+    let h = WEAVE_STEP
+    let x = start.to_vec()
+    let speed: Vec<Vec3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let before = speed.clone()
+    let keep = (-WEAVE_DRAG * h).exp()
+    // what rounding cut off the moves: a stiff cloth's last moves are smaller than a metre's last digit
+    let lost = speed.clone()
+    let l = look_round(w, x, skin)
+    let age: u64 = 0
+    for step in 0..(pull + (seconds / h).to_u64()) {
+        let was = x.clone()
+        let hang = step >= pull
+        if age >= WEAVE_AGAIN { l = look_round(w, x, skin); age = 0 }
+        age += 1
+        let old = strains_of(w, x)
+        let want = x.clone()
+        for i in 0..n {
+            if held[i] || !hang { continue }
+            let go = v_scale(speed[i], h)
+            want[i] = v_add(x[i], v3(go.x, go.y, go.z - 9.81 * h * h))
+            // begin with as much of the weight as the point gave way to last time: cloth at rest then stays so
+            let gave = std.f32.min(1.0, std.f32.max(0.0, (before[i].z - speed[i].z) / (h * 9.81)))
+            x[i] = in_room(l, i, v_add(x[i], v3(go.x, go.y, go.z - 9.81 * h * h * gave)))
+        }
+        for _ in 0..WEAVE_ROUNDS {
+            let stopped: u64 = 0
+            for c in w.colors {
+                let now: Vec<Vec3> = Vec.filled(c.len(), v3(0.0, 0.0, 0.0))
+                std.tasks.par_for_chunks_mut(mut now, 64, { k, mut row => for q in 0..row.len() {
+                    let i = c[k * 64 + q].to_u64()
+                    if !held[i] { row[q] = settle_point(w, old, l, x, was, want, i) }
+                } })
+                for q in 0..c.len() {
+                    let i = c[q].to_u64()
+                    if held[i] { continue }
+                    let go = v_add(now[q], lost[i])
+                    let at = x[i]
+                    x[i] = in_room(l, i, v_add(at, go))
+                    lost[i] = v_sub(go, v_sub(x[i], at))
+                    if v_len(v_sub(x[i], l.from[i])) > l.room[i] * 0.99 { stopped += 1; lost[i] = v3(0.0, 0.0, 0.0) }
+                }
+            }
+            if stopped * 100 > n { l = look_round(w, x, skin); age = 0 }
+        }
+        for i in 0..n { before[i] = speed[i]; speed[i] = v_scale(v_sub(x[i], was[i]), keep / h) }
+    }
+    x
+}
