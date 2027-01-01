@@ -39,7 +39,10 @@ const EVEN_STEPS: u64 = 3             // places on a path whose chances are spre
 priv fn trace_rolls(e: EvenDraw) -> [f32; 4] { [even_read(e, 0), even_read(e, 1), even_read(e, 2), even_read(e, 3)] }
 
 /// `shown` says which triangles are there.
-pub fn make_tracer(s: Studio, shown: [bool]) -> Tracer needs { std.tasks.Tasks } {
+pub fn make_tracer(s: Studio, shown: [bool]) -> Tracer needs { std.tasks.Tasks } { tracer_with(s, shown, s.hair) }
+
+/// The same with other hairs on the figure.
+priv fn tracer_with(s: Studio, shown: [bool], hair: Strands) -> Tracer needs { std.tasks.Tasks } {
     let tris: Vec<[Vec3; 3]> = []
     let skin: Vec<[Vec3; 3]> = []
     let skin_id: Vec<u32> = []
@@ -62,7 +65,7 @@ pub fn make_tracer(s: Studio, shown: [bool]) -> Tracer needs { std.tasks.Tasks }
         let a = i.to_f32() * 2.3999632
         sum += studio_light(q * a.cos(), y, q * a.sin()).y * std.f32.max(0.0, q * a.sin())
     }
-    Tracer { all: build_walls(tris), skin: build_walls(skin), all_id, skin_id, skin_at, hair: build_threads(s.hair), sky: n.to_f32() / (4.0 * sum) }
+    Tracer { all: build_walls(tris), skin: build_walls(skin), all_id, skin_id, skin_at, hair: build_threads(hair), sky: n.to_f32() / (4.0 * sum) }
 }
 
 /// Two directions across `n`.
@@ -369,6 +372,7 @@ pub fn traced(t: Tracer, s: Studio, v: View, hit: Hit, strand: Option<(u64, bool
                 let fh = l.f0 + (1.0 - l.f0) * e * e * e * e * e
                 let k = a * 0.5
                 let g = ndl / (ndl * (1.0 - k) + k) * ndv / (ndv * (1.0 - k) + k)
+                if tri.kind == SURF_METAL { left = v_mul(left, pure(l.alb)) }
                 left = v_scale(left, std.f32.min(4.0, fh * g * vh / (ndv * std.f32.max(1e-4, cm)) / q))
             } else {
                 left = v_scale(left, (1.0 - f) / (1.0 - q))

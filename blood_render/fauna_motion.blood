@@ -234,7 +234,7 @@ priv fn fauna_moves(mut clips: Vec<Clip>, r: Rig, kind: str, grade: f32) {
 test "fauna planted contacts hold across slopes, turns, acceleration and wrap" {
     let mask = make_image(1,1,255,128,128)
     for kind in ["fox","deer","lizard","beetle"] {
-        let a = animal_build(kind,animal_size(0),mask)
+        let a = provide { std.tasks.PoolTasks } { animal_build(kind,animal_size(0),mask) }
         let clips: Vec<Clip> = []
         fauna_moves(mut clips,a.rig,kind,0.05)
         for c in clips {
@@ -266,7 +266,7 @@ test "fauna planted contacts hold across slopes, turns, acceleration and wrap" {
 
 test "fauna flight and swimming have weighted distal joints and preserve bone lengths" {
     for kind in ["fish","bird"] {
-        let a = animal_build(kind,animal_size(0),make_image(1,1,255,128,128))
+        let a = provide { std.tasks.PoolTasks } { animal_build(kind,animal_size(0),make_image(1,1,255,128,128)) }
         let c = fauna_air_water(a.rig,if kind == "fish" { "Swim" } else { "Flight" })
         let blends: u64 = 0
         for held in a.rig.held { if held.w[1] > 0.0 && held.w[1] < 1.0 { blends += 1 } }

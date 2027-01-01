@@ -31,6 +31,7 @@ pub struct Studio {
     pub paths: u64           // light is followed that many ways from every sample; 0 for the plain light
     pub finished: bool       // the skin pictures are used as they are; false repaints Maya's
     pub paint: HeadPaint
+    pub ways: Option<Ways> = .None   // from `light_ways`: light is thrown from place to place, in place of each shot's `fill`
 }
 
 /// A head picture with a cap painted where the hair grows, grey against the skin: the cap becomes `scalp`, its
@@ -412,7 +413,9 @@ priv struct Stage {
     lash: Vec<Vec3>
     hair_lit: Vec<Vec3>
     lash_lit: Vec<Vec3>
+    bounce: Vec<Vec3>        // light every surface vertex gets from the figure itself; none: `fill`
     quick: bool
+    share: u64               // a sample of skin and a point of a hair ask one lamp of so many, those beside it the others
 }
 
 priv fn ggx(n: Vec3, v: Vec3, l: Vec3, ndl: f32, ndv: f32, rough: f32, f0: f32) -> f32 {
@@ -509,10 +512,18 @@ priv fn surface_look(s: Studio, t: SurfTri, hb: f32, hc: f32, v: Vec3) -> Shown 
     Shown { p, ng, n, alb, rough, f0, wrap, fuzz, shine }
 }
 
+/// A colour at its full strength: what metal mirrors light in.
+@inline
+priv fn pure(c: Vec3) -> Vec3 { v_scale(c, 1.0 / std.f32.max(1e-4, std.f32.max(c.x, std.f32.max(c.y, c.z)))) }
+
+/// The light a place gets from the figure itself.
+@inline
+priv fn thrown(st: Stage, t: SurfTri, h: Hit) -> Vec3 { if st.bounce.len() == 0 { v3(0.0, 0.0, 0.0) } else { bary(st.bounce[t.a.to_u64()], st.bounce[t.b.to_u64()], st.bounce[t.c.to_u64()], 1.0 - h.b - h.c, h.b, h.c) } }
+
 priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Lit {
     let v = st.v.d
     let look = surface_look(s, t, h.b, h.c, v)
-    if t.kind == SURF_EYE { return shade_eye(s, st, t.tex.to_u64(), look, seed) }
+    if t.kind == SURF_EYE { return shade_eye(s, st, t.tex.to_u64(), look, seed, thrown(st, t, h))  }
     let p = look.p
     let ng = look.ng
     let n = look.n
@@ -527,7 +538,11 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
     let irr = v3(0.0, 0.0, 0.0)
     let spec = v3(0.0, 0.0, 0.0)
     let o = v_add(p, v_scale(ng, 0.10))
+    // light under the skin runs together anyway; on leather and cloth a share would show as grain
+    let share = if t.kind == SURF_SKIN { st.share } else { 1 }
+    let turn = (seed % 65536 + seed / 65536 * 2) % share
     for i in 0..st.lamps.lights.len() {
+        if i % share != turn { continue }
         let l = st.lamps.lights[i]
         let ndl = v_dot(n, l.dir)
         let g = v_dot(ng, l.dir)
@@ -545,10 +560,13 @@ priv fn shade_surface(s: Studio, st: Stage, t: SurfTri, h: Hit, seed: u64) -> Li
         )
         if ndl > 0.0 {
             let k = ggx(n, v, l.dir, ndl, ndv, rough, f0) * vis * (if t.kind == SURF_SKIN { 0.5 } else if t.kind == SURF_METAL { 0.2 } else { 1.0 })
-            spec = v_add(spec, v_scale(l.rad, k))
+            spec = v_add(spec, v_scale(if t.kind == SURF_METAL { v_mul(l.rad, pure(alb)) } else { l.rad }, k))
         }
     }
-    if st.fill > 0.0 {
+    if share > 1 { irr = v_scale(irr, share.to_f32()); spec = v_scale(spec, share.to_f32()) }
+    if st.bounce.len() > 0 {
+        irr = v_add(irr, thrown(st, t, h))
+    } else if st.fill > 0.0 {
         // light thrown back by the paper around her and by her own skin, seen where the lamps do not reach
         let f = st.fill * std.f32.max(0.0, 1.0 - irr.y)
         irr = if s.finished && t.kind == SURF_SKIN { v3(irr.x + f * 1.12, irr.y + f, irr.z + f * 0.92) } else { v3(irr.x + f * 0.92, irr.y + f, irr.z + f * 1.10) }
@@ -1065,13 +1083,13 @@ pub fn eye_color(s: Studio, which: u64, p: Vec3, v: Vec3, u: f32, w: f32) -> (Ve
 }
 
 /// Eyeball: white with fine veins, a sunken iris seen through the cornea, dark rim, lamps mirrored in the wet surface.
-priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64) -> Lit {
+priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64, more: Vec3) -> Lit {
     let e = s.eyes[which]
     let p = look.p
     let n = look.n
     let alb = look.alb
     // the upper lid and its lashes keep light off the top of the eye
-    alb = v_scale(alb, 1.0 - 0.45 * sstep(0.05, 0.42, n.z - e.gaze.z))
+    if st.bounce.len() == 0 { alb = v_scale(alb, 1.0 - 0.45 * sstep(0.05, 0.42, n.z - e.gaze.z)) }
     if s.rim > 0.0 {
         // a drawn eye is a ball between lids: shaded far down from the upper one and into both corners, pink in the inner
         let inward = if e.c.x > 0.0 { -n.x } else { n.x }
@@ -1083,7 +1101,7 @@ priv fn shade_eye(s: Studio, st: Stage, which: u64, look: Shown, seed: u64) -> L
             alb = v_scale(alb, 1.0 - 0.25 * sstep(0.65, 0.91, -inward))
         } else { alb = v_mix(alb, v_mul(alb, v3(1.10, 0.72, 0.66)), sstep(0.50, 0.80, inward)) }
     }
-    let irr = v3(0.0, 0.0, 0.0)
+    let irr = more
     let o = v_add(p, v_scale(n, 0.05))
     for i in 0..st.lamps.lights.len() {
         let l = st.lamps.lights[i]
@@ -1141,6 +1159,7 @@ priv fn light_strands(s: Strands, st: Stage, thick: f32, want: [bool]) -> Vec<Ve
                 let t = v_norm(v_sub(b, a))
                 let sum = v3(0.0, 0.0, 0.0)
                 for q in 0..st.lamps.lights.len() {
+                    if (q + id + i) % st.share != 0 { continue }
                     let l = st.lamps.lights[q]
                     let jx = rnd(id * 64 + i, q.to_u32() * 2 + 500) * 2.0 - 1.0
                     let jy = rnd(id * 64 + i, q.to_u32() * 2 + 501) * 2.0 - 1.0
@@ -1149,7 +1168,7 @@ priv fn light_strands(s: Strands, st: Stage, thick: f32, want: [bool]) -> Vec<Ve
                     sum = v_add(sum, v_mul(l.rad, fiber_light(f, t, l.dir, st.v.d, hairs_between(deep * thick))))
                 }
                 // `rad` is the light a white wall sends back: pi times less than it gets
-                run[j * k + i] = v_scale(sum, 3.14159265)
+                run[j * k + i] = v_scale(sum, 3.14159265 * st.share.to_f32())
             }
         }
     })
@@ -1292,7 +1311,7 @@ pub fn shoot_under(mut img: Image, s: Studio, mut lamps: Lamps, sh: Shot, k: f32
     let tracer: Option<Tracer> = if paths > 0 { .Some(make_tracer(s, shown)) } else { .None }
     let verts: Vec<Vec3> = Vec.with_capacity(s.surf.verts.len())
     for q in s.surf.verts { verts.push(q.p) }
-    let st = Stage { v, lamps: std.mem.replace(mut lamps, no_lamps()), fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [], quick: sh.quick }
+    let st = Stage { v, lamps: std.mem.replace(mut lamps, no_lamps()), fill: sh.fill, film: film_points(v, verts), hair: film_points(v, s.hair.pts), lash: film_points(v, s.lashes.pts), hair_lit: [], lash_lit: [], bounce: [], quick: sh.quick, share: if paths == 0 && s.ways is .Some(_) { std.num.min(ss, 3) } else { 1 } }
     let ww = w * ss
     let keep = std.f32.max(0.42, std.f32.min(1.0, v.s * 0.0115))
     let acc: Vec<Acc> = Vec.filled(w * h, empty_acc())
@@ -1306,7 +1325,7 @@ pub fn shoot_under(mut img: Image, s: Studio, mut lamps: Lamps, sh: Shot, k: f32
         draw_strands(mut band, ww, y0, s.lashes, st.lash, v, LASH_BIT, 1.0, 0.03)
     })
     // paths of light may ask for any hair
-    let hair_seen: Vec<bool> = Vec.filled(s.hair.pts.len(), paths > 0)
+    let hair_seen: Vec<bool> = Vec.filled(s.hair.pts.len(), paths > 0 || s.ways is .Some(_))
     let lash_seen: Vec<bool> = Vec.filled(s.lashes.pts.len(), paths > 0)
     for hit in film {
         if hit.id == NONE { continue }
@@ -1325,6 +1344,11 @@ pub fn shoot_under(mut img: Image, s: Studio, mut lamps: Lamps, sh: Shot, k: f32
     if s.rim > 0.0 { for i in 0..ll.len() { ll[i] = v_scale(ll[i], 0.4) } }
     st.hair_lit = hl
     st.lash_lit = ll
+    if paths == 0 && s.ways is .Some(w) {
+        let all = bounced(s, st, w)
+        st.bounce = all.0
+        st.hair_lit = all.1
+    }
     std.tasks.par_for_chunks_mut(mut acc, w * rows, { ci, mut out =>
         let y0 = ci * rows
         let n = out.len() / w
