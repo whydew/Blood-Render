@@ -1,0 +1,671 @@
+namespace place
+
+// MaterialX files for a stuff: works out the node graph behind an open_pbr_surface and lays what varies over the surface down as pictures.
+//
+// Ported from AcademySoftwareFoundation/MaterialX at 174e43a (Apache-2.0 licence, Copyright Contributors to the MaterialX Project): the
+// nodes of libraries/stdlib/stdlib_ng.mtlx and genglsl (place2d, rotate2d, tiledimage, normalmap, dot, ifgreatereq and the plain sums) and
+// the inputs and defaults of libraries/bxdf/open_pbr_surface.mtlx. Changes: evaluated here for each pixel of a map, no shader is written;
+// whatever does not vary is worked out once, so a layer with density 0 needs no picture; the map covers as many tiles as all its pictures
+// need to repeat. Only the nodes that Matter Library uses are here. Any other node, input or colour space is named and refused.
+
+priv struct MxTag { kind: str, up: u64, has: Vec<(str, str)>, kids: Vec<u64> }
+
+priv fn MxTag.get(t: MxTag, key: str) -> str {
+    for h in t.has { if h.0 == key { return h.1.clone() } }
+    ""
+}
+
+priv fn mx_space(c: u8) -> bool { c == ' ' || c == 9 || c == 10 || c == 13 }
+
+/// All elements in order; the first is the document.
+priv fn mx_read(xml: str) -> Vec<MxTag> fails { Err } {
+    let out: Vec<MxTag> = []
+    let open: Vec<u64> = []
+    let n = xml.len()
+    let i: u64 = 0
+    while i < n {
+        if xml.byte(i) != '<' { i += 1; continue }
+        let rest = xml[i..]
+        let skip = if rest.starts_with("<!--") { "-->" } else if rest.starts_with("<?") { "?>" } else { "" }
+        if skip != "" {
+            while i < n && !xml[i..].starts_with(skip) { i += 1 }
+            i += skip.len()
+            continue
+        }
+        let j = i + 1
+        let close = j < n && xml.byte(j) == '/'
+        if close { j += 1 }
+        let from = j
+        while j < n && !mx_space(xml.byte(j)) && xml.byte(j) != '>' && xml.byte(j) != '/' { j += 1 }
+        let kind = xml[from..j].clone()
+        if kind == "" || kind.starts_with("!") { fail Err { msg: "not a MaterialX file: a tag without a name" } }
+        if close {
+            if open.len() == 0 || out[open[open.len() - 1]].kind != kind { fail Err { msg: "broken MaterialX file: </$kind> closes nothing" } }
+            open.truncate(open.len() - 1)
+            while j < n && xml.byte(j) != '>' { j += 1 }
+            i = j + 1
+            continue
+        }
+        let t = MxTag { kind: kind.clone(), up: if open.len() > 0 { open[open.len() - 1] } else { 0 }, has: [], kids: [] }
+        let whole = false
+        while j < n {
+            let c = xml.byte(j)
+            if c == '>' { break }
+            if c == '/' { whole = true; j += 1; continue }
+            if mx_space(c) { j += 1; continue }
+            let a = j
+            while j < n && xml.byte(j) != '=' && !mx_space(xml.byte(j)) && xml.byte(j) != '>' { j += 1 }
+            let key = xml[a..j].clone()
+            while j < n && mx_space(xml.byte(j)) { j += 1 }
+            if j + 1 >= n || xml.byte(j) != '=' { fail Err { msg: "broken MaterialX file: $key in <$kind> has no value" } }
+            j += 1
+            while j < n && mx_space(xml.byte(j)) { j += 1 }
+            if j >= n || (xml.byte(j) != '"' && xml.byte(j) != 39) { fail Err { msg: "broken MaterialX file: $key in <$kind> has no quotes" } }
+            let quote = xml.byte(j)
+            let b = j + 1
+            j = b
+            while j < n && xml.byte(j) != quote { j += 1 }
+            if j >= n { fail Err { msg: "broken MaterialX file: $key in <$kind> does not end" } }
+            let word = xml[b..j].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+            t.has.push((key.clone(), word))
+            j += 1
+        }
+        if j >= n { fail Err { msg: "broken MaterialX file: <$kind> does not end" } }
+        let k = out.len()
+        if open.len() > 0 { out[open[open.len() - 1]].kids.push(k) } else if k > 0 { fail Err { msg: "broken MaterialX file: two documents" } }
+        out.push(t)
+        if !whole { open.push(k) }
+        i = j + 1
+    }
+    if open.len() > 0 { fail Err { msg: "broken MaterialX file: <${out[open[0]].kind}> is not closed" } }
+    if out.len() == 0 || out[0].kind != "materialx" { fail Err { msg: "not a MaterialX file" } }
+    out
+}
+
+@derive(Copy)
+priv enum MxDo { Plus, Minus, Times, Over, Max, Clamp, Mix, Pick, Three, Unit, Bump, AtLeast, Look }
+
+/// What a node gives: one value everywhere, the number of the step that works it out, or a place on the surface.
+/// A single number fills all four lanes.
+@derive(Copy)
+priv struct MxVal {
+    c: [f32; 4]
+    at: u32 = NO
+    n: u64 = 1
+    place: bool = false
+    m: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]        // u = m0 u + m1 v + m2, v = m3 u + m4 v + m5
+}
+
+@derive(Copy)
+priv struct MxStep { what: MxDo, a: MxVal, b: MxVal, c: MxVal, d: MxVal, pic: u32 = 0, live: bool = false }
+
+priv struct MxGraph {
+    tags: Vec<MxTag>
+    dir: str
+    set: Map<str, str>
+    used: Map<str, bool>
+    done: Map<u64, MxVal>
+    busy: Map<u64, bool>
+    steps: Vec<MxStep>
+    pics: Vec<(str, bool)>      // path, and whether it is stored as sRGB
+}
+
+priv fn mx_one(x: f32) -> MxVal { MxVal { c: [x; 4] } }
+priv fn mx_flat(v: MxVal) -> bool { v.at == NO && !v.place }
+priv fn mx_same(v: MxVal, x: f32) -> bool {
+    if !mx_flat(v) { return false }
+    for k in 0..v.n { if v.c[k] != x { return false } }
+    true
+}
+
+priv fn mx_width(kind: str) -> u64 {
+    match kind { "float" => 1, "integer" => 1, "boolean" => 1, "vector2" => 2, "color3" => 3, "vector3" => 3, "color4" => 4, "vector4" => 4, _ => 0 }
+}
+priv fn mx_parse(kind: str, word: str) -> MxVal fails { Err } {
+    let n = mx_width(kind)
+    if n == 0 { fail Err { msg: "unsupported MaterialX type $kind" } }
+    if kind == "boolean" {
+        if word != "true" && word != "false" { fail Err { msg: "expected true or false, got $word" } }
+        return mx_one(if word == "true" { 1.0 } else { 0.0 })
+    }
+    let q = word.split(",")
+    if q.len() != n { fail Err { msg: "expected $n numbers for $kind, got $word" } }
+    let v = mx_one(pick_number(q[0].trim())?)
+    v.n = n
+    for k in 1..n { v.c[k] = pick_number(q[k].trim())? }
+    if n == 3 { v.c[3] = 1.0 }
+    v
+}
+
+@inline
+priv fn mx_norm(a: [f32; 4]) -> [f32; 4] {
+    let q = norm(v3(a[0], a[1], a[2]))
+    [q.x, q.y, q.z, 1.0]
+}
+/// One step on four lanes.
+@inline
+priv fn mx_do(what: MxDo, a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    match what {
+        MxDo.Plus => [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
+        MxDo.Minus => [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]],
+        MxDo.Times => [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]],
+        MxDo.Over => [a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]],
+        MxDo.Max => [most(a[0], b[0]), most(a[1], b[1]), most(a[2], b[2]), most(a[3], b[3])],
+        MxDo.Clamp => [clamp(a[0], b[0], c[0]), clamp(a[1], b[1], c[1]), clamp(a[2], b[2], c[2]), clamp(a[3], b[3], c[3])],
+        MxDo.Mix => [mix(a[0], b[0], c[0]), mix(a[1], b[1], c[1]), mix(a[2], b[2], c[2]), mix(a[3], b[3], c[3])],
+        MxDo.Pick => [a[b[0].to_u64()]; 4],
+        MxDo.Three => [a[0], b[0], c[0], 1.0],
+        MxDo.Unit => mx_norm(a),
+        MxDo.Bump => if a[0] == 0.0 && a[1] == 0.0 && a[2] == 0.0 { [0.0, 0.0, 1.0, 1.0] } else { mx_norm([(a[0] * 2.0 - 1.0) * b[0], (a[1] * 2.0 - 1.0) * b[1], a[2] * 2.0 - 1.0, 1.0]) },
+        MxDo.AtLeast => if c[0] >= d[0] { a } else { b },
+        MxDo.Look => a,
+    }
+}
+
+/// Add a step, or its answer where nothing in it varies.
+priv fn mx_step(mut g: MxGraph, what: MxDo, n: u64, a: MxVal, b: MxVal, c: MxVal, d: MxVal) -> MxVal fails { Err } {
+    if a.place || b.place || c.place || d.place { fail Err { msg: "MaterialX: texture places may only go through place2d into a picture" } }
+    if a.at == NO && b.at == NO && c.at == NO && d.at == NO { return MxVal { c: mx_do(what, a.c, b.c, c.c, d.c), n } }
+    let keep: Option<MxVal> = match what {
+        MxDo.Plus => if mx_same(a, 0.0) { .Some(b) } else if mx_same(b, 0.0) { .Some(a) } else { .None },
+        MxDo.Minus => if mx_same(b, 0.0) { .Some(a) } else { .None },
+        MxDo.Times => if mx_same(a, 1.0) { .Some(b) } else if mx_same(b, 1.0) { .Some(a) } else if mx_same(a, 0.0) || mx_same(b, 0.0) { .Some(mx_one(0.0)) } else { .None },
+        MxDo.Over => if mx_same(b, 1.0) { .Some(a) } else { .None },
+        MxDo.Mix => if mx_same(c, 0.0) { .Some(a) } else if mx_same(c, 1.0) { .Some(b) } else { .None },
+        // a picture's numbers never leave 0..1
+        MxDo.Clamp => if mx_same(b, 0.0) && mx_same(c, 1.0) && a.at != NO && g.steps[a.at.to_u64()].what is MxDo.Look { .Some(a) } else { .None },
+        MxDo.AtLeast => if mx_flat(c) && mx_flat(d) { if c.c[0] >= d.c[0] { .Some(a) } else { .Some(b) } } else { .None },
+        _ => .None,
+    }
+    if keep is .Some(v) { return MxVal { n, ..v } }
+    g.steps.push(MxStep { what, a, b, c, d })
+    MxVal { c: [0.0; 4], at: g.steps.len().to_u32() - 1, n }
+}
+
+priv fn mx_kid(g: MxGraph, t: u64, kind: str, name: str) -> Option<u64> {
+    for k in g.tags[t].kids { if (kind == "" || g.tags[k].kind == kind) && g.tags[k].get("name") == name { return .Some(k) } }
+    .None
+}
+priv fn mx_who(g: MxGraph, t: u64) -> str { "${g.tags[t].kind} ${g.tags[t].get("name")}" }
+
+/// What is plugged into the input `k`, a tag.
+priv fn mx_plug(mut g: MxGraph, k: u64) -> MxVal fails { Err } {
+    let t = g.tags[k].clone()
+    let node = t.up
+    let graph = g.tags[node].up
+    let kind = t.get("type")
+    let who = "${t.get("name")} of ${mx_who(g, node)}"
+    if t.get("channels") != "" { fail Err { msg: "unsupported MaterialX channels on $who" } }
+    if t.get("interfacename") != "" {
+        let name = t.get("interfacename")
+        let .Some(f) = mx_kid(g, graph, "input", name) else { fail Err { msg: "$who wants $name, which its graph does not have" } }
+        let word = g.tags[f].get("value")
+        if g.set.get_view(name) is .Some(w) { word = w.to_owned(); g.used.insert(name.clone(), true) }
+        if word == "" { fail Err { msg: "MaterialX graph input $name has no value" } }
+        return mx_parse(g.tags[f].get("type"), word) catch { Err { msg } => fail Err { msg: "$name: $msg" } }
+    }
+    let scope = graph
+    let to = t.get("nodename")
+    if t.get("nodegraph") != "" {
+        let .Some(f) = mx_kid(g, 0, "nodegraph", t.get("nodegraph")) else { fail Err { msg: "$who wants graph ${t.get("nodegraph")}, which is not there" } }
+        let found: Option<u64> = .None
+        for q in g.tags[f].kids { if g.tags[q].kind == "output" && (t.get("output") == "" || g.tags[q].get("name") == t.get("output")) { found = .Some(q); break } }
+        let .Some(o) = found else { fail Err { msg: "$who wants output ${t.get("output")}, which its graph does not have" } }
+        scope = f
+        to = g.tags[o].get("nodename")
+        if to == "" { fail Err { msg: "${mx_who(g, o)} is not connected to a node" } }
+    } else if t.get("output") != "" { fail Err { msg: "unsupported MaterialX output ${t.get("output")} on $who" } }
+    if to != "" {
+        for q in g.tags[scope].kids { if g.tags[q].get("name") == to && g.tags[q].kind != "input" && g.tags[q].kind != "output" {
+            let v = mx_node(mut g, q)?
+            if !v.place && v.n != mx_width(kind) { fail Err { msg: "$who is a $kind, but ${mx_who(g, q)} is not" } }
+            return v
+        } }
+        fail Err { msg: "$who wants node $to, which is not there" }
+    }
+    mx_parse(kind, t.get("value")) catch { Err { msg } => fail Err { msg: "$who: $msg" } }
+}
+priv fn mx_in(mut g: MxGraph, t: u64, key: str, or_else: f32) -> MxVal fails { Err } {
+    if mx_kid(g, t, "input", key) is .Some(k) { mx_plug(mut g, k)? } else { mx_one(or_else) }
+}
+/// Words, and pictures' names with their graph input followed.
+priv fn mx_word(mut g: MxGraph, t: u64, key: str) -> str fails { Err } {
+    let .Some(k) = mx_kid(g, t, "input", key) else { return "" }
+    let name = g.tags[k].get("interfacename")
+    if name == "" { return g.tags[k].get("value") }
+    if g.set.get_view(name) is .Some(w) { g.used.insert(name.clone(), true); return w.to_owned() }
+    let .Some(f) = mx_kid(g, g.tags[t].up, "input", name) else { fail Err { msg: "${mx_who(g, t)} wants $name, which its graph does not have" } }
+    g.tags[f].get("value")
+}
+/// Any input the node has beyond these would be skipped without a word: refuse it.
+priv fn mx_only(g: MxGraph, t: u64, keys: [str]) fails { Err } {
+    for k in g.tags[t].kids {
+        let name = g.tags[k].get("name")
+        let known = false
+        for q in keys { if q == name { known = true } }
+        if !known { fail Err { msg: "unsupported MaterialX input $name on ${mx_who(g, t)}" } }
+    }
+}
+
+priv fn mx_place(mut g: MxGraph, t: u64) -> MxVal fails { Err } {
+    let v = if mx_kid(g, t, "input", "texcoord") is .Some(k) { mx_plug(mut g, k)? } else { MxVal { c: [0.0; 4], n: 2, place: true } }
+    if !v.place { fail Err { msg: "${mx_who(g, t)} does not get its place from the surface" } }
+    v
+}
+/// Goes on from a place: times `m`, then moved.
+priv fn mx_turn(p: MxVal, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) -> MxVal {
+    let m = p.m
+    MxVal { m: [a * m[0] + b * m[3], a * m[1] + b * m[4], a * m[2] + b * m[5] + x, c * m[0] + d * m[3], c * m[1] + d * m[4], c * m[2] + d * m[5] + y], ..p }
+}
+priv fn mx_still(v: MxVal, who: str) -> [f32; 4] fails { Err } {
+    if !mx_flat(v) { fail Err { msg: "$who changes over the surface, which is not supported there" } }
+    v.c
+}
+
+priv fn mx_node(mut g: MxGraph, t: u64) -> MxVal fails { Err } {
+    if g.done.lookup(t) is .Some(v) { return v }
+    let who = mx_who(g, t)
+    if g.busy.contains(t) { fail Err { msg: "MaterialX: $who feeds itself" } }
+    g.busy.insert(t, true)
+    let n = mx_width(g.tags[t].get("type"))
+    if n == 0 { fail Err { msg: "unsupported MaterialX node $who of type ${g.tags[t].get("type")}" } }
+    let no = mx_one(0.0)
+    let v = match g.tags[t].kind.clone() {
+        "constant" => { mx_only(g, t, ["value"])?; mx_in(mut g, t, "value", 0.0)? }
+        "add" => { mx_only(g, t, ["in1", "in2"])?; let a = mx_in(mut g, t, "in1", 0.0)?; let b = mx_in(mut g, t, "in2", 0.0)?; mx_step(mut g, MxDo.Plus, n, a, b, no, no)? }
+        "subtract" => { mx_only(g, t, ["in1", "in2"])?; let a = mx_in(mut g, t, "in1", 0.0)?; let b = mx_in(mut g, t, "in2", 0.0)?; mx_step(mut g, MxDo.Minus, n, a, b, no, no)? }
+        "multiply" => { mx_only(g, t, ["in1", "in2"])?; let a = mx_in(mut g, t, "in1", 0.0)?; let b = mx_in(mut g, t, "in2", 1.0)?; mx_step(mut g, MxDo.Times, n, a, b, no, no)? }
+        "divide" => { mx_only(g, t, ["in1", "in2"])?; let a = mx_in(mut g, t, "in1", 0.0)?; let b = mx_in(mut g, t, "in2", 1.0)?; mx_step(mut g, MxDo.Over, n, a, b, no, no)? }
+        "max" => { mx_only(g, t, ["in1", "in2"])?; let a = mx_in(mut g, t, "in1", 0.0)?; let b = mx_in(mut g, t, "in2", 0.0)?; mx_step(mut g, MxDo.Max, n, a, b, no, no)? }
+        "clamp" => { mx_only(g, t, ["in", "low", "high"])?; let a = mx_in(mut g, t, "in", 0.0)?; let b = mx_in(mut g, t, "low", 0.0)?; let c = mx_in(mut g, t, "high", 1.0)?; mx_step(mut g, MxDo.Clamp, n, a, b, c, no)? }
+        "mix" => { mx_only(g, t, ["fg", "bg", "mix"])?; let a = mx_in(mut g, t, "bg", 0.0)?; let b = mx_in(mut g, t, "fg", 0.0)?; let c = mx_in(mut g, t, "mix", 0.0)?; mx_step(mut g, MxDo.Mix, n, a, b, c, no)? }
+        "ifgreatereq" => {
+            mx_only(g, t, ["value1", "value2", "in1", "in2"])?
+            let a = mx_in(mut g, t, "in1", 0.0)?
+            let b = mx_in(mut g, t, "in2", 0.0)?
+            let c = mx_in(mut g, t, "value1", 1.0)?
+            let d = mx_in(mut g, t, "value2", 0.0)?
+            mx_step(mut g, MxDo.AtLeast, n, a, b, c, d)?
+        }
+        "extract" => {
+            mx_only(g, t, ["in", "index"])?
+            let a = mx_in(mut g, t, "in", 0.0)?
+            let b = mx_in(mut g, t, "index", 0.0)?
+            let i = mx_still(b, "index of $who")?
+            if i[0] < 0.0 || i[0] >= num(a.n) || i[0] != i[0].floor() { fail Err { msg: "$who: no part ${i[0]}" } }
+            mx_step(mut g, MxDo.Pick, n, a, b, no, no)?
+        }
+        "combine3" => { mx_only(g, t, ["in1", "in2", "in3"])?; let a = mx_in(mut g, t, "in1", 0.0)?; let b = mx_in(mut g, t, "in2", 0.0)?; let c = mx_in(mut g, t, "in3", 0.0)?; mx_step(mut g, MxDo.Three, n, a, b, c, no)? }
+        "normalize" => { mx_only(g, t, ["in"])?; if n != 3 { fail Err { msg: "unsupported MaterialX node $who of ${n} numbers" } }; let a = mx_in(mut g, t, "in", 0.0)?; mx_step(mut g, MxDo.Unit, n, a, no, no, no)? }
+        "normalmap" => { mx_only(g, t, ["in", "scale"])?; let a = mx_in(mut g, t, "in", 0.0)?; let b = mx_in(mut g, t, "scale", 1.0)?; mx_step(mut g, MxDo.Bump, n, a, b, no, no)? }
+        // passes its input on
+        "dot" => { mx_only(g, t, ["in"])?; mx_in(mut g, t, "in", 0.0)? }
+        "convert" => {
+            mx_only(g, t, ["in"])?
+            let a = mx_in(mut g, t, "in", 0.0)?
+            if a.place || (a.n != 1 && !(a.n == 4 && n == 3)) { fail Err { msg: "unsupported MaterialX conversion in $who" } }
+            MxVal { n, ..a }
+        }
+        "texcoord" => { mx_only(g, t, ["index"])?; let i = mx_in(mut g, t, "index", 0.0)?; if mx_still(i, who)?[0] != 0.0 { fail Err { msg: "$who: a piece has one set of texture places" } }; MxVal { c: [0.0; 4], n: 2, place: true } }
+        "place2d" => {
+            mx_only(g, t, ["texcoord", "pivot", "scale", "rotate", "offset", "operationorder"])?
+            let p = mx_place(mut g, t)?
+            let o = mx_in(mut g, t, "pivot", 0.0)?
+            let s = mx_in(mut g, t, "scale", 1.0)?
+            let r = mx_in(mut g, t, "rotate", 0.0)?
+            let f = mx_in(mut g, t, "offset", 0.0)?
+            let w = mx_in(mut g, t, "operationorder", 0.0)?
+            let pivot = mx_still(o, "pivot of $who")?
+            let size = mx_still(s, "scale of $who")?
+            let turn = deg(mx_still(r, "rotate of $who")?[0])
+            let off = mx_still(f, "offset of $who")?
+            if size[0] == 0.0 || size[1] == 0.0 { fail Err { msg: "$who: scale 0" } }
+            let late = mx_still(w, who)?[0] != 0.0
+            p = mx_turn(p, 1.0, 0.0, 0.0, 1.0, -pivot[0], -pivot[1])
+            if late { p = mx_turn(p, 1.0, 0.0, 0.0, 1.0, -off[0], -off[1]) } else { p = mx_turn(p, 1.0 / size[0], 0.0, 0.0, 1.0 / size[1], 0.0, 0.0) }
+            p = mx_turn(p, turn.cos(), turn.sin(), -turn.sin(), turn.cos(), 0.0, 0.0)
+            if late { p = mx_turn(p, 1.0 / size[0], 0.0, 0.0, 1.0 / size[1], 0.0, 0.0) } else { p = mx_turn(p, 1.0, 0.0, 0.0, 1.0, -off[0], -off[1]) }
+            mx_turn(p, 1.0, 0.0, 0.0, 1.0, pivot[0], pivot[1])
+        }
+        "image" => mx_image(mut g, t, n)?,
+        "tiledimage" => mx_image(mut g, t, n)?,
+        _ => fail Err { msg: "unsupported MaterialX node $who" },
+    }
+    g.done.insert(t, v)
+    v
+}
+
+priv fn mx_image(mut g: MxGraph, t: u64, n: u64) -> MxVal fails { Err } {
+    let who = mx_who(g, t)
+    let tiled = g.tags[t].kind == "tiledimage"
+    if tiled { mx_only(g, t, ["file", "default", "texcoord", "uvtiling", "uvoffset", "realworldimagesize", "realworldtilesize", "filtertype"])? } else { mx_only(g, t, ["file", "default", "texcoord", "uaddressmode", "vaddressmode", "filtertype"])? }
+    for key in ["uaddressmode", "vaddressmode"] { let w = mx_word(mut g, t, key)?; if w != "" && w != "periodic" { fail Err { msg: "unsupported MaterialX $key $w on $who" } } }
+    let filter = mx_word(mut g, t, "filtertype")?
+    if filter != "" && filter != "linear" { fail Err { msg: "unsupported MaterialX filtertype $filter on $who" } }
+    let p = mx_place(mut g, t)?
+    if tiled {
+        let a = mx_in(mut g, t, "uvtiling", 1.0)?
+        let b = mx_in(mut g, t, "uvoffset", 0.0)?
+        let c = mx_in(mut g, t, "realworldimagesize", 1.0)?
+        let d = mx_in(mut g, t, "realworldtilesize", 1.0)?
+        let many = mx_still(a, who)?
+        let off = mx_still(b, who)?
+        let image = mx_still(c, who)?
+        let tile = mx_still(d, who)?
+        if image[0] <= 0.0 || image[1] <= 0.0 { fail Err { msg: "$who: realworldimagesize must be above 0" } }
+        p = mx_turn(p, many[0], 0.0, 0.0, many[1], -off[0], -off[1])
+        p = mx_turn(p, tile[0] / image[0], 0.0, 0.0, tile[1] / image[1], 0.0, 0.0)
+    }
+    let file = mx_word(mut g, t, "file")?
+    if file == "" { let v = mx_in(mut g, t, "default", 0.0)?; v.n = n; return v }
+    let space = g.tags[t].get("colorspace")
+    if mx_kid(g, t, "input", "file") is .Some(k) { if g.tags[k].get("colorspace") != "" { space = g.tags[k].get("colorspace") } }
+    if space == "" { space = g.tags[0].get("colorspace") }
+    let colour = g.tags[t].get("type").starts_with("color")
+    if colour && space != "" && space != "srgb_texture" && space != "lin_rec709" && space != "none" { fail Err { msg: "unsupported MaterialX colour space $space on $who" } }
+    let path = if file.starts_with("/") || file.contains(":") { file } else { "${g.dir}/$file" }
+    let s = colour && space == "srgb_texture"
+    let pic = g.pics.len()
+    for i in 0..g.pics.len() { if g.pics[i].0 == path && g.pics[i].1 == s { pic = i } }
+    if pic == g.pics.len() { g.pics.push((path, s)) }
+    g.steps.push(MxStep { what: MxDo.Look, a: p, b: mx_one(num(n)), c: mx_one(0.0), d: mx_one(0.0), pic: pic.to_u32() })
+    MxVal { c: [0.0; 4], at: g.steps.len().to_u32() - 1, n }
+}
+
+priv fn mx_wake(mut g: MxGraph, v: MxVal) {
+    if v.at == NO || g.steps[v.at.to_u64()].live { return }
+    g.steps[v.at.to_u64()].live = true
+    let s = g.steps[v.at.to_u64()]
+    for q in [s.a, s.b, s.c, s.d] { mx_wake(mut g, q) }
+}
+
+// ---------- pictures with their alpha, smaller and smaller
+
+priv struct MxPic { w: u64, h: u64, data: Vec<u8>, small: Vec<u64> }
+
+priv fn mx_load(path: str) -> MxPic needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let d = raw.view_of()
+    if pbr_pointer(path)? { fail Err { msg: "$path is a Git LFS pointer, not a picture yet: run git lfs pull" } }
+    let p = MxPic { w: 0, h: 0, data: [], small: [0] }
+    if d.len() > 3 && d[0] == 0xff && d[1] == 0xd8 {
+        let i = decode_jpeg(d)?
+        p.w = i.w
+        p.h = i.h
+        for k in 0..(i.w * i.h) { for c in 0..3 { p.data.push(i.data[k * 3 + c]) }; p.data.push(255) }
+    } else {
+        let i = decode_png_rgba(d) catch { Err { msg } => fail Err { msg: "$path: $msg" } }
+        p.w = i.w
+        p.h = i.h
+        p.data = i.data
+    }
+    if p.w == 0 || p.h == 0 { fail Err { msg: "empty map: $path" } }
+    let w = p.w
+    let h = p.h
+    let from: u64 = 0
+    while w > 1 && h > 1 {
+        let at = p.data.len()
+        p.small.push(at)
+        for y in 0..(h / 2) { for x in 0..(w / 2) { for c in 0..4 {
+            let q = from + (y * 2 * w + x * 2) * 4 + c
+            let sum = p.data[q].to_u32() + p.data[q + 4].to_u32() + p.data[q + w * 4].to_u32() + p.data[q + w * 4 + 4].to_u32()
+            p.data.push(((sum + 2) / 4).to_u8())
+        } } }
+        from = at
+        w = w / 2
+        h = h / 2
+    }
+    p
+}
+/// `u` right, `v` up, over and over; `wide` pixels of the picture go into one look.
+priv fn mx_look(p: MxPic, lut: [f32], light: bool, u: f32, v: f32, wide: f32) -> [f32; 4] {
+    let level: u64 = 0
+    let r = wide
+    while r > 1.5 && level + 1 < p.small.len() { r *= 0.5; level += 1 }
+    let w = std.num.max(p.w >> level, 1)
+    let h = std.num.max(p.h >> level, 1)
+    let x = (u - u.floor()) * num(w) - 0.5
+    let y = (1.0 - (v - v.floor())) * num(h) - 0.5
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let x0 = (x.floor().to_i64() + w.to_i64()).to_u64() % w
+    let y0 = (y.floor().to_i64() + h.to_i64()).to_u64() % h
+    let x1 = (x0 + 1) % w
+    let y1 = (y0 + 1) % h
+    let base = p.small[level]
+    let out: [f32; 4] = [0.0; 4]
+    for q in [(x0, y0, (1.0 - fx) * (1.0 - fy)), (x1, y0, fx * (1.0 - fy)), (x0, y1, (1.0 - fx) * fy), (x1, y1, fx * fy)] {
+        let k = base + (q.1 * w + q.0) * 4
+        for c in 0..4 {
+            let b = p.data[k + c]
+            out[c] += q.2 * (if light && c < 3 { lut[b.to_u64()] } else { b.to_f32() / 255.0 })
+        }
+    }
+    out
+}
+
+// ---------- the surface
+
+/// Every input of open_pbr_surface 1.1 that this kit draws, and those it cannot, with what they are when the file says nothing.
+const MX_FACE: [(str, str, str); 38] = [
+    ("base_weight", "float", "1"), ("base_color", "color3", "0.8,0.8,0.8"), ("base_diffuse_roughness", "float", "0"), ("base_metalness", "float", "0"),
+    ("specular_weight", "float", "1"), ("specular_color", "color3", "1,1,1"), ("specular_roughness", "float", "0.3"), ("specular_ior", "float", "1.5"),
+    ("transmission_weight", "float", "0"), ("transmission_color", "color3", "1,1,1"), ("transmission_depth", "float", "0"),
+    ("fuzz_weight", "float", "0"), ("fuzz_color", "color3", "1,1,1"), ("fuzz_roughness", "float", "0.5"),
+    ("coat_weight", "float", "0"), ("coat_color", "color3", "1,1,1"), ("coat_roughness", "float", "0"), ("coat_ior", "float", "1.6"),
+    ("emission_luminance", "float", "0"), ("emission_color", "color3", "1,1,1"), ("geometry_thin_walled", "boolean", "false"), ("geometry_normal", "vector3", "0,0,1"),
+    ("transmission_dispersion_scale", "float", "0"), ("transmission_dispersion_abbe_number", "float", "20"),
+    // not drawn: named when they would show
+    ("specular_roughness_anisotropy", "float", "0"), ("coat_roughness_anisotropy", "float", "0"), ("coat_darkening", "float", "1"),
+    ("transmission_scatter", "color3", "0,0,0"),
+    ("subsurface_weight", "float", "0"), ("thin_film_weight", "float", "0"), ("geometry_opacity", "float", "1"),
+    // these matter only with one of those above
+    ("transmission_scatter_anisotropy", "float", "0"), ("subsurface_color", "color3", "0.8,0.8,0.8"),
+    ("subsurface_radius", "float", "1"), ("subsurface_radius_scale", "color3", "1,0.5,0.25"), ("subsurface_scatter_anisotropy", "float", "0"),
+    ("thin_film_thickness", "float", "0.5"), ("thin_film_ior", "float", "1.4"),
+]
+const MX_DRAWN: u64 = 24
+const MX_NAMED: u64 = 31
+
+priv fn mx_rgb(v: MxVal) -> Vec3 { v3(v.c[0], v.c[1], v.c[2]) }
+
+/// How many tiles until every picture that counts starts again, along one side.
+priv fn mx_again(g: MxGraph, side: u64) -> u64 fails { Err } {
+    for n in 1..201u64 {
+        let all = true
+        for s in g.steps {
+            if !s.live || !(s.what is MxDo.Look) { continue }
+            for q in [s.a.m[side] * num(n), s.a.m[side + 3] * num(n)] { if (q - q.round()).abs() > 0.002 { all = false } }
+        }
+        if all { return n }
+    }
+    fail Err { msg: "the pictures of this material do not repeat together within 200 tiles: change its scale or rotation" }
+}
+
+priv struct MxRow { maps: Vec<Vec<u8>>, sum: Vec<[f32; 4]> }
+
+@inline
+priv fn mx_byte(x: f32) -> u8 { if x == x { (sat(x) * 255.0 + 0.5).to_u8() } else { 0 } }
+
+/// Read `xml`, lying in `dir`, as the stuff `name`. `set` holds new values for the inputs of its graph. What varies and is no plain picture
+/// goes to `<out>_Color.png`, `_NormalGL`, `_Roughness` and `_Metalness`, at most `size` pixels a side. Also says what was done and left out,
+/// and how many tiles the pictures cover.
+pub fn materialx_stuff(name: str, dir: str, xml: str, move set: Map<str, str>, size: u64, out: str) -> (Stuff, str, V2) needs { std.sys.Fs, std.tasks.Tasks } fails { Err, std.sys.IoError } {
+    let g = MxGraph { tags: mx_read(xml)?, dir: dir.clone(), set, used: Map.new(), done: Map.new(), busy: Map.new(), steps: [], pics: [] }
+    let face: u64 = 0
+    let metres: f32 = 1.0
+    let notes = ""
+    for i in 0..g.tags.len() {
+        if g.tags[i].kind == "open_pbr_surface" { if face > 0 { fail Err { msg: "select one OpenPBR surface per MaterialX file" } }; face = i }
+        if g.tags[i].kind == "input" && g.tags[i].get("name") == "meters_per_tile" {
+            metres = pick_number(g.tags[i].get("value"))?
+            if metres < 0.0 { fail Err { msg: "invalid meters_per_tile" } }
+            if metres == 0.0 { metres = 1.0; notes.push("\nthe file gives no size: one tile is taken as 1 m, set tile=") }
+        }
+    }
+    if face == 0 { fail Err { msg: "no open_pbr_surface in the MaterialX file" } }
+    for k in g.tags[face].kids {
+        let known = false
+        for f in MX_FACE { if f.0 == g.tags[k].get("name") { known = true } }
+        if !known && (g.tags[k].kind != "input" || !g.tags[k].get("name").starts_with("geometry_")) { fail Err { msg: "unknown open_pbr_surface input ${g.tags[k].get("name")}" } }
+        if !known { notes.push("\nleft out: ${g.tags[k].get("name")}") }
+    }
+    let v: Vec<MxVal> = []
+    for f in MX_FACE { v.push(if mx_kid(g, face, "input", f.0) is .Some(k) { mx_plug(mut g, k)? } else { mx_parse(f.1, f.2)? }) }
+    for key in g.set.keys() { if !g.used.contains(key) {
+        let all: Vec<str> = []
+        for t in g.tags { if t.kind == "input" && g.tags[t.up].kind == "nodegraph" { all.push(t.get("name")) } }
+        fail Err { msg: "this material has no input $key that counts. It has ${std.text.join(all, ", ")}" }
+    } }
+    // colour, normal, roughness and metalness may be pictures, the rest of what varies becomes its mean
+    let at: [u64; 4] = [1, 21, 6, 3]
+    let base = mx_step(mut g, MxDo.Times, 3, v[1], v[0], mx_one(0.0), mx_one(0.0))?
+    v[1] = base
+    // a normal of the surface itself, and not of the world, comes out of a normalmap node
+    if v[21].at != NO && !(g.steps[v[21].at.to_u64()].what is MxDo.Bump) { fail Err { msg: "geometry_normal must come straight from a normalmap node" } }
+    for i in 0..MX_NAMED { mx_wake(mut g, v[i]) }
+    for i in MX_DRAWN..MX_NAMED {
+        let plain = mx_parse(MX_FACE[i].1, MX_FACE[i].2)?
+        if v[i].at != NO || v[i].c[0] != plain.c[0] || v[i].c[1] != plain.c[1] || v[i].c[2] != plain.c[2] {
+            notes.push("\nleft out: ${MX_FACE[i].0}${if v[i].at == NO { " ${v[i].c[0]}" } else { ", which varies" }}")
+        }
+    }
+    for i in 0..MX_DRAWN { if v[i].place { fail Err { msg: "${MX_FACE[i].0} gets a texture place instead of a value" } } }
+    let px = mx_again(g, 0)?
+    let py = mx_again(g, 1)?
+    let s = Stuff { name: name.clone(), color: v3(1.0, 1.0, 1.0), rough: 1.0, metal: 1.0, tile: v2(metres * num(px), metres * num(py)) }
+    // a picture that is used as it is needs no copy
+    let bake: [bool; 4] = [false; 4]
+    for i in 0..4 {
+        let q = v[at[i]]
+        if q.at == NO { continue }
+        let tint = mx_one(1.0)
+        let k = g.steps[q.at.to_u64()]
+        if i == 0 && k.what is MxDo.Times {
+            if k.a.at != NO && mx_flat(k.b) { tint = k.b; k = g.steps[k.a.at.to_u64()] } else if k.b.at != NO && mx_flat(k.a) { tint = k.a; k = g.steps[k.b.at.to_u64()] }
+        }
+        if i == 1 && k.a.at != NO && mx_flat(k.b) && k.b.c[0] == k.b.c[1] { tint = k.b; k = g.steps[k.a.at.to_u64()] }
+        let m = k.a.m
+        let whole = k.what is MxDo.Look && m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 0.0 && m[4] == 1.0 && m[5] == 0.0
+        if !whole || px != 1 || py != 1 || g.pics[k.pic.to_u64()].1 != (i == 0) { bake[i] = true; continue }
+        let path = g.pics[k.pic.to_u64()].0.clone()
+        match i {
+            0 => { s.picture = path; s.color = v3(tint.c[0], tint.c[1], tint.c[2]) }
+            1 => { s.bump = path; s.bump_much = tint.c[0] }
+            2 => { s.rough_picture = path }
+            _ => { s.metal_picture = path }
+        }
+    }
+    let rest: Vec<u64> = []
+    for i in 0..MX_DRAWN { if v[i].at != NO && i != 1 && i != 21 && i != 6 && i != 3 { rest.push(i) } }
+    if bake[0] || bake[1] || bake[2] || bake[3] || rest.len() > 0 {
+        let pics: Vec<MxPic> = []
+        for i in 0..g.pics.len() {
+            let live = false
+            for q in g.steps { if q.live && q.what is MxDo.Look && q.pic == i.to_u32() { live = true } }
+            pics.push(if live { mx_load(g.pics[i].0)? } else { MxPic { w: 1, h: 1, data: [0, 0, 0, 0], small: [0] } })
+        }
+        // as fine as the finest picture, if that is not too big
+        let fine: [f32; 2] = [1.0, 1.0]
+        for q in g.steps { if q.live && q.what is MxDo.Look {
+            let p = pics[q.pic.to_u64()]
+            for c in 0..2 { let a = q.a.m[c] * num(p.w); let b = q.a.m[c + 3] * num(p.h); fine[c] = most(fine[c], (a * a + b * b).sqrt() * num(if c == 0 { px } else { py })) }
+        } }
+        let w = std.num.min((fine[0] - 0.01).ceil().to_u64(), size)
+        let h = std.num.min((fine[1] - 0.01).ceil().to_u64(), size)
+        let steps: Vec<MxStep> = []
+        let wide: Vec<f32> = []
+        for q in g.steps {
+            steps.push(q)
+            let p = pics[if q.what is MxDo.Look { q.pic.to_u64() } else { 0 }]
+            let x = v2(q.a.m[0] * num(p.w * px) / num(w), q.a.m[3] * num(p.h * px) / num(w))
+            let y = v2(q.a.m[1] * num(p.w * py) / num(h), q.a.m[4] * num(p.h * py) / num(h))
+            wide.push(most((x.x * x.x + x.y * x.y).sqrt(), (y.x * y.x + y.y * y.y).sqrt()))
+        }
+        let lut: Vec<f32> = []
+        for i in 0..256 { lut.push(to_light(num(i) / 255.0)) }
+        let light: Vec<bool> = []
+        for p in g.pics { light.push(p.1) }
+        let rows: Vec<u64> = []
+        for y in 0..h { rows.push(y) }
+        let maps: [MxVal; 4] = [v[1], v[21], v[6], v[3]]
+        let means: Vec<MxVal> = []
+        for i in rest { means.push(v[i]) }
+        let done = std.tasks.par_map_dynamic(rows, 4, { y =>
+            let r = MxRow { maps: [[], [], [], []], sum: Vec.filled(means.len(), [0.0f32; 4]) }
+            let reg: Vec<[f32; 4]> = Vec.filled(steps.len(), [0.0f32; 4])
+            let tv = (1.0 - (num(y) + 0.5) / num(h)) * num(py)
+            for x in 0..w {
+                let tu = (num(x) + 0.5) / num(w) * num(px)
+                for i in 0..steps.len() {
+                    let q = steps[i]
+                    if !q.live { continue }
+                    if q.what is MxDo.Look {
+                        let m = q.a.m
+                        let c = mx_look(pics[q.pic.to_u64()], lut, light[q.pic.to_u64()], m[0] * tu + m[1] * tv + m[2], m[3] * tu + m[4] * tv + m[5], wide[i])
+                        reg[i] = if q.b.c[0] == 1.0 { [c[0]; 4] } else { c }
+                    } else {
+                        reg[i] = mx_do(q.what, mx_get(reg, q.a), mx_get(reg, q.b), mx_get(reg, q.c), mx_get(reg, q.d))
+                    }
+                }
+                for i in 0..4 { if bake[i] {
+                    let c = mx_get(reg, maps[i])
+                    if i > 1 { let b = mx_byte(c[0]); for _ in 0..3 { r.maps[i].push(b) } } else { for k in 0..3 { r.maps[i].push(mx_byte(if i == 0 { to_srgb(c[k]) } else { c[k] * 0.5 + 0.5 })) } }
+                } }
+                for i in 0..means.len() { let c = mx_get(reg, means[i]); for k in 0..4 { r.sum[i][k] += c[k] / num(w) } }
+            }
+            r
+        })
+        for i in 0..rest.len() {
+            let sum: [f32; 4] = [0.0; 4]
+            for r in done { for k in 0..4 { sum[k] += r.sum[i][k] / num(h) } }
+            notes.push("\n${MX_FACE[rest[i]].0} varies, its mean ${sum[0]}${if v[rest[i]].n == 3 { ",${sum[1]},${sum[2]}" } else { "" }} is used")
+            v[rest[i]] = MxVal { c: sum, n: v[rest[i]].n }
+        }
+        for i in 0..4 { if bake[i] {
+            let path = "${out}_${["Color", "NormalGL", "Roughness", "Metalness"][i]}.png"
+            let img = Image { w, h, data: Vec.with_capacity(w * h * 3) }
+            for r in done { for b in r.maps[i] { img.data.push(b) } }
+            write_png(path, img)?
+            match i { 0 => { s.picture = path }, 1 => { s.bump = path }, 2 => { s.rough_picture = path }, _ => { s.metal_picture = path } }
+        } }
+        if bake[0] || bake[1] || bake[2] || bake[3] {
+            notes.push("\nbaked $w x $h pixels over $px x $py tiles")
+            if fine[0] > num(w) + 1.0 || fine[1] > num(h) + 1.0 { notes.push(", the pictures hold ${fine[0].round()} x ${fine[1].round()}: size= takes more") }
+        }
+    }
+    for i in 0..MX_DRAWN { for k in 0..v[i].n { if v[i].at == NO && !(v[i].c[k] >= 0.0 && v[i].c[k] < 1e6) && i != 21 { fail Err { msg: "${MX_FACE[i].0} is ${v[i].c[k]}" } } } }
+    if v[7].c[0] < 1.0 || v[17].c[0] < 1.0 { fail Err { msg: "invalid IOR under 1" } }
+    if v[1].at == NO { s.color = mx_rgb(v[1]) }
+    if v[6].at == NO { s.rough = sat(v[6].c[0]) }
+    if v[3].at == NO { s.metal = sat(v[3].c[0]) }
+    if v[21].at == NO {
+        let n = norm(mx_rgb(v[21]))
+        if n.z < 0.99999 { fail Err { msg: "geometry_normal is one slanted direction all over" } }
+    }
+    s.spec = 0.5 * sat(v[4].c[0])
+    s.coat = sat(v[14].c[0])
+    s.coat_rough = sat(v[16].c[0])
+    s.sheen = sat(v[11].c[0])
+    s.emit = scale(mx_rgb(v[19]), v[18].c[0])
+    if s.picture != "" && s.emit.x + s.emit.y + s.emit.z > 0.0 { notes.push("\nemission is drawn times the colour picture") }
+    let o = Open { edge: mx_rgb(v[5]), coat_color: mx_rgb(v[15]), coat_ior: v[17].c[0], fuzz_color: mx_rgb(v[12]), fuzz_rough: sat(v[13].c[0]), ior: v[7].c[0], dull: sat(v[2].c[0]) }
+    let clear = sat(v[8].c[0])
+    if clear > 0.0 && v[20].c[0] > 0.0 {
+        // a pane lets everything through or nothing
+        s.glass = 1.0
+        s.color = mx_rgb(v[9])
+        s.picture = ""
+        if clear < 1.0 { notes.push("\ntransmission_weight $clear of a thin wall is drawn as 1") }
+    } else if clear > 0.0 {
+        o.clear = clear
+        o.clear_color = mx_rgb(v[9])
+        o.clear_depth = v[10].c[0]
+        if v[22].c[0] > 0.0 && v[23].c[0] > 0.0 { o.abbe = v[23].c[0] / v[22].c[0] }
+        notes.push("\nsolid glass: the mesh must be closed")
+    }
+    s.open = .Some(o)
+    (s, notes, v2(num(px), num(py)))
+}
+@inline
+priv fn mx_get(reg: [[f32; 4]], v: MxVal) -> [f32; 4] { if v.at == NO { v.c } else { reg[v.at.to_u64()] } }
