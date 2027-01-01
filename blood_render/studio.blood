@@ -1359,7 +1359,7 @@ pub fn shoot_under(mut img: Image, s: Studio, mut lamps: Lamps, sh: Shot, k: f32
                     let unit = (seed * 7919 % 1009).to_f32() / 1009.0
                     // light that wandered through skin is the most uneven: a finished figure's skin gets more ways
                     let many = if s.finished && strand is .None && s.surf.tris[hit.id.to_u64()].kind == SURF_SKIN { paths * 6 } else { paths }
-                    for q in 0..many { a.spec = v_add(a.spec, v_scale(traced(tr, s, v, hit, strand, seed * 1024 + q, (q.to_f32() + unit) / many.to_f32(), st.hair_lit[..(if s.finished { st.hair_lit.len() } else { 0 })]), part / many.to_f32())) }
+                    for q in 0..many { a.spec = v_add(a.spec, v_scale(traced(tr, s, v, hit, strand, seed * 1024 + q, (((y % ss) * ss + x % ss) * many + q).to_u32(), ((y0 + y / ss) * 65536 + x / ss).to_u32(), (q.to_f32() + unit) / many.to_f32(), st.hair_lit[..(if s.finished { st.hair_lit.len() } else { 0 })]), part / many.to_f32())) }
                     a.skin = a.skin + part
                     a.z = a.z + 1e9
                     out[at] = a

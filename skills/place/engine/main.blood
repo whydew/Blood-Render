@@ -10,9 +10,12 @@ const HELP: str = """
     place collision in.pm folder [tolerance|hulls]    boxes or one convex hull per connected component
     place solve width,height x1 x2 y1 y2 reference metres    segments are x,y,x,y toward +X or +Y, reference from origin toward +X
     place pbr in.pm material out.pm <folder|color.jpg|material.mtlx> [tile=width,height] [metal=0..1] [rough=0..1]
+    place surface in.pm material out.pm key=value ...    color=r,g,b rough= metal= spec= coat= coat_rough= fuzz= as light 0..1, and the OpenPBR surface:
+          edge=r,g,b (metal's tint at its edge) coat_color=r,g,b coat_ior= fuzz_color=r,g,b fuzz_rough= dull= (clay)
+          clear=1 ior=1.5 clear_color=r,g,b clear_depth=<metres> (solid glass or water, closed meshes only)
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
-    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q]     one piece in studio light, no scene
+    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q] [curve=film|neutral]     one piece in studio light, no scene
     place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1]
           part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
           lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
@@ -117,6 +120,7 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
         }
         "solve" => { say(place.solve_view(a)?)?; return }
         "pbr" => { place.pbr_cli(a)? }
+        "surface" => { place.surface_cli(a)? }
         "stage" => {
             if a.len() < 5 || !a[1].ends_with(".obj") || !a[2].ends_with(".pm") || (a[4] != "ground" && a[4] != "keep") {
                 fail place.Err { msg: "stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]" }
@@ -216,7 +220,7 @@ fn look(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { p
         world.lamps = [place.Lamp { at: place.add(mid, place.scale(to, r * 5.0)), u: place.scale(u, -big), v: place.scale(v, big), power: place.v3(14.0, 13.5, 13.0), seen: false, shine: true }]
         let f = place.shoot(world, lens, w, [0.0, 0.0, 1.0, 1.0], looks, 4, 4.0, 0.0)
         place.clean(mut f, 0.8)
-        all.push(place.develop(f, place.Tone {}))
+        all.push(place.develop(f, place.Tone { neutral: place.neutral_of(opt(a, "curve", ""), false)? }))
     }
     let out = all[0].clone()
     for i in 1..all.len() { out = place.beside(out, all[i]) }

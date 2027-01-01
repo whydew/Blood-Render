@@ -46,6 +46,7 @@ pub struct Surface {
     pic: u32
     bump: u32
     rpic: u32
+    open: u32 = NO      // place in `opens`, NO for an ordinary stuff
 }
 
 /// Pictures in light, with smaller and smaller copies for far away.
@@ -67,6 +68,8 @@ pub struct World {
     pub back: Vec3          // what the lens sees where there is nothing
     walls: Walls
     lut: Vec<f32>
+    opens: Vec<Open>
+    gives: OpenTable
 }
 
 const NO: u32 = 0xFFFFFFFF
@@ -74,7 +77,7 @@ const NO: u32 = 0xFFFFFFFF
 pub fn new_world() -> World {
     let lut: Vec<f32> = []
     for i in 0..256 { lut.push(to_light(num(i) / 255.0)) }
-    World { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [], surf: [], names: [], pics: [], lamps: [], sky: v3(0.0, 0.0, 0.0), back: v3(0.0, 0.0, 0.0), walls: empty_walls(), lut }
+    World { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [], surf: [], names: [], pics: [], lamps: [], sky: v3(0.0, 0.0, 0.0), back: v3(0.0, 0.0, 0.0), walls: empty_walls(), lut, opens: [], gives: OpenTable { gloss: [], mean: [], fuzz: [] } }
 }
 
 fn make_pic(move i: Image) -> Pic {
@@ -147,7 +150,8 @@ pub fn World.place(mut w: World, p: Piece, put: Put, gain: Map<str, Vec3>, mut k
         let bump = w.picture(s.bump, mut known)?
         let rpic = w.picture(s.rough_picture, mut known)?
         w.names.push("${p.name}/${s.name}")
-        w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic })
+        let open = w.open_in(s)
+        w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, open })
     }
     let base = w.pos.len().to_u32()
     let inv = v3(1.0 / put.size.x, 1.0 / put.size.y, 1.0 / put.size.z)
@@ -158,14 +162,18 @@ pub fn World.place(mut w: World, p: Piece, put: Put, gain: Map<str, Vec3>, mut k
     for t in p.solid.tri { w.tri.push([t[0] + base, t[1] + base, t[2] + base]) }
     for m in p.solid.mat { w.mat.push(m + from) }
 }
+pub fn World.open_in(mut w: World, s: Stuff) -> u32 {
+    if s.open is .Some(o) { w.opens.push(o); w.opens.len().to_u32() - 1 } else { NO }
+}
 pub fn World.ready(mut w: World) needs { std.tasks.Tasks } {
     let tris: Vec<[Vec3; 3]> = Vec.with_capacity(w.tri.len())
     for t in w.tri { tris.push([w.pos[t[0].to_u64()], w.pos[t[1].to_u64()], w.pos[t[2].to_u64()]]) }
     w.walls = build_walls(tris)
+    if w.opens.len() > 0 { w.gives = open_table() }
 }
 
 @derive(Copy)
-priv struct Dice { at: u32 }
+priv struct Dice { at: u32, look: u32, seed: u32 }
 @overflow(wrap)
 @inline
 priv fn roll(mut d: Dice) -> f32 {
@@ -173,6 +181,12 @@ priv fn roll(mut d: Dice) -> f32 {
     let w = ((d.at >> ((d.at >> 28) + 4)) ^ d.at) * 277803737
     (((w >> 22) ^ w) >> 8).to_f32() / 16777216.0
 }
+/// Number `dim` of place `deep` on a path: spread evenly over the looks of a pixel for the first places, plain chance after them.
+@inline
+priv fn spread_roll(mut d: Dice, e: Even, deep: u64, dim: u32) -> f32 {
+    if deep < EVEN_DEEP { even_read(e, dim) } else { roll(mut d) }
+}
+const EVEN_DEEP: u64 = 4
 
 @derive(Copy)
 priv struct Spot {
@@ -184,6 +198,7 @@ priv struct Spot {
     rough: f32
     s: Surface
     id: u32
+    front: bool
 }
 
 @inline
@@ -247,7 +262,7 @@ priv fn spot_of(w: World, hit: RayHit, o: Vec3, d: Vec3, cone: f32) -> Spot {
     // a normal that looks away from the eye is bent back
     let nd = dot(n, d)
     if nd > -0.02 { n = norm(sub(n, scale(d, nd + 0.02))) }
-    Spot { p: add(o, scale(d, hit.far)), flat, n, base: v3(least(base.x, 0.97), least(base.y, 0.97), least(base.z, 0.97)), emit, rough: clamp(rough, 0.03, 1.0), s, id: hit.id }
+    Spot { p: add(o, scale(d, hit.far)), flat, n, base: v3(least(base.x, 0.97), least(base.y, 0.97), least(base.z, 0.97)), emit, rough: clamp(rough, 0.03, 1.0), s, id: hit.id, front }
 }
 
 @inline
@@ -308,27 +323,13 @@ priv fn lit(s: Spot, sh: Shares, v: Vec3, l: Vec3) -> (Vec3, Vec3, f32) {
     (scatter, mirror, pdf)
 }
 
-priv fn bounce(s: Spot, sh: Shares, v: Vec3, mut dice: Dice) -> Vec3 {
-    let pick = roll(mut dice)
+priv fn bounce(s: Spot, sh: Shares, v: Vec3, pick: f32, r1: f32, turn: f32) -> Vec3 {
     let e = axes(s.n)
-    let r1 = roll(mut dice)
-    let r2 = roll(mut dice) * TAU
+    let r2 = turn * TAU
     if pick < sh.coat + sh.spec {
         let r = if pick < sh.coat { s.s.coat_rough } else { s.rough }
         let a = most(r * r, 0.0009)
-        // visible normals
-        let q = v3(dot(v, e.0), dot(v, e.1), most(1e-4, dot(v, s.n)))
-        let vh = norm(v3(a * q.x, a * q.y, q.z))
-        let len = vh.x * vh.x + vh.y * vh.y
-        let t1 = if len > 0.0 { scale(v3(-vh.y, vh.x, 0.0), 1.0 / len.sqrt()) } else { v3(1.0, 0.0, 0.0) }
-        let t2 = cross(vh, t1)
-        let rr = r1.sqrt()
-        let p1 = rr * r2.cos()
-        let p2 = rr * r2.sin()
-        let k = 0.5 * (1.0 + vh.z)
-        p2 = (1.0 - k) * most(0.0, 1.0 - p1 * p1).sqrt() + k * p2
-        let m = add(add(scale(t1, p1), scale(t2, p2)), scale(vh, most(0.0, 1.0 - p1 * p1 - p2 * p2).sqrt()))
-        let hh = norm(v3(a * m.x, a * m.y, most(1e-6, m.z)))
+        let hh = facet_seen(v3(dot(v, e.0), dot(v, e.1), most(1e-4, dot(v, s.n))), a, r1, r2)
         let h = add(add(scale(e.0, hh.x), scale(e.1, hh.y)), scale(s.n, hh.z))
         return norm(sub(scale(h, 2.0 * dot(v, h)), v))
     }
@@ -336,6 +337,29 @@ priv fn bounce(s: Spot, sh: Shares, v: Vec3, mut dice: Dice) -> Vec3 {
     let sn = r1.sqrt()
     let up = if pick < sh.coat + sh.spec + sh.diff { c } else { -c }
     norm(add(add(scale(e.0, sn * r2.cos()), scale(e.1, sn * r2.sin())), scale(s.n, up)))
+}
+
+/// A place as the eye meets it: ordinary, OpenPBR, or its solid glass.
+enum Ways { plain, open(OpenView), clear(f32) }
+
+@inline
+priv fn lit_as(w: World, k: Ways, s: Spot, sh: Shares, v: Vec3, l: Vec3) -> (Vec3, Vec3, f32) {
+    match k {
+        .plain => lit(s, sh, v, l),
+        .open(q) => {
+            let nl = dot(s.n, l)
+            if nl == 0.0 || (nl > 0.0) != (dot(s.flat, l) > 0.0) || (nl < 0.0 && s.s.through <= 0.0) { return (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), 0.0) }
+            let h = norm(add(v, l))
+            open_lit(w.gives, q, sh, nl, sat(dot(s.n, h)), sat(dot(v, h)))
+        },
+        .clear(eta) => {
+            let g = if (dot(s.n, l) > 0.0) == (dot(s.flat, l) > 0.0) { glass_lit(s.n, v, l, s.rough, eta) } else { (0.0f32, 0.0f32) }
+            let c = v3(1.0, 1.0, 1.0)
+            let o = w.opens[s.s.open.to_u64()]
+            if dot(s.n, l) < 0.0 && o.clear_depth <= 0.0 { c = v3(o.clear_color.x.sqrt(), o.clear_color.y.sqrt(), o.clear_color.z.sqrt()) }
+            (v3(0.0, 0.0, 0.0), scale(c, g.0), g.1)
+        },
+    }
 }
 
 /// What is left of light going from `o` along `d` for `far`: 0 behind a wall, tinted behind panes.
@@ -402,9 +426,15 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
     let panes: u64 = 0
     let way: f32 = 0.0
     let wide = spread
+    let within = NO             // the solid glass the path is inside of
     while true {
         let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
-        let lens = deep == 0
+        let lens = deep == 0 && odds == 0.0
+        if within != NO && h.far < BVH_FAR {
+            let g = w.opens[within.to_u64()]
+            let k = h.far / g.clear_depth
+            left = times(left, v3(powf(g.clear_color.x, k), powf(g.clear_color.y, k), powf(g.clear_color.z, k)))
+        }
         // lamps in the way
         let lh = lamp_hit(w, o, d, h.far)
         if lh.0 != 99999 {
@@ -426,6 +456,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             // a thin pane: mostly straight on, now and then mirrored
             let c = dot(s.n, d).abs()
             let r = least(0.95, 2.0 * (0.04 + 0.96 * fifth(c)) * s.s.spec * 2.0)
+            if s.s.open != NO { let f = glass_mirror(c, w.opens[s.s.open.to_u64()].ior); r = least(0.95, 2.0 * f / (1.0 + f) * 2.0 * s.s.spec) }
             panes += 1
             if panes > 24 { break }
             if roll(mut dice) < r && deep < 3 {
@@ -440,15 +471,32 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             if !seen && r > 0.5 { seen = true; first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: s.n, far: way } }
             continue
         }
-        if !seen { seen = true; first = Look { light: sum, base: add(scale(s.base, 1.0 - s.s.metal * 0.0), v3(0.02, 0.02, 0.02)), n: s.n, far: way } }
-        sum = add(sum, if lens { times(left, s.emit) } else { cap(times(left, s.emit), most_one) })
         let v = scale(d, -1.0)
         let nv = most(1e-3, dot(s.n, v))
-        let sh = shares(s, nv)
+        let kind = Ways.plain
+        if s.s.open != NO {
+            let g = w.opens[s.s.open.to_u64()]
+            if g.clear > 0.0 && roll(mut dice) < g.clear * (1.0 - s.s.metal) {
+                kind = .clear(if s.front { g.ior } else { 1.0 / g.ior })
+                s.base = v3(0.98, 0.98, 0.98)
+            } else {
+                let q = open_view(w.gives, OpenSpot { base: s.base, rough: s.rough, metal: s.s.metal, spec: s.s.spec, coat: s.s.coat, coat_rough: s.s.coat_rough, sheen: s.s.sheen, through: s.s.through, o: g }, nv)
+                s.rough = q.s.rough
+                kind = .open(q)
+            }
+        }
+        if !seen { seen = true; first = Look { light: sum, base: add(scale(s.base, 1.0 - s.s.metal * 0.0), v3(0.02, 0.02, 0.02)), n: s.n, far: way } }
+        sum = add(sum, if lens { times(left, s.emit) } else { cap(times(left, s.emit), most_one) })
+        let sh = if kind is .open(q) { open_shares(q) } else { shares(s, nv) }
+        // glass takes plain chance: light may come through several times before it counts as another place
+        let even = if kind is .clear(_) { EVEN_DEEP } else { deep }
         let off = add(s.p, scale(s.flat, 2e-5 + way * 2e-6))
+        // the way to a lamp (0, 1) and the next way (2, 3); the sun (0, 1), which lamp (2) and which shine (3)
+        let ways = even_group(dice.look, 1 + deep.to_u32() * 2, dice.seed)
+        let picks = even_group(dice.look, 2 + deep.to_u32() * 2, dice.seed)
         if w.day.sun.z > 0.0 && w.day.beam.x > 0.0 {
-            let dir = sun_ray(w.day.sun, roll(mut dice), roll(mut dice))
-            let f = lit(s, sh, v, dir)
+            let dir = sun_ray(w.day.sun, spread_roll(mut dice, picks, even, 0), spread_roll(mut dice, picks, even, 1))
+            let f = lit_as(w, kind, s, sh, v, dir)
             let both = add(f.0, f.1)
             if dir.z > 0.0 && both.x + both.y + both.z > 1e-7 {
                 let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
@@ -460,14 +508,14 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         }
         // one lamp, straight
         if w.lamps.len() > 0 {
-            let i = std.num.min((roll(mut dice) * num(w.lamps.len())).to_u64(), w.lamps.len() - 1)
+            let i = std.num.min((spread_roll(mut dice, picks, even, 2) * num(w.lamps.len())).to_u64(), w.lamps.len() - 1)
             let l = w.lamps[i]
-            let q = add(l.at, add(scale(l.u, roll(mut dice) * 2.0 - 1.0), scale(l.v, roll(mut dice) * 2.0 - 1.0)))
+            let q = add(l.at, add(scale(l.u, spread_roll(mut dice, ways, even, 0) * 2.0 - 1.0), scale(l.v, spread_roll(mut dice, ways, even, 1) * 2.0 - 1.0)))
             let to = sub(q, s.p)
             let t = length(to)
             let dir = scale(to, 1.0 / most(t, 1e-9))
             if dot(cross(l.u, l.v), dir) < 0.0 && t > 1e-3 {
-                let f = lit(s, sh, v, dir)
+                let f = lit_as(w, kind, s, sh, v, dir)
                 let both = if l.shine { add(f.0, f.1) } else { f.0 }
                 if both.x + both.y + both.z > 1e-7 {
                     let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
@@ -482,8 +530,14 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             }
         }
         if deep >= bounces { break }
-        let next = bounce(s, sh, v, mut dice)
-        let f = lit(s, sh, v, next)
+        let pick = spread_roll(mut dice, picks, even, 3)
+        let r1 = spread_roll(mut dice, ways, even, 2)
+        let turn = spread_roll(mut dice, ways, even, 3)
+        let next = if kind is .clear(eta) { glass_way(s.n, v, s.rough, eta, pick, r1, turn) } else { bounce(s, sh, v, pick, r1, turn) }
+        let through = dot(s.flat, next) < 0.0
+        // a facet of an open stuff that sends the look below the surface gives nothing
+        if kind is .open(_) && pick < sh.coat + sh.spec && through { break }
+        let f = lit_as(w, kind, s, sh, v, next)
         if f.2 <= 1e-9 { break }
         left = times(left, scale(add(f.0, f.1), 1.0 / f.2))
         mirrored = f.1.x + f.1.y + f.1.z > f.0.x + f.0.y + f.0.z
@@ -492,7 +546,11 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         o = if dot(s.flat, next) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
         d = next
         skip = s.id
-        deep += 1
+        if kind is .clear(_) && (through || !s.front) {
+            panes += 1
+            if panes > 24 { break }
+            if through { within = if s.front && w.opens[s.s.open.to_u64()].clear_depth > 0.0 { s.s.open } else { NO } }
+        } else { deep += 1 }
         wide = most(wide, if mirrored { s.rough * s.rough * 0.3 } else { 0.05 })
         if deep > 2 {
             let k = least(0.95, most(left.x, most(left.y, left.z)))
@@ -534,14 +592,13 @@ pub fn shoot(w: World, c: Lens, width: u64, part: [f32; 4], looks: u64, bounces:
     let done = std.tasks.par_map_dynamic(rows, 1, { y =>
         let row: Vec<(Vec3, Vec3, Vec3, f32, f32)> = Vec.with_capacity(pw)
         for x in 0..pw {
-            let dice = Dice { at: hash_u((x + px0).to_i32(), (y + py0).to_i32(), 3, 77) }
+            let own = hash_u((x + px0).to_i32(), (y + py0).to_i32(), 3, 77)
+            let dice = Dice { at: own, look: 0, seed: own }
             let sum = v3(0.0, 0.0, 0.0)
             let base = v3(0.0, 0.0, 0.0)
             let n = v3(0.0, 0.0, 0.0)
             let far: f32 = 0.0
             let sq: f32 = 0.0
-            let shift_x = roll(mut dice)
-            let shift_y = roll(mut dice)
             let took: u64 = 0
             for i in 0..looks {
                 // enough where one more look would change nothing the eye sees (3% of the light, a little more in the dark)
@@ -551,18 +608,18 @@ pub fn shoot(w: World, c: Lens, width: u64, part: [f32; 4], looks: u64, bounces:
                     if v.sqrt() < enough * (g + 0.02) || g > 6.0 { break }
                 }
                 took += 1
-                // spread evenly over the pixel however many looks it gets (Roberts' R2), a little wider than it: a soft round filter
-                let jx = shift_x + num(i) * 0.7548776662
-                let jy = shift_y + num(i) * 0.5698402910
-                jx -= jx.floor()
-                jy -= jy.floor()
+                // spread evenly over the pixel however many looks it gets, a little wider than it: a soft round filter
+                dice.look = i.to_u32()
+                let first = even_group(dice.look, 0, own)
+                let jx = even_read(first, 0)
+                let jy = even_read(first, 1)
                 let u = (num(x + px0) + 0.5 + tent(jx) * 0.75) * k
                 let v = (num(y + py0) + 0.5 + tent(jy) * 0.75) * k
                 let d = add(add(scale(c.right, (u - c.cx) / c.f), scale(c.up, -(v - c.cy) / c.f)), c.ahead)
                 let o = c.at
                 if c.open > 0.0 {
-                    let r = roll(mut dice).sqrt() * c.open
-                    let a = roll(mut dice) * TAU
+                    let r = even_read(first, 2).sqrt() * c.open
+                    let a = even_read(first, 3) * TAU
                     let shift = add(scale(c.right, r * a.cos()), scale(c.up, r * a.sin()))
                     o = add(o, shift)
                     d = sub(scale(d, c.focus), shift)

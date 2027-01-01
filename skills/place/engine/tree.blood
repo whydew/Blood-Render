@@ -623,7 +623,8 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
             let bump = if s.bump == "" { NO } else { known.lookup(s.bump) ?? NO }
             let rpic = if s.rough_picture == "" { NO } else { known.lookup(s.rough_picture) ?? NO }
             w.names.push("${who[i]}/${s.name}")
-            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic })
+            let open = w.open_in(s)
+            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, open })
         }
         let pos_base = w.pos.len().to_u32()
         let tri_base = w.tri.len().to_u32()
@@ -645,6 +646,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     }
     pieces.clear()
     w.walls = build_grafted_walls(w.pos.view_of(), w.tri.view_of(), move bvhs, tri_bases.view_of(), total_tri)
+    if w.opens.len() > 0 { w.gives = open_table() }
     w
 }
 

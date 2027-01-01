@@ -25,7 +25,7 @@ pub fn save_unreal(scene: str, dir: str) needs { std.sys.Fs } fails { std.sys.Io
         for k in 0..p.stuffs.len() {
             let s = p.stuffs[k]
             if k > 0 { st.push(",\n  ") }
-            st.push("{\"name\":\"${s.name}\",\"color\":${js3(s.color)},\"tint_scale\":${peaks[k]},\"rough\":${s.rough},\"metal\":${s.metal},\"spec\":${s.spec},\"coat\":${s.coat},\"coat_rough\":${s.coat_rough},\"sheen\":${s.sheen},\"through\":${s.through},\"glass\":${s.glass},\"emit\":${js3(s.emit)},\"bump_much\":${s.bump_much},\"tile\":[${s.tile.x},${s.tile.y}],\"picture\":\"${js_path(s.picture)}\",\"bump\":\"${js_path(s.bump)}\",\"rough_picture\":\"${js_path(s.rough_picture)}\"}")
+            st.push("{\"name\":\"${s.name}\",\"color\":${js3(s.color)},\"tint_scale\":${peaks[k]},\"rough\":${s.rough},\"metal\":${s.metal},\"spec\":${s.spec},\"coat\":${s.coat},\"coat_rough\":${s.coat_rough},\"sheen\":${s.sheen},\"through\":${s.through},\"glass\":${s.glass},\"emit\":${js3(s.emit)},\"bump_much\":${s.bump_much},\"tile\":[${s.tile.x},${s.tile.y}],\"picture\":\"${js_path(s.picture)}\",\"bump\":\"${js_path(s.bump)}\",\"rough_picture\":\"${js_path(s.rough_picture)}\"${open_json(s.open)}}")
         }
         if done.len() > 0 { pieces.push(",\n") }
         pieces.push("\"$name\":{\"faces\":${p.solid.tri.len()},\"stuffs\":[$st]}")
