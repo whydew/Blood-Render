@@ -13,22 +13,43 @@ blender -b --factory-startup -P gnome.py -- OUT 128 1000 gpu      # leave out gp
 
 ## Measured
 
-Ryzen 9 7900X, RTX 4070, 2027-01-01. The quicker of two runs, each begun with the processor under 20% busy. Three pictures of 800 x 1000.
+Ryzen 9 7900X, RTX 4070, Windows 11, 2027-01-01. Three pictures of 800 x 1000. Blood Render always runs on the processor.
 
 | | Blood Render | Blender 5.3.1 | Bloodclay 0.1.4 |
 |---|---|---|---|
-| Model | 51.7 s, with bones, weights and clips | 2.7 s, no bones | 2.4 s, no bones |
-| Three pictures, processor | about 2 s | 180 s | 182 s |
-| Three pictures, graphics card | not available | 50 s | 49 s |
+| Model | 1.7 s, with bones, weights and clips | 2.7 s, no bones | 2.4 s, no bones |
+| Three pictures | 3.1 s | 50 s (graphics card, 128 samples) | 49 s (graphics card, 128 samples) |
+| Model and pictures | **4.8 s** | 53 s | 51 s |
 | Triangles without hairs | 411,824, of which 169,200 are locks | 264,280 | 264,280 |
 | Single hairs in the pictures | 39,600 | 39,600 | 39,600 |
 
-- The pictures are not equal work. Blood adds up 80 lamps with shadow maps and a fixed fill light. Blender and Bloodclay follow light from surface to surface, 128 ways a pixel, and remove the grain.
-- Blood's picture time is the whole run less a run with `--look 0`, and good to about half a second. Blender's times come from inside the script, without starting the program.
-- Blood's model runs on one thread. At 48 to 96 cells `--surface` makes it quicker and coarser.
+### The same gnome in both
+
+`same.py` loads the very figure Blood Render photographed, point for point and hair for hair, so that only the light is worked out differently.
+
+![Blood Render before and now, Bloodclay at 16 and 128 samples](../../../assets/pr/t3-ten-times-bloodclay/same_gnome.jpg)
+
+```bash
+blood_render.exe gnome OUT --posed 1
+blender -b --factory-startup -P same.py -- OUT/gnome_posed.bin OUT2 128 1000 gpu      # leave out gpu for the processor
+```
+
+| Bloodclay 0.1.4, noise removed | Three pictures, graphics card | Three pictures, processor | The beard |
+|---|---|---|---|
+| 1 sample | 5.2 s | 5.5 s | smeared |
+| 4 samples | 7.3 s | 9.8 s | smeared |
+| 16 samples | 11.1 s | 26.8 s | single hairs, soft |
+| 32 samples | 16.3 s | not measured | not compared by eye |
+| 128 samples | 49 s | 182 s (on gnome.py's figure) | crisp |
+| Blood Render | not available | **3.1 s** | crisp |
+
+- So Blood Render's pictures come 16 times sooner than at 128 samples on the graphics card and 9 times sooner than at 16 on the processor, but only 3.6 times sooner than at 16 on the graphics card.
+- Times are of the pictures alone, from inside the script. Starting Bloodclay and loading the figure took another 3 to 5 s.
+- Against 512 samples the light of Blood Render is 7.8 of 255 off on average, nearly all of it in the beard. Bloodclay's own is 0.7 off at 16 samples, and 2.0 at one.
+- What changed: modelling runs on all threads and passes over parts that are too far off to matter (51.6 s before). Light thrown between skin, cloth and hair is worked out on the points of the figure (`bounce.blood`) in place of a fixed fill light.
 
 ## What differs to the eye
 
-- Blender and Bloodclay: softer light in the beard, cleaner belt, buckle and hems, clearer folds in the hat.
+- Blender and Bloodclay: a slightly darker, greyer beard with more depth, smoother shine on the sides of the boots, clearer folds in the hat.
 - Blood: a painted iris and crisper hairs. He can move: `trials` finds nothing that stretches more than 1 cm in its eight poses.
-- Blood's faults: the belt rises at his right hip when the arm goes up, because sleeve, tunic and belt are one skin; knees come through the tunic in a squat; hair between ear and hat is too dark.
+- Blood's faults: the belt rises at his right hip when the arm goes up, because sleeve, tunic and belt are one skin; knees come through the tunic in a squat.

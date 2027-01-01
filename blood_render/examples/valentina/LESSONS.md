@@ -74,6 +74,8 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 | Strands at the nape stand off when she leans | Hair bound to the skin turns with the neck | Hang hair on the head bone; bind only the lashes | `swing` in `line_up.py` |
 | A halo of loose strands on one side, even standing still | The hair began to swing before she had taken her first pose | Start its simulation again 0.2 s later | `NativeUpdateAnimation` in `BloodMotion.cpp` |
 | Pictures show the same moment again and again, and the face seems dead | The editor's clock hardly runs between two screenshots | Judge motion with `-game -UseFixedTimeStep -FPS=30`, a picture a frame | |
+| Creases between cheeks and nose look grey, white hair near skin is too dark | A fixed fill light knows nothing of what stands beside a place | Let points throw light on each other once for the whole figure: `ways: .Some(light_ways(s))` | `bounce.blood` |
+| Gold looks like silver or brass | Its mirror image of the lamps was white | Metal tints what it mirrors | `pure` in `studio.blood` and `trace.blood` |
 
 ## Tried and dropped
 

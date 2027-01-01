@@ -49,7 +49,7 @@ pub fn schema_json() -> str {
     sb.push("    \"schema\": \"schema\",\n")
     sb.push("    \"mcp\": \"mcp   (MCP server on standard input and output, with the tools commands and run; for an AI client, not a terminal)\",\n")
     sb.push("    \"validate\": \"validate <file.json> [--json] | validate file.gltf | validate --samples Models\",\n")
-    sb.push("    \"gnome\": \"gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--lights 80] [--trace PATHS] [--height 0.05..3]\",\n")
+    sb.push("    \"gnome\": \"gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1]\",\n")
     sb.push("    \"fauna\": \"fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--tail N] [--legs N] [--spine N] [--muzzle N]\",\n")
     sb.push("    \"motion\": \"motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\",\n")
     sb.push("    \"mesh\": \"$MESH_USE\",\n")

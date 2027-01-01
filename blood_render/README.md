@@ -565,6 +565,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `sewing.blood` | Clothes sewn from GarmentCode's pattern files |
 | `bra.blood` | `bra`: parametric sports/regular bra patterns (`evolved-bra`), measured fabric/tissue constants, tightness scoring, Pareto + GP surrogate, Q1/P0 Mooney-Rivlin + ligament FEM and 2-stage membrane kernels |
 | `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
+| `bounce.blood` | Light that skin, cloth and hair throw on each other, without grain, in a fraction of a second a picture: set `ways: .Some(light_ways(s))` on a `Studio`. `gnome` uses it |
 | `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
 | `unreal.blood` | `import`: works out what goes where in Unreal, starts it, and checks what arrived against the files |
 | `ue_bridge/bring.py` | Inside Unreal: does what `import` worked out and reports what is there |

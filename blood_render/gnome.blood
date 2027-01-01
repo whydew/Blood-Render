@@ -271,7 +271,7 @@ priv fn gn_add(mut a: Animal, m: Mesh, mat: u32, held: Held) {
 }
 
 /// `surface`: grid cells to 0.72 m of the large one.
-pub fn gnome_make(surface: u64) -> Gnome {
+pub fn gnome_make(surface: u64) -> Gnome needs { std.tasks.Tasks } {
     let step = 0.72 / surface.to_f32()
     let b = gnome_body(0.95 * step)
     // the beard's core swings with the head over the chest, so it is a skin of its own
@@ -423,14 +423,42 @@ priv fn gnome_studio(g: Gnome, bends: [Bend], hairs: u64) -> Studio needs { std.
     s
 }
 
+/// The studio's figure for other programs (examples/gnome/same.py), little-endian: how many points, triangles, hairs and points
+/// a hair (u32); then of every point its place in studio centimetres, linear colour and blush (f32); the triangles and their
+/// materials (u32); the points of the hairs (f32).
+priv fn posed_bytes(s: Studio) -> Vec<u8> {
+    let (pos, tone, blush): (Vec<Vec3>, Vec<Vec3>, Vec<f32>) = ([], [], [])
+    let tris: Vec<[u32; 3]> = []
+    let mats: Vec<u32> = []
+    for v in s.surf.verts { pos.push(v.p); tone.push(v3(1.0, 1.0, 1.0)); blush.push(v.u) }
+    for t in s.surf.tris { if t.kind != SURF_EYE { tris.push([t.a, t.b, t.c]); mats.push(t.tex) } }
+    // the painted eyes, on points close enough to hold the iris
+    for e in 0..s.eyes.len() {
+        let m = empty_mesh()
+        add_ellipsoid(mut m, s.eyes[e].c, s.eyes[e].r, s.eyes[e].r, s.eyes[e].r, 300, 600, GN_EYE, false, 1.0)
+        let base = pos.len().to_u32()
+        for p in m.pos { pos.push(p); tone.push(eye_color(s, e, p, s.eyes[e].gaze, 0.5, 0.5).0); blush.push(0.0) }
+        for t in m.tris { tris.push([t.a + base, t.b + base, t.c + base]); mats.push(GN_EYE) }
+    }
+    let b = std.bytes.Bytes.with_capacity(16 + pos.len() * 28 + tris.len() * 16 + s.hair.pts.len() * 12)
+    for n in [pos.len(), tris.len(), s.hair.tone.len(), s.hair.k] { b.push_u32_le(n.to_u32()) }
+    for list in [pos, tone] { for p in list { push_f32_le(mut b, p.x); push_f32_le(mut b, p.y); push_f32_le(mut b, p.z) } }
+    for u in blush { push_f32_le(mut b, u) }
+    for t in tris { for i in t { b.push_u32_le(i) } }
+    for m in mats { b.push_u32_le(m) }
+    for p in s.hair.pts { push_f32_le(mut b, p.x); push_f32_le(mut b, p.y); push_f32_le(mut b, p.z) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 pub fn gnome_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Err } {
-    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--lights 80] [--trace PATHS] [--height 0.05..3]" } }
+    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1]" } }
     let surface: u64 = 128
     let pose = "wave"
     let look: u64 = 1000
     let lights: u64 = 80
     let paths: u64 = 0
     let tall = GN_TALL
+    let posed = false
     let i: u64 = 2
     while i < args.len() {
         let v = args[i + 1]
@@ -442,6 +470,7 @@ pub fn gnome_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
         else if k == "--lights" { lights = parse_u64_or(v, 0) }
         else if k == "--trace" { paths = parse_u64_or(v, 0) }
         else if k == "--height" { tall = parse_f32_or(v, 0.0) }
+        else if k == "--posed" { posed = v == "1" }
         else { fail Err { msg: "unknown gnome option $k" } }
     }
     if surface < 48 || surface > 200 || lights < 8 || (look != 0 && look < 100) || look > 4000 || !(tall >= 0.05 && tall <= 3.0) || (pose != "wave" && pose != "rest" && pose != "walk") { fail Err { msg: "gnome: --surface 48..200, --pose wave|rest|walk, --look 100..4000 or 0 for no pictures, --lights 8 or more, --height 0.05..3" } }
@@ -461,8 +490,11 @@ pub fn gnome_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
     write_png("$dir/gnome_skin.png", gnome_skin())?
     write_gltf_with("$dir/gnome.gltf", "gnome.bin", "$dir/gnome.bin", "gnome", mats, out.mesh, out.rig, [], [], clips)?
     std.sys.Stdio.write_out("$dir/gnome.gltf: ${out.rig.bones.len()} joints, ${out.mesh.pos.len()} points, ${out.mesh.tris.len()} triangles, clips Idle, Wave and Walk\n")?
-    if look == 0 { return }
+    if look == 0 && !posed { return }
     let st = gnome_studio(g, gnome_bends(pose, 0.0), 44)
+    if posed { std.sys.Fs.write("$dir/gnome_posed.bin", posed_bytes(st))? }
+    if look == 0 { return }
+    if paths == 0 { st.ways = .Some(light_ways(st)) }
     for v in [("front", 0.0f32, 0.0f32, 62.0f32, 138.0f32), ("back", 205.0, 4.0, 62.0, 138.0), ("face", -12.0, 2.0, 78.0, 48.0)] {
         let wide = look * 4 / 5
         let img = make_image(wide, look, 0, 0, 0)
@@ -475,10 +507,10 @@ pub fn gnome_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 
 test "the gnome is one closed skin whose weights add up, with a beard of its own" {
     let b = gnome_body(0.95 * 0.72 / 64.0)
-    let a = body_fuse(b, 0.72 / 64.0).a
+    let a = provide { std.tasks.PoolTasks } { body_fuse(b, 0.72 / 64.0).a }
     let c = topo_count(topo_of(a.mesh.pos, a.mesh.tris))
     assert c.parts == 1 && c.borders == 0 && topo_fault(topo_of(a.mesh.pos, a.mesh.tris)) == ""
-    let g = gnome_make(64).a
+    let g = provide { std.tasks.PoolTasks } { gnome_make(64).a }
     assert g.rig.held.len() == g.mesh.pos.len() && g.mesh.uv.len() == g.mesh.pos.len()
     for i in 0..NUM_BONES { assert g.rig.names[i] == bone_name(i) }
     for h in g.rig.held { assert (h.w[0] + h.w[1] + h.w[2] + h.w[3] - 1.0).abs() < 1e-4 }
@@ -490,7 +522,7 @@ test "the gnome is one closed skin whose weights add up, with a beard of its own
 }
 
 test "the gnome stands on the ground in every clip, and waves with his right hand above his shoulder" {
-    let g = gnome_make(48)
+    let g = provide { std.tasks.PoolTasks } { gnome_make(48) }
     for n in ["idle", "wave", "walk"] {
         let c = gnome_clip(g.a, n, n, 1.0)
         for i in [0u64, 7, 16, 25] {

@@ -1219,7 +1219,7 @@ test "quads on a ball, a ring and a block: nothing but quads, few singular point
 }
 
 test "quads on a fused animal" {
-    let a = animal_build("fox", animal_size(0), make_image(1, 1, 255, 128, 128))
+    let a = provide { std.tasks.PoolTasks } { animal_build("fox", animal_size(0), make_image(1, 1, 255, 128, 128)) }
     let b = mesh_bounds(a.mesh)
     let step = (b.1.x - b.0.x) / 100.0
     let t = field_surface(mesh_field(a.mesh.pos, a.mesh.tris, step, step * 2.0), 0.0)

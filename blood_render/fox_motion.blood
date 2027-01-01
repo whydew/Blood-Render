@@ -266,7 +266,7 @@ test "motion round trips an indexed Blood animal through a static OBJ" {
     provide { std.sys.Host } {
         let dir = "test_run/motion_animal"
         std.sys.Fs.make_dir_all(dir)?
-        fauna_cli(["fauna","fox",dir.clone(),"--coat","30"])?
+        provide { std.tasks.PoolTasks } { fauna_cli(["fauna","fox",dir.clone(),"--coat","30"])? }
         let (a, unused) = motion_pose("$dir/fox.gltf","Idle",0.12,1.0)?
         let (b, mats) = motion_pose("$dir/fox.gltf","Walk",0.25,1.0)?
         fauna_obj("$dir/pose.obj",b,mats)?
