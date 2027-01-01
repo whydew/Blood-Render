@@ -2,10 +2,12 @@ namespace place
 
 // A scene is a text file, one thing a line, `key=value` words, `#` for remarks. Every shape is a .pm file.
 //   view <name> photo=<jpg> w=<pixels wide> at=x,y,z right= up= ahead= f= cx= cy= pw= ph=   the lens, in the photograph's pixels
-//        [open= focus=] [sky=r,g,b back=r,g,b] [exposure= wb=r,g,b contrast= sat= lift= soft= grain= bounces= cap=]
+//        [sun=x,y,z turbidity=3 sunlight=4 skylight=0.45]  direction toward sun, positive Z
+//        [air=1 sun= sunlight=]  the physical atmosphere instead: 1 a clear day, more is hazier. Ground is z=0, far things fade
+//        [open= focus=] [sky=r,g,b back=r,g,b] [exposure= wb=r,g,b contrast= sat= lift= soft= grain= curve=film|neutral bounces= cap=]
 //   piece <file.pm> at=x,y,z turn=x,y,z size=x,y,z views=front,side     nothing after the file: at the origin, in every view
 //   lamp <view or all> at= u= v= power=r,g,b [seen=1] [shine=0]         u, v: half its sides; shines towards u x v
-//   tone <view or all> [exposure= wb= contrast= sat= lift= soft= grain= sky= back=]     over what the view line says: for whoever does the light
+//   tone <view or all> [exposure= wb= contrast= sat= lift= soft= grain= curve= sky= back=]     over what the view line says: for whoever does the light
 //   use <file>                                                          its lines as if they stood here, so that the light has a file of its own; looked for beside this scene
 //   gain <view or all> <stuff>=r,g,b ...                                times the colour of a stuff, in that view
 
@@ -14,6 +16,7 @@ pub struct View {
     pub photo: str
     pub w: u64
     pub lens: Lens
+    pub day: Daylight = Daylight {}
     pub sky: Vec3
     pub back: Vec3
     pub tone: Tone
@@ -28,6 +31,7 @@ pub struct Tone {
     pub lift: f32 = 0.0
     pub soft: f32 = 0.0
     pub grain: f32 = 0.0
+    pub neutral: bool = false   // colours as they are, only the brightest bent: `contrast` is the film's and does not count
 }
 pub struct Item { pub file: str, pub put: Put, pub views: str }
 pub struct SceneLamp { pub view: str, pub lamp: Lamp }
@@ -76,8 +80,14 @@ pub fn read_scene(path: str) -> Scene needs { std.sys.Fs } fails { std.sys.IoErr
                 let ph = has_f(words, "ph", 1000.0)
                 let lens = Lens { at: has_v(words, "at", zero), right: has_v(words, "right", v3(1.0, 0.0, 0.0)), up: has_v(words, "up", v3(0.0, 0.0, 1.0)), ahead: has_v(words, "ahead", v3(0.0, 1.0, 0.0)), f: has_f(words, "f", 1000.0), cx: has_f(words, "cx", pw * 0.5), cy: has_f(words, "cy", ph * 0.5), w: pw, h: ph, open: has_f(words, "open", 0.0), focus: has_f(words, "focus", 1.0) }
                 let sky = has_v(words, "sky", zero)
-                let tone = Tone { exposure: has_f(words, "exposure", 1.0), wb: has_v(words, "wb", one), contrast: has_f(words, "contrast", 1.25), sat: has_f(words, "sat", 1.0), lift: has_f(words, "lift", 0.0), soft: has_f(words, "soft", 0.0), grain: has_f(words, "grain", 0.0) }
-                sc.views.push(View { name: words[1].clone(), photo: has(words, "photo"), w: has_f(words, "w", 1000.0).to_u64(), lens, sky, back: has_v(words, "back", sky), tone, bounces: has_f(words, "bounces", 6.0).to_u64(), cap: has_f(words, "cap", 8.0) })
+                let tone = Tone { exposure: has_f(words, "exposure", 1.0), wb: has_v(words, "wb", one), contrast: has_f(words, "contrast", 1.25), sat: has_f(words, "sat", 1.0), lift: has_f(words, "lift", 0.0), soft: has_f(words, "soft", 0.0), grain: has_f(words, "grain", 0.0), neutral: neutral_of(has(words, "curve"), false)? }
+                let day = if has(words, "air") != "" {
+                    if has(words, "skylight") != "" || has(words, "turbidity") != "" { fail Err { msg: "with air= the sky follows from sunlight: leave out skylight and turbidity" } }
+                    make_air_day(has_v(words,"sun",zero),has_f(words,"sunlight",4.0),has_f(words,"air",1.0),lens.at.z)?
+                } else if has(words, "sun") != "" {
+                    make_daylight(has_v(words,"sun",zero),has_f(words,"turbidity",3.0),has_f(words,"sunlight",4.0),has_f(words,"skylight",0.45))?
+                } else { Daylight {} }
+                sc.views.push(View { day, name: words[1].clone(), photo: has(words, "photo"), w: has_f(words, "w", 1000.0).to_u64(), lens, sky, back: has_v(words, "back", sky), tone, bounces: has_f(words, "bounces", 6.0).to_u64(), cap: has_f(words, "cap", 8.0) })
             }
             "piece" => sc.items.push(Item { file: words[1].clone(), put: Put { at: has_v(words, "at", zero), turn: has_v(words, "turn", zero), size: has_v(words, "size", one) }, views: has(words, "views") })
             "lamp" => sc.lamps.push(SceneLamp { view: words[1].clone(), lamp: Lamp { at: has_v(words, "at", zero), u: has_v(words, "u", v3(0.5, 0.0, 0.0)), v: has_v(words, "v", v3(0.0, 0.5, 0.0)), power: has_v(words, "power", one), seen: has_f(words, "seen", 0.0) > 0.0, shine: has_f(words, "shine", 1.0) > 0.0 } })
@@ -98,7 +108,7 @@ pub fn read_scene(path: str) -> Scene needs { std.sys.Fs } fails { std.sys.IoErr
             if words[1] != "all" && words[1] != sc.views[i].name { continue }
             met = true
             let t = sc.views[i].tone
-            sc.views[i].tone = Tone { exposure: has_f(words, "exposure", t.exposure), wb: has_v(words, "wb", t.wb), contrast: has_f(words, "contrast", t.contrast), sat: has_f(words, "sat", t.sat), lift: has_f(words, "lift", t.lift), soft: has_f(words, "soft", t.soft), grain: has_f(words, "grain", t.grain) }
+            sc.views[i].tone = Tone { exposure: has_f(words, "exposure", t.exposure), wb: has_v(words, "wb", t.wb), contrast: has_f(words, "contrast", t.contrast), sat: has_f(words, "sat", t.sat), lift: has_f(words, "lift", t.lift), soft: has_f(words, "soft", t.soft), grain: has_f(words, "grain", t.grain), neutral: neutral_of(has(words, "curve"), t.neutral)? }
             // a view that shows its sky goes on showing it
             let same = length(sub(sc.views[i].sky, sc.views[i].back)) == 0.0
             sc.views[i].sky = has_v(words, "sky", sc.views[i].sky)
@@ -131,13 +141,30 @@ priv fn curve1(x: f32, g: f32) -> f32 {
     let a = powf(x / 0.18, g)
     a * 0.18 / (0.82 + a * 0.18)
 }
-/// Light to a picture as film would take it.
+/// `curve=film` or `curve=neutral`.
+pub fn neutral_of(word: str, or_else: bool) -> bool fails { Err } {
+    if word == "" { or_else } else if word == "neutral" { true } else if word == "film" { false } else { fail Err { msg: "curve is film or neutral, not $word" } }
+}
+/// Khronos' PBR Neutral: colours come out as they are, and only what is too bright bends, towards white.
+/// Ported from KhronosGroup/ToneMapping at 180b1a7 (Apache-2.0 licence), PBR_Neutral/pbrNeutral.glsl. Changes: negative light counts as none.
+pub fn neutral_curve(from: Vec3) -> Vec3 {
+    let c = v3(most(from.x, 0.0), most(from.y, 0.0), most(from.z, 0.0))
+    let x = least(c.x, least(c.y, c.z))
+    let off = if x < 0.08 { x - 6.25 * x * x } else { 0.04 }
+    c = sub(c, v3(off, off, off))
+    let peak = most(c.x, most(c.y, c.z))
+    if peak < 0.76 { return c }
+    let bent = 1.0 - 0.0576 / (peak + 0.24 - 0.76)
+    let g = 1.0 - 1.0 / (0.15 * (peak - bent) + 1.0)
+    mix3(scale(c, bent / peak), v3(bent, bent, bent), g)
+}
+/// Light to a picture as film would take it, or with Khronos' neutral curve.
 pub fn develop(f: Film, t: Tone) -> Image {
     let img = make_image(f.w, f.h, 0, 0, 0)
     let light = if t.soft > 0.0 { soften(f, t.soft) } else { f.light.clone() }
     for i in 0..light.len() {
         let c = scale(times(light[i], t.wb), t.exposure)
-        let q = v3(curve1(c.x, t.contrast), curve1(c.y, t.contrast), curve1(c.z, t.contrast))
+        let q = if t.neutral { neutral_curve(c) } else { v3(curve1(c.x, t.contrast), curve1(c.y, t.contrast), curve1(c.z, t.contrast)) }
         let l = lum(q)
         q = add(v3(l, l, l), scale(sub(q, v3(l, l, l)), t.sat))
         let g = if t.grain > 0.0 { (chance(i, 5) + chance(i, 6) - 1.0) * t.grain } else { 0.0 }
@@ -216,4 +243,23 @@ pub fn compare_text(a: Image, b: Image, n: u64) -> str {
         out.push("${t[0]},${t[1]},${t[2]} > ${t[3]},${t[4]},${t[5]}${if c + 1 < n { " | " } else { "\n" }}")
     } }
     out
+}
+
+test "the neutral curve leaves a lit colour alone, never goes back and ends in white" {
+    // what a surface of base colour b sends back under even light, 4% mirrored with it, comes out as b
+    for b in [0.1f32, 0.3, 0.7] {
+        let c = neutral_curve(v3(b + 0.04, 0.5 * b + 0.04 + 0.04, 0.12))
+        assert (c.x - b).abs() < 1e-5 && (c.y - 0.5 * b - 0.04).abs() < 1e-5 && (c.z - 0.08).abs() < 1e-5
+    }
+    // upstream's formula worked by hand at 2, 1, 0.5
+    let h = neutral_curve(v3(2.0, 1.0, 0.5))
+    assert (h.x - 0.96).abs() < 1e-5 && (h.y - 0.53409).abs() < 1e-5 && (h.z - 0.32114).abs() < 1e-5
+    let last: f32 = 0.0
+    for i in 0..400 {
+        let c = neutral_curve(scale(v3(1.0, 0.4, 0.1), i.to_f32() * 0.05))
+        assert c.x >= last && c.x < 1.0 && c.y <= c.x && c.z <= c.y
+        last = c.x
+    }
+    let w = neutral_curve(v3(900.0, 400.0, 100.0))
+    assert w.x > 0.99 && w.z > 0.95
 }

@@ -1,0 +1,51 @@
+namespace place
+
+// Prepare a static, Z-up copy for the common light and clash passes.
+// The source rig and the animation clips stay in the original glTF.
+pub fn stage_asset(mut p: Piece, units: str, ground: bool, colors: [str]) fails { Err } {
+    let factor: f32 = match units {
+        "m" => 1.0
+        "cm" => 0.01
+        "mm" => 0.001
+        _ => fail Err { msg: "expected m, cm or mm" }
+    }
+    if p.solid.tri.len() == 0 { fail Err { msg: "empty mesh" } }
+    let low = p.solid.pos[p.solid.tri[0][0].to_u64()].z
+    for t in p.solid.tri { for k in t { low = least(low, p.solid.pos[k.to_u64()].z) } }
+    for i in 0..p.solid.pos.len() {
+        let v = p.solid.pos[i]
+        p.solid.pos[i] = scale(v3(v.x, v.y, if ground { v.z - low } else { v.z }), factor)
+    }
+    for i in 0..p.stuffs.len() {
+        let name = p.stuffs[i].name
+        if name.starts_with("rgb_") {
+            let c = name.split("_")
+            if c.len() == 4 { p.stuffs[i].color = rgb(f_of(c[1]), f_of(c[2]), f_of(c[3])) }
+        }
+    }
+    for setting in colors {
+        let pair = setting.split("=")
+        if pair.len() != 2 { fail Err { msg: "expected material=r,g,b" } }
+        let c = picks(pair[1], 3)?
+        for v in c { if v < 0.0 || v > 255.0 { fail Err { msg: "expected sRGB from 0 to 255" } } }
+        let found = false
+        for i in 0..p.stuffs.len() {
+            if p.stuffs[i].name == pair[0] {
+                p.stuffs[i].color = rgb(c[0], c[1], c[2])
+                found = true
+            }
+        }
+        if !found { fail Err { msg: "unknown material: ${pair[0]}" } }
+    }
+}
+
+test "stage centimetres on the floor and preserve named material colours" {
+    let p = new_piece("prop")
+    let m = p.stuff(Stuff { name: "rgb_255_0_0" })
+    p.solid = block(v3(0.0, 0.0, -20.0), v3(40.0, 40.0, 80.0), 0.0, 0, m)
+    stage_asset(mut p, "cm", true, [])?
+    assert p.stuffs[0].color.x > 0.99 && p.stuffs[0].color.y == 0.0
+    let top: f32 = 0.0
+    for v in p.solid.pos { assert v.z >= 0.0; top = most(top, v.z) }
+    assert (top - 1.0).abs() < 0.0001
+}

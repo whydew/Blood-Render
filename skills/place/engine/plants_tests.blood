@@ -1,0 +1,126 @@
+namespace place
+
+priv fn blade_spine(s: Solid, blade: u64, parts: u64) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    let at = blade * (2 * parts + 1)
+    for i in 0..parts { out.push(mix3(s.pos[at + 2 * i], s.pos[at + 2 * i + 1], 0.5)) }
+    out.push(s.pos[at + 2 * parts])
+    out
+}
+priv fn spine_far(p: [Vec3]) -> f32 { let sum: f32 = 0.0; for i in 1..p.len() { sum += length(sub(p[i], p[i - 1])) }; sum }
+
+test "wind turns grass downwind and never stretches it" {
+    let still = meadow_piece(Meadow {}, 3.0, -2.0, 3.0, .None, .None, 7, false)
+    let m = Meadow { wind: 14.0, toward: 90.0, time: 2.0 }
+    let blown = meadow_piece(m, 3.0, -2.0, 3.0, .None, .None, 7, false)
+    let n = still.solid.pos.len() / 9
+    assert n > 1200 && still.solid.pos.len() % 9 == 0 && blown.solid.pos.len() == still.solid.pos.len()
+    let over = v3(0.0, 0.0, 0.0)
+    for i in 0..n {
+        let a = blade_spine(still.solid, i, 4)
+        let b = blade_spine(blown.solid, i, 4)
+        assert length(sub(a[0], b[0])) < 1e-6
+        assert (spine_far(a) - spine_far(b)).abs() < 0.00002
+        assert b[4].z < a[4].z + 0.16 && b[4].y > a[4].y
+        over = add(over, scale(sub(b[4], a[4]), 1.0 / num(n)))
+    }
+    // toward +Y, by a good part of its height, and not aside
+    assert over.y > 0.06 && over.x.abs() < 0.02
+    let low: f32 = 9.0
+    let high: f32 = -9.0
+    for i in 0..400 { let g = meadow_gust(m, num(i) * 0.1, num(i) * 0.07, 7); low = least(low, g); high = most(high, g) }
+    assert low >= 0.199 && high <= 1.001 && high - low > 0.6
+}
+
+test "grass stands on its ground, keeps off water and steep slopes, and thins out far away" {
+    // level up to x=4, then 45 degrees up; a pond over y<2
+    let g = new_piece("ground")
+    let mat = g.stuff(Stuff { name: "ground" })
+    for x in [0.0f32, 4.0, 8.0] { for y in [0.0f32, 8.0] { g.solid.point(v3(x, y, 1.5 + most(0.0, x - 4.0)), v2(x, y)) } }
+    g.solid.quad(0, 2, 3, 1, mat)
+    g.solid.quad(2, 4, 5, 3, mat)
+    let w = new_piece("water")
+    let wet = w.stuff(Stuff { name: "water" })
+    for q in [v2(0.0, 0.0), v2(8.0, 0.0), v2(8.0, 2.0), v2(0.0, 2.0)] { w.solid.point(v3(q.x, q.y, 1.7), v2(0.0, 0.0)) }
+    w.solid.quad(0, 1, 2, 3, wet)
+    let near = meadow_piece(Meadow {}, 0.0, 0.0, 8.0, .Some(g.clone()), .Some(w.clone()), 3, false)
+    let n = near.solid.pos.len() / 9
+    // a level dry 4 x 6 of 8 x 8
+    assert (num(n) / (150.0 * 24.0) - 1.0).abs() < 0.03
+    let roots: Map<(u32, u32), u64> = Map.new()
+    for i in 0..n {
+        let p = blade_spine(near.solid, i, 4)[0]
+        assert p.x <= 4.01 && p.y >= 1.99 && (p.z - 1.49).abs() < 1e-5
+        roots.insert(((p.x * 1000.0).round().to_u32(), (p.y * 1000.0).round().to_u32()), i)
+    }
+    let far = meadow_piece(Meadow {}, 0.0, 0.0, 8.0, .Some(g.clone()), .Some(w.clone()), 3, true)
+    assert far.solid.tri.len() * 6 < near.solid.tri.len()
+    for i in 0..far.solid.pos.len() / 5 {
+        let p = blade_spine(far.solid, i, 2)[0]
+        assert roots.lookup(((p.x * 1000.0).round().to_u32(), (p.y * 1000.0).round().to_u32())).is_some()
+    }
+    let again = meadow_piece(Meadow {}, 0.0, 0.0, 8.0, .Some(g.clone()), .Some(w.clone()), 3, false)
+    for i in 0..near.solid.pos.len() { assert length(sub(near.solid.pos[i], again.solid.pos[i])) == 0.0 }
+}
+
+priv fn plant_wide(p: Piece) -> f32 { let w: f32 = 0.0; for q in p.solid.pos { w = most(w, v2_far(v2(q.x, q.y), v2(0.0, 0.0))) }; w }
+
+test "every plant has its height, repeats for a seed and keeps its shape far away" {
+    for kind in ["birch", "pine", "willow", "shrub", "fern", "reeds"] {
+        let .Some(a) = flora_piece(kind, 11, 6.0, false) else { assert false; continue }
+        let .Some(b) = flora_piece(kind, 11, 6.0, true) else { assert false; continue }
+        let .Some(c) = flora_piece(kind, 12, 6.0, true) else { assert false; continue }
+        let .Some(d) = flora_piece(kind, 11, 6.0, true) else { assert false; continue }
+        for p in [a.clone(), b.clone()] {
+            let low: f32 = 9.0
+            let high: f32 = 0.0
+            for i in 0..p.solid.pos.len() {
+                let q = p.solid.pos[i]
+                low = least(low, q.z)
+                high = most(high, q.z)
+                assert (length(p.solid.nrm[i]) - 1.0).abs() < 0.001
+            }
+            assert (high - 6.0).abs() < 0.001 && low > -0.25
+        }
+        assert b.solid.tri.len() * 3 <= a.solid.tri.len() && a.solid.tri.len() < 120000
+        assert (plant_wide(a) / plant_wide(b) - 1.0).abs() < 0.12
+        for i in 0..b.solid.pos.len() { assert length(sub(b.solid.pos[i], d.solid.pos[i])) == 0.0 }
+        assert length(sub(b.solid.pos[b.solid.pos.len() / 2], c.solid.pos[c.solid.pos.len() / 2])) > 0.0001
+    }
+    assert flora_piece("oak", 1, 6.0, false).is_none()
+}
+
+test "limbs end in the crown's outline, pines bare their trunk and willows hang" {
+    for kind in ["birch", "pine", "willow"] {
+        let .Some(h) = flora_habit(kind) else { assert false; continue }
+        let stems = flora_stems(h, 5)
+        assert stems.len() == 1 + h.limbs + h.limbs * h.twigs
+        let trunk = stems[0].pts.clone()
+        let foot = flora_on(trunk, h.base).0
+        let top = trunk[trunk.len() - 1]
+        let filled: u64 = 0
+        let sink: f32 = 0.0
+        for s in stems {
+            assert s.radius <= h.ratio * 1.0001
+            let tip = s.pts[s.pts.len() - 1]
+            if s.level == 2 { sink += (tip.z - s.pts[0].z) / num(h.limbs * h.twigs); continue }
+            if s.level == 0 { continue }
+            assert s.pts[0].z >= foot.z - 0.001
+            let wide: f32 = 0.0
+            for q in s.pts {
+                let u = (q.z - foot.z) / (top.z - foot.z)
+                let f = clamp(u, 0.0, 1.0) * 5.0
+                let i = std.num.min(f.to_u64(), 4)
+                let edge = h.wide * mix(h.crown[i], h.crown[i + 1], f - num(i))
+                let c = mix3(foot, top, u)
+                let r = v2_far(v2(q.x, q.y), v2(c.x, c.y))
+                assert r < edge + 0.06
+                wide = most(wide, r / most(edge, 0.01))
+            }
+            if wide > 0.7 { filled += 1 }
+        }
+        // the crown is filled out to its edge, not just kept inside it
+        assert filled * 10 > h.limbs * 7
+        if kind == "willow" { assert sink < -0.15 } else { assert sink > -0.06 }
+    }
+}

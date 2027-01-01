@@ -1,0 +1,444 @@
+namespace place
+
+// The straight skeleton of any simple plan with courtyards: where the creases of an evenly pitched roof run.
+// After StrandedKitty/straight-skeleton d68f08a (src/core/main.cpp, src/wrapper/index.ts), MIT, Copyright (c) 2021-2023
+// StrandedKitty. That repo hands the work to CGAL, which is not MIT and not copied. Kept from it: the outer ring and its
+// holes go in, one polygon for each eave comes out, and the time of every node. The moving front is worked out here:
+// all events of one moment are settled together by joining what has met, striking out what lies back to back and
+// walking round again, so that the many coincidences of square-cut plans need no cases of their own.
+// Earcut with holes (plan_fill) follows mapbox/earcut.hpp (ISC), as `pierced_panel` does, for any number of holes.
+
+/// A corner of the roof seen from above, and how far it is in from the eave it drains to.
+@derive(Copy)
+pub struct SkelNode { pub x: f64, pub y: f64, pub t: f64 }
+/// One face for each eave. `ring` goes against the clock and starts with the eave's two ends.
+pub struct Skeleton { pub nodes: Vec<SkelNode>, pub faces: Vec<Vec<u32>> }
+
+/// A corner of the moving front: on its way from `born`, between the eaves `back` (arriving) and `ahead` (leaving).
+/// `shut`: these two lie back to back, and what is between them closes at once.
+@derive(Copy)
+struct SkelTip { x: f64, y: f64, vx: f64, vy: f64, born: u32, back: u32, ahead: u32, next: u64, shut: bool }
+@derive(Copy)
+struct SkelBit { a: u32, b: u32, eave: u32, live: bool }
+
+fn sol_v2(p: V2) -> SolV2 { SolV2 { x: p.x.to_f64(), y: p.y.to_f64() } }
+/// Is `p` inside the outer ring and outside the holes?
+pub fn plan_holds(rings: [Vec<V2>], p: V2) -> bool {
+    let odd = false
+    for r in rings { for i in 0..r.len() {
+        let a = r[i]
+        let b = r[(i + 1) % r.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { odd = !odd }
+    } }
+    odd
+}
+
+/// A plan put in order: no doubled or straight-through corners, the outer ring against the clock, holes with it.
+/// Says what is wrong with rings that cross, touch or lie outside the first.
+pub fn plan_tidy(rings: [Vec<V2>]) -> Vec<Vec<V2>> fails { Err } {
+    let out: Vec<Vec<V2>> = []
+    for k in 0..rings.len() {
+        let r: Vec<V2> = []
+        for p in rings[k] { if r.len() == 0 || v2_far(r[r.len() - 1], p) > 1e-3 { r.push(p) } }
+        while r.len() > 1 && v2_far(r[0], r[r.len() - 1]) <= 1e-3 { let _ = r.remove(r.len() - 1) ?? v2(0.0, 0.0) }
+        let i: u64 = 0
+        while r.len() > 2 && i < r.len() {
+            let n = r.len()
+            let a = sol_v2(r[(i + n - 1) % n])
+            let b = sol_v2(r[i])
+            let c = sol_v2(r[(i + 1) % n])
+            let far = ((c.x - a.x) * (c.x - a.x) + (c.y - a.y) * (c.y - a.y)).sqrt()
+            let on = (c.x - b.x) * (b.x - a.x) + (c.y - b.y) * (b.y - a.y) > 0.0
+            if on && sol_turn(a, b, c).abs() < 1e-4 * far { let _ = r.remove(i) ?? v2(0.0, 0.0); i = 0 } else { i += 1 }
+        }
+        if r.len() < 3 { fail Err { msg: "a plan ring needs three corners that are not in line" } }
+        if (area(r) > 0.0) != (k == 0) { let back: Vec<V2> = []; for j in 0..r.len() { back.push(r[r.len() - 1 - j]) }; r = move back }
+        out.push(r)
+    }
+    if out.len() == 0 { fail Err { msg: "no plan given" } }
+    if plan_crosses(out) { fail Err { msg: "the plan's outline crosses or touches itself" } }
+    for k in 1..out.len() {
+        if !plan_holds([out[0].clone()], out[k][0]) { fail Err { msg: "a courtyard lies outside the plan" } }
+        for j in 1..out.len() { if j != k && plan_holds([out[j].clone()], out[k][0]) { fail Err { msg: "one courtyard lies in another" } } }
+    }
+    out
+}
+priv fn skel_gap(p: SolV2, a: SolV2, b: SolV2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t = std.f64.max(0.0, std.f64.min(1.0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / std.f64.max(1e-18, dx * dx + dy * dy)))
+    let x = p.x - a.x - dx * t
+    let y = p.y - a.y - dy * t
+    (x * x + y * y).sqrt()
+}
+fn plan_crosses(rings: [Vec<V2>]) -> bool {
+    let s: Vec<(SolV2, SolV2, u64, u64)> = []
+    for k in 0..rings.len() { let r = rings[k]; for i in 0..r.len() { s.push((sol_v2(r[i]), sol_v2(r[(i + 1) % r.len()]), k, i)) } }
+    for i in 0..s.len() { for j in (i + 1)..s.len() {
+        let a = s[i]
+        let b = s[j]
+        let n = rings[a.2].len()
+        if a.2 == b.2 && (b.3 == a.3 + 1 || (a.3 == 0 && b.3 == n - 1)) {
+            // neighbours share a corner: they may not fold back on each other
+            let far = if b.3 == a.3 + 1 { (b.1, a.0) } else { (b.0, a.1) }
+            if skel_gap(far.0, a.0, a.1) < 1e-4 || skel_gap(far.1, b.0, b.1) < 1e-4 { return true }
+            continue
+        }
+        if sol_crosses(a.0, a.1, b.0, b.1) { return true }
+        if skel_gap(a.0, b.0, b.1) < 1e-4 || skel_gap(a.1, b.0, b.1) < 1e-4 || skel_gap(b.0, a.0, a.1) < 1e-4 || skel_gap(b.1, a.0, a.1) < 1e-4 { return true }
+    } }
+    false
+}
+
+/// Each edge moved outward by its own distance (inward when below 0), corners mitred. None when the plan does not survive it.
+pub fn plan_grown(rings: [Vec<V2>], by: [Vec<f32>]) -> Option<Vec<Vec<V2>>> {
+    let out: Vec<Vec<V2>> = []
+    for k in 0..rings.len() {
+        let r = rings[k]
+        let n = r.len()
+        let w: Vec<V2> = []
+        for i in 0..n {
+            let a = sol_v2(r[(i + n - 1) % n])
+            let b = sol_v2(r[i])
+            let c = sol_v2(r[(i + 1) % n])
+            let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+            let m = ((c.x - b.x) * (c.x - b.x) + (c.y - b.y) * (c.y - b.y)).sqrt()
+            // outward normals
+            let ux = (b.y - a.y) / l
+            let uy = (a.x - b.x) / l
+            let vx = (c.y - b.y) / m
+            let vy = (b.x - c.x) / m
+            let p = by[k][(i + n - 1) % n].to_f64()
+            let q = by[k][i].to_f64()
+            let d = ux * vy - uy * vx
+            if d.abs() < 1e-3 { w.push(v2((b.x + ux * (p + q) * 0.5).to_f32(), (b.y + uy * (p + q) * 0.5).to_f32())) } else {
+                w.push(v2((b.x + (p * vy - q * uy) / d).to_f32(), (b.y + (q * ux - p * vx) / d).to_f32()))
+            }
+        }
+        for i in 0..n {
+            let j = (i + 1) % n
+            if (w[j].x - w[i].x) * (r[j].x - r[i].x) + (w[j].y - w[i].y) * (r[j].y - r[i].y) <= 0.0 { return .None }
+        }
+        out.push(w)
+    }
+    if plan_crosses(out) { .None } else { .Some(out) }
+}
+/// The same distance for every edge.
+pub fn plan_all(rings: [Vec<V2>], d: f32) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for r in rings { out.push(Vec.filled(r.len(), d)) }
+    out
+}
+
+/// Triangles over a polygon with holes, against the clock. Corners are numbered ring after ring. The outer ring goes
+/// against the clock and holes with it. None when the rings cannot be filled.
+fn plan_fill(rings: [Vec<SolV2>]) -> Option<Vec<[u32; 3]>> {
+    let p: Vec<SolV2> = []
+    let from: Vec<u32> = []
+    let want: f64 = 0.0
+    for r in rings { from.push(p.len().to_u32()); want += ring_area(r); for q in r { p.push(q) } }
+    let ring: Vec<u32> = []
+    for i in 0..rings[0].len() { ring.push(i.to_u32()) }
+    // every hole is tied in by the shortest line that crosses nothing
+    let left: Vec<u64> = []
+    for k in 1..rings.len() { left.push(k) }
+    while left.len() > 0 {
+        let best: f64 = 1e300
+        let pick: (u64, u64, u64) = (0, 0, 0)
+        for w in 0..left.len() { for j in 0..rings[left[w]].len() { for i in 0..ring.len() {
+            let a = p[ring[i].to_u64()]
+            let b = rings[left[w]][j]
+            let d = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)
+            if d >= best { continue }
+            // the line must leave the ring into its inside
+            let n = ring.len()
+            let before = p[ring[(i + n - 1) % n].to_u64()]
+            let after = p[ring[(i + 1) % n].to_u64()]
+            let wide = sol_turn(before, a, after) > 0.0
+            let in_a = sol_turn(a, after, b) > 0.0
+            let in_b = sol_turn(before, a, b) > 0.0
+            if !(if wide { in_a && in_b } else { in_a || in_b }) { continue }
+            let clear = true
+            for r in rings { for e in 0..r.len() { if clear && plan_blocks(a, b, r[e], r[(e + 1) % r.len()]) { clear = false } } }
+            for e in 0..n { if clear && plan_blocks(a, b, p[ring[e].to_u64()], p[ring[(e + 1) % n].to_u64()]) { clear = false } }
+            if clear { best = d; pick = (w, j, i) }
+        } } }
+        if best == 1e300 { return .None }
+        let k = left[pick.0]
+        let m = rings[k].len()
+        let next: Vec<u32> = []
+        for i in 0..=pick.2 { next.push(ring[i]) }
+        for j in 0..=m { next.push(from[k] + ((pick.1 + j) % m).to_u32()) }
+        for i in pick.2..ring.len() { next.push(ring[i]) }
+        ring = move next
+        let _ = left.remove(pick.0) ?? 0
+    }
+    let out: Vec<[u32; 3]> = []
+    let sum: f64 = 0.0
+    while ring.len() > 2 {
+        let n = ring.len()
+        let best: f64 = -1.0
+        let at: u64 = 0
+        for i in 0..n {
+            let a = p[ring[(i + n - 1) % n].to_u64()]
+            let b = p[ring[i].to_u64()]
+            let c = p[ring[(i + 1) % n].to_u64()]
+            let turn = sol_turn(a, b, c)
+            if turn <= 0.0 { continue }
+            // the roundest ear first: twice its area against its longest side
+            let long = std.f64.max((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y), std.f64.max((c.x - b.x) * (c.x - b.x) + (c.y - b.y) * (c.y - b.y), (a.x - c.x) * (a.x - c.x) + (a.y - c.y) * (a.y - c.y)))
+            let good = turn / long
+            if good <= best || good < 1e-9 { continue }
+            let ok = true
+            for j in 0..n {
+                let q = p[ring[j].to_u64()]
+                if (q.x == a.x && q.y == a.y) || (q.x == b.x && q.y == b.y) || (q.x == c.x && q.y == c.y) { continue }
+                if sol_turn(a, b, q) >= 0.0 && sol_turn(b, c, q) >= 0.0 && sol_turn(c, a, q) >= -1e-9 * long { ok = false; break }
+            }
+            if ok { best = good; at = i }
+        }
+        if best < 0.0 {
+            // what is left may be a thread without area
+            if (want - sum).abs() < 1e-6 * want { break }
+            return .None
+        }
+        let a = ring[(at + n - 1) % n]
+        let b = ring[at]
+        let c = ring[(at + 1) % n]
+        sum += sol_turn(p[a.to_u64()], p[b.to_u64()], p[c.to_u64()]) * 0.5
+        out.push([a, b, c])
+        let _ = ring.remove(at) ?? 0
+    }
+    if (want - sum).abs() > 1e-6 * want { .None } else { .Some(out) }
+}
+/// Does a..b meet c..d anywhere but at a shared end?
+priv fn plan_blocks(a: SolV2, b: SolV2, c: SolV2, d: SolV2) -> bool {
+    let same = (a.x == c.x && a.y == c.y) || (a.x == d.x && a.y == d.y) || (b.x == c.x && b.y == c.y) || (b.x == d.x && b.y == d.y)
+    if same {
+        // a shared end: only lying along each other is in the way
+        for q in [c, d] { if !(q.x == a.x && q.y == a.y) && !(q.x == b.x && q.y == b.y) && skel_gap(q, a, b) < 1e-9 { return true } }
+        return false
+    }
+    sol_crosses(a, b, c, d) || skel_gap(c, a, b) < 1e-9 || skel_gap(d, a, b) < 1e-9 || skel_gap(a, c, d) < 1e-9 || skel_gap(b, c, d) < 1e-9
+}
+
+priv fn skel_tip(x: f64, y: f64, born: u32, back: u32, ahead: u32, n: [SolV2]) -> SkelTip {
+    let a = n[back.to_u64()]
+    let b = n[ahead.to_u64()]
+    let d = 1.0 + a.x * b.x + a.y * b.y
+    if d < 1e-10 { return SkelTip { x, y, vx: 0.0, vy: 0.0, born, back, ahead, next: 0, shut: true } }
+    SkelTip { x, y, vx: (a.x + b.x) / d, vy: (a.y + b.y) / d, born, back, ahead, next: 0, shut: false }
+}
+
+/// The skeleton of a plan from plan_tidy.
+pub fn skeleton_of(rings: [Vec<V2>]) -> Skeleton fails { Err } {
+    let s = Skeleton { nodes: [], faces: [] }
+    let inward: Vec<SolV2> = []     // for each eave, a step into the plan
+    let arcs: Vec<Vec<(u32, u32)>> = []
+    let plan: f64 = 0.0
+    let size: f64 = 0.0
+    for r in rings {
+        let base = s.nodes.len().to_u32()
+        let q: Vec<SolV2> = []
+        for p in r { q.push(sol_v2(p)) }
+        plan += ring_area(q)
+        for i in 0..q.len() {
+            let a = q[i]
+            let b = q[(i + 1) % q.len()]
+            let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+            inward.push(SolV2 { x: (a.y - b.y) / l, y: (b.x - a.x) / l })
+            s.nodes.push(SkelNode { x: a.x, y: a.y, t: 0.0 })
+            arcs.push([(base + i.to_u32(), base + ((i + 1) % q.len()).to_u32())])
+            size = std.f64.max(size, std.f64.max((a.x - q[0].x).abs(), (a.y - q[0].y).abs()))
+        }
+    }
+    let tips: Vec<SkelTip> = []
+    for r in rings {
+        let base = tips.len()
+        for i in 0..r.len() {
+            let p = s.nodes[base + i]
+            let t = skel_tip(p.x, p.y, (base + i).to_u32(), (base + (i + r.len() - 1) % r.len()).to_u32(), (base + i).to_u32(), inward)
+            t.next = base + (i + 1) % r.len()
+            tips.push(t)
+        }
+    }
+    let now: f64 = 0.0
+    let near = size * 1e-6
+    let rounds = 20 * tips.len() + 100
+    while tips.len() > 0 {
+        if rounds == 0 { fail Err { msg: "the roof over this plan does not close" } }
+        rounds -= 1
+        let n = tips.len()
+        // the next moment at which an edge has shrunk away or an inner corner runs into an edge
+        let wait: f64 = 1e300
+        let meets: Vec<(u64, u64)> = []     // two tips that have met
+        let hits: Vec<(u64, u64)> = []      // a tip on the edge that starts at another
+        for i in 0..n {
+            let a = tips[i]
+            let b = tips[a.next]
+            let u = inward[a.ahead.to_u64()]
+            let rate = (b.vx - a.vx) * u.y - (b.vy - a.vy) * u.x
+            if rate < -1e-12 {
+                let t = std.f64.max(0.0, ((b.x - a.x) * u.y - (b.y - a.y) * u.x) / -rate)
+                if t < wait - 1e-12 * size { wait = t; meets.clear(); hits.clear() }
+                if t <= wait + 1e-12 * size { meets.push((i, a.next)) }
+            }
+            if b.shut {
+                // a shut corner: the shorter of its two edges ends on the longer
+                let c = tips[b.next]
+                let one = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+                let two = (b.x - c.x) * (b.x - c.x) + (b.y - c.y) * (b.y - c.y)
+                if wait > 1e-12 * size { wait = 0.0; meets.clear(); hits.clear() }
+                if (one.sqrt() - two.sqrt()).abs() < near { meets.push((i, b.next)) } else if one < two { hits.push((i, a.next)) } else { hits.push((b.next, i)) }
+            }
+            let w = inward[a.back.to_u64()]
+            if w.x * u.y - w.y * u.x > -1e-9 { continue }
+            for k in 0..n {
+                let c = tips[k]
+                if k == i || c.next == i { continue }
+                let e = tips[c.next]
+                let m = inward[c.ahead.to_u64()]
+                let high = (a.x - c.x) * m.x + (a.y - c.y) * m.y
+                let fall = a.vx * m.x + a.vy * m.y - 1.0
+                if fall > -1e-12 || high < -near { continue }
+                let t = std.f64.max(0.0, high / -fall)
+                if t > wait + 1e-12 * size { continue }
+                let x = a.x + a.vx * t
+                let y = a.y + a.vy * t
+                let from = (x - c.x - c.vx * t) * m.y - (y - c.y - c.vy * t) * m.x
+                let to = (e.x + e.vx * t - x) * m.y - (e.y + e.vy * t - y) * m.x
+                if from < -near || to < -near { continue }
+                if t < wait - 1e-12 * size { wait = t; meets.clear(); hits.clear() }
+                hits.push((i, k))
+            }
+        }
+        if wait == 1e300 { fail Err { msg: "the roof over this plan does not close" } }
+        now += wait
+        for i in 0..n { let a = tips[i]; a.x += a.vx * wait; a.y += a.vy * wait; tips[i] = a }
+
+        // what has met becomes one place
+        let up: Vec<u32> = []
+        for i in 0..n { up.push(i.to_u32()) }
+        for m in meets { sol_tie(mut up, m.0.to_u32(), m.1.to_u32()) }
+        for i in 0..n { for j in (i + 1)..n { if (tips[i].x - tips[j].x).abs() < near && (tips[i].y - tips[j].y).abs() < near { sol_tie(mut up, i.to_u32(), j.to_u32()) } } }
+        let spot: Vec<u32> = []
+        let crowd: Vec<u32> = Vec.filled(n, 0)
+        for i in 0..n { let r = sol_root(mut up, i.to_u32()); spot.push(r); crowd[r.to_u64()] += 1 }
+        let busy: Vec<bool> = []
+        for i in 0..n { busy.push(crowd[i] > 1) }
+        // edges, cut where a tip lies on them
+        let bits: Vec<SkelBit> = []
+        for k in 0..n {
+            let c = tips[k]
+            let e = tips[c.next]
+            let m = inward[c.ahead.to_u64()]
+            let long = (e.x - c.x) * m.y - (e.y - c.y) * m.x
+            let on: Vec<(f64, u32)> = []
+            for i in 0..n {
+                let g = spot[i]
+                if g == spot[k] || g == spot[c.next] { continue }
+                let a = tips[i]
+                let far = (a.x - c.x) * m.y - (a.y - c.y) * m.x
+                let hit = ((a.x - c.x) * m.x + (a.y - c.y) * m.y).abs() < near && far > 0.0 && far < long
+                if !hit { for h in hits { if h.0 == i && h.1 == k { hit = true } } }
+                if !hit { continue }
+                let have = false
+                for o in on { if o.1 == g { have = true } }
+                if have { continue }
+                busy[g.to_u64()] = true
+                on.push((far, g))
+                let j = on.len() - 1
+                while j > 0 && on[j].0 < on[j - 1].0 { let w = on[j]; on[j] = on[j - 1]; on[j - 1] = w; j -= 1 }
+            }
+            let last = spot[k]
+            on.push((0.0, spot[c.next]))
+            for o in on { if o.1 != last { bits.push(SkelBit { a: last, b: o.1, eave: c.ahead, live: true }); last = o.1 } }
+        }
+        // two edges back to back have closed the roof between them: a level ridge
+        let ridges: Vec<(u32, u32, u32, u32)> = []
+        for i in 0..bits.len() { if bits[i].live { for j in (i + 1)..bits.len() {
+            if bits[j].live && bits[i].a == bits[j].b && bits[i].b == bits[j].a {
+                ridges.push((bits[i].a, bits[i].b, bits[i].eave, bits[j].eave))
+                for k in [bits[i].a, bits[i].b] { busy[k.to_u64()] = true }
+                let x = bits[i]
+                x.live = false
+                bits[i] = x
+                let y = bits[j]
+                y.live = false
+                bits[j] = y
+                break
+            }
+        } } }
+        // places where something happened are corners of the roof
+        let node: Vec<u32> = Vec.filled(n, 0xFFFFFFFF)
+        for i in 0..n {
+            let g = spot[i].to_u64()
+            if !busy[g] { continue }
+            let a = tips[i]
+            if node[g] == 0xFFFFFFFF { node[g] = s.nodes.len().to_u32(); s.nodes.push(SkelNode { x: tips[g].x, y: tips[g].y, t: now }) }
+            arcs[a.back.to_u64()].push((a.born, node[g]))
+            arcs[a.ahead.to_u64()].push((node[g], a.born))
+        }
+        for r in ridges {
+            arcs[r.2.to_u64()].push((node[r.1.to_u64()], node[r.0.to_u64()]))
+            arcs[r.3.to_u64()].push((node[r.0.to_u64()], node[r.1.to_u64()]))
+        }
+        // walk round again: at each place the edge that leaves follows the one that arrives next to it, the roof between them
+        let before: Vec<u64> = Vec.filled(bits.len(), bits.len())
+        let after: Vec<u64> = Vec.filled(bits.len(), bits.len())
+        for i in 0..bits.len() { if bits[i].live {
+            let u = inward[bits[i].eave.to_u64()]
+            let best: f64 = 1e300
+            for j in 0..bits.len() { if bits[j].live && bits[j].b == bits[i].a && after[j] == bits.len() {
+                let w = inward[bits[j].eave.to_u64()]
+                // from the leaving direction (u.y, -u.x) round to the way back along the arriving one
+                let turn = std.f64.atan2(u.x * w.y - u.y * w.x, u.x * w.x + u.y * w.y) + std.f64.PI
+                if turn < 1e-9 { turn += std.f64.TAU }
+                if turn < best { best = turn; before[i] = j }
+            } }
+            if before[i] == bits.len() { fail Err { msg: "the roof over this plan does not close" } }
+            after[before[i]] = i
+        } }
+        let fresh: Vec<SkelTip> = []
+        let name: Vec<u64> = Vec.filled(bits.len(), 0)
+        let kept: Vec<u64> = []
+        for i in 0..bits.len() { if bits[i].live && bits[before[i]].eave != bits[i].eave {
+            let g = bits[i].a.to_u64()
+            let b = bits[before[i]].eave
+            let old = tips[g]
+            name[i] = fresh.len()
+            kept.push(i)
+            fresh.push(if busy[g] { skel_tip(old.x, old.y, node[g], b, bits[i].eave, inward) } else { old })
+        } }
+        for k in 0..kept.len() {
+            let j = after[kept[k]]
+            let guard = bits.len()
+            while bits[before[j]].eave == bits[j].eave { if guard == 0 { fail Err { msg: "the roof over this plan does not close" } }; guard -= 1; j = after[j] }
+            let t = fresh[k]
+            t.next = name[j]
+            fresh[k] = t
+        }
+        tips = move fresh
+    }
+    // the lines round each eave, joined end to end
+    let sum: f64 = 0.0
+    for e in arcs {
+        let ring: Vec<u32> = [e[0].0]
+        let at = e[0].1
+        let used: Vec<bool> = Vec.filled(e.len(), false)
+        used[0] = true
+        for i in 1..e.len() { if e[i].0 == e[i].1 { used[i] = true } }
+        while at != e[0].0 {
+            ring.push(at)
+            let found = false
+            for i in 0..e.len() { if !used[i] && e[i].0 == at { used[i] = true; at = e[i].1; found = true; break } }
+            if !found { fail Err { msg: "the roof over this plan does not close" } }
+        }
+        let flat: Vec<SolV2> = []
+        for k in ring { flat.push(SolV2 { x: s.nodes[k.to_u64()].x, y: s.nodes[k.to_u64()].y }) }
+        sum += ring_area(flat)
+        s.faces.push(ring)
+    }
+    if (sum - plan).abs() > 1e-5 * plan { fail Err { msg: "the roof over this plan does not close" } }
+    s
+}

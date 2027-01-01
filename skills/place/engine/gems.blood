@@ -7,7 +7,7 @@ namespace place
 /// Stones by name: each has its refractive index and its colour.
 pub enum Gem { diamond, sapphire, ruby, emerald, amethyst, garnet, topaz, aquamarine, citrine, crystal }
 
-/// The stuff of a stone. `deep` is how thick this stone is: its colour then comes out the same in a 2 mm stone and a 20 mm one.
+/// The stuff of a stone: solid glass (`Open`, openpbr.blood), which bends and splits light. `deep` is how thick this stone is: its colour then comes out the same in a 2 mm stone and a 20 mm one.
 pub fn gem(name: str, kind: Gem, deep: f32) -> Stuff {
     let q: (f32, Vec3) = match kind {
         .diamond => (2.42, v3(0.98, 0.98, 0.97)),
@@ -21,8 +21,8 @@ pub fn gem(name: str, kind: Gem, deep: f32) -> Stuff {
         .citrine => (1.55, v3(0.90, 0.66, 0.16)),
         .crystal => (1.55, v3(0.97, 0.97, 0.97)),
     }
-    let k = 0.005 / most(1e-5, 2.2 * deep)      // light goes down, turns twice and comes back up
-    Stuff { name: name.clone(), color: v3(powf(q.1.x, k), powf(q.1.y, k), powf(q.1.z, k)), glass: q.0 }
+    // light goes down, turns twice and comes back up. Blue bends 3% of (index - 1) more than red, as in most gems: Abbe number 33
+    Stuff { name: name.clone(), color: q.1, rough: 0.0, open: .Some(Open { clear: 1.0, ior: q.0, clear_color: q.1, clear_depth: most(1e-5, 2.2 * deep), abbe: 33.0 }) }
 }
 
 /// A plane that cuts: what lies further than `far` along `n` is ground away.

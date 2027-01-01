@@ -1,0 +1,335 @@
+namespace place
+
+// Plants of six habits beside the tree in grove.blood, from SkyeShark/SeedThree 6b4b9b9 (MIT, Copyright (c) 2026 SkyeShark):
+// src/core/weber-penn.js (stems after Weber and Penn: a child leaves its parent at an angle that changes along it, turns a golden
+// angle from the one before, bends in two halves, is drawn up or down, and ends where the crown's outline does), the birch and pine
+// settings, and the fern's fronds and reed beds.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
+// (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do
+// so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or
+// substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+// SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
+// OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// Changed: sizes are parts of the plant's height, so a plant of any height has the same number of leaves and larger ones when taller.
+// Leaves are folded blades, not pictures on cards. Left out: bark pictures, roots, fruit, cacti, palms, deadwood and impostors.
+
+/// How a woody plant grows. Angles in degrees; three numbers go with trunk, limb and twig.
+struct Habit {
+    stems: u64 = 1              // trunks from one root
+    spread: f32 = 0.0           // how far those lean apart
+    ratio: f32 = 0.012          // trunk radius to length
+    power: f32 = 1.3            // how fast a child's radius falls with its length
+    base: f32 = 0.25            // bare part of the trunk
+    wide: f32 = 0.25            // half the crown's width
+    crown: [f32; 6]             // the crown's outline from its foot to its top
+    limbs: u64 = 24
+    twigs: u64 = 12
+    twig: f32 = 0.35            // twig length to limb length
+    down: [f32; 2]              // the angle at which limbs and twigs leave, and what is added toward the parent's end
+    later: [f32; 2]
+    curve: [f32; 3]
+    back: [f32; 3]
+    vary: [f32; 3]
+    up: [f32; 3]                // drawn upright, below 0 down
+    leaves: u64 = 24            // on a twig, near by
+    leaf: V2                    // length and width
+    needles: bool = false
+}
+priv struct Stem { pts: Vec<Vec3>, radius: f32, level: u64 }
+
+priv fn flora_turn(v: Vec3, axis: Vec3, a: f32) -> Vec3 {
+    let c = a.cos()
+    add(add(scale(v, c), scale(cross(axis, v), a.sin())), scale(axis, dot(axis, v) * (1.0 - c)))
+}
+priv fn flora_side(d: Vec3) -> Vec3 { norm(cross(if d.z.abs() > 0.9 { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }, d)) }
+
+/// A line of `n` pieces from `at` along `d`, bending about `side`.
+priv fn flora_line(h: Habit, level: u64, at: Vec3, d: Vec3, side: Vec3, far: f32, n: u64, key: u64, seed: u32) -> Vec<Vec3> {
+    let pts: Vec<Vec3> = [at]
+    let dir = d
+    let axis = side
+    for i in 0..n {
+        let bend = if h.back[level] == 0.0 { h.curve[level] } else if i * 2 < n { 2.0 * h.curve[level] } else { 2.0 * h.back[level] }
+        let v = h.vary[level] * (chance(key + i * 2, seed) - 0.5)
+        dir = flora_turn(dir, axis, deg((bend + v) / num(n)))
+        let roll = deg(h.vary[level] * (chance(key + i * 2 + 1, seed) - 0.5) / num(n))
+        let across = norm(cross(dir, axis))
+        dir = flora_turn(dir, across, roll)
+        let pole = cross(dir, v3(0.0, 0.0, 1.0))
+        let lean = length(pole)
+        if lean > 1e-4 { dir = flora_turn(dir, scale(pole, 1.0 / lean), h.up[level] * lean / num(n)) }
+        dir = norm(dir)
+        axis = norm(sub(axis, scale(dir, dot(axis, dir))))
+        let next = add(pts[i], scale(dir, far / num(n)))
+        // nothing grows into the ground
+        if next.z < 0.03 && level > 0 { if pts.len() == 1 { pts.push(mix3(pts[0], next, 0.1)) }; break }
+        pts.push(next)
+    }
+    pts
+}
+priv fn flora_on(pts: [Vec3], t: f32) -> (Vec3, Vec3) {
+    let x = clamp(t, 0.0, 1.0) * num(pts.len() - 1)
+    let i = std.num.min(x.to_u64(), pts.len() - 2)
+    (mix3(pts[i], pts[i + 1], x - num(i)), norm(sub(pts[i + 1], pts[i])))
+}
+/// How many times longer a limb may get before it leaves the crown round the line from `foot` to `top`.
+priv fn flora_reach(h: Habit, pts: [Vec3], foot: Vec3, top: Vec3) -> f32 {
+    let high = most(1e-3, top.z - foot.z)
+    let k: f32 = 0.05
+    while k < 4.0 {
+        for p in pts {
+            let q = add(pts[0], scale(sub(p, pts[0]), k + 0.05))
+            let u = (q.z - foot.z) / high
+            let f = clamp(u, 0.0, 1.0) * 5.0
+            let i = std.num.min(f.to_u64(), 4)
+            let r = h.wide * mix(h.crown[i], h.crown[i + 1], f - num(i)) * (if u > 1.0 { most(0.0, 1.0 - 12.0 * (u - 1.0)) } else { 1.0 })
+            let c = mix3(foot, top, u)
+            if v2_far(v2(q.x, q.y), v2(c.x, c.y)) > r { return k }
+        }
+        k += 0.05
+    }
+    k
+}
+
+/// Trunks, limbs and twigs, in parts of the height. The same however much detail is drawn later.
+priv fn flora_stems(h: Habit, seed: u32) -> Vec<Stem> {
+    let out: Vec<Stem> = []
+    for s in 0..h.stems {
+        let key = s * 1000003
+        let way = num(s) * 2.39996 + chance(key, seed) * 0.6
+        let tilt = deg(h.spread * (if h.stems == 1 { 0.0 } else { (num(s) / num(h.stems - 1)).sqrt() }))
+        let d = v3(tilt.sin() * way.cos(), tilt.sin() * way.sin(), tilt.cos())
+        let size = if s == 0 { 1.0 } else { 0.72 + 0.28 * chance(key + 1, seed) }
+        let foot = if h.stems == 1 { v3(0.0, 0.0, 0.0) } else { v3(0.03 * way.cos(), 0.03 * way.sin(), 0.0) }
+        let trunk = flora_line(h, 0, foot, d, flora_side(d), size, 12, key + 10, seed)
+        let root = h.ratio * size
+        out.push(Stem { pts: trunk.clone(), radius: root, level: 0 })
+        let low = flora_on(trunk, h.base).0
+        let high = trunk[trunk.len() - 1]
+        let turn = TAU * chance(key + 2, seed)
+        for j in 0..h.limbs {
+            let k = key + 1000 + j * 4000
+            let t = (num(j) + 0.2 + 0.6 * chance(k, seed)) / num(h.limbs)
+            let (at, along) = flora_on(trunk, mix(h.base, 0.985, t))
+            turn += deg(137.5 + 24.0 * (chance(k + 1, seed) - 0.5))
+            let axis = flora_turn(flora_side(along), along, turn)
+            let leave = flora_turn(along, axis, deg(h.down[0] + h.later[0] * t + 14.0 * (chance(k + 2, seed) - 0.5)))
+            let trial = flora_line(h, 1, at, leave, axis, 0.5 * h.wide, 7, k + 10, seed)
+            let far = most(0.03, 0.5 * h.wide * flora_reach(h, trial, low, high)) * (0.85 + 0.15 * chance(k + 3, seed))
+            let limb = flora_line(h, 1, at, leave, axis, far, 7, k + 10, seed)
+            let r = least(0.6 * root * flora_taper(mix(h.base, 0.985, t)), root * powf(far / size, h.power) * 1.6)
+            out.push(Stem { pts: limb.clone(), radius: r, level: 1 })
+            let spin = TAU * chance(k + 4, seed)
+            for i in 0..h.twigs {
+                let q = k + 100 + i * 100
+                let f = 0.16 + 0.84 * (num(i) + 0.2 + 0.6 * chance(q, seed)) / num(h.twigs)
+                let (on, run) = flora_on(limb, f)
+                spin += deg(137.5 + 30.0 * (chance(q + 1, seed) - 0.5))
+                let a = flora_turn(flora_side(run), run, spin)
+                let go = flora_turn(run, a, deg(h.down[1] + h.later[1] * f + 20.0 * (chance(q + 2, seed) - 0.5)))
+                let long = far * h.twig * (1.15 - 0.6 * f) * (0.75 + 0.5 * chance(q + 3, seed))
+                out.push(Stem { pts: flora_line(h, 2, on, go, a, long, 6, q + 10, seed), radius: least(0.6 * r * flora_taper(f), r * 0.35), level: 2 })
+            }
+        }
+    }
+    out
+}
+priv fn flora_taper(t: f32) -> f32 { 1.0 - 0.88 * t }
+
+/// A leaf from `at` along `d`, folded along its middle.
+priv fn flora_leaf(mut s: Solid, at: Vec3, d: Vec3, roll: f32, size: V2, mat: u32, tint: Vec3) {
+    let side = flora_turn(norm(cross(v3(0.0, 0.0, 1.0), add(d, v3(0.001, 0.0, 0.0)))), d, roll)
+    let up = cross(d, side)
+    let mid = add(at, add(scale(d, 0.45 * size.x), scale(up, 0.16 * size.y)))
+    let a = s.point(at, v2(0.5, 0.0))
+    s.point(add(mid, scale(side, -0.5 * size.y)), v2(0.0, 0.45))
+    s.point(add(at, scale(d, size.x)), v2(0.5, 1.0))
+    s.point(add(mid, scale(side, 0.5 * size.y)), v2(1.0, 0.45))
+    for i in 0..4 {
+        let lean: f32 = if i == 1 { 0.3 } else if i == 3 { -0.3 } else { 0.0 }
+        s.nrm[a.to_u64() + i] = norm(add(up, scale(side, lean)))
+        s.tint[a.to_u64() + i] = tint
+    }
+    s.face(a, a + 2, a + 1, mat)
+    s.face(a, a + 3, a + 2, mat)
+}
+priv fn flora_tuft(mut s: Solid, at: Vec3, d: Vec3, size: V2, count: u64, key: u64, mat: u32, tint: Vec3, seed: u32) {
+    let side = flora_side(d)
+    for i in 0..count {
+        let axis = flora_turn(side, d, num(i) * 2.39996 + chance(key, seed) * TAU)
+        let e = flora_turn(d, axis, deg(22.0 + 45.0 * chance(key + i + 1, seed)))
+        let a = s.point(add(at, scale(axis, -0.5 * size.y)), v2(0.0, 0.0))
+        s.point(add(at, scale(axis, 0.5 * size.y)), v2(1.0, 0.0))
+        s.point(add(at, scale(e, size.x * (0.8 + 0.4 * chance(key + i + 20, seed)))), v2(0.5, 1.0))
+        for q in 0..3 { s.nrm[a.to_u64() + q] = norm(cross(axis, e)); s.tint[a.to_u64() + q] = tint }
+        s.face(a, a + 1, a + 2, mat)
+    }
+}
+
+/// How each woody kind grows, or none for a word that is no such plant.
+fn flora_habit(kind: str) -> Option<Habit> {
+    match kind {
+        "birch" => .Some(Habit { ratio: 0.0095, power: 1.3, base: 0.26, wide: 0.23, crown: [0.62, 0.96, 1.0, 0.84, 0.56, 0.1], limbs: 30, twigs: 13,
+            twig: 0.42, down: [70.0, 48.0], later: [-33.0, -10.0], curve: [0.0, 16.0, 10.0], back: [0.0, 0.0, 0.0], vary: [26.0, 45.0, 60.0], up: [0.2, 0.15, -1.1], leaves: 32, leaf: v2(0.0125, 0.0095) })
+        "pine" => .Some(Habit { ratio: 0.016, power: 1.4, base: 0.3, wide: 0.2, crown: [0.72, 1.0, 0.92, 0.72, 0.45, 0.1], limbs: 40, twigs: 15,
+            twig: 0.34, down: [100.0, 52.0], later: [-46.0, -12.0], curve: [0.0, 18.0, -8.0], back: [0.0, -34.0, 0.0], vary: [14.0, 30.0, 30.0], up: [0.3, 0.1, 0.7], leaves: 10, leaf: v2(0.014, 0.0011), needles: true })
+        "willow" => .Some(Habit { ratio: 0.03, power: 1.1, base: 0.24, wide: 0.44, crown: [0.8, 1.0, 1.0, 0.92, 0.7, 0.3], limbs: 20, twigs: 20,
+            twig: 1.0, down: [52.0, 62.0], later: [-22.0, 10.0], curve: [0.0, 34.0, 0.0], back: [0.0, 0.0, 0.0], vary: [45.0, 50.0, 26.0], up: [0.2, 0.3, -5.0], leaves: 34, leaf: v2(0.02, 0.0042) })
+        "shrub" => .Some(Habit { stems: 7, spread: 38.0, ratio: 0.014, power: 1.1, base: 0.16, wide: 0.3, crown: [0.75, 1.0, 1.0, 0.9, 0.7, 0.35], limbs: 9, twigs: 7,
+            twig: 0.5, down: [52.0, 46.0], later: [-14.0, 0.0], curve: [-14.0, -10.0, 0.0], back: [0.0, 0.0, 0.0], vary: [40.0, 50.0, 50.0], up: [0.3, 0.5, 0.3], leaves: 18, leaf: v2(0.036, 0.021) })
+        _ => .None
+    }
+}
+
+priv fn flora_woody(kind: str, h: Habit, seed: u32, far: bool) -> Piece {
+    let p = new_piece(kind)
+    let bark = p.stuff(Stuff { name: "bark", rough: 0.9, color: match kind { "birch" => rgb(214.0, 208.0, 196.0), "pine" => rgb(134.0, 92.0, 66.0), "willow" => rgb(112.0, 98.0, 78.0), _ => rgb(96.0, 76.0, 58.0) } })
+    let twig = p.stuff(Stuff { name: "twigs", rough: 0.8, color: match kind { "birch" => rgb(92.0, 66.0, 54.0), "willow" => rgb(140.0, 132.0, 66.0), _ => rgb(98.0, 74.0, 50.0) } })
+    let leaf = p.stuff(Stuff { name: if h.needles { "needles" } else { "leaves" }, rough: 0.55, through: if h.needles { 0.1 } else { 0.28 },
+        color: match kind { "birch" => rgb(112.0, 142.0, 56.0), "pine" => rgb(62.0, 92.0, 58.0), "willow" => rgb(134.0, 152.0, 84.0), _ => rgb(82.0, 116.0, 50.0) } })
+    let stems = flora_stems(h, seed)
+    for i in 0..stems.len() {
+        let t = stems[i]
+        let r = most(t.radius, 0.0006)
+        if !(far && t.level == 2) {
+            let round: u64 = if far { 5 - t.level * 2 } else if t.level == 0 { 10 } else if t.level == 1 { 5 } else { 3 }
+            let flare: f32 = if t.level == 0 { 0.6 } else { 0.0 }
+            // a birch's scars need points to sit on
+            let line = if kind == "birch" && t.level == 0 && !far { curve(t.pts, 110) } else { t.pts.clone() }
+            p.solid.join(rod(line, round, t.level == 0, if t.level == 2 || (t.level == 1 && kind == "birch") { twig } else { bark }, { u => r * (flora_taper(u) + flare * (-u * 30.0).exp()) }), Put {})
+        }
+        // limbs and trunks carry leaves at their ends only
+        let from: f32 = if t.level == 2 { 0.08 } else { 0.86 }
+        let n = if t.level == 2 { h.leaves } else { h.leaves / 2 }
+        let phase = TAU * chance(i, seed + 3)
+        for j in 0..n {
+            if far && j % 4 != 0 { continue }
+            let k = i * 400 + j * 10
+            let (at, d) = flora_on(t.pts, mix(from, 1.0, (num(j) + chance(k, seed + 1)) / num(n)))
+            let shade = 0.78 + 0.44 * chance(k + 1, seed + 1)
+            let hue = v3(shade * (0.92 + 0.3 * chance(k + 2, seed + 1)), shade, shade * 0.95)
+            let big: f32 = if far { 1.85 } else { 1.0 }
+            if h.needles { flora_tuft(mut p.solid, at, d, v2(h.leaf.x * (if far { 1.25 } else { 1.0 }), h.leaf.y * (if far { 3.2 } else { 1.0 })), if far { 7 } else { 10 }, k + 3, leaf, hue, seed + 1); continue }
+            let axis = flora_turn(flora_side(d), d, phase + num(j) * 2.39996)
+            let go = norm(add(flora_turn(d, axis, deg(if kind == "willow" { 28.0 } else { 55.0 })), v3(0.0, 0.0, -0.25)))
+            flora_leaf(mut p.solid, at, go, 1.6 * (chance(k + 3, seed + 1) - 0.5), scale2(h.leaf, big * (0.75 + 0.5 * chance(k + 4, seed + 1))), leaf, hue)
+        }
+    }
+    if kind == "birch" {
+        // dark scars round a white trunk
+        for i in 0..p.solid.tri.len() { if p.solid.mat[i] == bark { for v in p.solid.tri[i] {
+            let q = p.solid.pos[v.to_u64()]
+            let scar = step(0.25, 0.5, noise(v3(q.x * 70.0, q.y * 70.0, q.z * 60.0), seed)) + step(0.12, 0.0, q.z)
+            p.solid.tint[v.to_u64()] = mix3(v3(1.0, 1.0, 1.0), v3(0.14, 0.12, 0.11), sat(scar))
+        } } }
+    }
+    p
+}
+priv fn scale2(a: V2, k: f32) -> V2 { v2(a.x * k, a.y * k) }
+
+priv fn flora_fern(seed: u32, far: bool) -> Piece {
+    let p = new_piece("fern")
+    let stalk = p.stuff(Stuff { name: "stalks", rough: 0.7, color: rgb(112.0, 104.0, 54.0) })
+    let leaf = p.stuff(Stuff { name: "fronds", rough: 0.55, through: 0.3, color: rgb(88.0, 132.0, 48.0) })
+    for i in 0..13 {
+        let k = i * 50
+        let way = num(i) * 2.39996 + 0.5 * chance(k, seed)
+        let big = 0.8 + 0.4 * chance(k + 1, seed)
+        let start = deg(8.0 + 1.9 * num(i))
+        let side = v3(-way.sin(), way.cos(), 0.0)
+        let pts: Vec<Vec3> = [v3(0.02 * way.cos(), 0.02 * way.sin(), 0.0)]
+        for j in 0..16 {
+            let t = (num(j) + 0.5) / 16.0
+            // straight at the foot, over at the tip
+            let a = start + deg(44.0 + 14.0 * chance(k + 2, seed)) * (0.25 + 2.2 * t * (1.0 - 0.45 * t)) * t
+            pts.push(add(pts[j], scale(v3(a.sin() * way.cos(), a.sin() * way.sin(), a.cos()), big / 16.0)))
+        }
+        p.solid.join(rod(pts, if far { 3 } else { 5 }, false, stalk, { u => 0.006 * big * (1.0 - 0.8 * u) }), Put {})
+        let pairs: u64 = if far { 13 } else { 26 }
+        for j in 0..pairs { for s in 0..2 {
+            let t = 0.16 + 0.84 * (num(j) + 0.5) / num(pairs)
+            let (at, d) = flora_on(pts, t)
+            let out = scale(side, if s == 0 { 1.0 } else { -1.0 })
+            let long = big * 0.24 * powf(sat((1.03 - t) / 0.72), 0.8) * step(0.06, 0.34, t)
+            let go = norm(add(add(out, scale(d, 0.42)), v3(0.0, 0.0, -0.22)))
+            let shade = 0.82 + 0.3 * chance(k * 40 + j * 2 + s, seed + 2)
+            let wide = big * 0.84 / num(pairs) * 0.95
+            flora_frill(mut p.solid, at, go, d, v2(long, wide), if far { 1 } else { 7 }, leaf, v3(shade * (1.0 + 0.15 * t), shade, shade))
+        } }
+    }
+    p
+}
+/// One leaflet of a frond, itself toothed: `teeth` small leaves along each edge, or one plain blade.
+priv fn flora_frill(mut s: Solid, at: Vec3, d: Vec3, run: Vec3, size: V2, teeth: u64, mat: u32, tint: Vec3) {
+    if teeth < 2 { flora_leaf(mut s, at, d, 0.0, size, mat, tint); return }
+    let side = norm(sub(run, scale(d, dot(run, d))))
+    let up = norm(cross(side, d))
+    for j in 0..teeth {
+        let t = num(j) / num(teeth)
+        let w = size.y * 0.62 * (1.0 - 0.8 * t)
+        let foot = add(at, scale(d, size.x * t))
+        let next = add(at, scale(d, size.x * (t + 1.0 / num(teeth))))
+        let a = s.point(foot, v2(0.5, t))
+        s.point(next, v2(0.5, t))
+        s.point(add(next, scale(side, w)), v2(1.0, t))
+        s.point(add(next, scale(side, -w)), v2(0.0, t))
+        for i in 0..4 { s.nrm[a.to_u64() + i] = norm(add(up, scale(side, if i == 2 { 0.25 } else if i == 3 { -0.25 } else { 0.0 }))); s.tint[a.to_u64() + i] = tint }
+        s.face(a, a + 1, a + 2, mat)
+        s.face(a, a + 3, a + 1, mat)
+    }
+}
+
+priv fn flora_reeds(seed: u32, far: bool) -> Piece {
+    let p = new_piece("reeds")
+    let green = p.stuff(Stuff { name: "reeds", rough: 0.5, through: 0.25, color: rgb(112.0, 134.0, 66.0) })
+    let brown = p.stuff(Stuff { name: "heads", rough: 0.95, color: rgb(92.0, 56.0, 32.0) })
+    for i in 0..26 {
+        let k = i * 60
+        let way = num(i) * 2.39996
+        let out = 0.17 * (num(i) / 26.0).sqrt()
+        let at = v3(out * way.cos(), out * way.sin(), 0.0)
+        let tall = 0.72 + 0.28 * chance(k, seed)
+        let lean = deg(7.0 * chance(k + 1, seed))
+        let turn = TAU * chance(k + 2, seed)
+        let d = v3(lean.sin() * turn.cos(), lean.sin() * turn.sin(), lean.cos())
+        let top = add(at, scale(d, tall))
+        if i % 5 < 3 {
+            p.solid.join(rod([at, top], if far { 3 } else { 5 }, false, green, { u => 0.0035 * (1.0 - 0.6 * u) }), Put {})
+            let low = add(at, scale(d, tall - 0.2))
+            let high = add(at, scale(d, tall - 0.07))
+            p.solid.join(rod([low, mix3(low, high, 0.06), mix3(low, high, 0.94), high], if far { 5 } else { 8 }, true, brown, { u => if u < 0.1 || u > 0.9 { 0.005 } else { 0.0105 } }), Put {})
+        }
+        let n: u64 = if far { 2 } else { 5 }
+        for j in 0..n {
+            let q = k + 10 + j * 5
+            let shade = 0.75 + 0.5 * chance(q, seed)
+            meadow_blade(mut p.solid, at, TAU * chance(q + 1, seed), 0.05 + 0.15 * chance(q + 2, seed), 0.15 + 0.9 * chance(q + 3, seed) * chance(q + 4, seed), tall * (0.7 + 0.3 * chance(q + 2, seed)),
+                if far { 0.022 } else { 0.014 }, v2(0.0, 0.0), if far { 3 } else { 7 }, green, v3(shade, shade, shade * 0.9))
+        }
+    }
+    p
+}
+
+/// birch, pine, willow, shrub, fern or reeds, standing at the origin, `height` metres tall.
+pub fn flora_piece(kind: str, seed: u32, height: f32, far: bool) -> Option<Piece> {
+    let p = if flora_habit(kind) is .Some(h) { flora_woody(kind, h, seed, far) } else if kind == "fern" { flora_fern(seed, far) } else if kind == "reeds" { flora_reeds(seed, far) } else { return .None }
+    let top: f32 = 0.0
+    for q in p.solid.pos { top = most(top, q.z) }
+    for i in 0..p.solid.pos.len() { p.solid.pos[i] = scale(p.solid.pos[i], height / top) }
+    .Some(p)
+}
+
+pub fn flora_cli(a: [str]) -> str needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let usage = "plant birch|pine|willow|shrub|fern|reeds out.pm height seed [near|far]"
+    if (a.len() != 5 && a.len() != 6) || !a[2].ends_with(".pm") || (a.len() == 6 && a[5] != "near" && a[5] != "far") { fail Err { msg: usage } }
+    let height = outdoor_number(a[3])?
+    if !(height > 0.0 && height <= 1000.0) { fail Err { msg: "plant height must be positive and at most 1000 metres" } }
+    let .Some(p) = flora_piece(a[1], outdoor_seed(a[4])?, height, a.len() == 6 && a[5] == "far") else { fail Err { msg: usage } }
+    p.name = stem_of(a[2])
+    save_piece(a[2], p)?
+    "${p.solid.tri.len()} triangles"
+}

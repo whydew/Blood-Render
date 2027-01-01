@@ -25,7 +25,7 @@ mkdir -p example/out && bash build.sh example/corner.blood example/out   # the e
 
 ## Steps
 
-1. **Camera.** The `view` line needs the lens: position, `right`, `up`, `ahead`, and `f` in pixels of the photograph. This tool does not solve it. Get it from known lines and sizes with any solver, and check `pixels` of a few known points against the photograph before you model.
+1. **Camera.** Use `solve` with two line pairs and a known span for a centred two-point perspective view. Check `pixels` of withheld corners before modelling. The [shared scene guide](../../blood_render/SCENES.md) also covers `kit`, `boolean`, `collision` and staging posed animals and people with `stage`.
 2. **Scene.** One `piece` line for each piece, also those not made yet: missing ones are named and left out. Lamps and `tone` go in a file of their own, joined with `use light.txt`. All words: top of [engine/scene.blood](engine/scene.blood).
 3. **Measure, don't guess.** `metres scene.txt <view> 232,403 312,352 z=0.02 own=<piece>` turns pixels of the photograph into metres in that piece's own axes, on a plane you know. Without a plane it says what of the model stands there.
 4. **Shapes.** Start from [engine/demo.blood](engine/demo.blood) or the example. The first line is `namespace place.<file name>`, and kit names want `place.` in front. Read the `pub fn` lines of `shape.blood`, `relief.blood` and `vec.blood`. Build and run: `bash build.sh my_piece.blood <its arguments>`. See one piece alone: `look my.pm out.png`.
@@ -58,9 +58,9 @@ bash build.sh example/stones.blood example/out/stones.pm example/out/viewer.pm
 5. **Aim:** turn the table to the lens first (`seat` with `out` towards it) and check that the pattern is even. Only then tip the stone. A wider card gives more black, no card gives flat grey.
 6. **Too dark or see-through:** quartz and glass (index under 1.6) bend less and leak: make the stone about a tenth deeper with `Put` `size`. Facets of your own under the girdle need about 40 to 43 degrees at the bottom. If only the colour is too dark, raise `deep` in `gem`.
 
-Any closed shape can be solid glass: set `glass` to its refractive index (water 1.33, glass 1.5) and `color` to what 5 mm let through. 1 is still a thin pane. The stone must be closed, with its faces outward; don't let it share a face with another stone.
+A stone is ordinary solid glass, the `open` of its stuff: `Open { clear: 1.0, ior, clear_color, clear_depth, abbe }` in [engine/openpbr.blood](engine/openpbr.blood), for any closed shape (water 1.33, glass 1.5). `glass` is for thin panes. The stone must be closed, with its faces outward; don't let it share a face with another stone.
 
-Fire, the colours a stone splits light into, is there for every solid stone and needs no setting. It shows best from a small lamp, and needs more `looks` than the rest.
+Fire, the colours a stone splits light into, comes from `abbe`, which `gem` sets to 33. It shows best from a small lamp, and needs more `looks` than the rest.
 
 Not there: stars and silk inside a stone, frosted stones. In glb and Unreal a stone is still a thin tinted pane.
 

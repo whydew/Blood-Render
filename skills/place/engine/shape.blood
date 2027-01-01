@@ -14,14 +14,19 @@ pub struct Stuff {
     pub coat_rough: f32 = 0.1
     pub sheen: f32 = 0.0                    // cloth: pale at grazing angles
     pub through: f32 = 0.0                  // share of the scattered light that goes out at the back: leaves, thin cloth
-    pub glass: f32 = 0.0                    // 1: a thin pane, `color` is its tint. Over 1: a solid stone, this its refractive index, `color` what 5 mm let through (gems.blood)
+    pub glass: f32 = 0.0                    // 1: a thin pane, `color` is its tint
     pub emit: Vec3 = v3(0.0, 0.0, 0.0)      // light it gives, times the picture
     pub picture: str = ""                   // colour, jpg or png, full path
     pub bump: str = ""                      // normal map, OpenGL form (green up)
     pub bump_much: f32 = 1.0
     pub rough_picture: str = ""             // grey; its red channel times `rough`
+    pub metal_picture: str = ""             // grey; its red channel times `metal`
     pub tile: V2 = v2(1.0, 1.0)             // metres one picture covers, across and up. v2(1,1) with uv 0..1 for a picture used once
+    pub open: Option<Open> = .None          // the OpenPBR surface: tinted edges and varnish, fuzz, solid glass (openpbr.blood)
 }
+
+/// A pane, or solid glass: where light can't be bent it is shown as a thin tinted pane.
+pub fn Stuff.seen_through(s: Stuff) -> bool { s.glass > 0.0 || (if s.open is .Some(o) { o.clear > 0.0 } else { false }) }
 
 /// Triangles with a normal, a uv and a tint (colour factor) at each corner point.
 pub struct Solid {

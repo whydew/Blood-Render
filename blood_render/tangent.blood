@@ -1,0 +1,88 @@
+// MikkTSpace (https://github.com/mmikk/MikkTSpace, mikktspace.c).
+// Altered Blood implementation for indexed triangles. Vertices are already
+// split by normal and UV. Groups use source index and UV orientation only,
+// without spatial welding, quad processing or degenerate neighbour searches.
+// Copyright (C) 2011 by Morten S. Mikkelsen
+// This software is provided 'as-is', without any express or implied
+// warranty. In no event will the authors be held liable for any damages
+// arising from the use of this software.
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+namespace blood_render
+
+priv fn tangent_plane(d: Vec3, n: Vec3) -> Vec3 {
+    v_sub(d, v_scale(n, v_dot(n, d)))
+}
+
+// glTF stores 1-v. Thus positive source area corresponds to w = -1.
+priv fn tangent_side(m: Mesh, t: Tri) -> u64 {
+    let a = m.uv[t.a.to_u64()]
+    let b = m.uv[t.b.to_u64()]
+    let c = m.uv[t.c.to_u64()]
+    if (b.0 - a.0) * (c.1 - a.1) > (b.1 - a.1) * (c.0 - a.0) { 1 } else { 0 }
+}
+
+priv fn add_corner(mut sums: Vec<Vec3>, m: Mesh, i: u64, j: u64, k: u64, side: u64, du: Vec3) {
+    let n = v_norm(m.nrm[i])
+    let u = tangent_plane(du, n)
+    let a = tangent_plane(v_sub(m.pos[j], m.pos[i]), n)
+    let b = tangent_plane(v_sub(m.pos[k], m.pos[i]), n)
+    if v_len(u) < 1e-8 || v_len(a) < 1e-8 || v_len(b) < 1e-8 { return }
+    let angle = std.f32.acos(std.f32.max(-1.0, std.f32.min(1.0, v_dot(v_norm(a), v_norm(b)))))
+    let at = 2 * i + side
+    sums[at] = v_add(sums[at], v_scale(v_norm(u), angle))
+}
+
+priv fn tangent_face(mut sums: Vec<Vec3>, m: Mesh, t: Tri, side: u64) {
+    let a = t.a.to_u64()
+    let b = t.b.to_u64()
+    let c = t.c.to_u64()
+    let dv1 = m.uv[b].1 - m.uv[a].1
+    let dv2 = m.uv[c].1 - m.uv[a].1
+    if (m.uv[b].0 - m.uv[a].0) * dv2 == (m.uv[c].0 - m.uv[a].0) * dv1 { return }
+    let du = v_scale(v_sub(v_scale(v_sub(m.pos[b], m.pos[a]), dv2), v_scale(v_sub(m.pos[c], m.pos[a]), dv1)), if side == 1 { 1.0 } else { -1.0 })
+    add_corner(mut sums, m, a, b, c, side, du)
+    add_corner(mut sums, m, b, c, a, side, du)
+    add_corner(mut sums, m, c, a, b, side, du)
+}
+
+priv fn tangent_dir(sum: Vec3, n: Vec3) -> Vec3 {
+    if v_len(sum) < 1e-8 { across(v_norm(n)).0 } else { v_norm(sum) }
+}
+
+test "mirrored tangent corners retain both signs after flipping v" {
+    let n = v3(0.0, 0.0, 1.0)
+    let a = Tri { a: 0, b: 1, c: 2, mat: 0 }
+    let b = Tri { a: 0, b: 2, c: 3, mat: 0 }
+    let m = Mesh { pos: [v3(0.0,0.0,0.0), v3(1.0,0.0,0.0), v3(0.0,1.0,0.0), v3(-1.0,0.0,0.0)], nrm: [n,n,n,n], uv: [(0.0,0.0),(1.0,0.0),(0.0,1.0),(1.0,0.0)], tris: [a,b] }
+    let sums: Vec<Vec3> = Vec.filled(8, v3(0.0,0.0,0.0))
+    for t in m.tris { tangent_face(mut sums, m, t, tangent_side(m,t)) }
+    assert tangent_side(m,a) == 1 && tangent_side(m,b) == 0
+    assert tangent_dir(sums[1],n).x > 0.999 && tangent_dir(sums[0],n).x < -0.999
+    assert v_dot(tangent_dir(sums[2],n),n).abs() < 1e-5
+
+    let rig = Rig { names: ["base","tip"], bones: [Bone { parent: -1, rest: n }, Bone { parent: 0, rest: n }], held: Vec.filled(4, held_by(1, 1.0, 0, 0.0)) }
+    let mats: Vec<GltfMaterial> = [GltfMaterial { name: "test", r: 1.0, g: 1.0, b: 1.0, rough: 0.5, color: "", normal: "n.png", metal: false, cut: false }]
+    let morphs: Vec<Morph> = [Morph { name: "lift", at: [0], by: [n] }]
+    provide { std.sys.Host } {
+        let dir = "test_run/mirrored"
+        std.sys.Fs.make_dir_all(dir)?
+        write_gltf_with(std.path.join(dir, "a.gltf"), "a.bin", std.path.join(dir, "a.bin"), "a", mats, m, rig, morphs, [])?
+        let bytes = std.sys.Fs.read(std.path.join(dir, "a.bin"))?
+        // Two bind matrices, six positions and normals, then six VEC4 tangents.
+        let t: u64 = 128 + 6 * 24
+        assert read_f32_le(bytes, t + 12) == 1.0 && read_f32_le(bytes, t + 28) == -1.0
+        let joints = t + 6 * (16 + 8)
+        assert bytes[ joints ] == 1 && bytes[joints + 4] == 1
+        let delta = joints + 6 * (4 + 16) + 6 * 4
+        assert read_f32_le(bytes, delta + 4) == 1.0 && read_f32_le(bytes, delta + 16) == 1.0
+    }
+}

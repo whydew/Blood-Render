@@ -468,6 +468,8 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
         }
     }
     for l in sc.lamps { if l.view == "all" || l.view == v.name { w.lamps.push(l.lamp) } }
+    w.day = v.day
+    w.air = make_air(v.day, v.lens.at.z)
     w.sky = v.sky
     w.back = v.back
     if jobs.len() == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }
@@ -559,6 +561,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
             if s.picture != "" && !known.contains(s.picture) { let k = pic_paths.len().to_u32(); known.insert(s.picture.clone(), k); pic_paths.push(s.picture.clone()) }
             if s.bump != "" && !known.contains(s.bump) { let k = pic_paths.len().to_u32(); known.insert(s.bump.clone(), k); pic_paths.push(s.bump.clone()) }
             if s.rough_picture != "" && !known.contains(s.rough_picture) { let k = pic_paths.len().to_u32(); known.insert(s.rough_picture.clone(), k); pic_paths.push(s.rough_picture.clone()) }
+            if s.metal_picture != "" && !known.contains(s.metal_picture) { let k = pic_paths.len().to_u32(); known.insert(s.metal_picture.clone(), k); pic_paths.push(s.metal_picture.clone()) }
         }
     }
     if pic_paths.len() > 0 {
@@ -621,8 +624,10 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
             let pic = if s.picture == "" { NO } else { known.lookup(s.picture) ?? NO }
             let bump = if s.bump == "" { NO } else { known.lookup(s.bump) ?? NO }
             let rpic = if s.rough_picture == "" { NO } else { known.lookup(s.rough_picture) ?? NO }
+            let mpic = if s.metal_picture == "" { NO } else { known.lookup(s.metal_picture) ?? NO }
             w.names.push("${who[i]}/${s.name}")
-            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic })
+            let open = w.open_in(s)
+            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
         }
         let pos_base = w.pos.len().to_u32()
         let tri_base = w.tri.len().to_u32()
@@ -644,6 +649,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     }
     pieces.clear()
     w.walls = build_grafted_walls(w.pos.view_of(), w.tri.view_of(), move bvhs, tri_bases.view_of(), total_tri)
+    if w.opens.len() > 0 { w.gives = open_table(); w.hues = hues_for(w.opens) }
     w
 }
 
