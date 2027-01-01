@@ -13,9 +13,11 @@ priv fn get_v3(d: [u8], at: u64) -> Vec3 { v3(get_f32(d, at), get_f32(d, at + 4)
 
 fn show3(v: Vec3) -> str { "${v.x},${v.y},${v.z}" }
 
-/// One line a stuff: name|color|rough|metal|spec|coat|coat_rough|sheen|through|glass|emit|bump_much|tile|picture|bump|rough_picture, and |open|metal_picture only where a stuff has them
+/// One line a stuff: name|color|rough|metal|spec|coat|coat_rough|sheen|through|glass|emit|bump_much|tile|picture|bump|rough_picture, then |open|metal_picture|flake as far as a stuff has them
 priv fn stuff_line(s: Stuff) -> str {
-    "${s.name}|${show3(s.color)}|${s.rough}|${s.metal}|${s.spec}|${s.coat}|${s.coat_rough}|${s.sheen}|${s.through}|${s.glass}|${show3(s.emit)}|${s.bump_much}|${s.tile.x},${s.tile.y}|${s.picture}|${s.bump}|${s.rough_picture}${if s.open is .Some(o) { "|${open_line(o)}" } else if s.metal_picture != "" { "|" } else { "" }}${if s.metal_picture != "" { "|${s.metal_picture}" } else { "" }}"
+    let open = if s.open is .Some(o) { open_line(o) } else { "" }
+    let more = if s.flake > 0.0 { "|$open|${s.metal_picture}|${s.flake}" } else if s.metal_picture != "" { "|$open|${s.metal_picture}" } else if open != "" { "|$open" } else { "" }
+    "${s.name}|${show3(s.color)}|${s.rough}|${s.metal}|${s.spec}|${s.coat}|${s.coat_rough}|${s.sheen}|${s.through}|${s.glass}|${show3(s.emit)}|${s.bump_much}|${s.tile.x},${s.tile.y}|${s.picture}|${s.bump}|${s.rough_picture}$more"
 }
 pub fn f_of(s: str) -> f32 { (std.num.parse_f64(s.trim()) ?? 0.0).to_f32() }
 pub fn v3_of(s: str) -> Vec3 {
@@ -85,7 +87,7 @@ fn unpack_piece(d: [u8], path: str) -> Piece fails { Err } {
         let q = lines[i].split("|")
         if q.len() < 16 { fail Err { msg: "bad stuff line in $path" } }
         let t = q[12].split(",")
-        p.stuffs.push(Stuff { name: q[0].clone(), color: v3_of(q[1]), rough: f_of(q[2]), metal: f_of(q[3]), spec: f_of(q[4]), coat: f_of(q[5]), coat_rough: f_of(q[6]), sheen: f_of(q[7]), through: f_of(q[8]), glass: f_of(q[9]), emit: v3_of(q[10]), bump_much: f_of(q[11]), tile: v2(f_of(t[0]), f_of(t[1])), picture: q[13].clone(), bump: q[14].clone(), rough_picture: q[15].clone(), open: if q.len() > 16 { open_of(q[16]) } else { .None }, metal_picture: if q.len() > 17 { q[17].clone() } else { "" } })
+        p.stuffs.push(Stuff { name: q[0].clone(), color: v3_of(q[1]), rough: f_of(q[2]), metal: f_of(q[3]), spec: f_of(q[4]), coat: f_of(q[5]), coat_rough: f_of(q[6]), sheen: f_of(q[7]), through: f_of(q[8]), glass: f_of(q[9]), emit: v3_of(q[10]), bump_much: f_of(q[11]), tile: v2(f_of(t[0]), f_of(t[1])), picture: q[13].clone(), bump: q[14].clone(), rough_picture: q[15].clone(), open: if q.len() > 16 { open_of(q[16]) } else { .None }, metal_picture: if q.len() > 17 { q[17].clone() } else { "" }, flake: if q.len() > 18 { sat(f_of(q[18])) } else { 0.0 } })
     }
     let at = 16 + h
     for i in 0..n { p.solid.pos.push(get_v3(d, at + i * 12)) }

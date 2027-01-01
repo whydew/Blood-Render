@@ -1,0 +1,770 @@
+namespace place.extras
+
+// Bolt-on parts that make cars differ. Every part has the car's own directions: x forwards, y left, z up; where its origin is stands above it.
+// Most parts are a `loft`: closed rings in a row, capped. `bend` rounds the corners of a line, `slab` is a plate with soft edges.
+//   extras.exe <folder> [names]     writes one test piece each and studio.txt with a view of each (and <name>_close)
+
+pub struct ExtraStuffs { pub paint: u32, pub black: u32, pub gloss: u32, pub metal: u32, pub lens: u32, pub glow: u32, pub red: u32, pub cloth: u32 }
+
+fn xy(x: f32, y: f32) -> place.V2 { place.v2(x, y) }
+fn xyz(x: f32, y: f32, z: f32) -> place.Vec3 { place.v3(x, y, z) }
+fn at(x: f32, y: f32, z: f32) -> place.Put { place.Put { at: xyz(x, y, z) } }
+fn put(p: place.Vec3, turn: place.Vec3) -> place.Put { place.Put { at: p, turn } }
+fn signed(x: f32, n: f32) -> f32 { if x < 0.0 { -place.powf(-x, n) } else { place.powf(x, n) } }
+
+// turns for a part drawn flat (x right, y up, z towards you) or standing on z
+const SIDE: place.Vec3 = place.Vec3 { x: 90.0, y: 0.0, z: 0.0 }        // drawn x, z; thick along y
+const CROSS: place.Vec3 = place.Vec3 { x: 90.0, y: 0.0, z: 90.0 }      // drawn y, z; thick along x, face to +x
+const AHEAD: place.Vec3 = place.Vec3 { x: 0.0, y: 90.0, z: 0.0 }       // axis to +x
+const BACK: place.Vec3 = place.Vec3 { x: 0.0, y: -90.0, z: 0.0 }       // axis to -x
+const LEFT: place.Vec3 = place.Vec3 { x: -90.0, y: 0.0, z: 0.0 }       // axis to +y
+const RIGHT: place.Vec3 = place.Vec3 { x: 90.0, y: 0.0, z: 0.0 }       // axis to -y
+
+// ---------- tools
+
+fn seal(mut s: place.Solid) {
+    let sum: f32 = 0.0
+    let o = s.pos[0]
+    for t in s.tri { sum += place.dot(place.sub(s.pos[t[0].to_u64()], o), place.cross(place.sub(s.pos[t[1].to_u64()], o), place.sub(s.pos[t[2].to_u64()], o))) }
+    if sum < 0.0 { s.turn_out() }
+}
+fn middle(p: [place.Vec3]) -> place.Vec3 { let c = xyz(0.0, 0.0, 0.0); for q in p { c = place.add(c, q) }; place.scale(c, 1.0 / place.num(p.len())) }
+/// Which way a closed line looks.
+fn facing(p: [place.Vec3]) -> place.Vec3 {
+    let n = xyz(0.0, 0.0, 0.0)
+    for i in 1..(p.len() - 1) { n = place.add(n, place.cross(place.sub(p[i], p[0]), place.sub(p[i + 1], p[0]))) }
+    place.norm(n)
+}
+/// A closed line made smaller by `d` all round.
+fn inset(p: [place.Vec3], d: f32) -> Vec<place.Vec3> {
+    let n = facing(p)
+    let m = p.len()
+    let out: Vec<place.Vec3> = []
+    for i in 0..m { out.push(place.add(p[i], place.scale(place.norm(place.cross(n, place.sub(p[(i + 1) % m], p[(i + m - 1) % m]))), d))) }
+    out
+}
+/// Rings beyond both ends of a row, each smaller: the ends come out round by `e`.
+fn round_ends(rings: [Vec<place.Vec3>], e: f32) -> Vec<Vec<place.Vec3>> {
+    let n = rings.len()
+    let out: Vec<Vec<place.Vec3>> = []
+    for k in 0..4 { out.push(beyond(rings[0], rings[1], e, 3 - k)) }
+    for i in 1..(n - 1) { out.push(rings[i].clone()) }
+    for k in 0..4 { out.push(beyond(rings[n - 1], rings[n - 2], e, k)) }
+    out
+}
+fn beyond(r: [place.Vec3], next: [place.Vec3], e: f32, k: u64) -> Vec<place.Vec3> {
+    let a = place.num(k) / 3.0 * place.PI * 0.5
+    let d = place.scale(place.norm(place.sub(middle(r), middle(next))), e * a.sin())
+    let out: Vec<place.Vec3> = []
+    for q in inset(r, e * (1.0 - a.cos())) { out.push(place.add(q, d)) }
+    out
+}
+/// Closed rings of equal length in a row, both ends capped. `which(ring, point)` is the stuff of the face behind that point.
+fn loft(rings: [Vec<place.Vec3>], which: (u64, u64) -> u32) -> place.Solid {
+    let s = place.new_solid()
+    let m = rings[0].len()
+    let n = rings.len()
+    let far: f32 = 0.0
+    for i in 0..n {
+        if i > 0 { far += place.length(place.sub(rings[i][m / 4], rings[i - 1][m / 4])) }
+        let round: f32 = 0.0
+        for j in 0..(m + 1) {
+            if j > 0 { round += place.length(place.sub(rings[i][j % m], rings[i][j - 1])) }
+            s.point(rings[i][j % m], xy(round, far))
+        }
+    }
+    let w = (m + 1).to_u32()
+    for i in 0..(n - 1) { for j in 0..m {
+        let a = i.to_u32() * w + j.to_u32()
+        s.quad(a, a + w, a + w + 1, a + 1, which(i, j))
+    } }
+    for end in 0..2 {
+        let i: u64 = if end == 0 { 0 } else { n - 1 }
+        let f = facing(rings[i])
+        let u = place.norm(place.cross(f, if f.z.abs() > 0.7 { xyz(1.0, 0.0, 0.0) } else { xyz(0.0, 0.0, 1.0) }))
+        let v = place.cross(f, u)
+        let flat: Vec<place.V2> = []
+        for q in rings[i] { let d = place.sub(q, rings[i][0]); flat.push(xy(place.dot(d, u), place.dot(d, v))) }
+        let b = i.to_u32() * w
+        let k = which(if end == 0 { 0 } else { n - 2 }, 0)
+        let fill = place.fill_outline(flat)
+        if fill.len() + 2 < m {
+            // a line that touches itself: a fan about its middle
+            let c = s.point(middle(rings[i]), xy(0.0, 0.0))
+            for j in 0..m.to_u32() { if end == 0 { s.face(c, b + j, b + j + 1, k) } else { s.face(c, b + j + 1, b + j, k) } }
+            continue
+        }
+        for t in fill { if end == 0 { s.face(b + t[0], b + t[1], b + t[2], k) } else { s.face(b + t[0], b + t[2], b + t[1], k) } }
+    }
+    s.smooth(40.0)
+    seal(mut s)
+    s
+}
+/// A line whose corners are arcs of radius `r` (less where the sides are short), `n` steps each.
+fn bend(p: [place.Vec3], r: f32, closed: bool, n: u64) -> Vec<place.Vec3> {
+    let m = p.len()
+    let out: Vec<place.Vec3> = []
+    for i in 0..m {
+        if !closed && (i == 0 || i == m - 1) { out.push(p[i]); continue }
+        let e1 = place.sub(p[i], p[(i + m - 1) % m])
+        let e2 = place.sub(p[(i + 1) % m], p[i])
+        let d1 = place.norm(e1)
+        let d2 = place.norm(e2)
+        let room = 0.49 * place.least(place.length(e1), place.length(e2))
+        let turn = place.atan2f(place.length(place.cross(d1, d2)), place.dot(d1, d2))
+        if turn < 0.02 {
+            let t = place.least(r * 0.3, room)
+            for k in 0..(n + 1) { out.push(place.add(p[i], place.scale(d1, t * (2.0 * place.num(k) / place.num(n) - 1.0)))) }
+            continue
+        }
+        let tan = (turn * 0.5).sin() / (turn * 0.5).cos()
+        let t = place.least(r * tan, room)
+        let q = t / tan
+        let side = place.norm(place.sub(d2, place.scale(d1, place.dot(d1, d2))))
+        let from = place.sub(p[i], place.scale(d1, t))
+        for k in 0..(n + 1) { let a = turn * place.num(k) / place.num(n); out.push(place.add(from, place.add(place.scale(side, q * (1.0 - a.cos())), place.scale(d1, q * a.sin())))) }
+    }
+    out
+}
+fn up_to(p: [place.V2], z: f32) -> Vec<place.Vec3> { let o: Vec<place.Vec3> = []; for q in p { o.push(xyz(q.x, q.y, z)) }; o }
+/// A plate drawn in x, y: corners round by `r`, `thick` along z about 0, edges round by `e`.
+fn slab(p: [place.V2], r: f32, thick: f32, e: f32, mat: u32) -> place.Solid {
+    let h = thick * 0.5 - e
+    loft(round_ends([bend(up_to(p, -h), r, true, 6), bend(up_to(p, h), r, true, 6)], e), { _, _ => mat })
+}
+fn rect(hx: f32, hy: f32) -> [place.V2; 4] { [xy(-hx, -hy), xy(hx, -hy), xy(hx, hy), xy(-hx, hy)] }
+/// A foot or housing standing on z: at each height (x) its half sizes along x (y) and y (z).
+fn tower(steps: [place.Vec3], r: f32, mat: u32) -> place.Solid {
+    let rings: Vec<Vec<place.Vec3>> = []
+    for q in steps { rings.push(bend(up_to(rect(q.y, q.z), q.x), r, true, 5)) }
+    loft(round_ends(rings, 0.002), { _, _ => mat })
+}
+/// A bent pipe of radius `r`, its ends a little round.
+fn tube(p: [place.Vec3], r: f32, turn: f32, around: u64, mat: u32) -> place.Solid {
+    let way = bend(p, turn, false, 14)
+    let n = way.len()
+    let e = place.least(r * 0.3, 0.004)
+    let a = place.norm(place.sub(way[1], way[0]))
+    let b = place.norm(place.sub(way[n - 2], way[n - 1]))
+    let line: Vec<place.Vec3> = [way[0], place.add(way[0], place.scale(a, e * 0.3)), place.add(way[0], place.scale(a, e))]
+    for i in 1..(n - 1) { line.push(way[i]) }
+    for k in [e, e * 0.3, 0.0f32] { line.push(place.add(way[n - 1], place.scale(b, k))) }
+    let last = place.num(line.len() - 1)
+    let s = place.rod(line, around, true, mat, { t =>
+        let k = place.least(t, 1.0 - t) * last
+        if k < 0.5 { r - e } else if k < 1.5 { r - e * 0.3 } else { r }
+    })
+    seal(mut s)
+    s
+}
+/// The weld where a pipe of radius `b` along y ends on an upright pipe of radius `r` at the origin, on its +y side.
+fn weld(r: f32, b: f32, mat: u32) -> place.Solid {
+    let p: Vec<place.Vec3> = []
+    for k in 0..51 { let a = place.num(k) / 48.0 * place.TAU; let x = b * 1.03 * a.cos(); p.push(xyz(x, (place.most(0.0, r * r - x * x)).sqrt() + 0.0005, b * 1.03 * a.sin())) }
+    place.rod(p, 8, true, mat, { _ => r * 0.10 })
+}
+/// A socket head bolt with a washer on z = 0; `r` the radius of its head.
+fn bolt(r: f32, m: ExtraStuffs) -> place.Solid {
+    let rows: [(f32, f32); 11] = [(1.55, -0.10), (1.55, 0.14), (1.47, 0.22), (1.0, 0.22), (1.0, 0.80), (0.95, 0.95), (0.84, 1.0), (0.56, 1.0), (0.52, 0.95), (0.52, 0.45), (0.003, 0.40)]
+    let s = place.net(36, 11, true, m.metal, { u, v =>
+        let k = (v * 10.0 + 0.5).to_u64()
+        let a = u * 6.0
+        let w = (a - a.floor() - 0.5) * place.TAU / 6.0
+        let q = rows[k].0 * r * (if k > 6 { 0.93 / w.cos() } else { 1.0 })
+        xyz(q * (u * place.TAU).cos(), q * (u * place.TAU).sin(), rows[k].1 * r)
+    })
+    s.smooth(35.0)
+    s
+}
+/// A wing section: (0, 0) its nose, (1, 0) its tail, arched upwards by `arch`.
+fn aerofoil(n: u64, thick: f32, arch: f32, tail: f32) -> Vec<place.V2> {
+    let out: Vec<place.V2> = []
+    for k in 0..(2 * n + 1) {
+        let a = place.num(k) / place.num(n) * place.PI
+        let x = (1.0 + a.cos()) * 0.5
+        let t = 5.0 * thick * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1036 * x * x * x * x) + tail * x
+        let c = if x < 0.4 { arch / 0.16 * (0.8 * x - x * x) } else { arch / 0.36 * (0.2 + 0.8 * x - x * x) }
+        out.push(xy(x, c + (if k <= n { t } else { -t })))
+    }
+    out.push(xy(1.0 + tail * 0.8, 0.0))
+    out
+}
+
+// ---------- spoilers
+
+/// 1. Boot-lid lip. Origin: middle of its foot; it rises towards -x. `foot`: its line on the lid from the centre (y = 0) to the left end (y > 0), mirrored
+/// to the right; with fewer than two points a gentle curve of `width` is used.
+pub fn lip(width: f32, foot: [place.Vec3], m: ExtraStuffs) -> place.Solid {
+    let half: Vec<place.Vec3> = []
+    if foot.len() > 1 { for p in foot { half.push(p) } } else { for k in 0..9 { let t = place.num(k) / 8.0; half.push(xyz(0.045 * t * t + 0.03 * t * t * t * t, width * 0.5 * t, -0.012 * t * t)) } }
+    let all: Vec<place.Vec3> = []
+    for k in 0..half.len() { let p = half[half.len() - 1 - k]; if p.y > 0.002 { all.push(xyz(p.x, -p.y, p.z)) } }
+    all.push(xyz(half[0].x, 0.0, half[0].z))
+    for p in half { if p.y > 0.002 { all.push(p) } }
+    let line = place.curve(all, 121)
+    let rings: Vec<Vec<place.Vec3>> = []
+    for i in 0..121 {
+        let d = place.sub(line[std.num.min(i + 1, 120)], line[if i > 0 { i - 1 } else { 0 }])
+        let out = place.norm(xyz(d.y, -d.x, 0.0))
+        let t = (place.num(i) / 60.0 - 1.0).abs()
+        let k = 1.0 - 1.10 * place.step(0.55, 1.0, t)
+        let w = 1.0 - 0.72 * place.powf(place.sat((t - 0.72) / 0.28), 2.5)
+        let flat = [xy(0.052 * w, -0.012), xy(0.052 * w, 0.0012), xy(0.020 * w, 0.0045 + 0.005 * k), xy(-0.006 * w, 0.0065 + 0.0145 * k), xy(-0.034 * w, 0.0085 + 0.030 * k), xy(-0.037 * w, 0.005 + 0.028 * k), xy(-0.020 * w, 0.0012), xy(-0.018 * w, -0.012)]
+        let ring: Vec<place.Vec3> = []
+        for q in bend(up_to(flat, 0.0), 0.0016, true, 4) { ring.push(place.add(line[i], xyz(out.x * q.x, out.y * q.x, q.y))) }
+        rings.push(ring)
+    }
+    let mine = m.paint
+    loft(round_ends(rings, 0.0012), { _, _ => mine })
+}
+
+/// 2. Rear wing. Origin: between the stands' feet, z = 0 on the lid; `height` is the blade's. `swan`: the stands hold it from above.
+pub fn wing(width: f32, height: f32, chord: f32, swan: bool, m: ExtraStuffs) -> place.Solid {
+    let shape = aerofoil(30, 0.125, -0.050, 0.008)
+    let rings: Vec<Vec<place.Vec3>> = []
+    let tail: Vec<place.Vec3> = []
+    for i in 0..61 {
+        let y = (place.num(i) / 60.0 - 0.5) * width
+        let a = place.deg(5.0 + 5.5 * place.step(0.20, 0.36, (y / width).abs()))
+        let ring: Vec<place.Vec3> = []
+        for q in shape { let x = (q.x - 0.3) * chord; let z = q.y * chord; ring.push(xyz(-(x * a.cos() - z * a.sin()), y, height + x * a.sin() + z * a.cos())) }
+        rings.push(ring)
+        let x = 0.694 * chord
+        tail.push(xyz(-x * a.cos(), y, height + x * a.sin() + 0.007))
+    }
+    let s = loft(rings, { _, _ => m.gloss })
+    s.join(place.sweep(tail, [xy(-0.0013, -0.008), xy(0.0013, -0.008), xy(0.0013, 0.0072), xy(0.0006, 0.008), xy(-0.0006, 0.008), xy(-0.0013, 0.0072)], true, xyz(0.0, 0.0, 1.0), true, m.black, { _ => xy(1.0, 1.0) }), place.Put {})
+    let c = chord
+    for w in [1.0f32, -1.0] {
+        let y = w * (width * 0.5 + 0.002)
+        s.join(slab([xy(0.36 * c, 0.10 * c), xy(0.38 * c, -0.10 * c), xy(0.20 * c, -0.34 * c), xy(-0.62 * c, -0.34 * c), xy(-0.80 * c, -0.10 * c), xy(-0.80 * c, 0.31 * c), xy(-0.30 * c, 0.27 * c)], 0.022, 0.007, 0.0022, m.gloss), put(xyz(0.0, y, height), SIDE))
+        for x in [0.06f32, -0.34] { s.join(bolt(0.0048, m), put(xyz(x * c, y + w * 0.0035, height + 0.005 - 0.16 * x * c), if w > 0.0 { LEFT } else { RIGHT })) }
+        stand(mut s, w * width * 0.25, height, c, swan, m)
+    }
+    s
+}
+fn stand(mut s: place.Solid, y: f32, h: f32, c: f32, swan: bool, m: ExtraStuffs) {
+    let l = 0.30 * c
+    let foot: f32 = if swan { l + 0.045 } else { 0.0 }
+    if swan {
+        s.join(slab([xy(l + 0.105, 0.003), xy(l + 0.072, h * 0.55), xy(l + 0.060, h + 0.03), xy(l + 0.010, h + 0.085), xy(-0.045, h + 0.075), xy(-0.085, h + 0.004), xy(0.022, h - 0.002), xy(0.012, h + 0.040), xy(l + 0.004, h + 0.045), xy(l + 0.022, h + 0.01), xy(l + 0.026, h * 0.55), xy(l - 0.015, 0.003)], 0.03, 0.010, 0.002, m.black), put(xyz(0.0, y, 0.0), SIDE))
+    } else {
+        s.join(slab([xy(0.085, 0.003), xy(0.045, h * 0.30), xy(0.030, h * 0.70), xy(0.050, h), xy(-0.070, h), xy(-0.048, h * 0.70), xy(-0.058, h * 0.30), xy(-0.085, 0.003)], 0.05, 0.010, 0.002, m.black), put(xyz(0.0, y, 0.0), SIDE))
+    }
+    s.join(slab(rect(0.105, 0.024), 0.014, 0.012, 0.0025, m.black), at(foot, y, 0.001))
+    for x in [0.072f32, -0.072] { for w in [0.0145f32, -0.0145] { s.join(bolt(0.0042, m), at(foot + x, y + w, 0.007)) } }
+}
+
+/// 3. Roof spoiler. Origin: middle of its front edge, where the roof ends; the blade runs to x = -depth. Its ends drop with the roof (1.2% of the width).
+pub fn roof_spoiler(width: f32, depth: f32, m: ExtraStuffs) -> place.Solid {
+    let rings: Vec<Vec<place.Vec3>> = []
+    for i in 0..61 {
+        let v = place.num(i) / 30.0 - 1.0
+        let w = v.abs()
+        let d = depth * (1.0 - 0.10 * w * w * w * w)
+        let front = -0.018 * width * v * v
+        let low = 0.012 * width * v * v + 0.010 * place.powf(w, 8.0)
+        let deep = 0.020 * place.step(0.80, 1.0, w)       // cheeks that reach down the sides of the window
+        let flat = [xy(0.0, -0.014), xy(0.0, 0.0), xy(-0.25 * d, 0.0022), xy(-0.50 * d, 0.0025), xy(-0.75 * d, 0.0035), xy(-d, 0.0100), xy(-d + 0.005, -0.0200), xy(-0.80 * d, -0.0270 - deep), xy(-0.45 * d, -0.0350 - deep), xy(-0.12 * d, -0.0340)]
+        let ring: Vec<place.Vec3> = []
+        for q in bend(up_to(flat, 0.0), 0.0060, true, 6) { ring.push(xyz(front + q.x, v * (width * 0.5 - 0.0045), q.y - low)) }
+        rings.push(ring)
+    }
+    let s = loft(round_ends(rings, 0.0045), { _, _ => m.paint })
+    // the third brake light: a bezel in the rear edge, in it a row of small cells behind a clear bar
+    let n: u64 = 20
+    let wide = place.least(0.34, width * 0.30)
+    let lamp = place.new_solid()
+    lamp.join(slab(rect(wide * 0.5 + 0.006, 0.0095), 0.005, 0.008, 0.0012, m.gloss), put(xyz(0.0, 0.0, 0.0), CROSS))
+    for k in 0..n { let y = (place.num(k) + 0.5) / place.num(n) * wide - wide * 0.5; lamp.join(place.block(xyz(-0.0062, y - wide / place.num(n) * 0.5 + 0.0005, -0.0055), xyz(-0.002, y + wide / place.num(n) * 0.5 - 0.0005, 0.0055), 0.0016, 1, m.red), place.Put {}) }
+    s.join(lamp, put(xyz(-depth + 0.0022, 0.0, -0.0055), xyz(0.0, -9.5, 0.0)))
+    s
+}
+
+// ---------- bonnet
+
+/// 4. Hood scoop. Origin: middle of its footprint, z = 0 on the bonnet; it opens to +x and runs out at x = -length / 2.
+pub fn hood_scoop(width: f32, length: f32, height: f32, m: ExtraStuffs) -> place.Solid {
+    let rings: Vec<Vec<place.Vec3>> = []
+    for i in 0..34 { let t = 1.0 - place.powf(place.num(i) / 33.0, 1.25); rings.push(hump(width, length, height, t * 0.998, 0.0, 0.0)) }
+    let wall = place.least(0.010, height * 0.14)
+    for k in 1..8 { let a = place.num(k) / 7.0 * place.PI; rings.push(hump(width, length, height, 0.0, wall * 0.5 * (1.0 - a.cos()), -wall * 0.5 * a.sin())) }
+    for k in 1..9 { rings.push(hump(width, length, height, 0.055 * place.num(k), wall, 0.0)) }
+    let s = loft(rings, { i, _ => if i < 39 { m.paint } else { m.black } })
+    // two vanes and a divider in the mouth
+    for k in 1..3 { let z = height * 0.30 * place.num(k); s.join(place.block(xyz(-0.05, -width * 0.44, -0.0016), xyz(0.0, width * 0.44, 0.0016), 0.0014, 1, m.gloss), put(xyz(length * 0.5 - 0.028 - z * 0.35, 0.0, z), xyz(0.0, 8.0, 0.0))) }
+    s.join(slab([xy(-0.07, 0.0), xy(0.0, 0.0), xy(-0.33 * height, height * 0.93), xy(-0.07 - 0.33 * height, height * 0.93)], 0.004, 0.005, 0.0015, m.gloss), put(xyz(length * 0.5 - 0.022, 0.0, 0.0), SIDE))
+    s
+}
+/// The scoop's outline `t` (0 front, 1 back) of the way, `thin` inside its skin, `ahead` moved on.
+fn hump(w: f32, l: f32, h: f32, t: f32, thin: f32, ahead: f32) -> Vec<place.Vec3> {
+    let tall = h * place.powf(1.0 - t * t, 1.7) * (1.0 + 0.25 * t) + 0.0008
+    let half = w * 0.5 * (1.0 - 0.16 * t * t) * place.powf(1.0 - place.powf(t, 7.0), 0.45)
+    let out: Vec<place.Vec3> = []
+    let low = if thin > 0.0 { thin * 0.45 - 0.004 } else { -0.004 }
+    for k in 0..65 {
+        // closer together near the bonnet
+        let q = 1.0 - place.num(k) / 32.0
+        let a = place.PI * 0.5 * (if q > 0.0 { place.powf(1.0 - q, 1.6) } else { 2.0 - place.powf(1.0 + q, 1.6) })
+        let z = signed(a.sin(), 0.62) * (tall - thin)
+        let y = signed(a.cos(), 0.62) * (half - thin)
+        // the skin runs out flat where it meets the bonnet
+        let out_by = if thin > 0.0 { 0.0 } else { 0.018 * (-z / 0.007).exp() * place.step(0.0, 0.22, t) }
+        out.push(xyz(l * (0.5 - t) - ahead - z * 0.35 * (1.0 - t), y + (if a.cos() > 0.0 { out_by } else { -out_by }), place.most(low + 0.004, z)))
+    }
+    let f = out[0]
+    let e = out[64]
+    out.push(xyz(e.x, e.y, low))
+    out.push(xyz(f.x, f.y, low))
+    out
+}
+
+// ---------- on the roof
+
+const BAR_TOP: f32 = 0.101
+/// 6. Two aerofoil roof bars. Origin: middle between them, z = 0 on the roof under the feet (pads reach 1 cm below). `length` between the bars, `width` tip to tip.
+pub fn cross_bars(length: f32, width: f32, m: ExtraStuffs) -> place.Solid {
+    let s = place.new_solid()
+    let one = cross_bar(width, m)
+    for w in [0.5f32, -0.5] { s.join(one, at(w * length, 0.0, 0.0)) }
+    s
+}
+/// A rubber strip let into the top.
+fn on_strip(x: f32, k: u64) -> bool { k < 44 && x > 0.28 && x < 0.44 }
+fn bar_ring(shape: [place.V2], y: f32, big: f32) -> Vec<place.Vec3> {
+    let r: Vec<place.Vec3> = []
+    for k in 0..shape.len() { let q = shape[k]; r.push(xyz((0.4 - q.x) * 0.080 * big, y, BAR_TOP - 0.0135 + q.y * 0.080 * big - (if big == 1.0 && on_strip(q.x, k) { 0.0012 } else { 0.0 }))) }
+    r
+}
+fn cross_bar(width: f32, m: ExtraStuffs) -> place.Solid {
+    let shape = aerofoil(44, 0.27, 0.03, 0.025)
+    let blunt = aerofoil(44, 0.27, 0.03, 0.085)
+    // a rubber strip let into the top
+    let half = width * 0.5 - 0.006
+    let s = loft([bar_ring(shape, -half, 1.0), bar_ring(shape, half, 1.0)], { _, j => if on_strip(shape[j].x, j) || on_strip(shape[(j + 1) % shape.len()].x, j + 1) { m.black } else { m.metal } })
+    for w in [1.0f32, -1.0] {
+        s.join(loft(round_ends([bar_ring(blunt, w * (half - 0.010), 1.05), bar_ring(blunt, w * (half + 0.002), 1.05)], 0.004), { _, _ => m.black }), place.Put {})
+        let y = w * (half - 0.15)
+        s.join(tower([xyz(-0.010, 0.052, 0.036), xyz(0.002, 0.052, 0.036)], 0.014, m.black), at(-0.006, y, 0.0))
+        s.join(tower([xyz(0.003, 0.049, 0.033), xyz(0.016, 0.047, 0.031), xyz(0.040, 0.040, 0.026), xyz(0.066, 0.034, 0.024), xyz(BAR_TOP - 0.020, 0.034, 0.026)], 0.013, m.gloss), at(-0.006, y, 0.0))
+        // the clamp round the bar, a cover's seam and a lock
+        s.join(tower([xyz(BAR_TOP - 0.033, 0.0365, 0.0275), xyz(BAR_TOP - 0.021, 0.0365, 0.0285)], 0.013, m.black), at(-0.006, y, 0.0))
+        s.join(place.lathe([xy(0.0085, -0.006), xy(0.0085, 0.0015), xy(0.0078, 0.0024), xy(0.0066, 0.0024), xy(0.0062, 0.0016), xy(0.0002, 0.0016)], 36, m.metal), put(xyz(-0.006, y + w * 0.0262, 0.046), if w > 0.0 { LEFT } else { RIGHT }))
+        s.join(place.block(xyz(-0.0006, -0.0032, 0.0), xyz(0.0006, 0.0032, 0.0019), 0.0003, 1, m.black), put(xyz(-0.006, y + w * 0.0262, 0.046), if w > 0.0 { LEFT } else { RIGHT }))
+    }
+    s
+}
+
+/// How full the roof box is `t` (0 nose, 1 tail) of the way.
+fn full(t: f32, nose: f32, tail: f32, n: f32) -> f32 {
+    let a = 1.0 - place.sat(t / nose)
+    let b = 1.0 - place.sat((1.0 - t) / tail)
+    place.powf(1.0 - place.powf(a, n), 0.52) * place.powf(1.0 - place.powf(b, n + 0.6), 0.45)
+}
+/// 5. Roof box on two bars. Origin: middle, z = 0 on the roof under the bars' feet; `height` is the box's own, it stands 10 cm up. Nose to +x.
+pub fn roof_box(length: f32, width: f32, height: f32, m: ExtraStuffs) -> place.Solid {
+    let n: u64 = 72
+    let seam = BAR_TOP + height * 0.36
+    let rings: Vec<Vec<place.Vec3>> = []
+    for i in 0..n {
+        let a = 0.5 - 0.5 * (place.num(i) / place.num(n - 1) * place.PI).cos()
+        let t = 0.0006 + 0.9988 * place.mix(a, place.num(i) / place.num(n - 1), 0.25)
+        let wide = width * 0.5 * full(t, 0.42, 0.13, 2.0)
+        let up = height * 0.64 * full(t, 0.62, 0.16, 1.9)
+        let down = height * 0.345 * full(t, 0.30, 0.15, 2.2)
+        let x = length * (0.5 - t)
+        let line = seam - 0.10 * height * place.step(0.45, 0.0, t)
+        let ring: Vec<place.Vec3> = []
+        for k in 0..49 {
+            let b = place.num(k) / 48.0 * place.PI
+            let y = signed(b.cos(), 0.60) * wide
+            // two long flutes in the lid
+            let g = (y.abs() / (width * 0.5) - 0.42) / 0.10
+            ring.push(xyz(x, y, line + 0.0022 + signed(b.sin(), 0.66) * up - 0.009 * (-g * g * g * g).exp() * place.step(0.20, 0.36, t) * place.step(0.97, 0.86, t) * place.step(0.3, 0.7, b.sin())))
+        }
+        let thin = place.least(0.006, wide * 0.3)
+        for k in 0..2 { ring.push(xyz(x, -wide + thin, line + 0.0022 - 0.0044 * place.num(k))) }
+        for k in 0..41 { let b = place.num(k) / 40.0 * place.PI; ring.push(xyz(x, -signed(b.cos(), 0.55) * place.most(wide - 0.003, wide * 0.5), line - 0.0022 - signed(b.sin(), 0.62) * down)) }
+        for k in 0..2 { ring.push(xyz(x, wide - thin, line - 0.0022 + 0.0044 * place.num(k))) }
+        rings.push(ring)
+    }
+    let s = loft(rings, { _, j => if j < 48 { m.gloss } else { m.black } })
+    for w in [1.0f32, -1.0] { for t in [0.30f32, 0.74] {
+        let y = w * (width * 0.5 * full(t, 0.42, 0.13, 2.0))
+        let z = seam - 0.10 * height * place.step(0.45, 0.0, t)
+        let turn: f32 = if t < 0.42 { w * 7.0 } else { 0.0 }
+        latch(mut s, xyz(length * (0.5 - t), y, z), w, turn, m)
+    } }
+    s.join(cross_bars(length * 0.40, width + 0.30, m), at(-length * 0.03, 0.0, 0.0))
+    s
+}
+fn latch(mut s: place.Solid, p: place.Vec3, w: f32, turn: f32, m: ExtraStuffs) {
+    let a = place.new_solid()
+    a.join(slab(rect(0.040, 0.019), 0.008, 0.016, 0.003, m.black), put(xyz(0.0, 0.0, 0.0), SIDE))
+    a.join(slab([xy(-0.033, -0.012), xy(0.012, -0.012), xy(0.012, 0.012), xy(-0.033, 0.012)], 0.005, 0.008, 0.002, m.gloss), put(xyz(0.0, 0.0078, 0.0), SIDE))
+    a.join(place.lathe([xy(0.0075, 0.0), xy(0.0075, 0.0015), xy(0.0065, 0.0024), xy(0.0002, 0.0024)], 32, m.metal), put(xyz(0.026, 0.0078, 0.0), LEFT))
+    a.join(place.block(xyz(0.0254, 0.008, -0.0035), xyz(0.0266, 0.0106, 0.0035), 0.0003, 2, m.black), place.Put {})
+    s.join(a, place.Put { at: p, turn: xyz(0.0, 0.0, -turn), size: xyz(1.0, w, 1.0) })
+}
+
+fn case_ring(width: f32, x: f32, thin: f32) -> Vec<place.Vec3> {
+    let r: Vec<place.Vec3> = []
+    for q in bend(up_to(rect(width * 0.5 - thin, 0.0245 - thin), 0.0), place.most(0.002, 0.007 - thin), true, 5) { r.push(xyz(x, q.x, 0.050 + q.y)) }
+    r
+}
+/// 8. Slim LED bar. Origin: middle, z = 0 on the roof under its brackets; shines to +x.
+pub fn roof_lights(width: f32, m: ExtraStuffs) -> place.Solid {
+    let z: f32 = 0.050
+    let s = loft([case_ring(width, -0.040, 0.006), case_ring(width, -0.038, 0.003), case_ring(width, -0.033, 0.0), case_ring(width, -0.001, 0.0), case_ring(width, 0.0006, 0.0006), case_ring(width, 0.0010, 0.0016), case_ring(width, 0.0006, 0.0026), case_ring(width, -0.001, 0.0032), case_ring(width, -0.020, 0.0034)], { _, _ => m.black })
+    // cooling fins behind
+    for k in 0..6 { let q = z - 0.0165 + 0.0066 * place.num(k); s.join(place.block(xyz(-0.056, -width * 0.5 + 0.012, q - 0.0011), xyz(-0.036, width * 0.5 - 0.012, q + 0.0011), 0.0008, 1, m.black), place.Put {}) }
+    let n = ((width - 0.016) / 0.043).to_u64()
+    let pitch = (width - 0.016) / place.num(n)
+    for k in 0..n {
+        let to = put(xyz(0.0, (place.num(k) + 0.5) * pitch - width * 0.5 + 0.008, z), AHEAD)
+        // round at the diode, nearly square at its rim
+        s.join(place.net(32, 9, true, m.metal, { u, v =>
+            let c = (u * place.TAU).cos()
+            let q = (u * place.TAU).sin()
+            let e = place.mix(0.5, 1.0, place.step(0.0, 1.0, v))
+            let r = place.mix(0.0200, 0.0048, v)
+            xyz(signed(c, e) * r, signed(q, e) * r, -0.0045 - 0.0135 * (1.0 - (1.0 - v) * (1.0 - v)))
+        }), to)
+        s.join(place.lathe([xy(0.0056, -0.0182), xy(0.0050, -0.0150), xy(0.0030, -0.0132), xy(0.0002, -0.0126)], 20, m.glow), to)
+    }
+    s.join(place.net(2, 2, false, m.lens, { u, v => xyz(-0.0022, (u - 0.5) * (width - 0.006), z + (v - 0.5) * 0.0425) }), place.Put {})
+    for w in [1.0f32, -1.0] {
+        // the end cap, and a foot bent from sheet
+        s.join(slab([xy(-0.052, z - 0.021), xy(-0.002, z - 0.021), xy(-0.002, z + 0.021), xy(-0.052, z + 0.021)], 0.006, 0.006, 0.0015, m.black), put(xyz(0.0, w * (width * 0.5 + 0.001), 0.0), SIDE))
+        for x in [-0.010f32, -0.044] { s.join(bolt(0.0026, m), put(xyz(x, w * (width * 0.5 + 0.0040), z + 0.013), if w > 0.0 { LEFT } else { RIGHT })) }
+        s.join(slab([xy(-0.044, 0.002), xy(0.0, 0.002), xy(-0.008, z + 0.012), xy(-0.036, z + 0.012)], 0.010, 0.004, 0.0012, m.black), put(xyz(0.0, w * (width * 0.5 + 0.0060), 0.0), SIDE))
+        s.join(slab(rect(0.022, 0.021), 0.006, 0.004, 0.0012, m.black), at(-0.022, w * (width * 0.5 + 0.025), 0.002))
+        s.join(bolt(0.0070, m), put(xyz(-0.022, w * (width * 0.5 + 0.0080), z), if w > 0.0 { LEFT } else { RIGHT }))
+        s.join(bolt(0.0055, m), at(-0.022, w * (width * 0.5 + 0.029), 0.004))
+    }
+    s
+}
+
+// ---------- off-road
+
+/// A round driving lamp: axis z, its glass at z = 0, `r` its radius.
+fn round_lamp(r: f32, m: ExtraStuffs) -> place.Solid {
+    let s = place.lathe([xy(0.0003, -0.72 * r), xy(0.22 * r, -0.715 * r), xy(0.36 * r, -0.68 * r), xy(0.60 * r, -0.55 * r), xy(0.80 * r, -0.36 * r), xy(0.92 * r, -0.14 * r), xy(0.94 * r, -0.05 * r)], 64, m.black)
+    s.join(place.lathe([xy(0.93 * r, -0.06 * r), xy(0.99 * r, -0.05 * r), xy(r, -0.03 * r), xy(r, 0.05 * r), xy(0.985 * r, 0.075 * r), xy(0.95 * r, 0.085 * r), xy(0.915 * r, 0.07 * r), xy(0.90 * r, 0.03 * r), xy(0.90 * r, -0.03 * r)], 72, m.gloss), place.Put {})
+    // a faceted bowl
+    s.join(place.net(72, 15, true, m.metal, { u, v =>
+        let q = place.mix(0.905, 0.17, v) * r
+        let facet = 0.006 * r * ((u * 18.0 * place.TAU).cos() * (v * 5.0 * place.TAU).sin()) * place.step(0.0, 0.1, v) * place.step(1.0, 0.9, v)
+        xyz(q * (u * place.TAU).cos(), q * (u * place.TAU).sin(), (0.52 * (q / r) * (q / r) - 0.45) * r + facet)
+    }), place.Put {})
+    s.join(place.lathe([xy(0.18 * r, -0.44 * r), xy(0.17 * r, -0.36 * r), xy(0.15 * r, -0.345 * r), xy(0.13 * r, -0.36 * r)], 40, m.black), place.Put {})
+    s.join(place.lathe([xy(0.14 * r, -0.375 * r), xy(0.10 * r, -0.335 * r), xy(0.0003, -0.32 * r)], 32, m.glow), place.Put {})
+    s.join(place.lathe([xy(0.91 * r, 0.035 * r), xy(0.75 * r, 0.065 * r), xy(0.5 * r, 0.09 * r), xy(0.25 * r, 0.105 * r), xy(0.0003, 0.11 * r)], 64, m.lens), place.Put {})
+    s
+}
+/// 7. Bull bar. Origin: middle of its lowest pipe's height, x = 0 at the car's nose; it stands out to +x, its wings go back round the corners.
+pub fn bull_bar(width: f32, height: f32, m: ExtraStuffs) -> place.Solid {
+    let big: f32 = 0.030
+    let r: f32 = 0.024
+    let y = width * 0.27
+    let out = width * 0.5 - r
+    let x: f32 = 0.13
+    let top = height
+    let s = tube([xyz(-0.02, -y, -0.05), xyz(x, -y, -0.01), xyz(x, -y, top), xyz(x, y, top), xyz(x, y, -0.01), xyz(-0.02, y, -0.05)], big, 0.10, 32, m.black)
+    // pipes between the legs, and the wings
+    let low = height * 0.20
+    let mid = height * 0.58
+    for z in [low, mid] { s.join(tube([xyz(x, -y, z), xyz(x, y, z)], r, 0.1, 28, m.black), place.Put {}) }
+    for w in [1.0f32, -1.0] {
+        s.join(tube([xyz(x, w * y, mid), xyz(x, w * (out - 0.02), mid), xyz(-0.16, w * out, mid)], r, 0.12, 28, m.black), place.Put {})
+        s.join(tube([xyz(x, w * y, low), xyz(x, w * (out - 0.05), low), xyz(-0.005, w * (out - 0.010), mid)], r * 0.9, 0.08, 28, m.black), place.Put {})
+        for z in [low, mid] { for e in [1.0f32, -1.0] { s.join(weld(big, r, m.black), place.Put { at: xyz(x, w * y, z), size: xyz(1.0, e, 1.0) }) } }
+        // a plate to the frame behind each leg
+        s.join(slab([xy(-0.10, height * 0.02), xy(x - 0.01, height * 0.10), xy(x - 0.01, height * 0.42), xy(-0.10, height * 0.34)], 0.02, 0.008, 0.002, m.black), put(xyz(0.0, w * (y - 0.022), 0.0), SIDE))
+        for e in [0.10f32, 0.27] { s.join(bolt(0.010, m), put(xyz(-0.045, w * (y - 0.022) + w * 0.004, height * e), if w > 0.0 { LEFT } else { RIGHT })) }
+        lamp_on(mut s, xyz(x, w * y * 0.50, mid + r), place.least(0.088, (top - mid) * 0.43), m)
+    }
+    s
+}
+/// A lamp standing on the pipe under it, `p` the top of the pipe.
+fn lamp_on(mut s: place.Solid, p: place.Vec3, r: f32, m: ExtraStuffs) {
+    let z = p.z + r + 0.010
+    let fx = p.x + 0.35 * r
+    s.join(round_lamp(r, m), put(xyz(fx, p.y, z), AHEAD))
+    let hx = fx - 0.22 * r
+    let hoop: Vec<place.Vec3> = []
+    for q in bend([xyz(hx, p.y - r * 1.06, z + 0.012), xyz(hx, p.y - r * 1.06, p.z + 0.003), xyz(hx, p.y + r * 1.06, p.z + 0.003), xyz(hx, p.y + r * 1.06, z + 0.012)], 0.02, false, 8) { hoop.push(q) }
+    let strap = place.sweep(hoop, [xy(-0.002, -0.011), xy(0.002, -0.011), xy(0.002, 0.011), xy(-0.002, 0.011)], true, xyz(1.0, 0.0, 0.0), true, m.black, { _ => xy(1.0, 1.0) })
+    seal(mut strap)
+    s.join(strap, place.Put {})
+    for w in [1.0f32, -1.0] { s.join(place.rod([xyz(hx, p.y + w * r * 0.86, z), xyz(hx, p.y + w * r * 1.05, z)], 20, true, m.black, { _ => 0.009 }), place.Put {}); s.join(bolt(0.0065, m), put(xyz(hx, p.y + w * (r * 1.06 + 0.002), z), if w > 0.0 { LEFT } else { RIGHT })) }
+    s.join(bolt(0.008, m), at(hx, p.y, p.z + 0.005))
+    s.join(tower([xyz(-0.012, 0.013, 0.016), xyz(0.0015, 0.013, 0.016)], 0.004, m.black), at(p.x, p.y, p.z))
+}
+
+/// 9. Rear door ladder. Origin: middle of its foot on the door (x = 0); it stands off to -x and is `height` high.
+pub fn ladder(height: f32, m: ExtraStuffs) -> place.Solid {
+    let off: f32 = -0.085
+    let y: f32 = 0.165
+    let r: f32 = 0.0135
+    let s = place.new_solid()
+    for w in [1.0f32, -1.0] {
+        s.join(tube([xyz(-0.004, w * y, 0.02), xyz(off, w * y, 0.02), xyz(off, w * y, height - 0.02), xyz(-0.004, w * y, height - 0.02)], r, 0.055, 24, m.metal), place.Put {})
+        for z in [0.02f32, height - 0.02, height * 0.5] {
+            let foot = tower([xyz(0.0, 0.034, 0.022), xyz(0.008, 0.034, 0.022)], 0.010, m.black)
+            s.join(foot, put(xyz(0.0, w * y, z), BACK))
+            for e in [0.023f32, -0.023] { s.join(bolt(0.0045, m), put(xyz(-0.009, w * y, z + e), BACK)) }
+            s.join(place.lathe([xy(r + 0.006, 0.006), xy(r + 0.006, 0.013), xy(r + 0.003, 0.018), xy(r - 0.001, 0.019)], 32, m.black), put(xyz(0.0, w * y, z), BACK))
+        }
+        s.join(tube([xyz(-0.004, w * y, height * 0.5), xyz(off, w * y, height * 0.5)], r * 0.85, 0.05, 20, m.metal), place.Put {})
+    }
+    let n = std.num.max(3, ((height - 0.16) / 0.27).round().to_u64() + 1)
+    for k in 0..n {
+        let z = place.mix(0.11, height - 0.13, place.num(k) / place.num(n - 1))
+        s.join(tube([xyz(off, -y, z), xyz(off, y, z)], 0.0125, 0.1, 24, m.metal), place.Put {})
+        for w in [1.0f32, -1.0] { s.join(weld(r, 0.0125, m.metal), place.Put { at: xyz(off, w * y, z), size: xyz(1.0, -w, 1.0) }) }
+        // a grip sleeve with rings
+        s.join(place.net(28, 90, true, m.black, { u, v =>
+            let end = place.least(v, 1.0 - v) * 89.0
+            let q: f32 = if end < 0.5 { 0.0120 } else if end < 1.5 { 0.0146 } else { 0.0152 + 0.0011 * (if (v * 89.0).to_u64() % 4 < 2 { 1.0 } else { 0.0 }) }
+            let a = -u * place.TAU
+            xyz(off + q * a.cos(), (v - 0.5) * 0.235, z + q * a.sin() + 0.0005)
+        }), place.Put {})
+    }
+    s
+}
+
+/// 10. Mud flap. Origin: middle of its top edge; hangs down to z = -height, its face to -x, 6 mm thick.
+pub fn mud_flap(width: f32, height: f32, m: ExtraStuffs) -> place.Solid {
+    let w = width * 0.5
+    let h = height
+    let s = place.carve(-w - 0.003, w + 0.003, -h - 0.003, 0.003, (width * height / 12000.0).sqrt(), 0.006, m.black,
+        { x, z => place.in_box(x, z, 0.0, -h * 0.5, w, h * 0.5, 0.022) },
+        { x, z =>
+            let d = place.in_box(x, z, 0.0, -h * 0.5, w, h * 0.5, 0.022)
+            let q = 1.0 - place.sat(d / 0.0035)
+            let edge = 0.0035 * ((1.0 - q * q).sqrt() - 1.0)
+            // whole chevrons only
+            let t = (z + 0.45 * x.abs()) / 0.026
+            let k = t.round() * 0.026
+            let side = w - 0.030
+            let rib = if k > -0.22 * h || k - 0.45 * side < -h + 0.030 { 0.0 } else { place.step(0.80, 0.25, (t - t.round()).abs() * 2.0) * place.step(side, side - 0.006, x.abs()) }
+            edge + 0.0026 * rib + 0.0022 * place.bead(d - 0.0125, 0.0055)
+        })
+    s.warp({ p => xyz(p.x, p.y - 0.035 * (p.z / h) * (p.z / h) + 0.25 * p.x * p.x, p.z) })
+    let out = place.new_solid()
+    out.join(s, put(xyz(0.0, 0.0, 0.0), xyz(0.0, 0.0, -90.0)))
+    // the strap that holds it
+    let rings: Vec<Vec<place.Vec3>> = []
+    for k in 0..17 { let y = (place.num(k) / 8.0 - 1.0) * (w - 0.020); let x = -0.0012 + 0.25 * y * y; rings.push([xyz(x + 0.002, y, -0.043), xyz(x - 0.0006, y, -0.043), xyz(x - 0.0012, y, -0.0424), xyz(x - 0.0012, y, -0.0176), xyz(x - 0.0006, y, -0.017), xyz(x + 0.002, y, -0.017)]) }
+    out.join(loft(round_ends(rings, 0.0004), { _, _ => m.metal }), place.Put {})
+    for k in 0..4 { let y = (place.num(k) / 1.5 - 1.0) * (w - 0.035); out.join(bolt(0.0055, m), put(xyz(-0.0024 + 0.25 * y * y, y, -0.030), BACK)) }
+    out
+}
+
+/// 13. Side step for the left side. Origin: middle of its length, y = 0 at the sill, z = 0 the pipe's axis; stands out to +y. For the right side join it with size y = -1.
+pub fn side_step(length: f32, m: ExtraStuffs) -> place.Solid {
+    let r: f32 = 0.038
+    let y: f32 = 0.135
+    let l = length * 0.5
+    let s = tube([xyz(-l, 0.0, 0.0), xyz(-l + 0.03, y, 0.0), xyz(l - 0.03, y, 0.0), xyz(l, 0.0, 0.0)], r, 0.11, 40, m.gloss)
+    let n: u64 = if length > 1.3 { 2 } else { 1 }
+    let pad = tread(place.least(0.50, (length - 0.40) / place.num(n) - 0.06), r, m)
+    for k in 0..n { s.join(pad, at((place.num(k) + 0.5 - place.num(n) * 0.5) * (length - 0.40) / place.num(n), y, 0.0)) }
+    let b: u64 = if length > 1.3 { 3 } else { 2 }
+    for k in 0..b {
+        let x = (place.num(k) / place.num(b - 1) - 0.5) * (length - 0.46)
+        s.join(slab([xy(-0.055, 0.060), xy(-0.055, -0.030), xy(y - 0.02, -0.054), xy(y + 0.014, -0.044), xy(y + 0.014, -0.022), xy(y - 0.032, -0.010), xy(y - 0.034, 0.004), xy(0.02, 0.018), xy(-0.02, 0.060)], 0.012, 0.007, 0.002, m.black), put(xyz(x, 0.0, 0.0), CROSS))
+        s.join(slab(rect(0.045, 0.052), 0.010, 0.006, 0.002, m.black), put(xyz(x, -0.055, 0.015), SIDE))
+        for e in [0.027f32, -0.027] { s.join(bolt(0.0075, m), put(xyz(x + e, -0.052, 0.045), LEFT)) }
+    }
+    s
+}
+/// A ribbed pad lying on a pipe of radius `r` along x.
+fn tread(long: f32, r: f32, m: ExtraStuffs) -> place.Solid {
+    let rings: Vec<Vec<place.Vec3>> = []
+    let ribs = (long / 0.016).to_u64()
+    for i in 0..(ribs * 4 + 1) {
+        let up = i % 4 == 1 || i % 4 == 2
+        let x = (place.num(i / 4) + [0.0f32, 0.12, 0.50, 0.62][i % 4]) / place.num(ribs) * long - long * 0.5
+        let ring: Vec<place.Vec3> = []
+        for k in 0..19 {
+            let a = place.deg(38.0 + 104.0 * place.num(k) / 18.0)
+            let e = place.step(0.0, 1.0, place.least(place.num(k), 18.0 - place.num(k)) / 2.0)
+            let q = r + 0.0005 + 0.0035 * e + (if up { 0.0024 * place.step(1.0, 4.0, place.least(place.num(k), 18.0 - place.num(k))) } else { 0.0 })
+            ring.push(xyz(x, q * a.cos(), q * a.sin()))
+        }
+        for k in 0..7 { let a = place.deg(142.0 - 104.0 * place.num(k) / 6.0); ring.push(xyz(x, (r - 0.003) * a.cos(), (r - 0.003) * a.sin())) }
+        rings.push(ring)
+    }
+    let s = loft(round_ends(rings, 0.0012), { _, _ => m.black })
+    for w in [1.0f32, -1.0] { s.join(tower([xyz(r - 0.006, 0.014, 0.022), xyz(r + 0.0042, 0.014, 0.022)], 0.006, m.black), at(w * (long * 0.5 + 0.008), 0.0, 0.0)); s.join(bolt(0.0055, m), at(w * (long * 0.5 + 0.010), 0.0, r + 0.0060)) }
+    s
+}
+
+// ---------- open cars and pickups
+
+/// A panel drawn in x, y with a round head: half as wide as `a`, its foot's corners cut by `c`.
+fn arch(a: f32, low: f32, top: f32, r: f32, c: f32, thick: f32, e: f32, mat: u32) -> place.Solid {
+    let h = thick * 0.5 - e
+    let p = [xy(-a + c, low), xy(-a, low + c), xy(-a * 0.94, top), xy(a * 0.94, top), xy(a, low + c), xy(a - c, low)]
+    let line = bend(up_to(p, 0.0), r, false, 9)
+    let rings: Vec<Vec<place.Vec3>> = []
+    for z in [-h, h] { let q: Vec<place.Vec3> = []; for v in line { q.push(xyz(v.x, v.y, z)) }; rings.push(q) }
+    loft(round_ends(rings, e), { _, _ => mat })
+}
+/// 11. Two roll hoops. Origin: midway between them, z = 0 the deck they stand on; `width` between their middles, each 28 cm high.
+pub fn roll_hoops(width: f32, m: ExtraStuffs) -> place.Solid {
+    let w = place.least(0.155, width * 0.24)
+    let h: f32 = 0.28
+    let r: f32 = 0.021
+    let one = tube([xyz(0.0, -w, -0.02), xyz(0.0, -w * 0.93, h - r), xyz(0.0, w * 0.93, h - r), xyz(0.0, w, -0.02)], r, 0.105, 40, m.metal)
+    // the infill: a padded panel with a frame and a mesh of slats
+    let a = w - r * 0.4
+    one.join(arch(a, -0.012, h - r * 1.5, 0.088, 0.001, 0.020, 0.005, m.black), put(xyz(0.0, 0.0, 0.0), CROSS))
+    let b = a - 0.030
+    let top = h - r - 0.040
+    one.join(arch(b, 0.030, top, 0.060, 0.012, 0.027, 0.003, m.gloss), put(xyz(0.0, 0.0, 0.0), CROSS))
+    let n: u64 = 9
+    for k in 0..n {
+        let z = place.mix(0.050, top - 0.018, place.num(k) / place.num(n - 1))
+        let t = place.sat((z - top + 0.060) / 0.060)
+        let y = b * 0.94 - 0.072 + 0.060 * (1.0 - t * t).sqrt()
+        one.join(place.block(xyz(-0.0165, -y, z - 0.0042), xyz(0.0165, y, z + 0.0042), 0.0025, 1, m.black), place.Put {})
+    }
+    for e in [1.0f32, -1.0] {
+        one.join(place.lathe([xy(0.040, -0.004), xy(0.040, 0.004), xy(0.038, 0.007), xy(0.028, 0.010), xy(0.0245, 0.016), xy(0.0205, 0.018)], 48, m.black), at(0.0, e * w, 0.0))
+        for q in [1.0f32, -1.0] { one.join(bolt(0.0042, m), at(q * 0.0325, e * w, 0.0075)) }
+    }
+    let s = place.new_solid()
+    for e in [0.5f32, -0.5] { s.join(one, at(0.0, e * width, 0.0)) }
+    s
+}
+
+/// 12. Soft cover of a pickup bed. Origin: its middle, z = 0 on top of the bed's sides; `length` along x. Its frame reaches 2.5 cm down into the bed.
+pub fn bed_cover(length: f32, width: f32, m: ExtraStuffs) -> place.Solid {
+    let bows = std.num.max(3, (length / 0.36).round().to_u64())
+    let w = width * 0.5
+    let nx = bows * 32 + 1
+    let rings: Vec<Vec<place.Vec3>> = []
+    for i in 0..nx {
+        let t = place.num(i) / place.num(nx - 1)
+        let x = (t - 0.5) * (length - 0.024)
+        let c = t * place.num(bows)
+        let near = (c - c.round()).abs() * length / place.num(bows)
+        // tight over the bows, slack between
+        let lift = 0.0100 * (-near * near / 0.00022).exp() - 0.0070 * (1.0 - (c - c.floor() - 0.5).abs() * 2.0)
+        let ring: Vec<place.Vec3> = []
+        for k in 0..6 { let a = place.num(k) / 5.0 * place.PI * 0.5; ring.push(xyz(x, w - 0.012 + 0.012 * a.cos(), 0.010 + 0.012 * a.sin())) }
+        for k in 1..60 {
+            let v = 1.0 - place.num(k) / 30.0
+            let y = v * (w - 0.012)
+            let inner = place.step(1.0, 0.86, v.abs())
+            let hem = (y.abs() - w + 0.045) / 0.0045
+            let folds = place.fbm(xyz(x * 3.0, y * 16.0, 1.0), 3, 5) * 0.0040 * place.step(0.45, 0.95, v.abs()) * place.step(1.0, 0.93, v.abs())
+            ring.push(xyz(x, y, 0.022 + 0.010 * (1.0 - v * v) + lift * inner + folds + 0.0018 * (-hem * hem).exp()))
+        }
+        for k in 0..6 { let a = (1.0 + place.num(k) / 5.0) * place.PI * 0.5; ring.push(xyz(x, -w + 0.012 + 0.012 * a.cos(), 0.010 + 0.012 * a.sin())) }
+        ring.push(xyz(x, -w, 0.001))
+        ring.push(xyz(x, w, 0.001))
+        rings.push(ring)
+    }
+    let s = loft(round_ends(rings, 0.008), { _, _ => m.cloth })
+    // the frame, and a bow under each rib
+    for e in [1.0f32, -1.0] { s.join(place.block(xyz(-length * 0.5 + 0.004, -0.022, -0.025), xyz(length * 0.5 - 0.004, 0.022, 0.004), 0.003, 0, m.gloss), at(0.0, e * (w - 0.026), 0.0)) }
+    for e in [1.0f32, -1.0] { s.join(place.block(xyz(-0.018, -w + 0.010, -0.025), xyz(0.018, w - 0.010, 0.006), 0.004, 1, m.gloss), at(e * (length * 0.5 - 0.020), 0.0, 0.0)) }
+    for k in 1..bows { s.join(place.block(xyz(-0.014, -w + 0.03, -0.016), xyz(0.014, w - 0.03, 0.004), 0.003, 1, m.metal), at((place.num(k) / place.num(bows) - 0.5) * length, 0.0, 0.0)) }
+    s
+}
+
+// ---------- tests
+
+fn grey(k: f32) -> place.Vec3 { xyz(k, k, k) }
+fn test_stuffs(mut p: place.Piece) -> ExtraStuffs {
+    ExtraStuffs {
+        paint: p.stuff(place.Stuff { name: "paint", color: place.rgb(150.0, 22.0, 20.0), rough: 0.42, metal: 0.45, flake: 0.3, coat: 1.0, coat_rough: 0.02 })
+        black: p.stuff(place.Stuff { name: "black", color: grey(0.020), rough: 0.50 })
+        gloss: p.stuff(place.Stuff { name: "gloss", color: grey(0.008), rough: 0.15, coat: 1.0, coat_rough: 0.04 })
+        metal: p.stuff(place.Stuff { name: "metal", color: grey(0.66), rough: 0.17, metal: 1.0 })
+        lens: p.stuff(place.Stuff { name: "lens", color: place.v3(0.96, 0.97, 0.98), rough: 0.03, glass: 1.0 })
+        glow: p.stuff(place.Stuff { name: "glow", color: grey(0.8), rough: 0.4, emit: place.v3(5.0, 5.3, 5.8) })
+        red: p.stuff(place.Stuff { name: "red", color: place.v3(0.30, 0.005, 0.007), rough: 0.15, coat: 1.0, coat_rough: 0.03 })
+        cloth: p.stuff(place.Stuff { name: "cloth", color: grey(0.035), rough: 0.60, sheen: 0.15 })
+    }
+}
+const NAMES: [str; 14] = ["lip", "wing", "wing_swan", "roof_spoiler", "hood_scoop", "roof_box", "cross_bars", "bull_bar", "roof_lights", "ladder", "mud_flap", "roll_hoops", "bed_cover", "side_step"]
+/// The part, how high it is hung for its picture, from where it is seen, and where the close view looks.
+fn sample(k: u64, m: ExtraStuffs) -> (place.Solid, f32, place.Vec3, place.Vec3) {
+    match k {
+        0 => (lip(1.25, [xyz(0.0, 0.0, 0.0), xyz(0.006, 0.2, 0.0), xyz(0.03, 0.42, 0.0), xyz(0.075, 0.62, 0.0)], m), 0.0, xyz(-1.0, 0.55, 0.50), xyz(0.0, 0.45, 0.02))
+        1 => (wing(1.45, 0.26, 0.24, false, m), 0.02, xyz(-1.0, 0.75, 0.42), xyz(0.0, 0.60, 0.22))
+        2 => (wing(1.60, 0.30, 0.28, true, m), 0.02, xyz(1.0, 0.75, 0.42), xyz(0.0, 0.42, 0.24))
+        3 => (roof_spoiler(1.15, 0.24, m), 0.30, xyz(-1.0, 0.50, 0.38), xyz(-0.15, 0.45, -0.01))
+        4 => (hood_scoop(0.46, 0.62, 0.085, m), 0.002, xyz(1.0, 0.62, 0.50), xyz(0.25, 0.08, 0.04))
+        5 => (roof_box(1.95, 0.82, 0.38, m), 0.012, xyz(0.9, 1.0, 0.42), xyz(0.35, 0.42, 0.18))
+        6 => (cross_bars(0.80, 1.20, m), 0.012, xyz(0.9, 1.0, 0.60), xyz(0.4, 0.50, 0.06))
+        7 => (bull_bar(1.60, 0.56, m), 0.20, xyz(1.0, 0.62, 0.32), xyz(0.1, 0.30, 0.38))
+        8 => (roof_lights(1.10, m), 0.002, xyz(1.0, 0.42, 0.28), xyz(0.0, 0.45, 0.04))
+        9 => (ladder(1.35, m), 0.10, xyz(-1.0, 0.60, 0.25), xyz(-0.08, 0.10, 1.15))
+        10 => (mud_flap(0.30, 0.38, m), 0.42, xyz(-1.0, 0.50, 0.20), xyz(0.0, 0.05, -0.10))
+        11 => (roll_hoops(0.74, m), 0.005, xyz(1.0, 0.55, 0.40), xyz(0.0, 0.37, 0.12))
+        12 => (bed_cover(1.70, 1.45, m), 0.10, xyz(-1.0, 0.72, 0.42), xyz(-0.70, 0.60, 0.02))
+        _ => (side_step(1.75, m), 0.16, xyz(0.62, 1.0, 0.50), xyz(0.45, 0.12, 0.03))
+    }
+}
+fn v_of(p: place.Vec3) -> str { "${p.x},${p.y},${p.z}" }
+fn view(name: str, from: place.Vec3, to: place.Vec3, f: f32) -> str {
+    let d = place.norm(place.sub(to, from))
+    let r = place.norm(place.cross(d, xyz(0.0, 0.0, 1.0)))
+    "view $name w=1100 pw=1600 ph=1100 f=$f at=${v_of(from)} right=${v_of(r)} up=${v_of(place.cross(r, d))} ahead=${v_of(d)} bounces=6\n"
+}
+/// Odd sizes, for `check` only.
+fn odd(k: u64, m: ExtraStuffs) -> place.Solid {
+    let foot: Vec<place.Vec3> = []
+    for i in 0..7 { let t = place.num(i) / 6.0; foot.push(xyz(0.14 * t * t * t, 0.62 * t, 0.01 - 0.03 * t * t)) }
+    match k { 0 => lip(0.0, foot, m), 1 => wing(1.0, 0.10, 0.16, false, m), 2 => wing(1.8, 0.40, 0.34, true, m), 3 => roof_spoiler(1.6, 0.12, m), 4 => hood_scoop(0.9, 1.0, 0.05, m), 5 => roof_box(1.3, 0.55, 0.28, m), 6 => cross_bars(1.3, 1.5, m), 7 => bull_bar(1.9, 0.40, m), 8 => roof_lights(0.5, m), 9 => ladder(0.8, m), 10 => mud_flap(0.22, 0.24, m), 11 => roll_hoops(0.55, m), 12 => bed_cover(1.2, 1.3, m), _ => side_step(1.1, m) }
+}
+fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, place.Err } {
+    let dir = if a.len() > 0 { a[0].clone() } else { "." }
+    std.sys.Fs.make_dir_all(dir)?
+    let f = place.new_piece("floor")
+    let g = f.stuff(place.Stuff { name: "floor", color: place.v3(0.16, 0.162, 0.165), rough: 0.45 })
+    f.solid.join(place.block(xyz(-90.0, -90.0, -0.05), xyz(90.0, 90.0, 0.0), 0.0, 0, g), place.Put {})
+    place.save_piece("$dir/floor.pm", f)?
+    let odds = a.len() > 1 && a[1] == "odd"
+    let sc = "piece $dir/floor.pm\n"
+    for k in 0..NAMES.len() {
+        let name = NAMES[k]
+        let p = place.new_piece(name)
+        let m = test_stuffs(mut p)
+        let t = sample(k, m)
+        let wanted = a.len() < 2 || odds
+        for w in a { if w == name { wanted = true } }
+        if wanted {
+            p.solid.join(if odds { odd(k, m) } else { t.0.clone() }, at(0.0, 0.0, t.1))
+            place.save_piece(if odds { "$dir/odd_$name.pm" } else { "$dir/$name.pm" }, p)?
+            std.sys.Stdio.write_out("$name: ${p.solid.tri.len()} triangles\n")?
+        }
+        let lo = xyz(1e9, 1e9, 1e9)
+        let hi = xyz(-1e9, -1e9, -1e9)
+        for q in t.0.pos { lo = xyz(place.least(lo.x, q.x), place.least(lo.y, q.y), place.least(lo.z, q.z)); hi = xyz(place.most(hi.x, q.x), place.most(hi.y, q.y), place.most(hi.z, q.z)) }
+        let mid = place.add(place.scale(place.add(lo, hi), 0.5), xyz(0.0, 0.0, t.1))
+        let size = place.length(place.sub(hi, lo))
+        let way = place.norm(t.2)
+        let near = place.add(t.3, xyz(0.0, 0.0, t.1))
+        sc.push(view(name, place.add(mid, place.scale(way, size * 2.2 * place.most(1.0, 1.65 * (hi.z - lo.z) / size))), mid, 3300.0))
+        sc.push(view("${name}_close", place.add(near, place.scale(way, 0.75)), near, 3000.0))
+        sc.push("piece $dir/$name.pm views=$name,${name}_close\n")
+    }
+    sc.push("lamp all at=0,0,3.4 u=2.8,0,0 v=0,-0.55,0 power=10,10,10.2\nlamp all at=0,4.5,2.2 u=-2.6,0,0 v=0,-0.25,0.45 power=8,8,8.2\nlamp all at=0,-4.5,2.2 u=2.6,0,0 v=0,0.25,0.45 power=7,7,7.2\nlamp all at=4.8,0.6,1.9 u=0,1.9,0 v=-0.2,0,0.4 power=8,8,8\nlamp all at=-4.8,0.6,1.9 u=0,-1.9,0 v=0.2,0,0.4 power=8,8,8.2\n")
+    sc.push("tone all exposure=1.0 contrast=1.2 sky=.16,.168,.18 back=.12,.125,.135\n")
+    std.sys.Fs.write("$dir/studio.txt", std.bytes.of_str(sc))?
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())?; 0 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot write $path"); 1 }
+            place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 }
+        }
+    }
+}

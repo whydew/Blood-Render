@@ -374,6 +374,8 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `skills/place/engine/solids_split.blood` | Boolean cuts on concave solids |
 | `skills/place/engine/voronoi.blood` | Stone paving and walls |
 | `skills/place/engine/openpbr.blood` | Coat, fuzz, metal and glass |
+| `skills/place/engine/around.blood` | Light from a photographed `.hdr` sky |
+| `skills/place/vehicle/vehicle.blood` | Car generator |
 | `skills/place/engine/gems.blood` | Cut gemstones and metal settings |
 | `skills/place/engine/even.blood` | Sampling for the Place path tracer |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |

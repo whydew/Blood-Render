@@ -470,6 +470,10 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     for l in sc.lamps { if l.view == "all" || l.view == v.name { w.lamps.push(l.lamp) } }
     w.day = v.day
     w.air = make_air(v.day, v.lens.at.z)
+    if v.around.file != "" {
+        let data = std.sys.Fs.read(v.around.file)?
+        w.around = read_around(data.view_of(), v.around.turn, v.around.power, v.around.seen)?
+    }
     w.sky = v.sky
     w.back = v.back
     if jobs.len() == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }
@@ -627,7 +631,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
             let mpic = if s.metal_picture == "" { NO } else { known.lookup(s.metal_picture) ?? NO }
             w.names.push("${who[i]}/${s.name}")
             let open = w.open_in(s)
-            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
+            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, flake: sat(s.flake), put: jobs[i].put, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
         }
         let pos_base = w.pos.len().to_u32()
         let tri_base = w.tri.len().to_u32()

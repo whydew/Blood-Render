@@ -11,6 +11,7 @@ pub struct Stuff {
     pub metal: f32 = 0.0
     pub spec: f32 = 0.5                     // 0.5 = ordinary: 4% mirrored head on
     pub coat: f32 = 0.0                     // varnish on top, 0..1
+    pub flake: f32 = 0.0                    // 0..1, tiny tilted metallic facets under the coat
     pub coat_rough: f32 = 0.1
     pub sheen: f32 = 0.0                    // cloth: pale at grazing angles
     pub through: f32 = 0.0                  // share of the scattered light that goes out at the back: leaves, thin cloth

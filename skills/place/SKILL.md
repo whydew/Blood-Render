@@ -64,6 +64,32 @@ Fire, the colours a stone splits light into, comes from `abbe`, which `gem` sets
 
 Not there: stars and silk inside a stone, frosted stones. In glb and Unreal a stone is still a thin tinted pane.
 
+## Cars
+
+[vehicle/vehicle.blood](vehicle/vehicle.blood) makes a whole car in two to three seconds: from one slider, 0 a wedge supercar to 1 an off-road SUV, by body, or made up from a seed.
+
+```bash
+bash build.sh vehicle/vehicle.blood vehicle/out name=car slider=0.4
+./place.exe shot vehicle/out/studio.txt front vehicle/out/front.png looks=128 clean=1      # also: rear, side, top
+vehicle/.build/vehicle.exe batch vehicle/out/many count=24 across=6 around=<x.hdr> road=<path>/asphalt_02     # 24 different cars on one sheet.png, about a minute
+```
+
+- `type=` supercar, coupe, sedan, wagon, hatch, crossover, offroad. More bodies: pickup, convertible, van, muscle, city. `mix=sedan,offroad,0.3` goes between any two.
+- `seed=7` makes one up: body, proportions, front, lamps, wheels, paint, seats, extras. With `type=` or any setting it keeps to that. Seeds in a row differ in body and colour.
+- `batch` is the way to choose: look at `sheet.png`, then build the one you like in full with `preset=<folder>/car<seed>.txt`. It writes no car meshes. `at=rear`, `side` or `top`, `w=`, `looks=`, `seed=<first>`; settings given count for every car.
+- `nose=` is the shape of the front end: wedge, bullet, shark, slab, wings, prow, soft. `front=` is the lamps and grille on it: executive, sport, track, electric, rugged, classic, retro, pixel, shield, smile, split, tower.
+- Seen from above: `nose_bow nose_point nose_narrow front_narrow pinch tail_bow tail_narrow`. From the side: `nose_lean nose_peak nose_fall fold_z cowl_u header_u belt_rear deck_z`.
+- Designs by number, all in `list` and explained beside `rows` in the file: `grille_mesh grille_form intake_form lamp_kind tail_kind wheel_style` (0 to 8), `finish two_tone stripe` with `red2 green2 blue2`, `seat_tone rim_tone brake_tone`.
+- Bolted on: `spoiler bonnet_scoop roof_load guard ladder flaps hoops cover step`, from [vehicle/extras.blood](vehicle/extras.blood). What does not fit a body is left off without a word.
+- A new body: one line in `body_of`, an existing type with some settings changed.
+- Any setting by name: `wheelbase=3.1 lamp_h=0.04 red=20`. `vehicle/.build/vehicle.exe list` shows all with their numbers.
+- Settings are saved in `<name>.txt`; load them with `preset=<file>`. Order: type, mix or slider, then seed, preset, nose, front, single settings; the later wins.
+- **Light it with a real place.** `around=<x.hdr> turn=<degrees> road=<path>/asphalt_02` puts the car on asphalt under a photographed sky; without them it stands in a plain studio, which hides the shape. Free (CC0) `.hdr` skies and road pictures: polyhaven.com. `driving_school` and `learner_park` suit cars. Full paths, no spaces. Use the 1k files for drafts: most of a small render is reading 4k pictures.
+- 5 to 7 million triangles, for pictures; 128 looks at 1600 wide takes about 4 minutes. `fine=3` for drafts and small pictures, `fine=4` the coarsest; from 2.5 on the tyres lose their blocks.
+- What a stylist presses into the shell (wings, hips, folds, arches, bumpers, bowed glass) is in `Press.at`; each has a setting: `crown haunch crease dome flare scallop chin duck bow box`.
+- Nose at +x, left side +y, ground at z = 0. One solid piece: wheels and doors don't move.
+- To cut another outline into a smooth shell, use `cut`, `groove` and `sink` in that file. `cut` keeps a narrow band on both sides so that `sink` can round the edge: that thin highlight is what makes a gap look real.
+
 ## Learned
 
 - `noise` and `fbm` run from -1 to 1, not 0 to 1.
@@ -73,6 +99,8 @@ Not there: stars and silk inside a stone, frosted stones. In glb and Unreal a st
 - Textures over about 1000 px: `make_big_picture`, which uses all cores.
 - Sawtooth shadows on cloth in low light: finer net or softer folds.
 - Polished metal mirrors what it stands on: a gold globe on dark velvet has a black lower half. Put something pale under it or in front of it.
+- Polished things need something to mirror: judge them under `around`, never under a plain grey `sky`.
+- Scene line `around <view or all> file=<x.hdr> [turn=] [power=1] [seen=1]`: light, mirrors and background from a picture. `flake` on a stuff: metallic flakes under its coat.
 - A stored closure can't use anything from outside itself; make it a `fn`.
 
 ## Work on the engine
