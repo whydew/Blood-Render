@@ -469,6 +469,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | Place `architecture.blood`, `architecture_furniture.blood`, `kit.blood` | Panels, roofs, stairs, glazing and furniture |
 | Place `solids.blood`, `solids_collision.blood` | Convex booleans and axis-aligned collision boxes |
 | Place `camera.blood`, `stage.blood` | Two-point perspective and static scene assembly |
+| Place `bench/bench.blood` | Times Place against Blender's Cycles on pictures both draw alike, see [bench](../skills/place/bench/README.md) |
 | `agent.blood` | `schema` and `apply` |
 | `kit.blood` | Reads `humans/<who>.py`, preset names, `humans/settings.json` |
 | `scene.blood` | The project file, presets, colours, landmarks, manifest |
