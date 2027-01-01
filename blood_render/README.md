@@ -287,6 +287,15 @@ $mpfb = 'anny\src\anny\data\mpfb2'       # from a clone of naver/anny; MakeHuman
 - Writes the picture, and `person.gltf` with the 17 bones beside it. Sliders run from 0 to 1; ages are 0 baby, 0.33 child, 0.67 young adult, 1 old.
 - `--wear` takes a pattern file of [GarmentCode](https://github.com/maria-korosteleva/GarmentCode) (`assets/Patterns/*_specification.json`), sizes it to the person, sews it and lets it hang. Give it more than once for several pieces.
 
+## A garden gnome
+
+```powershell
+.\blood_render.exe gnome DIR                          # gnome.gltf with Idle, Wave and Walk, and three pictures
+.\blood_render.exe gnome DIR --look 0 --height 0.5    # the model alone, 50 cm high
+```
+
+One description in chains of balls, as for the fused animals, gives his skin, clothes, boots and hat on the 17 bones of a person, so `trials`, `act` and `import` take him too. `DIR` has to exist. `--surface` sets how fine he is, `--pose wave|rest|walk` how he stands in the pictures. Start from `gnome_body` in `gnome.blood` for another clothed figure. [The same gnome in Blender and Bloodclay](examples/gnome/README.md).
+
 ## MetaHumans from other people
 
 ```powershell
@@ -469,6 +478,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `skills/place/engine/points.blood` | Named colour samples and light forecasts |
 | `skills/place/engine/gems.blood` | Cut gemstones and metal settings |
 | `skills/place/engine/even.blood` | Sampling for the Place path tracer |
+| `gnome.blood` | `gnome`: a clothed, bearded figure from chains of balls, rigged, with clips and studio pictures |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
 | `body.blood`, `organic.blood` | Joint-linked shapes and smooth animal surfaces for `fauna --surface` |
 | `heat.blood` | Diffuse skin weights from visible bones and anchor soles |

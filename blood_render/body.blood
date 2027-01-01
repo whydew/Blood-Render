@@ -28,6 +28,7 @@ priv struct BodyPart {
     fur: f32            // length of the coat here, 1 is the back's
     lo: Vec3
     hi: Vec3
+    trims: bool = false // a cut whose place no longer counts as the skin of what it cut
 }
 
 priv struct Body { names: Vec<str>, bones: Vec<Bone>, parts: Vec<BodyPart> }
@@ -197,6 +198,7 @@ priv fn body_field(b: Body, step: f32) -> Field {
     let lo = b.parts[0].lo
     let hi = b.parts[0].hi
     for q in b.parts {
+        if q.cut { continue }       // it only takes away
         lo = v3(std.f32.min(lo.x, q.lo.x), std.f32.min(lo.y, q.lo.y), 0.0)
         hi = v3(std.f32.max(hi.x, q.hi.x), std.f32.max(hi.y, q.hi.y), std.f32.max(hi.z, q.hi.z))
     }
@@ -228,6 +230,8 @@ priv fn body_owner(b: Body, p: Vec3) -> (u64, u64) {
     for i in 0..b.parts.len() {
         if b.parts[i].cut || !near_box(b.parts[i], p, BODY_BAND) { continue }
         let (d, l) = part_at(b.parts[i], p)
+        // what a later part trimmed away is not there any more
+        for j in i + 1..b.parts.len() { if b.parts[j].trims && near_box(b.parts[j], p, 0.0) { d = std.f32.max(d, -part_at(b.parts[j], p).0) } }
         // the later part wins where both touch: it was put on top
         if d <= best + 1e-5 { best = d; out = (i, l) }
     }
