@@ -57,4 +57,4 @@ It follows better and trembles less, but makes busy hands smaller, and its finge
 - **It takes one person unless told otherwise.** Look at the people it found, then name them with `--person`.
 - **Blender:** the installer fetches it. With that step taken out, this route still wrote `.bvh` and `.fbx` files. Other FBX exports do call Blender.
 - **Licences:** its own code is MIT, the FlowHMR weights are for non-commercial use, and the finger refinement needs MANO, which the owner must register for.
-- Blood Render does not read `.bvh` motion yet (`bvh.blood` is about rays).
+- `export` and `carry` read `.bvh` motion with `--bvh` ([captured people](../../../blood_render/SCENES.md#captured-people)). This capture was not tried with it.

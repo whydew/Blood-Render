@@ -1,0 +1,371 @@
+// Whole-body inverse kinematics with joint limits and several goals.
+//
+// facebookresearch/momentum at 634488b, MIT, Copyright (c) Meta Platforms, Inc. and affiliates:
+// character_solver/joint_error_function-inl.h (walk from a goal's joint to the root, one column per degree of freedom),
+// limit_error_function.cpp (a lowest and highest value per joint parameter) and solver/gauss_newton_solver.cpp.
+// Changed: a joint's three parameters are its turn vector (axis times angle), not Euler angles, so an arm raised
+// sideways is no special place. Limits are hard: a parameter at its limit drops out of the step that would push it
+// past. Damping grows when a step does not help. Left out: scale, cameras, meshes, collision and the sparse solvers.
+namespace blood_render
+
+/// Bring a point of a bone to a place, and the bone to a turn if one is given. Metres and world turns.
+pub struct Goal {
+    pub bone: u64
+    pub tip: Vec3               // from the bone's joint, in the rest pose
+    pub at: Vec3
+    pub turn: Option<Quat> = .None
+    pub weight: f32 = 1.0
+}
+
+/// How far a bone may turn against its parent: the components of its turn vector, radians.
+@derive(Copy)
+pub struct Limit {
+    pub lo: Vec3
+    pub hi: Vec3
+}
+
+pub struct Reached {
+    pub turns: Vec<Quat>
+    pub root: Vec3
+    pub miss: Vec<f32>          // metres from every goal
+}
+
+priv fn ik_limit(lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32) -> Limit { Limit { lo: v3(lx, ly, lz), hi: v3(hx, hy, hz) } }
+
+/// The limits of a person who looks along +Y, arms hanging or held out at rest, by bone name; 35 degrees for any other bone.
+pub fn ik_limits(rig: Rig) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    for name in rig.names {
+        // y and z change sign from left to right
+        let right = name.ends_with("_r")
+        let n = name.replace("_l", "").replace("_r", "")
+        let l = if n == "pelvis" { ik_limit(-0.7, -0.3, -0.6, 0.4, 0.3, 0.6) }
+            else if n.starts_with("spine") { ik_limit(-0.45, -0.25, -0.35, 0.25, 0.25, 0.35) }
+            else if n.starts_with("neck") || n == "head" { ik_limit(-0.5, -0.35, -0.6, 0.45, 0.35, 0.6) }
+            else if n == "upperarm" { ik_limit(-0.9, -0.5, -1.4, 2.8, 2.4, 1.4) }
+            else if n == "lowerarm" { ik_limit(0.0, -0.1, -1.3, 2.5, 0.1, 1.3) }
+            else if n == "hand" { ik_limit(-1.0, -0.5, -0.3, 1.0, 0.5, 0.3) }
+            else if n == "thigh" { ik_limit(-0.5, -0.35, -0.7, 2.1, 0.8, 0.7) }
+            else if n == "calf" { ik_limit(-2.5, -0.08, -0.15, 0.0, 0.08, 0.15) }
+            else if n == "foot" { ik_limit(-0.8, -0.35, -0.4, 0.5, 0.35, 0.4) }
+            else { ik_limit(-0.6, -0.6, -0.6, 0.6, 0.6, 0.6) }
+        // a skeleton that rests with its arms out has that much less to lift and more to lower
+        let out_by: f32 = if n == "upperarm" { ik_out(rig, out.len()) } else { 0.0 }
+        l = Limit { lo: v3(l.lo.x, l.lo.y - out_by, l.lo.z), hi: v3(l.hi.x, l.hi.y - out_by, l.hi.z) }
+        out.push(if right { Limit { lo: v3(l.lo.x, -l.hi.y, -l.hi.z), hi: v3(l.hi.x, -l.lo.y, -l.lo.z) } } else { l })
+    }
+    out
+}
+
+// How far an upper arm is away from hanging in the rest pose, radians.
+priv fn ik_out(rig: Rig, arm: u64) -> f32 {
+    for b in rig.bones { if b.parent == arm.to_i32() && v_len(v_sub(b.rest, rig.bones[arm].rest)) > 0.12 {
+        let d = v_sub(b.rest, rig.bones[arm].rest)
+        return std.f32.atan2(d.x.abs(), -d.z)
+    } }
+    0.0
+}
+
+/// Where every bone is and how it is turned in the world.
+pub fn ik_stand(rig: Rig, turns: [Quat], root: Vec3) -> (Vec<Vec3>, Vec<Quat>) {
+    let at: Vec<Vec3> = []
+    let world: Vec<Quat> = []
+    for j in 0..rig.bones.len() {
+        let up = rig.bones[j].parent
+        if up < 0 { at.push(root); world.push(turns[j]); continue }
+        let u = up.to_u64()
+        at.push(v_add(at[u], q_turned(world[u], v_sub(rig.bones[j].rest, rig.bones[u].rest))))
+        world.push(q_mul(world[u], turns[j]))
+    }
+    (at, world)
+}
+
+priv fn ik_part(v: Vec3, k: u64) -> f32 { if k == 0 { v.x } else if k == 1 { v.y } else { v.z } }
+
+priv fn ik_clamp(v: Vec3, l: Limit) -> Vec3 {
+    v3(std.f32.max(l.lo.x, std.f32.min(l.hi.x, v.x)), std.f32.max(l.lo.y, std.f32.min(l.hi.y, v.y)), std.f32.max(l.lo.z, std.f32.min(l.hi.z, v.z)))
+}
+
+// How the turn of exp(w) moves when one component of w grows: the left Jacobian of the exponential map.
+priv fn ik_swing(w: Vec3, k: u64) -> Vec3 {
+    let e = v3(if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 })
+    let a = v_len(w)
+    if a < 0.0001 { return v_add(e, v_scale(v_cross(w, e), 0.5)) }
+    let n = v_scale(w, 1.0 / a)
+    let s = a.sin() / a
+    v_add(v_scale(e, s), v_add(v_scale(v_cross(n, e), (1.0 - a.cos()) / a), v_scale(n, (1.0 - s) * v_dot(n, e))))
+}
+
+// Solve a symmetric positive system in place; false when it is not one.
+priv fn ik_solve(mut m: Vec<f64>, mut b: Vec<f64>) -> bool {
+    let n = b.len()
+    for j in 0..n {
+        let d = m[j * n + j]
+        for k in 0..j { d -= m[j * n + k] * m[j * n + k] }
+        if !(d > 0.0) { return false }
+        let r = d.sqrt()
+        m[j * n + j] = r
+        for i in (j + 1)..n {
+            let s = m[i * n + j]
+            for k in 0..j { s -= m[i * n + k] * m[j * n + k] }
+            m[i * n + j] = s / r
+        }
+    }
+    for i in 0..n {
+        for k in 0..i { b[i] -= m[i * n + k] * b[k] }
+        b[i] = b[i] / m[i * n + i]
+    }
+    for q in 0..n {
+        let i = n - 1 - q
+        for k in (i + 1)..n { b[i] -= m[k * n + i] * b[k] }
+        b[i] = b[i] / m[i * n + i]
+    }
+    true
+}
+
+priv const IK_TURN: f32 = 0.15      // a radian off in a goal's turn counts as much as this many metres
+priv const IK_HIPS: f32 = 4.0       // moving the hips a metre costs as much as turning a joint this many radians
+
+priv fn ik_cost(rig: Rig, goals: [Goal], turns: [Quat], root: Vec3) -> f64 {
+    let (at, world) = ik_stand(rig, turns, root)
+    let sum: f64 = 0.0
+    for g in goals {
+        let d = v_scale(v_sub(g.at, v_add(at[g.bone], q_turned(world[g.bone], g.tip))), g.weight)
+        sum += v_dot(d, d).to_f64()
+        if g.turn is .Some(t) {
+            let e = v_scale(turn_log(q_mul(t, q_back(world[g.bone]))), g.weight * IK_TURN)
+            sum += v_dot(e, e).to_f64()
+        }
+    }
+    sum
+}
+
+/// Turn the bones above the goals, and move the hips if `hips`, until every goal is met as well as the limits allow.
+/// What the goals leave open stays as near to `turns` as it can. A bone that is already past a limit may stay there.
+pub fn ik_reach(rig: Rig, limits: [Limit], turns: [Quat], root: Vec3, goals: [Goal], hips: bool) -> Reached {
+    let best = ik_from(rig, limits, turns, root, goals, hips, 0.0)
+    // a straight knee gives no hint that it could bend: a miss gets more tries from poses with every joint eased
+    for ease in [0.25f32, 0.5, 0.1] {
+        if ik_worst(best) <= 0.001 { break }
+        let again = ik_from(rig, limits, turns, root, goals, hips, ease)
+        if ik_cost(rig, goals, again.turns, again.root) < ik_cost(rig, goals, best.turns, best.root) * 0.98 { best = again }
+    }
+    best
+}
+
+priv fn ik_worst(r: Reached) -> f32 {
+    let far: f32 = 0.0
+    for m in r.miss { far = std.f32.max(far, m) }
+    far
+}
+
+// `ease` starts every joint this much of the way from its turn to the middle of its limits.
+priv fn ik_from(rig: Rig, limits: [Limit], turns: [Quat], root: Vec3, goals: [Goal], hips: bool, ease: f32) -> Reached {
+    let used: Vec<bool> = Vec.filled(rig.bones.len(), false)
+    for g in goals {
+        let j = g.bone.to_i32()
+        while j >= 0 { used[j.to_u64()] = true; j = rig.bones[j.to_u64()].parent }
+    }
+    let free: Vec<u64> = []
+    for j in 0..used.len() { if used[j] { free.push(j) } }
+    let first: Vec<Vec3> = []
+    let lim: Vec<Limit> = []
+    for j in free {
+        let w = turn_log(turns[j])
+        first.push(w)
+        let l = limits[j]
+        lim.push(Limit { lo: v3(std.f32.min(l.lo.x, w.x), std.f32.min(l.lo.y, w.y), std.f32.min(l.lo.z, w.z)), hi: v3(std.f32.max(l.hi.x, w.x), std.f32.max(l.hi.y, w.y), std.f32.max(l.hi.z, w.z)) })
+    }
+    let now: Vec<Vec3> = []
+    let q = turns.to_vec()
+    for f in 0..free.len() {
+        now.push(v_add(v_scale(first[f], 1.0 - ease), v_scale(v_add(lim[f].lo, lim[f].hi), 0.5 * ease)))
+        if ease > 0.0 { q[free[f]] = turn_exp(now[f]) }
+    }
+    let p = root
+    let n = free.len() * 3 + (if hips { 3 } else { 0 })
+    // the pull towards the first pose fades, so that it decides what is open but does not hold a goal back
+    for hold in [0.06f32, 0.012, 0.0006] {
+        let pull = (hold * hold).to_f64()
+        let damp: f64 = 0.0001
+        let rest = ik_held(now, first, p, root, pull)
+        let cost = ik_cost(rig, goals, q, p) + rest
+        for _ in 0..24 {
+            let (at, world) = ik_stand(rig, q, p)
+            let m: Vec<f64> = Vec.filled(n * n, 0.0)
+            let b: Vec<f64> = Vec.filled(n, 0.0)
+            for g in goals {
+                let end = v_add(at[g.bone], q_turned(world[g.bone], g.tip))
+                let miss = v_scale(v_sub(g.at, end), g.weight)
+                let twist = if g.turn is .Some(t) { v_scale(turn_log(q_mul(t, q_back(world[g.bone]))), g.weight * IK_TURN) } else { v3(0.0, 0.0, 0.0) }
+                let row: Vec<(u64, Vec3, Vec3)> = []       // column, how it moves the point, how it turns the bone
+                let over: Vec<bool> = Vec.filled(rig.bones.len(), false)
+                let j = g.bone.to_i32()
+                while j >= 0 { over[j.to_u64()] = true; j = rig.bones[j.to_u64()].parent }
+                for f in 0..free.len() {
+                    if !over[free[f]] { continue }
+                    let up = rig.bones[free[f]].parent
+                    for k in 0..3 {
+                        let axis = ik_swing(now[f], k)
+                        if up >= 0 { axis = q_turned(world[up.to_u64()], axis) }
+                        row.push((f * 3 + k, v_scale(v_cross(axis, v_sub(end, at[free[f]])), g.weight), if g.turn.is_some() { v_scale(axis, g.weight * IK_TURN) } else { v3(0.0, 0.0, 0.0) }))
+                    }
+                }
+                if hips { for k in 0..3 { row.push((free.len() * 3 + k, v3(if k == 0 { g.weight } else { 0.0 }, if k == 1 { g.weight } else { 0.0 }, if k == 2 { g.weight } else { 0.0 }), v3(0.0, 0.0, 0.0))) } }
+                for a in row {
+                    b[a.0] += (v_dot(a.1, miss) + v_dot(a.2, twist)).to_f64()
+                    for c in row { m[a.0 * n + c.0] += (v_dot(a.1, c.1) + v_dot(a.2, c.2)).to_f64() }
+                }
+            }
+            for f in 0..free.len() { for k in 0..3 {
+                m[(f * 3 + k) * (n + 1)] += pull
+                b[f * 3 + k] += pull * (ik_part(first[f], k) - ik_part(now[f], k)).to_f64()
+            } }
+            if hips { for k in 0..3 {
+                let w = pull * (IK_HIPS * IK_HIPS).to_f64()
+                m[(free.len() * 3 + k) * (n + 1)] += w
+                b[free.len() * 3 + k] += w * (ik_part(root, k) - ik_part(p, k)).to_f64()
+            } }
+            // a parameter at its limit that wants further out takes no part
+            for f in 0..free.len() { for k in 0..3 {
+                let c = f * 3 + k
+                let x = ik_part(now[f], k)
+                if !((x <= ik_part(lim[f].lo, k) && b[c] < 0.0) || (x >= ik_part(lim[f].hi, k) && b[c] > 0.0)) { continue }
+                for i in 0..n { m[c * n + i] = 0.0; m[i * n + c] = 0.0 }
+                m[c * (n + 1)] = 1.0
+                b[c] = 0.0
+            } }
+            let better = false
+            let gain: f64 = 0.0
+            for _ in 0..8 {
+                let mm = m.clone()
+                let s = b.clone()
+                for i in 0..n { mm[i * (n + 1)] += damp * (mm[i * (n + 1)] + 0.01) }
+                if !ik_solve(mut mm, mut s) { damp *= 8.0; continue }
+                let next: Vec<Vec3> = []
+                let turned = q.clone()
+                for f in 0..free.len() {
+                    let d = v3(s[f * 3].to_f32(), s[f * 3 + 1].to_f32(), s[f * 3 + 2].to_f32())
+                    let big = v_len(d)
+                    if big > 0.6 { d = v_scale(d, 0.6 / big) }
+                    next.push(ik_clamp(v_add(now[f], d), lim[f]))
+                    turned[free[f]] = turn_exp(next[f])
+                }
+                let moved = if hips { v_add(p, v3(s[n - 3].to_f32(), s[n - 2].to_f32(), s[n - 1].to_f32())) } else { p }
+                let c = ik_cost(rig, goals, turned, moved) + ik_held(next, first, moved, root, pull)
+                if c < cost {
+                    gain = cost - c
+                    cost = c
+                    now = next
+                    q = turned
+                    p = moved
+                    damp = std.num.max(damp / 6.0, 1e-9)
+                    better = true
+                    break
+                }
+                damp *= 6.0
+            }
+            if !better || gain < cost * 0.00001 + 1e-13 { break }
+        }
+    }
+    let (at, world) = ik_stand(rig, q, p)
+    let miss: Vec<f32> = []
+    for g in goals { miss.push(v_len(v_sub(g.at, v_add(at[g.bone], q_turned(world[g.bone], g.tip))))) }
+    Reached { turns: q, root: p, miss }
+}
+
+priv fn ik_held(now: [Vec3], first: [Vec3], p: Vec3, root: Vec3, pull: f64) -> f64 {
+    let sum: f64 = 0.0
+    for f in 0..now.len() { let d = v_sub(now[f], first[f]); sum += v_dot(d, d).to_f64() }
+    let d = v_scale(v_sub(p, root), IK_HIPS)
+    pull * (sum + v_dot(d, d).to_f64())
+}
+
+priv fn ik_rest(rig: Rig) -> Vec<Quat> { Vec.filled(rig.bones.len(), q_none()) }
+
+// A bone's turn is inside its limits.
+priv fn ik_inside(turns: [Quat], limits: [Limit]) -> bool {
+    for j in 0..turns.len() {
+        let w = turn_log(turns[j])
+        if v_len(v_sub(w, ik_clamp(w, limits[j]))) > 0.0002 { return false }
+    }
+    true
+}
+
+test "ik: both hands and feet reach their goals inside the limits" {
+    let r = perform_rig()?
+    let lim = ik_limits(r)
+    let zero = v3(0.0, 0.0, 0.0)
+    let feet = [Goal { bone: BONE_FOOT_L, tip: zero, at: r.bones[BONE_FOOT_L].rest, turn: .Some(q_none()), weight: 3.0 }, Goal { bone: BONE_FOOT_R, tip: zero, at: r.bones[BONE_FOOT_R].rest, turn: .Some(q_none()), weight: 3.0 }]
+    // out in front, overhead, by the other hip, far out to the side and down by the shoes
+    for to in [(v3(-0.25, 0.40, 1.20), v3(0.25, 0.40, 1.20)), (v3(-0.20, 0.05, 1.85), v3(0.35, 0.35, 1.0)), (v3(0.12, 0.25, 1.0), v3(0.5, 0.2, 1.3)),
+               (v3(-0.72, 0.02, 1.35), v3(0.70, 0.05, 1.45)), (v3(-0.15, 0.45, 0.25), v3(0.15, 0.45, 0.25))] {
+        let goals: Vec<Goal> = [Goal { bone: BONE_HAND_L, tip: zero, at: to.0 }, Goal { bone: BONE_HAND_R, tip: zero, at: to.1 }]
+        for g in feet { goals.push(g.clone()) }
+        let got = ik_reach(r, lim, ik_rest(r), r.bones[0].rest, goals, true)
+        for m in got.miss { assert m < 0.001 }
+        assert ik_inside(got.turns, lim)
+        let (_, world) = ik_stand(r, got.turns, got.root)
+        for b in [BONE_FOOT_L, BONE_FOOT_R] { assert v_len(turn_log(world[b])) < 0.02 }
+        // knees and elbows bend the right way
+        for b in [BONE_CALF_L, BONE_CALF_R] { assert turn_log(got.turns[b]).x <= 0.0001 }
+        for b in [BONE_LOWERARM_L, BONE_LOWERARM_R] { assert turn_log(got.turns[b]).x >= -0.0001 }
+    }
+}
+
+test "ik: an impossible goal is approached straight, without a wild pose" {
+    let r = perform_rig()?
+    let lim = ik_limits(r)
+    let zero = v3(0.0, 0.0, 0.0)
+    for far in [v3(0.3, 9.0, 1.4), v3(6.0, 0.5, 1.2), v3(0.2, 0.3, 7.0), v3(0.2, -5.0, 1.2)] {
+        let goals: Vec<Goal> = [Goal { bone: BONE_HAND_R, tip: zero, at: far }]
+        for b in [BONE_FOOT_L, BONE_FOOT_R] { goals.push(Goal { bone: b, tip: zero, at: r.bones[b].rest, turn: .Some(q_none()), weight: 30.0 }) }
+        let got = ik_reach(r, lim, ik_rest(r), r.bones[0].rest, goals, true)
+        assert ik_inside(got.turns, lim)
+        let before = v_len(v_sub(far, r.bones[BONE_HAND_R].rest))
+        assert got.miss[0] < before - 0.05 && got.miss[0] > 1.0
+        for q in got.turns { assert (q_dot(q, q) - 1.0).abs() < 0.001 }
+        // the feet hardly give way
+        assert got.miss[1] < 0.06 && got.miss[2] < 0.06
+    }
+}
+
+test "ik: a goal where the hand already is changes nothing, and nearby goals give nearby poses" {
+    let r = perform_rig()?
+    let lim = ik_limits(r)
+    let zero = v3(0.0, 0.0, 0.0)
+    let still = ik_reach(r, lim, ik_rest(r), r.bones[0].rest, [Goal { bone: BONE_HAND_R, tip: zero, at: r.bones[BONE_HAND_R].rest }], false)
+    for q in still.turns { assert v_len(turn_log(q)) < 0.001 }
+    let last: Vec<Quat> = []
+    for i in 0..40 {
+        let a = i.to_f32() * 0.157
+        let got = ik_reach(r, lim, ik_rest(r), r.bones[0].rest, [Goal { bone: BONE_HAND_R, tip: zero, at: v3(0.25 + 0.15 * a.cos(), 0.35, 1.15 + 0.15 * a.sin()) }], false)
+        assert got.miss[0] < 0.001
+        if i > 0 { for j in 0..last.len() { assert v_len(turn_log(q_mul(got.turns[j], q_back(last[j])))) < 0.2 } }
+        last = got.turns.clone()
+    }
+}
+
+test "ik: hands reach where random poses had them, squats too, with the feet on the floor" {
+    let r = perform_rig()?
+    let lim = ik_limits(r)
+    let zero = v3(0.0, 0.0, 0.0)
+    let missed: u64 = 0
+    for s in 0..60 {
+        // a pose inside the limits that has both feet where they stand: bent from the floor up
+        let made = ik_rest(r)
+        let squat = 1.1 * rnd(s, 1)
+        made[BONE_PELVIS] = turn_exp(v3(-0.3 * rnd(s, 2), 0.0, 0.3 * (rnd(s, 3) - 0.5)))
+        for b in [BONE_SPINE, BONE_CHEST] { let l = lim[b]; made[b] = turn_exp(v3(l.lo.x * rnd(s, 4) * 0.8, 0.1 * (rnd(s, 5) - 0.5), 0.4 * (rnd(s, 6) - 0.5))) }
+        for b in [BONE_UPPERARM_L, BONE_UPPERARM_R] { made[b] = turn_exp(v3(1.8 * rnd(s, b.to_u32() + 7), 0.0, 0.0)) }
+        for b in [BONE_LOWERARM_L, BONE_LOWERARM_R] { made[b] = turn_exp(v3(1.5 * rnd(s, b.to_u32() + 8), 0.0, 0.0)) }
+        let (at, _) = ik_stand(r, made, v_sub(r.bones[0].rest, v3(0.0, 0.1 * squat, 0.35 * squat)))
+        let goals: Vec<Goal> = []
+        for b in [BONE_HAND_L, BONE_HAND_R] { goals.push(Goal { bone: b, tip: zero, at: at[b] }) }
+        for b in [BONE_FOOT_L, BONE_FOOT_R] { goals.push(Goal { bone: b, tip: zero, at: r.bones[b].rest, turn: .Some(q_none()), weight: 3.0 }) }
+        let got = ik_reach(r, lim, ik_rest(r), r.bones[0].rest, goals, true)
+        assert ik_inside(got.turns, lim)
+        if ik_worst(got) > 0.001 { missed += 1 }
+    }
+    assert missed == 0
+}

@@ -1,0 +1,72 @@
+namespace place
+
+// OpenEXR file layout v2, single-part uncompressed scanlines.
+// https://openexr.com/en/latest/OpenEXRFileLayout.html
+priv fn exr_string(mut b: std.bytes.Bytes, s: str) { b.push_str(s); b.push_byte(0) }
+priv fn attr_exr(mut b: std.bytes.Bytes, name: str, kind: str, bytes: u32) {
+    exr_string(mut b,name)
+    exr_string(mut b,kind)
+    b.push_u32_le(bytes)
+}
+
+pub fn encode_exr(f: Film) -> Vec<u8> fails { Err } {
+    if f.w == 0 || f.h == 0 || f.w > 178956970 || f.h > 2147483647 || f.light.len() != f.w*f.h {
+        fail Err { msg: "invalid EXR film dimensions" }
+    }
+    let b = std.bytes.Bytes.with_capacity(512 + f.h * (16 + f.w * 12))
+    b.push_u32_le(20000630)
+    b.push_u32_le(2)
+    attr_exr(mut b,"channels","chlist",55)
+    for name in ["B","G","R"] {
+        exr_string(mut b,name)
+        b.push_u32_le(2) // FLOAT
+        b.push_u32_le(0)
+        b.push_u32_le(1)
+        b.push_u32_le(1)
+    }
+    b.push_byte(0)
+    attr_exr(mut b,"compression","compression",1)
+    b.push_byte(0)
+    for name in ["dataWindow","displayWindow"] {
+        attr_exr(mut b,name,"box2i",16)
+        b.push_u64_le(0)
+        b.push_u32_le((f.w-1).to_u32())
+        b.push_u32_le((f.h-1).to_u32())
+    }
+    attr_exr(mut b,"lineOrder","lineOrder",1)
+    b.push_byte(0)
+    attr_exr(mut b,"pixelAspectRatio","float",4)
+    b.push_u32_le(1065353216)
+    attr_exr(mut b,"screenWindowCenter","v2f",8)
+    b.push_u64_le(0)
+    attr_exr(mut b,"screenWindowWidth","float",4)
+    b.push_u32_le(1065353216)
+    b.push_byte(0)
+    let first = b.len() + 8*f.h
+    for y in 0..f.h { b.push_u64_le(first + y*(8 + 12*f.w)) }
+    for y in 0..f.h {
+        b.push_u32_le(y.to_u32())
+        b.push_u32_le((12*f.w).to_u32())
+        for c in 0..3 { for x in 0..f.w {
+            let pixel = f.light[y*f.w+x]
+            let value = if c == 0 { pixel.z } else if c == 1 { pixel.y } else { pixel.x }
+            b.push_u32_le(value.to_bits())
+        } }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn save_exr(path: str, f: Film) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    std.sys.Fs.write(path,encode_exr(f)?)?
+}
+
+test "EXR scanline offsets preserve unclamped planar BGR samples" {
+    let f = Film { w: 2, h: 2, light: [v3(4.0,0.125,0.0),v3(-0.5,1.0,2.0),v3(1.0,1.0,1.0),v3(0.0,0.0,0.0)], base: [], n: [], far: [], unsure: [] }
+    let d = encode_exr(f)?
+    let a = d.len()-64
+    assert std.bytes.load_u32_le(d,a-16).to_u64() == a
+    assert std.bytes.load_u32_le(d,a-8).to_u64() == a+32
+    assert std.bytes.load_u32_le(d,a+12) == 2.0f32.to_bits()
+    assert std.bytes.load_u32_le(d,a+24) == 4.0f32.to_bits()
+    assert std.bytes.load_u32_le(d,a+28) == (-0.5f32).to_bits()
+}

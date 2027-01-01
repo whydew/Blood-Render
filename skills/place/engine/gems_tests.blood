@@ -1,0 +1,168 @@
+namespace place
+
+priv fn key(q: Vec3) -> str { "${(q.x * 1e5).round()},${(q.y * 1e5).round()},${(q.z * 1e5).round()}" }
+/// Every edge is used once each way, so there is no hole for light to get lost in.
+priv fn shut(s: Solid) -> bool {
+    let n: Map<str, i32> = Map.new()
+    for t in s.tri { for k in 0..3 {
+        let a = key(s.pos[t[k].to_u64()])
+        let b = key(s.pos[t[(k + 1) % 3].to_u64()])
+        if a == b { continue }
+        let there = "$a|$b"
+        let back = "$b|$a"
+        let x = n.get(there) ?? 0
+        n.insert(there, x + 1)
+        let y = n.get(back) ?? 0
+        n.insert(back, y - 1)
+    } }
+    for (_, v) in n.entries() { if v != 0 { return false } }
+    true
+}
+priv fn sides(s: Solid) -> u64 {
+    let n: Map<str, bool> = Map.new()
+    for q in s.nrm { n.insert("${(q.x * 500.0).round()},${(q.y * 500.0).round()},${(q.z * 500.0).round()}", true) }
+    n.len()
+}
+priv fn grey(q: Vec3) -> f32 { (q.x + q.y + q.z) / 3.0 }
+priv fn plain_surface() -> Surface { Surface { color: v3(1.0, 1.0, 1.0), emit: v3(0.0, 0.0, 0.0), rough: 1.0, metal: 0.0, spec: 0.0, coat: 0.0, coat_rough: 0.1, sheen: 0.0, through: 0.0, glass: 0.0, bump_much: 0.0, tu: 1.0, tv: 1.0, pic: NO, bump: NO, rpic: NO } }
+/// Solid glass of this index; `half`: what 5 mm of it let through.
+priv fn World.clear(mut w: World, ior: f32, half: f32, abbe: f32) -> Surface {
+    let g = plain_surface()
+    g.rough = 0.0
+    g.open = w.open_in(Stuff { name: "g", open: .Some(Open { clear: 1.0, ior, clear_color: v3(half, half, half), clear_depth: 0.005, abbe }) })
+    g
+}
+priv fn World.have(mut w: World, b: Solid, s: Surface) {
+    let m = w.surf.len().to_u32()
+    let from = w.pos.len().to_u32()
+    w.surf.push(s)
+    w.names.push("t/t$m")
+    for i in 0..b.pos.len() { w.pos.push(b.pos[i]); w.nrm.push(b.nrm[i]); w.uv.push(b.uv[i]); w.tint.push(b.tint[i]) }
+    for t in b.tri { w.tri.push([t[0] + from, t[1] + from, t[2] + from]); w.mat.push(m) }
+}
+/// From 20 cm in front, 10 pixels across 2 cm.
+priv fn front() -> Lens { Lens { at: v3(0.0, -0.2, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 100.0, cx: 5.0, cy: 5.0, w: 10.0, h: 10.0, open: 0.0, focus: 1.0 } }
+
+test "a brilliant has its 57 facets and 64 round the girdle, a step cut its 57, and both are shut" {
+    let a = brilliant(1.0, 1.0, 0)
+    assert sides(a) == 57 + 64
+    assert shut(a)
+    assert shut(brilliant(1.3, 0.8, 0))
+    let b = step_cut(1.4, 1.0, 0)
+    assert sides(b) == 1 + 8 * 7
+    assert shut(b)
+    assert volume(a) > 1.2 && volume(a) < 1.8
+    assert shut(collet(round_line(1.0, 1.0), 0.9, 0.1, 0)) == false      // open below: it stands on something
+}
+test "a stone is tinted by its own thickness" {
+    let thin = gem("a", .ruby, 0.002)
+    let thick = gem("b", .ruby, 0.020)
+    assert thin.open is .Some(a) && thick.open is .Some(b) && a.clear_color.x == b.clear_color.x && (b.clear_depth / a.clear_depth - 10.0).abs() < 1e-3
+}
+test "a clear diamond in even light can not be seen" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let g = w.clear(2.42, 1.0, 33.0)
+        let s = new_solid()
+        s.join(brilliant(0.01, 0.01, 0), Put { turn: v3(70.0, 10.0, 0.0) })
+        w.have(s, g)
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.back = v3(1.0, 1.0, 1.0)
+        w.ready()
+        let f = shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 400, 4, 100.0, 0.0)
+        let sum: f32 = 0.0
+        for y in 3..7 { for x in 3..7 { sum += grey(f.light[y * 10 + x]) } }
+        assert sum / 16.0 > 0.985 && sum / 16.0 < 1.005
+    }
+}
+test "a 5 mm slab of index 1.5 that lets half through gives the sum from the book" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let g = w.clear(1.5, 0.5, 0.0)
+        w.have(block(v3(-0.1, 0.0, -0.1), v3(0.1, 0.005, 0.1), 0.0, 0, 0), g)
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.back = v3(1.0, 1.0, 1.0)
+        w.ready()
+        let m = grey(shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 4000, 4, 100.0, 0.0).light[55])
+        // mirrored 4% at each face: r + (1 - r)^2 a / (1 - r a)
+        assert (m - 0.510).abs() < 0.012
+    }
+}
+test "a glass ball turns what is behind it round" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let g = w.clear(1.5, 1.0, 0.0)
+        w.have(ball(v3(0.0, 0.0, 0.0), v3(0.006, 0.006, 0.006), 96, 0), g)
+        let red = plain_surface()
+        red.color = v3(0.0, 0.0, 0.0)
+        red.emit = v3(1.0, 0.0, 0.0)
+        w.have(block(v3(-0.3, 0.06, -0.3), v3(0.0, 0.07, 0.3), 0.0, 0, 0), red)
+        w.ready()
+        let f = shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 900, 4, 100.0, 0.0)
+        assert f.light[50].x > 0.9 && f.light[59].x < 0.1     // past the ball: red on the left
+        assert f.light[53].x < 0.1 && f.light[56].x > 0.8     // through it: red on the right
+    }
+}
+test "light of a lamp through a stone is counted once" {
+    provide { std.tasks.PoolTasks } {
+        let got: Vec<f32> = []
+        for with in [false, true] {
+            let w = new_world()
+            w.have(block(v3(-0.5, 0.0, -0.5), v3(0.5, 0.01, 0.5), 0.0, 0, 0), plain_surface())
+            let g = w.clear(1.0001, 1.0, 0.0)
+            // beside the lens's way to the middle, all over the lamp's
+            if with { w.have(block(v3(0.01, -0.04, -0.2), v3(0.4, -0.02, 0.2), 0.0, 0, 0), g) }
+            w.lamps.push(Lamp { at: v3(0.2, -0.2, 0.0), u: v3(0.0, 0.0, 0.1), v: v3(0.07, 0.07, 0.0), power: v3(1.0, 1.0, 1.0), seen: false, shine: true })
+            w.ready()
+            // two bounces: a path that has used up its bounces ends at the glass
+            got.push(grey(shoot(w, front(), 10, [0.0, 0.0, 1.0, 1.0], 20000, 2, 100.0, 0.0).light[54]))
+        }
+        assert got[0] > 0.02
+        assert (got[1] / got[0] - 1.0).abs() < 0.05
+    }
+}
+test "a brilliant seen from above shows its cut: eight dark arrows, light between them" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let g = w.clear(2.42, 1.0, 33.0)
+        let s = new_solid()
+        // table to the lens
+        s.join(brilliant(0.008, 0.008, 0), Put { turn: v3(90.0, 0.0, 0.0) })
+        w.have(s, g)
+        let black = plain_surface()
+        black.color = v3(0.0, 0.0, 0.0)
+        w.have(block(v3(-0.055, -0.207, -0.055), v3(0.055, -0.205, 0.055), 0.0, 0, 0), black)
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.back = v3(1.0, 1.0, 1.0)
+        w.ready()
+        let c = Lens { at: v3(0.0, -0.2, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 1000.0, cx: 50.0, cy: 50.0, w: 100.0, h: 100.0, open: 0.0, focus: 1.0 }
+        let f = shoot(w, c, 100, [0.0, 0.0, 1.0, 1.0], 100, 4, 100.0, 0.0)
+        for i in 0..8 {
+            let on = 45.0 * num(i)
+            let dark = grey(f.light[spot(on, 14.0)])
+            let pale = grey(f.light[spot(on + 22.5, 19.0)])
+            assert dark < 0.45 && pale > 0.7
+        }
+    }
+}
+priv fn spot(turn: f32, r: f32) -> u64 { (50.0 - r * deg(turn).sin()).to_u64() * 100 + (50.0 + r * deg(turn).cos()).to_u64() }
+test "a diamond has fire: the edge of a dark card seen through it is red or blue" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        let g = w.clear(2.42, 1.0, 33.0)
+        let s = new_solid()
+        s.join(brilliant(0.008, 0.008, 0), Put { turn: v3(80.0, 8.0, 0.0) })
+        w.have(s, g)
+        let black = plain_surface()
+        black.color = v3(0.0, 0.0, 0.0)
+        w.have(block(v3(-0.055, -0.207, -0.055), v3(0.055, -0.205, 0.055), 0.0, 0, 0), black)
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.back = v3(1.0, 1.0, 1.0)
+        w.ready()
+        let c = Lens { at: v3(0.0, -0.2, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 400.0, cx: 15.0, cy: 15.0, w: 30.0, h: 30.0, open: 0.0, focus: 1.0 }
+        // without fire red and blue differ by noise alone, at most about 0.2
+        let apart: f32 = 0.0
+        for q in shoot(w, c, 30, [0.0, 0.0, 1.0, 1.0], 1500, 4, 100.0, 0.0).light { apart = most(apart, (q.x - q.z).abs()) }
+        assert apart > 0.4
+    }
+}
