@@ -1,0 +1,148 @@
+namespace place
+
+// Bend, twist, taper and bulge a piece along one axis.
+// Ported from keenanwoodall/Deform 9e57dd3 (Code/Runtime/Mesh/Deformers/BendDeformer.cs, TwistDeformer.cs,
+// TaperDeformer.cs, BulgeDeformer.cs). MIT, Copyright (c) 2019 Keenan Woodall.
+// Changed: the axis is z and a bend leans toward +x. Long faces are cut across first, so that a plain box bends too.
+
+/// What to do between `lo` and `hi` on z, in this order: taper, bulge, twist, bend. Above and below it goes on straight.
+@derive(Copy)
+pub struct Deform {
+    pub lo: f32
+    pub hi: f32
+    pub taper: f32 = 1.0        // size at the top, times that at the bottom
+    pub bulge: f32 = 0.0        // wider by this share in the middle
+    pub twist: f32 = 0.0        // degrees, top against bottom
+    pub bend: f32 = 0.0         // degrees, the top leans toward +x
+}
+pub fn Deform.of(d: Deform, p: Vec3) -> Vec3 {
+    let t = sat((p.z - d.lo) / (d.hi - d.lo))
+    let c = (t - 0.5) * 2.0
+    let wide = mix(1.0, d.taper, t) * (1.0 + d.bulge - c * c * d.bulge)
+    let a = deg(d.twist) * t
+    let x = (p.x * a.cos() - p.y * a.sin()) * wide
+    let y = (p.x * a.sin() + p.y * a.cos()) * wide
+    if d.bend.abs() < 1e-4 { return v3(x, y, p.z) }
+    let b = deg(d.bend)
+    let r = (d.hi - d.lo) / b
+    let turn = b * t
+    // what is above or below the bend goes on along the direction there
+    let over = p.z - clamp(p.z, d.lo, d.hi)
+    v3(r - (r - x) * turn.cos() + over * turn.sin(), y, d.lo + (r - x) * turn.sin() + over * turn.cos())
+}
+
+priv fn flat_at(s: Solid, t: [u32; 3], z: f32) -> bool { s.pos[t[0].to_u64()].z == z && s.pos[t[1].to_u64()].z == z && s.pos[t[2].to_u64()].z == z }
+/// x > z, y > x, z > y and round again, so that the turning sense stays. Twice is the way back.
+priv fn round_axes(v: Vec3, times: u64) -> Vec3 { if times == 0 { v } else if times == 1 { v3(v.y, v.z, v.x) } else { v3(v.z, v.x, v.y) } }
+
+/// The same surface with its faces cut at each height in `at`, in order. Closed stays closed.
+pub fn solid_sliced(s: Solid, at: [f32]) -> Solid {
+    let out = s.clone()
+    for z in at {
+        let old = move out
+        out = Solid { pos: old.pos.clone(), nrm: old.nrm.clone(), uv: old.uv.clone(), tint: old.tint.clone(), tri: [], mat: [] }
+        let made: Map<(u32, u32), u32> = Map.new()
+        for f in 0..old.tri.len() {
+            let t = old.tri[f]
+            let low: Vec<u32> = []
+            let high: Vec<u32> = []
+            for k in 0..3 {
+                let a = t[k]
+                let b = t[(k + 1) % 3]
+                let u = old.pos[a.to_u64()].z - z
+                let v = old.pos[b.to_u64()].z - z
+                if u <= 0.0 { low.push(a) }
+                if u >= 0.0 { high.push(a) }
+                if (u < 0.0 && v > 0.0) || (u > 0.0 && v < 0.0) {
+                    let key = sol_key(a, b)
+                    let id = made.get_cloned(key) ?? 0xFFFFFFFF
+                    if id == 0xFFFFFFFF {
+                        let i = key.0.to_u64()
+                        let j = key.1.to_u64()
+                        // the same point from every face that has this side, whatever its uv
+                        let swap = old.pos[i].z > old.pos[j].z
+                        if swap { let w = i; i = j; j = w }
+                        let w = (z - old.pos[i].z) / (old.pos[j].z - old.pos[i].z)
+                        let p = mix3(old.pos[i], old.pos[j], w)
+                        p.z = z
+                        id = out.point(p, v2(mix(old.uv[i].x, old.uv[j].x, w), mix(old.uv[i].y, old.uv[j].y, w)))
+                        out.nrm[id.to_u64()] = norm(mix3(old.nrm[i], old.nrm[j], w))
+                        out.tint[id.to_u64()] = mix3(old.tint[i], old.tint[j], w)
+                        made.insert(key, id)
+                    }
+                    low.push(id)
+                    high.push(id)
+                }
+            }
+            for half in 0..2 {
+                let q = if half == 0 { low.clone() } else { high.clone() }
+                // a face that lies in the cut is in both
+                if half == 1 && low.len() == 3 && high.len() == 3 && flat_at(old, t, z) { continue }
+                for k in 2..q.len() { out.face(q[0], q[k - 1], q[k], old.mat[f]) }
+            }
+        }
+    }
+    out
+}
+
+/// Deform a solid. Fails where a bend would push its inner side through itself.
+pub fn solid_deform(s: Solid, d: Deform) -> Solid fails { Err } {
+    if !(d.hi > d.lo) { fail Err { msg: "nothing between the lower and the upper end" } }
+    if !(d.taper > 0.0) || !(d.bulge > -1.0) { fail Err { msg: "taper must be above 0 and bulge above -1" } }
+    if d.twist.abs() > 3600.0 || d.bend.abs() > 360.0 { fail Err { msg: "at most 3600 degrees of twist and 360 of bend" } }
+    // a piece every 5 degrees, and enough for a round bulge
+    let turn = most(d.twist.abs(), d.bend.abs()) / 5.0
+    let n = most(most(turn, if d.bulge != 0.0 { 16.0 } else { 1.0 }), 1.0).ceil().to_u64()
+    let cuts: Vec<f32> = []
+    for i in 0..=n { cuts.push(mix(d.lo, d.hi, num(i) / num(n))) }
+    let out = solid_sliced(s, cuts)
+    if d.bend.abs() >= 1e-4 {
+        let r = (d.hi - d.lo) / deg(d.bend)
+        let straight = Deform { lo: d.lo, hi: d.hi, taper: d.taper, bulge: d.bulge, twist: d.twist }
+        for p in out.pos { let x = straight.of(p).x; if x / r >= 0.999 { fail Err { msg: "too sharp a bend: the inner side is thicker than the radius of $r m" } } }
+    }
+    out.warp({ p => d.of(p) })
+    out
+}
+
+/// place deform in.pm out.pm [axis=x|y|z] [from=] [to=] [taper=] [bulge=] [twist=] [bend=]
+pub fn deform_cli(a: [str]) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    if a.len() < 4 || !a[2].ends_with(".pm") { fail Err { msg: "deform in.pm out.pm [axis=x|y|z] [from= to= metres] [taper=] [bulge=] [twist=] [bend=]" } }
+    let p = load_piece(a[1])?
+    if p.solid.tri.len() == 0 { fail Err { msg: "the piece is empty" } }
+    let axis = "z"
+    let from: Option<f32> = .None
+    let to: Option<f32> = .None
+    let d = Deform { lo: 0.0, hi: 0.0 }
+    for w in a[3..] {
+        let q = w.split("=")
+        if q.len() != 2 { fail Err { msg: "expected name=value, not $w" } }
+        if q[0] == "axis" { if q[1] != "x" && q[1] != "y" && q[1] != "z" { fail Err { msg: "axis is x, y or z" } }; axis = q[1].clone(); continue }
+        let v = pick_number(q[1])?
+        match q[0] {
+            "from" => { from = .Some(v) }
+            "to" => { to = .Some(v) }
+            "taper" => { d.taper = v }
+            "bulge" => { d.bulge = v }
+            "twist" => { d.twist = v }
+            "bend" => { d.bend = v }
+            _ => fail Err { msg: "no such setting: ${q[0]}" }
+        }
+    }
+    let round: u64 = if axis == "x" { 1 } else if axis == "y" { 2 } else { 0 }
+    let lo: f32 = 1e30
+    let hi: f32 = -1e30
+    for i in 0..p.solid.pos.len() { let v = round_axes(p.solid.pos[i], round); p.solid.pos[i] = v; p.solid.nrm[i] = round_axes(p.solid.nrm[i], round); lo = least(lo, v.z); hi = most(hi, v.z) }
+    // it turns, narrows and leans about the middle of the piece
+    let low = v3(1e30, 1e30, 0.0)
+    let top = v3(-1e30, -1e30, 0.0)
+    for v in p.solid.pos { low = v3(least(low.x, v.x), least(low.y, v.y), 0.0); top = v3(most(top.x, v.x), most(top.y, v.y), 0.0) }
+    let mid = scale(add(low, top), 0.5)
+    for i in 0..p.solid.pos.len() { p.solid.pos[i] = sub(p.solid.pos[i], mid) }
+    d.lo = from ?? lo
+    d.hi = to ?? hi
+    p.solid = solid_deform(p.solid, d)?
+    for i in 0..p.solid.pos.len() { p.solid.pos[i] = round_axes(add(p.solid.pos[i], mid), (3 - round) % 3); p.solid.nrm[i] = round_axes(p.solid.nrm[i], (3 - round) % 3) }
+    p.name = stem_of(a[2])
+    save_piece(a[2], p)?
+}

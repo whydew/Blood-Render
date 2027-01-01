@@ -1,0 +1,91 @@
+namespace place
+
+priv fn sum_volume(s: [Solid]) -> f32 { let v: f32 = 0.0; for q in s { v += solid_volume(q) }; v }
+
+test "fracture chunks of a concave cabinet and a ring are closed, add up and have capped insides" {
+    let unit = cabinet(0.84, 0.42, 0.84).solid
+    let line: Vec<V2> = []
+    for i in 0..=12 { let a = num(i) / 12.0 * TAU; line.push(v2(0.5 + 0.2 * a.cos(), 0.2 * a.sin())) }
+    let ring = lathe(line, 32, 0)
+    for s in [unit, ring] {
+        let whole: f32 = 0.0
+        let .Some(p) = solid_parts(s) else { assert false; return }
+        for q in p { whole += solid_volume(q) }
+        let c = solid_fracture(s, fracture_sites(s, 14, 5, .None), 99)?
+        assert c.len() >= 14
+        assert (sum_volume(c) - whole).abs() < whole * 1e-4
+        for q in c {
+            assert solid_closed(q)
+            for i in 0..q.tri.len() { if q.mat[i] == 99 { for k in q.tri[i] { assert length(q.nrm[k.to_u64()]) > 0.99 } } }
+        }
+    }
+}
+
+test "fracture is the same each time, gathers at the hit and goes straight through a sheet" {
+    let pane = block(v3(0.0, 0.0, 0.0), v3(1.0, 0.01, 1.0), 0.0, 2, 0)
+    let hit = v3(0.3, 0.0, 0.7)
+    let s = fracture_sites(pane, 40, 9, .Some(hit))
+    let near: u64 = 0
+    for p in s { assert (p.y - 0.005).abs() < 1e-6; if length(sub(p, hit)) < 0.3 { near += 1 } }
+    assert near >= 24
+    let a = solid_fracture(pane, s, 1)?
+    let b = solid_fracture(pane, fracture_sites(pane, 40, 9, .Some(hit)), 1)?
+    assert a.len() == 40 && b.len() == 40
+    for i in 0..a.len() { assert solid_volume(a[i]) == solid_volume(b[i]) }
+    // every chunk shows on both faces
+    for q in a { let lo: f32 = 9.0; let hi: f32 = -9.0; for p in q.pos { lo = least(lo, p.y); hi = most(hi, p.y) }; assert lo < 1e-6 && hi > 0.00999 }
+}
+
+test "fracture chunks give separate convex hulls" {
+    let s = block(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.0, 2, 0)
+    let c = solid_fracture(s, fracture_sites(s, 12, 2, .None), 1)?
+    assert c.len() == 12
+    let all = new_solid()
+    for q in c { all.join(q, Put {}) }
+    // touching chunks in one piece are still found apart
+    let .Some(p) = solid_parts(all) else { assert false; return }
+    assert p.len() == 12
+    let .Some(h) = collision_convex(all, 0.005) else { assert false; return }
+    assert h.len() == 12 && (sum_volume(h) - 1.0).abs() < 1e-3
+    for q in h { for m in q.mat { assert m == 0 } }
+}
+
+test "collision convex parts keep a slanted hole open" {
+    let wall = block(v3(0.0, 0.0, 0.0), v3(3.0, 0.2, 3.0), 0.0, 2, 0)
+    let bit = new_solid()
+    bit.join(block(v3(-0.5, -1.0, -0.5), v3(0.5, 1.0, 0.5), 0.0, 2, 0), Put { at: v3(1.5, 0.1, 1.5), turn: v3(0.0, 30.0, 0.0) })
+    let cut = solid_combine(wall, bit, "difference")?
+    assert collision_boxes(cut, 0.0) is .None
+    let .Some(h) = collision_convex(cut, 0.02) else { assert false; return }
+    assert h.len() >= 4 && h.len() <= 12
+    assert (sum_volume(h) - 1.6).abs() < 0.01
+    for q in h { assert !solid_holds(q, v3(1.5, 0.1, 1.5)) && !solid_holds(q, v3(1.8, 0.1, 1.6)) }
+}
+
+test "fracture hulls of a thread hold all of it and stay small" {
+    let b = part_bolt(thread_named("M8")?, 0.03, 0.0, 0)?
+    let .Some(h) = fracture_hulls(b) else { assert false; return }
+    assert h.len() == 1 && h[0].tri.len() <= 620 && solid_closed(h[0])
+    for f in h[0].tri {
+        let p = h[0].pos[f[0].to_u64()]
+        let n = norm(cross(sub(h[0].pos[f[1].to_u64()], p), sub(h[0].pos[f[2].to_u64()], p)))
+        for q in b.pos { assert dot(n, sub(q, p)) < 2e-6 }
+    }
+    // not much longer than the bolt
+    let hi: f32 = 0.0
+    for p in h[0].pos { hi = most(hi, p.z) }
+    assert hi < 0.0365 * 1.03
+}
+
+test "collision convex parts of a gear follow its teeth and leave the bore open" {
+    let g = part_gear(18, 0.002, 0.006, 0.008, 0)?
+    let .Some(h) = collision_convex(g, 0.0008) else { assert false; return }
+    let v = solid_volume(g)
+    // each hull may hold a ball of air of that radius
+    assert sum_volume(h) > v * 0.999
+    assert sum_volume(h) < v * 1.05
+    for q in h {
+        assert solid_closed(q)
+        for i in 0..8 { let a = num(i) * PI / 4.0; assert !solid_holds(q, v3(0.003 * a.cos(), 0.003 * a.sin(), 0.003)) }
+    }
+}
