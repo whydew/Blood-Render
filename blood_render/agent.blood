@@ -17,7 +17,7 @@ pub fn schema_json() -> str {
     sb.push("    \"init\": \"init --project X.uproject [--route metahuman|open] [--quality high|light]\",\n")
     sb.push("    \"new\": \"new <who|file.json> [--preset P] [--name N] [--mesh file.obj] [--picture VIEW PATH ...]\",\n")
     sb.push("    \"check\": \"check <who|file.py|file.json> [--json]\",\n")
-    sb.push("    \"import\": \"import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]\",\n")
+    sb.push("    \"import\": \"import <who|file.py|file.json|folder|file.gltf|file.glb> [--project X.uproject] [--engine DIR] [--name N] [--setup] [--again] [--json]   (anything made here into an Unreal project: rooms of `place unreal`, props, animals, people, outfits; checks what arrived)\",\n")
     sb.push("    \"presets\": \"presets\",\n")
     sb.push("    \"valentina\": \"valentina look|mould|near|paint|match|paintbody|hair|wear|trials|sway|export|film <work> <face-model-dir> [outfit 0-13] [trials: pose 0-7 from near] [export: folder; faces.bin] [film: act 0 squat, 1 run, 2 dance; from; to; skip; height; camera degrees from the front]\",\n")
     sb.push("    \"info\": \"info <file.json>\",\n")

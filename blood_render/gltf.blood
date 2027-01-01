@@ -50,6 +50,9 @@ pub struct GltfMaterial {
     pub cut: bool       // the colour picture has clear parts; seen from both sides
 }
 
+/// A person's colours are said as on a screen, a glTF's in light.
+priv fn linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+
 /// Export a rigged glTF 2.0 pair (`<stem>.gltf` + `<stem>.bin`) with:
 /// POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0, inverseBindMatrices, PBR materials, and skeleton skin.
 /// Imports directly as a rigged SkeletalMesh in UE5 Interchange, Blender, Godot, and Bevy.
@@ -57,7 +60,7 @@ pub fn write_gltf(gltf_path: str, bin_name: str, bin_path: str, c: Character, m:
     let mats: Vec<GltfMaterial> = []
     for i in 0..6 {
         let s = mat_slot_spec(c, i.to_u32())
-        mats.push(GltfMaterial { name: mat_slot_name(i.to_u32()), r: s.r, g: s.g, b: s.b, rough: s.rough, color: "", normal: "", metal: false, cut: false })
+        mats.push(GltfMaterial { name: mat_slot_name(i.to_u32()), r: linear(s.r), g: linear(s.g), b: linear(s.b), rough: s.rough, color: "", normal: "", metal: false, cut: false })
     }
     write_gltf_with(gltf_path, bin_name, bin_path, c.name, mats, m, rig, [], morphs, clips)?
 }
@@ -505,4 +508,9 @@ test "a skeleton of more than 256 bones keeps its bone numbers" {
         // matrices, three points, three directions, three picture places, then the bones
         assert read_u16_le(b, 301 * 64 + 36 + 36 + 24) == 300
     }
+}
+
+test "a person's colours are written in light, as glTF wants them" {
+    assert linear(0.0) == 0.0 && linear(1.0) == 1.0
+    assert (linear(0.56) - 0.2737).abs() < 0.001
 }

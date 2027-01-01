@@ -53,7 +53,8 @@ def material(home, name, model, maps, numbers, **flags):
 
 
 def done(m):
-    MAT.recompile_material(m)
+    if "-nullrhi" not in unreal.SystemLibrary.get_command_line():     # without a renderer it is compiled when first seen
+        MAT.recompile_material(m)
     LIB.save_loaded_asset(m)
     return m
 

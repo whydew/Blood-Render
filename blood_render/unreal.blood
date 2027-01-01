@@ -1,0 +1,512 @@
+namespace blood_render
+
+// Anything the renderer or Place makes, into an Unreal project: a place with its pieces, lamps and cameras, a dressed
+// person in every outfit, or any glTF. Blood reads the files, says where everything stands and checks what arrived;
+// `ue_bridge/bring.py` and `ue_bridge/play.py` only do inside Unreal what the job file says.
+// Unreal counts in centimetres with y to the other side: (x, y, z) of Place and the renderer is (100 x, -100 y, 100 z) there.
+
+@derive(std.Json)
+pub struct PlaceStuff {
+    pub name: str
+    pub color: Vec<f32>
+    pub tint_scale: f32
+    pub rough: f32
+    pub metal: f32
+    pub spec: f32
+    pub coat: f32
+    pub coat_rough: f32
+    pub through: f32
+    pub glass: f32
+    pub emit: Vec<f32>
+    pub bump_much: f32
+}
+@derive(std.Json)
+priv struct PlacePiece { faces: u64, stuffs: Vec<PlaceStuff> }
+@derive(std.Json)
+priv struct PlaceItem { piece: str, at: Vec<f32>, turn: Vec<f32>, size: Vec<f32> }
+@derive(std.Json)
+priv struct PlaceLamp { view: str, at: Vec<f32>, u: Vec<f32>, v: Vec<f32>, radiance: Vec<f32> }
+@derive(std.Json)
+priv struct PlaceView { name: str, at: Vec<f32>, up: Vec<f32>, ahead: Vec<f32>, f: f32, w: u64, pw: f32, ph: f32, sky: Vec<f32>, exposure: f32 }
+@derive(std.Json)
+priv struct PlaceFile { views: Vec<PlaceView>, lamps: Vec<PlaceLamp>, items: Vec<PlaceItem>, pieces: Map<str, PlacePiece> }
+
+/// A file to bring in. `stuffs`: what Place says of its materials; none for a glTF from elsewhere.
+@derive(std.Json)
+pub struct UePiece { pub name: str, pub file: str, pub stuffs: Vec<PlaceStuff> }
+/// One copy standing in the level: where, its x and y axes, and how it is stretched along them.
+@derive(std.Json)
+pub struct UeItem { pub piece: str, pub at: Vec<f32>, pub x: Vec<f32>, pub y: Vec<f32>, pub size: Vec<f32> }
+@derive(std.Json)
+pub struct UeLamp { pub at: Vec<f32>, pub ahead: Vec<f32>, pub up: Vec<f32>, pub wide: f32, pub tall: f32, pub color: Vec<f32>, pub nits: f32 }
+@derive(std.Json)
+pub struct UeCamera { pub name: str, pub at: Vec<f32>, pub ahead: Vec<f32>, pub up: Vec<f32>, pub fov: f32, pub w: u64, pub h: u64 }
+@derive(std.Json)
+pub struct UeJob {
+    pub kind: str               // "place", "crew" or "things"
+    pub name: str
+    pub folder: str
+    pub home: str               // where in the project it goes
+    pub level: str
+    pub out: str                // where reports and pictures go
+    pub pieces: Vec<UePiece>
+    pub items: Vec<UeItem>
+    pub lamps: Vec<UeLamp>      // none: a plain studio light
+    pub cameras: Vec<UeCamera>
+    pub sky: Vec<f32>
+    pub exposure: f32
+    pub play: str               // the clip whose soft-body motion is checked, or ""
+}
+
+/// What a glTF holds, in Unreal's centimetres.
+pub struct GltfFacts { pub name: str, pub triangles: u64, pub lo: Vec3, pub hi: Vec3, pub bones: u64, pub clips: u64, pub shapes: u64, pub moved: bool }
+
+@derive(std.Json)
+priv struct UeGot { name: str, triangles: u64, lo: Vec<f32>, hi: Vec<f32>, bones: u64, clips: u64, shapes: u64 }
+@derive(std.Json)
+priv struct UeStood { piece: str, at: Vec<f32>, x: Vec<f32>, y: Vec<f32>, size: Vec<f32> }
+@derive(std.Json)
+priv struct UeReport { error: str, pieces: Vec<UeGot>, items: Vec<UeStood>, lamps: u64, cameras: u64, hairs: u64 }
+/// One soft bone over a clip: where the skeleton holds it, which way is down and out for it, and how far off it was.
+@derive(std.Json)
+priv struct UeSwing { piece: str, at: Vec<Vec<f32>>, down: Vec<Vec<f32>>, out: Vec<Vec<f32>>, off: Vec<Vec<f32>> }
+@derive(std.Json)
+priv struct UePlayed { error: str, hz: f32, swings: Vec<UeSwing> }
+@derive(std.Json)
+priv struct SpringFile { hz: f32, calm: f32, most: f32 }
+
+priv fn three(v: Vec3) -> Vec<f32> { [v.x, v.y, v.z] }
+priv fn vec_of(v: [f32]) -> Vec3 fails { Err } { if v.len() != 3 { fail Err { msg: "three numbers expected, ${v.len()} found" } }; v3(v[0], v[1], v[2]) }
+/// A direction of Place in Unreal.
+priv fn ue_way(v: Vec3) -> Vec3 { v3(v.x, -v.y, v.z) }
+
+/// Turned about x, then y, then z, in degrees, as Place does it.
+priv fn place_turned(v: Vec3, t: Vec3) -> Vec3 { about(about(about(v, v3(1.0, 0.0, 0.0), t.x), v3(0.0, 1.0, 0.0), t.y), v3(0.0, 0.0, 1.0), t.z) }
+
+/// A piece of Place set down: its place and axes in Unreal.
+priv fn ue_item(q: PlaceItem) -> UeItem fails { Err } {
+    let t = vec_of(q.turn)?
+    UeItem {
+        piece: q.piece.clone(), at: three(v_scale(ue_way(vec_of(q.at)?), 100.0)),
+        x: three(ue_way(place_turned(v3(1.0, 0.0, 0.0), t))), y: three(ue_way(place_turned(v3(0.0, -1.0, 0.0), t))), size: q.size.clone(),
+    }
+}
+
+priv fn ue_lamp(l: PlaceLamp) -> UeLamp fails { Err } {
+    let u = vec_of(l.u)?
+    let v = vec_of(l.v)?
+    let c = vec_of(l.radiance)?
+    let most = std.f32.max(1e-6, std.f32.max(c.x, std.f32.max(c.y, c.z)))
+    UeLamp {
+        at: three(v_scale(ue_way(vec_of(l.at)?), 100.0)), ahead: three(ue_way(v_norm(v_cross(u, v)))), up: three(ue_way(v_norm(v))),
+        wide: 200.0 * v_len(u), tall: 200.0 * v_len(v), color: three(v_scale(c, 1.0 / most)), nits: most,
+    }
+}
+
+/// The JSON of a `.gltf` or `.glb`.
+priv fn gltf_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let b = std.sys.Fs.read(path)?
+    if !path.lower().ends_with(".glb") { return std.json.Value.parse_bytes(b) catch { _ => fail Err { msg: "invalid JSON in $path" } } }
+    if b.len() < 20 || read_u32_le(b, 0) != 0x46546C67 { fail Err { msg: "$path is no glb" } }
+    let n = read_u32_le(b, 12).to_u64()
+    if 20 + n > b.len() { fail Err { msg: "$path is cut short" } }
+    std.json.Value.parse_bytes(b[20..(20 + n)]) catch { _ => fail Err { msg: "invalid JSON in $path" } }
+}
+
+priv fn json_count(v: std.json.Value, key: str) -> u64 { (v.get_view(key) ?? return 0).len() }
+
+pub fn gltf_facts(name: str, path: str) -> GltfFacts needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let doc = gltf_json(path)?
+    let bad = "$path has no shape to bring"
+    let meshes = doc.get_view("meshes") ?? fail Err { msg: bad }
+    let acc = doc.get_view("accessors") ?? fail Err { msg: bad }
+    let f = GltfFacts { name: name.clone(), triangles: 0, lo: v3(1e9, 1e9, 1e9), hi: v3(-1e9, -1e9, -1e9), bones: 0, clips: json_count(doc, "animations"), shapes: 0, moved: false }
+    for m in 0..meshes.len() {
+        let prims = (meshes.at_view(m) ?? continue).get_view("primitives") ?? continue
+        for k in 0..prims.len() {
+            let p = prims.at_view(k) ?? continue
+            let at = acc.at_view(json_whole(p.get_view("attributes") ?? continue, "POSITION", 0)) ?? continue
+            f.triangles += json_whole(if p.get_view("indices") is .Some(_) { acc.at_view(json_whole(p, "indices", 0)) ?? continue } else { at }, "count", 0) / 3
+            f.shapes = if json_count(p, "targets") > f.shapes { json_count(p, "targets") } else { f.shapes }
+            let ends: Vec<Vec3> = []
+            for key in ["min", "max"] {
+                let e = at.get_view(key) ?? fail Err { msg: "$path does not say how large it is" }
+                let n: Vec<f32> = []
+                for i in 0..3 { n.push(((e.at_view(i) ?? continue).as_f64() ?? 0.0).to_f32() * 100.0) }
+                // y up and z ahead there, z up and y ahead in Unreal
+                ends.push(v3(n[0], n[2], n[1]))
+            }
+            f.lo = v3(std.f32.min(f.lo.x, ends[0].x), std.f32.min(f.lo.y, ends[0].y), std.f32.min(f.lo.z, ends[0].z))
+            f.hi = v3(std.f32.max(f.hi.x, ends[1].x), std.f32.max(f.hi.y, ends[1].y), std.f32.max(f.hi.z, ends[1].z))
+        }
+    }
+    if f.triangles == 0 { fail Err { msg: bad } }
+    // Unreal would only find out after minutes
+    for key in ["buffers", "images"] { if doc.get_view(key) is .Some(list) { for i in 0..list.len() {
+        let uri = ((list.at_view(i) ?? continue).get_view("uri") ?? continue).as_str() ?? continue
+        if uri.starts_with("data:") { continue }
+        let at = std.path.join(std.path.parent(path) catch { _ => "." }, uri.replace("%20", " "))
+        if !std.sys.Fs.exists(at)? { fail Err { msg: "$path needs $uri, which is not beside it" } }
+    } } }
+    if doc.get_view("skins") is .Some(s) { if s.at_view(0) is .Some(one) { f.bones = json_count(one, "joints") } }
+    if doc.get_view("nodes") is .Some(nodes) { for i in 0..nodes.len() {
+        let n = nodes.at_view(i) ?? continue
+        if n.get_view("mesh") is .Some(_) { for key in ["matrix", "translation", "rotation", "scale"] { if n.get_view(key) is .Some(_) { f.moved = true } } }
+    } }
+    f
+}
+
+priv fn stem(file: str) -> str { let n = std.path.file_name(file) catch { _ => file.clone() }; let e = std.path.extension(n) catch { _ => return n }; n[0..(n.len() - e.len() - 1)].clone() }
+/// A name Unreal takes.
+priv fn ue_name(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in std.bytes.of_str(s) { out.push_byte(if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { c } else { '_' }) }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub struct UePlan { pub job: UeJob, pub facts: Vec<GltfFacts>, pub needs: Vec<str>, pub notes: Vec<str> }
+
+priv fn empty_job(kind: str, name: str, folder: str, home: str, level: str) -> UeJob {
+    UeJob { kind: kind.clone(), name: name.clone(), folder: folder.replace("\\", "/"), home: home.clone(), level: "$home/$level", out: "", pieces: [], items: [], lamps: [], cameras: [], sky: [0.6, 0.6, 0.6], exposure: 1.0, play: "" }
+}
+
+/// A camera that sees everything from `lo` to `hi`, from its front (`way` +1: from +y) and a little from the side.
+/// A camera that sees everything between `lo` and `hi`, from the side of +y (`way` 1) or -y (-1).
+priv fn ue_overview(name: str, lo: Vec3, hi: Vec3, way: f32) -> UeCamera {
+    let mid = v_scale(v_add(lo, hi), 0.5)
+    let wide = std.f32.max(hi.x - lo.x, 1.6 * (hi.z - lo.z)) + hi.y - lo.y
+    let from = v_norm(v3(0.25, way, 0.25))
+    let ahead = v_scale(from, -1.0)
+    let side = v_norm(v_cross(ahead, v3(0.0, 0.0, 1.0)))
+    UeCamera { name: name.clone(), at: three(v_add(mid, v_scale(from, 1.45 * wide + 20.0))), ahead: three(ahead), up: three(v_cross(side, ahead)), fov: 45.0, w: 1600, h: 1000 }
+}
+
+/// What to do with `path`: the folder of `place unreal`, of a person's outfits or of any glTFs, or one glTF.
+pub fn ue_plan(path: str, given: str) -> UePlan needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let whole = ue_path(std.sys.Fs.resolve(path)?)
+    let one = std.sys.Fs.stat(whole)?.kind is .File
+    let folder = if one { std.path.parent(whole) catch { _ => fail Err { msg: "$path has no folder" } } } else { whole.clone() }
+    let name = ue_name(if given != "" { given } else { stem(whole) })
+    let files: Vec<str> = []
+    if one { files.push(std.path.file_name(whole) catch { _ => fail Err { msg: "$path is no file" } }) } else { for e in std.sys.Fs.list(whole)? { files.push(e.name.clone()) } }
+    files.sort()
+
+    if files.contains("scene.json") {
+        let text = std.sys.Fs.read_text(std.path.join(folder, "scene.json")) catch { std.Malformed { .. } => fail Err { msg: "scene.json is not text" }, _ => ? }
+        let sc: PlaceFile = std.json.decode<PlaceFile>(text) catch { b => fail Err { msg: "scene.json: ${b.format_in(std.bytes.of_str(text))}" } }
+        let job = empty_job("place", name, folder, "/Game/Places/$name", "L_$name")
+        let plan = UePlan { job, facts: [], needs: [], notes: [] }
+        let names: Vec<str> = []
+        for q in sc.pieces.keys() { names.push(q.clone()) }
+        names.sort()
+        for q in names {
+            let p = sc.pieces.get(q) ?? continue
+            let file = std.path.join(folder, "$q.glb")
+            plan.facts.push(gltf_facts(q, file)?)
+            plan.job.pieces.push(UePiece { name: q.clone(), file: file.replace("\\", "/"), stuffs: p.stuffs.clone() })
+        }
+        for q in sc.items { plan.job.items.push(ue_item(q)?) }
+        let first = if sc.views.len() > 0 { sc.views[0].name.clone() } else { "" }
+        for l in sc.lamps { if l.view == "all" || l.view == first { plan.job.lamps.push(ue_lamp(l)?) } }
+        if plan.job.lamps.len() < sc.lamps.len() { plan.notes.push("${sc.lamps.len() - plan.job.lamps.len()} lamps belong to other views than $first and are left out") }
+        for v in sc.views {
+            plan.job.cameras.push(UeCamera {
+                name: ue_name(v.name), at: three(v_scale(ue_way(vec_of(v.at)?), 100.0)), ahead: three(ue_way(vec_of(v.ahead)?)), up: three(ue_way(vec_of(v.up)?)),
+                fov: 2.0 * (v.pw * 0.5 / v.f).atan() * 57.29578, w: v.w, h: (v.w.to_f32() * v.ph / v.pw).round().to_u64(),
+            })
+        }
+        if sc.views.len() > 0 { plan.job.sky = sc.views[0].sky.clone(); plan.job.exposure = sc.views[0].exposure }
+        return plan
+    }
+
+    let people: Vec<str> = []
+    let who = ""
+    for f in files { if f.ends_with("_body.dna") && who == "" { who = f[0..(f.len() - 9)].clone() } }
+    if who != "" { for f in files { let s = stem(f); if f.ends_with(".gltf") && s.len() == who.len() + 3 && s.starts_with("${who}_") { people.push(f.clone()) } } }
+    if people.len() > 0 {
+        let home = "/Game/Humans/$who"
+        let plan = UePlan { job: empty_job("crew", who, folder, home, "LineUp"), facts: [], needs: ["BloodMotion", "HairStrands", "AlembicHairImporter"], notes: [] }
+        let lo = v3(0.0, 0.0, 1e9)
+        let hi = v3(0.0, 0.0, -1e9)
+        for i in 0..people.len() {
+            let f = gltf_facts(stem(people[i]), std.path.join(folder, people[i]))?
+            let x = ((people.len() - 1).to_f32() * 0.5 - i.to_f32()) * 80.0
+            // they are turned about, to look at who comes from -y
+            plan.job.items.push(UeItem { piece: f.name.clone(), at: [x, 0.0, 0.0], x: [-1.0, 0.0, 0.0], y: [0.0, -1.0, 0.0], size: [1.0, 1.0, 1.0] })
+            lo = v3(std.f32.min(lo.x, x - f.hi.x), std.f32.min(lo.y, -f.hi.y), std.f32.min(lo.z, f.lo.z))
+            hi = v3(std.f32.max(hi.x, x - f.lo.x), std.f32.max(hi.y, -f.lo.y), std.f32.max(hi.z, f.hi.z))
+            if f.clips > 1 && plan.job.play == "" { plan.job.play = "$home/${f.name}/${f.name}run" }
+            plan.job.pieces.push(UePiece { name: f.name.clone(), file: std.path.join(folder, people[i]).replace("\\", "/"), stuffs: [] })
+            plan.facts.push(f)
+        }
+        plan.job.cameras.push(ue_overview("overview", lo, hi, -1.0))
+        return plan
+    }
+
+    let plan = UePlan { job: empty_job("things", name, folder, "/Game/Things/$name", "L_$name"), facts: [], needs: [], notes: [] }
+    let lo = v3(0.0, 0.0, 1e9)
+    let hi = v3(0.0, 0.0, -1e9)
+    for file in files {
+        let s = stem(file)
+        if !(file.lower().ends_with(".gltf") || file.lower().ends_with(".glb")) || s.ends_with("_lod1") || s.ends_with("_lod2") { continue }
+        let f = gltf_facts(ue_name(s), std.path.join(folder, file))?
+        // side by side, 40 cm between them
+        let x = if plan.facts.len() == 0 { 0.0 } else { hi.x + 40.0 - f.lo.x }
+        lo = v3(std.f32.min(lo.x, x + f.lo.x), std.f32.min(lo.y, f.lo.y), std.f32.min(lo.z, f.lo.z))
+        hi = v3(x + f.hi.x, std.f32.max(hi.y, f.hi.y), std.f32.max(hi.z, f.hi.z))
+        plan.job.items.push(UeItem { piece: f.name.clone(), at: [x, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], size: [1.0, 1.0, 1.0] })
+        plan.job.pieces.push(UePiece { name: f.name.clone(), file: std.path.join(folder, file).replace("\\", "/"), stuffs: [] })
+        if files.contains("${s}_hair.abc") && plan.needs.len() == 0 { plan.needs = ["HairStrands", "AlembicHairImporter"] }
+        plan.facts.push(f)
+    }
+    if plan.facts.len() == 0 { fail Err { msg: "$path holds neither a scene.json of `place unreal` nor any .gltf or .glb" } }
+    // files do not agree which way is the front
+    plan.job.cameras.push(ue_overview("overview", lo, hi, 1.0))
+    plan.job.cameras.push(ue_overview("behind", lo, hi, -1.0))
+    plan
+}
+
+priv fn far(a: Vec3, b: Vec3) -> f32 { v_len(v_sub(a, b)) }
+
+/// What came into Unreal against what was in the files.
+pub fn ue_compare(plan: UePlan, report: str) -> Vec<MeasureResult> fails { Err } {
+    let r: UeReport = std.json.decode<UeReport>(report) catch { _ => fail Err { msg: "Unreal's report cannot be read" } }
+    if r.error != "" { fail Err { msg: "Unreal: ${r.error}" } }
+    let out: Vec<MeasureResult> = []
+    for f in plan.facts {
+        let g = r.pieces.find({ q => q.name == f.name }) ?? { out.push(MeasureResult { what: f.name.clone(), ok: false, says: "did not arrive" }); continue }
+        let wrong = ""
+        // Unreal does not count the triangles of a rigged mesh, and drops those without area from any
+        if f.bones == 0 && (g.triangles > f.triangles || g.triangles * 100 < f.triangles * 98) { wrong.push(" ${g.triangles} of ${f.triangles} triangles;") }
+        if g.bones != f.bones { wrong.push(" ${g.bones} of ${f.bones} bones;") }
+        if g.clips < f.clips { wrong.push(" ${g.clips} of ${f.clips} animations;") }
+        if g.shapes != f.shapes { wrong.push(" ${g.shapes} of ${f.shapes} shapes;") }
+        let off = std.f32.max(far(vec_of(g.lo)?, f.lo), far(vec_of(g.hi)?, f.hi))
+        if !f.moved && off > 0.1 + 0.01 * far(f.lo, f.hi) { wrong.push(" its ends are $off cm off;") }
+        let size = v_sub(f.hi, f.lo)
+        let has = if f.bones > 0 { ", ${f.bones} bones, ${f.clips} animations, ${f.shapes} shapes" } else { "" }
+        out.push(MeasureResult { what: f.name.clone(), ok: wrong == "", says: if wrong != "" { wrong.trim() } else { "${f.triangles} triangles, ${size.x.round()} x ${size.y.round()} x ${size.z.round()} cm$has" } })
+    }
+    let worst: f32 = 0.0
+    let many = r.items.len() == plan.job.items.len()
+    if many { for i in 0..r.items.len() {
+        let a = r.items[i]
+        let b = plan.job.items[i]
+        worst = std.f32.max(worst, far(vec_of(a.at)?, vec_of(b.at)?))
+        // a metre from its middle, so that a wrong turn shows as centimetres too
+        for k in 0..2 { worst = std.f32.max(worst, 100.0 * far(vec_of(if k == 0 { a.x } else { a.y })?, vec_of(if k == 0 { b.x } else { b.y })?)) }
+        worst = std.f32.max(worst, 100.0 * far(vec_of(a.size)?, vec_of(b.size)?))
+    } }
+    out.push(MeasureResult { what: "stands in its place", ok: many && worst < 0.1, says: "${r.items.len()} of ${plan.job.items.len()} set down, ${(worst * 100.0).round() / 100.0} cm off at most" })
+    if plan.job.kind == "place" {
+        out.push(MeasureResult { what: "lamps and cameras", ok: r.lamps == plan.job.lamps.len() && r.cameras == plan.job.cameras.len(), says: "${r.lamps} of ${plan.job.lamps.len()} lamps, ${r.cameras} of ${plan.job.cameras.len()} cameras" })
+    }
+    if plan.needs.contains("HairStrands") { out.push(MeasureResult { what: "hair", ok: r.hairs >= plan.facts.len(), says: "${r.hairs} heads of hair on ${plan.facts.len()}" }) }
+    out
+}
+
+const PLAY_SOFTEN: f32 = 0.033      // as in BloodMotion.cpp
+
+/// The soft-body motion the game showed against the springs of `sway.blood` on the same path.
+pub fn ue_swings(plan: UePlan, played: str) -> Vec<MeasureResult> needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let p: UePlayed = std.json.decode<UePlayed>(played) catch { _ => fail Err { msg: "what the game wrote cannot be read" } }
+    if p.error != "" { fail Err { msg: "Unreal in play: ${p.error}" } }
+    let out: Vec<MeasureResult> = []
+    if plan.job.play == "" { return out }
+    for s in p.swings {
+        let text = std.sys.Fs.read_text(std.path.join(plan.job.folder, "${s.piece}.json")) catch { std.Malformed { .. } => fail Err { msg: "${s.piece}.json is not text" }, _ => ? }
+        let f: SpringFile = std.json.decode<SpringFile>(text) catch { _ => fail Err { msg: "${s.piece}.json holds no spring" } }
+        let k = 1.0 - (-1.0 / (p.hz * PLAY_SOFTEN)).exp()
+        let path: Vec<Carried> = []
+        let a = vec_of(s.at[0])?
+        let b = a
+        for i in 0..s.at.len() {
+            a = v_add(a, v_scale(v_sub(vec_of(s.at[i])?, a), k))
+            b = v_add(b, v_scale(v_sub(a, b), k))
+            path.push(Carried { at: b, down: vec_of(s.down[i])?, out: vec_of(s.out[i])? })
+        }
+        let want = swings(SoftSpring { hz: f.hz, calm: f.calm, most: f.most }, path, p.hz)
+        let seen: Vec<Vec3> = []
+        for q in s.off { seen.push(vec_of(q)?) }
+        // both need a while to forget how they began
+        let from = want.len() / 2
+        let worst: f32 = 0.0
+        for i in from..want.len() { worst = std.f32.max(worst, far(want[i], seen[i])) }
+        let rise = sway_rise(want[from..want.len()])
+        out.push(MeasureResult { what: "soft-body motion of ${s.piece}", ok: want.len() > 60 && worst < 0.1 + 0.05 * rise, says: "${(sway_rise(seen[from..seen.len()]) * 100.0).round() / 100.0} cm up and down in ${std.path.file_name(plan.job.play) catch { _ => "play" }}, ${(rise * 100.0).round() / 100.0} by its spring, ${(worst * 100.0).round() / 100.0} cm apart at most" })
+    }
+    if out.len() == 0 { out.push(MeasureResult { what: "soft-body motion", ok: false, says: "nothing moved" }) }
+    out
+}
+
+priv fn ue_path(p: str) -> str { p.replace("\\", "/") }
+
+/// Where that version of Unreal is: the launcher puts it into `Epic Games` on the drive the user picked.
+priv fn find_engine(version: str) -> str needs { std.sys.Fs } fails { Err } {
+    for d in ["C", "D", "E", "F", "G", "H"] { for mid in ["Epic Games", "Program Files/Epic Games", "UnrealEngine"] {
+        let at = "$d:/$mid/UE_$version"
+        if std.sys.Fs.exists("$at/Engine/Binaries/Win64/UnrealEditor-Cmd.exe") catch { _ => false } { return at }
+    } }
+    fail Err { msg: "Unreal $version was not found; say where it is with --engine, the folder that has Engine in it" }
+}
+
+/// `from` into `to` where the files differ. -> how many were written
+priv fn ue_copy(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    let n: u64 = 0
+    for e in std.sys.Fs.list(from)? {
+        let a = std.path.join(from, e.name)
+        let b = std.path.join(to, e.name)
+        if e.kind is .Dir { if e.name != "Binaries" && e.name != "Intermediate" { n += ue_copy(a, b)? }; continue }
+        let now = std.sys.Fs.read(a)?
+        if std.sys.Fs.exists(b)? { if std.sys.Fs.read(b)? == now { continue } }
+        std.sys.Fs.write(b, now)?
+        n += 1
+    }
+    n
+}
+
+/// The project file with `needs` switched on, or nothing if they are already.
+pub fn with_plugins(project: str, needs: Vec<str>) -> (str, Vec<str>) fails { Err } {
+    let doc = std.json.Value.parse(project) catch { _ => fail Err { msg: "the .uproject is not valid JSON" } }
+    let has: Vec<str> = []
+    let rows: Vec<str> = []
+    if doc.get_view("Plugins") is .Some(list) { for i in 0..list.len() {
+        let p = list.at_view(i) ?? continue
+        let name = (p.get_view("Name") ?? continue).as_str() ?? continue
+        let on = if p.get_view("Enabled") is .Some(e) { e.as_bool() ?? false } else { false }
+        if on { has.push(name.clone()) }
+        if on || !needs.contains(name) { rows.push(p.encode()) }
+    } }
+    let missing: Vec<str> = []
+    for n in needs { if !has.contains(n) { missing.push(n.clone()); rows.push("{\"Name\":\"$n\",\"Enabled\":true}") } }
+    if missing.len() == 0 { return (project.clone(), missing) }
+    let plugins = std.json.Value.parse("[${std.text.join(rows, ",")}]") catch { _ => fail Err { msg: "the plugins of the .uproject cannot be written" } }
+    let out = std.json.object()
+    match doc {
+        .Object { keys, values } => { for i in 0..keys.len() { if keys[i] != "Plugins" { out.push(keys[i], values[i].clone()) } } }
+        _ => fail Err { msg: "the .uproject is no JSON object" }
+    }
+    out.push("Plugins", plugins)
+    (std.json.format_pretty(out.finish().encode()) catch { _ => fail Err { msg: "the .uproject cannot be written" } }, missing)
+}
+
+/// The last errors of an Unreal log.
+priv fn ue_errors(log: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(log) catch { _ => return "no log at $log" }
+    let last: Vec<str> = []
+    for l in text.lines() { if l.contains("Error:") || l.contains("Fatal") { last.push(l.clone()) } }
+    let from = if last.len() > 8 { last.len() - 8 } else { 0 }
+    "${std.text.join(last[from..last.len()].to_vec(), "\n")}\n(all of it: $log)"
+}
+
+priv fn ue_run(exe: str, args: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(exe)
+    // Unreal reads quotes inside an argument, which the usual quoting of arguments would hide from it
+    c.raw_win_args = .Some(args.clone())
+    let _ = std.sys.Process.run_status(c)?
+}
+
+/// Bring `plan` into `project` and check it. `bridge` is the folder `ue_bridge`; `engine` "" looks for it; `setup` allows
+/// changes to the .uproject and its Plugins folder; `again` brings a crew in anew. `tell` hears what goes on.
+pub fn ue_import(mut plan: UePlan, project: str, engine: str, bridge: str, setup: bool, again: bool, tell: str -> ()) -> Vec<MeasureResult> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Err } {
+    if !project.ends_with(".uproject") { fail Err { msg: "--project must be a .uproject" } }
+    let file = ue_path(std.sys.Fs.resolve(project)?)
+    let home = std.path.parent(file) catch { _ => fail Err { msg: "$project has no folder" } }
+    let text = std.sys.Fs.read_text(file) catch { std.Malformed { .. } => fail Err { msg: "$project is not text" }, _ => ? }
+    let doc = std.json.Value.parse(text) catch { _ => fail Err { msg: "$project is not valid JSON" } }
+    let version = if doc.get_view("EngineAssociation") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let ue = "${if engine != "" { ue_path(engine) } else { find_engine(version)? }}/Engine"
+
+    let ask = std.sys.command("powershell")
+    for a in ["-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name like 'UnrealEditor%'\").CommandLine"] { std.sys.arg(mut ask, a) }
+    let open = std.sys.Process.run_status(ask)?.stdout
+    if ue_path(open).contains(std.path.file_name(file) catch { _ => file.clone() }) { fail Err { msg: "the project is open in Unreal; close it first, or both would write the same files" } }
+
+    let changed = with_plugins(text, plan.needs)?
+    let moves = plan.needs.contains("BloodMotion")
+    if changed.1.len() > 0 {
+        if !setup { fail Err { msg: "the project needs the plugins ${std.text.join(changed.1, ", ")}; add --setup to have them switched on (a copy of the .uproject is kept)" } }
+        if !std.sys.Fs.exists("$file.before")? { let _ = std.sys.Fs.copy_file(file, "$file.before")? }
+        std.sys.write_text(file, changed.0)?
+        tell("switched on ${std.text.join(changed.1, ", ")} in the project")
+    }
+    if moves {
+        let at = "$home/Plugins/BloodMotion"
+        let n = ue_copy("$bridge/BloodMotion", at)?
+        if n > 0 || !std.sys.Fs.exists("$at/Binaries/Win64")? {
+            tell("building the BloodMotion plugin")
+            let b = std.sys.command("$ue/Build/BatchFiles/Build.bat")
+            for a in ["UnrealEditor", "Win64", "Development", "-Project=$file", "-WaitMutex"] { std.sys.arg(mut b, a) }
+            let r = std.sys.Process.run_status(b)?
+            if !r.stdout.contains("Result: Succeeded") { fail Err { msg: "BloodMotion did not build (it needs Visual Studio with C++):\n${r.stdout}" } }
+        }
+    }
+
+    let out = "$home/Saved/BloodRender/${plan.job.name}"
+    std.sys.Fs.make_dir_all(out)?
+    for f in std.sys.Fs.list(out)? { if f.kind is .File { std.sys.Fs.remove(std.path.join(out, f.name))? } }
+    plan.job.out = out.clone()
+    std.sys.write_text("$out/job.json", std.json.encode(plan.job))?
+    let common = "-BloodJob=\"$out/job.json\" -EnablePlugins=PythonScriptPlugin,EditorScriptingUtilities -unattended -nosplash -nosound"
+    tell("bringing ${plan.facts.len()} files into ${plan.job.home}")
+    ue_run("$ue/Binaries/Win64/UnrealEditor-Cmd.exe", "\"$file\" -run=pythonscript -script=\"$bridge/bring.py\" $common ${if plan.needs.len() > 0 { "-AllowCommandletRendering" } else { "-nullrhi" }} -abslog=\"$out/import.log\"${if again { " -BloodAgain" } else { "" }}")?
+    let report = std.sys.Fs.read_text("$out/report.json") catch { _ => fail Err { msg: "Unreal stopped before it was done:\n${ue_errors("$out/import.log")}" } }
+    let checks = ue_compare(plan, report)?
+
+    tell("looking at it in the game")
+    ue_run("$ue/Binaries/Win64/UnrealEditor.exe", "\"$file\" ${plan.job.level} -game -ini:Engine:[DevOptions.Shaders]:bAllowAsynchronousShaderCompiling=False -windowed -ResX=960 -ResY=640 -UseFixedTimeStep -FPS=60 -ExecCmds=\"py $bridge/play.py\" $common -abslog=\"$out/play.log\"")?
+    let played = std.sys.Fs.read_text("$out/played.json") catch { _ => fail Err { msg: "the game stopped before it was done:\n${ue_errors("$out/play.log")}" } }
+    for r in ue_swings(plan, played)? { checks.push(MeasureResult { what: r.what.clone(), ok: r.ok, says: r.says.clone() }) }
+    for q in plan.job.cameras {
+        let at = "$out/${q.name}.png"
+        // Unreal numbers its pictures
+        if std.sys.Fs.exists("$out/${q.name}00000.png")? { std.sys.Fs.rename("$out/${q.name}00000.png", at)? }
+        let seen = read_png(at) catch { _ => { checks.push(MeasureResult { what: "picture ${q.name}", ok: false, says: "none at $at" }); continue } }
+        let light: f32 = 0.0
+        for v in seen.data { light += v.to_f32() }
+        light = light / (255.0 * std.f32.max(1.0, seen.data.len().to_f32()))
+        checks.push(MeasureResult { what: "picture ${q.name}", ok: light > 0.02 && light < 0.98, says: at })
+    }
+    checks
+}
+
+test "plugins are switched on without touching the rest of the project" {
+    let was = "{\"FileVersion\":3,\"EngineAssociation\":\"5.9\",\"Plugins\":[{\"Name\":\"Water\",\"Enabled\":true},{\"Name\":\"HairStrands\",\"Enabled\":false}]}"
+    let r = with_plugins(was, ["HairStrands", "Water"])?
+    assert(r.1 == ["HairStrands"])
+    let again = with_plugins(r.0, ["HairStrands", "Water"])?
+    assert(again.1.len() == 0 && again.0 == r.0)
+    assert(r.0.contains("Water") && r.0.contains("5.9") && !r.0.contains("false"))
+}
+
+test "a turned piece of a place stands in Unreal as it does in Blood" {
+    let q = PlaceItem { piece: "stool", at: [1.0, -0.95, 0.5], turn: [30.0, -20.0, 65.0], size: [1.0, 2.0, 1.0] }
+    let u = ue_item(q)?
+    let p = v3(0.3, 0.7, -0.2)
+    let there = v_add(place_turned(v3(p.x, 2.0 * p.y, p.z), v3(30.0, -20.0, 65.0)), v3(1.0, -0.95, 0.5))
+    // the same point as Unreal reckons it: the mesh mirrored, stretched, along the axes of the item
+    let x = v3(u.x[0], u.x[1], u.x[2])
+    let y = v3(u.y[0], u.y[1], u.y[2])
+    let z = v_scale(v_cross(x, y), 1.0)
+    let m = v3(100.0 * p.x, -200.0 * p.y, 100.0 * p.z)
+    let got = v_add(v3(u.at[0], u.at[1], u.at[2]), v_add(v_scale(x, m.x), v_add(v_scale(y, m.y), v_scale(z, m.z))))
+    assert(v_len(v_sub(got, v_scale(ue_way(there), 100.0))) < 1e-2)
+}
+
+test "a file gives its thing a name that Unreal takes" {
+    assert(stem("C:/some where/my.fox.gltf") == "my.fox" && ue_name(stem("C:/some where/my.fox.gltf")) == "my_fox" && stem("C:/a/room") == "room")
+}
+
+test "what did not arrive whole is found" {
+    let f = GltfFacts { name: "stool", triangles: 100, lo: v3(0.0, 0.0, 0.0), hi: v3(10.0, 10.0, 10.0), bones: 0, clips: 0, shapes: 0, moved: false }
+    let job = empty_job("things", "stool", "", "/Game/Things/stool", "stool")
+    job.items.push(UeItem { piece: "stool", at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], size: [1.0, 1.0, 1.0] })
+    let plan = UePlan { job, facts: [f], needs: [], notes: [] }
+    let says: fn(u64, f32, f32) -> str = { n, big, at => "{\"error\":\"\",\"pieces\":[{\"name\":\"stool\",\"triangles\":$n,\"lo\":[0,0,0],\"hi\":[$big,10,10],\"bones\":0,\"clips\":0,\"shapes\":0}],\"items\":[{\"piece\":\"stool\",\"at\":[$at,0,0],\"x\":[1,0,0],\"y\":[0,1,0],\"size\":[1,1,1]}],\"lamps\":0,\"cameras\":1,\"hairs\":0}" }
+    let good: fn([MeasureResult]) -> bool = { r => for q in r { if !q.ok { return false } }; true }
+    assert(good(ue_compare(plan, says(100, 10.0, 0.0))?))
+    assert(!good(ue_compare(plan, says(40, 10.0, 0.0))?))
+    assert(!good(ue_compare(plan, says(100, 12.0, 0.0))?))
+    assert(!good(ue_compare(plan, says(100, 10.0, 5.0))?))
+}

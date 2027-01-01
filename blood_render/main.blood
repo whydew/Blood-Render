@@ -6,7 +6,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  init --project X.uproject [--route metahuman|open] [--quality high|light]\n")?
     std.sys.Stdio.write_out("  new <who|file.json> [--preset P] [--name N] [--mesh file.obj] [--picture VIEW PATH ...]\n")?
     std.sys.Stdio.write_out("  check <who|file.py|file.json> [--json]\n")?
-    std.sys.Stdio.write_out("  import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]\n")?
+    std.sys.Stdio.write_out("  import <who|file.py|file.json|folder|file.gltf|file.glb> [--project X.uproject] [--engine DIR] [--name N] [--setup] [--again] [--json]\n")?
     std.sys.Stdio.write_out("  presets\n")?
     std.sys.Stdio.write_out("agent/editor commands:\n")?
     std.sys.Stdio.write_out("  info <file.json>\n")?
@@ -384,39 +384,54 @@ pub fn main() -> u8 {
             }
 
             if cmd == "import" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: import <who|file.py|file.json> [--project X.uproject] [--editor UnrealEditor.exe] [--json]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: import <who|file.py|file.json|folder|file.gltf|file.glb> [--project X.uproject] [--engine DIR] [--name N] [--setup] [--again] [--json]" } }
                 let as_json = false
+                let setup = false
+                let again = false
                 let project = ""
-                let editor = ""
+                let engine = ""
+                let name = ""
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--json" { as_json = true; i += 1; continue }
-                    if i + 1 < args.len() {
-                        if args[i] == "--project" { project = args[i + 1].clone(); i += 2; continue }
-                        if args[i] == "--editor" { editor = args[i + 1].clone(); i += 2; continue }
-                    }
-                    i += 1
+                    if args[i] == "--setup" { setup = true; i += 1; continue }
+                    if args[i] == "--again" { again = true; i += 1; continue }
+                    if i + 1 >= args.len() { fail blood_render.Err { msg: "import: ${args[i]} needs a value or is unknown" } }
+                    if args[i] == "--project" { project = args[i + 1].clone() }
+                    else if args[i] == "--engine" { engine = args[i + 1].clone() }
+                    else if args[i] == "--name" { name = args[i + 1].clone() }
+                    else { fail blood_render.Err { msg: "import: unknown option ${args[i]}" } }
+                    i += 2
                 }
-                let target = resolve_person(args[1])
-                let c = blood_render.load_any_character(target)?
-                let work = std.path.join("humans/_workshop", c.name)
-                provide { std.tasks.PoolTasks } { do_export(c, work, 512)? }
-                let man_p = std.path.join(work, "${c.name}_manifest.json")
-                let bridge = "ue_bridge/import_human.py"
-                // Unreal starts in a folder of its own
-                let ask = "${std.sys.Fs.resolve(bridge)?} --who ${c.name} --carry ${std.sys.Fs.resolve(work)?}".replace("\\", "/")
-                let ue_cmd = "$editor \"$project\" -ExecCmds=\"py $ask\""
-                if as_json {
-                    std.sys.Stdio.write_out("{\"ok\":true,\"name\":\"${c.name}\",\"manifest\":\"$man_p\",\"ue_command\":\"$ask\"}\n")?
-                } else {
-                    std.sys.Stdio.write_out("prepared import bundle for ${c.name}: $man_p\n")?
-                    if editor.len() > 0 && project.len() > 0 {
-                        std.sys.Stdio.write_out("run in Unreal: $ue_cmd\n")?
-                    } else {
-                        std.sys.Stdio.write_out("next: run this in the editor: py $ask\n")?
-                    }
+                // a folder or a glTF as it is; anybody else is written out first
+                let from = args[1].clone()
+                let low = from.lower()
+                let ready = low.ends_with(".gltf") || low.ends_with(".glb") || !low.ends_with(".json") && !low.ends_with(".py") && std.sys.Fs.exists(from)?
+                if !ready {
+                    let c = blood_render.load_any_character(resolve_person(from))?
+                    from = std.path.join("humans/_workshop", c.name)
+                    if name == "" { name = c.name.clone() }
+                    provide { std.tasks.PoolTasks } { do_export(c, from, 512)? }
                 }
-                return 0
+                let plan = blood_render.ue_plan(from, name)?
+                if !as_json { for n in plan.notes { std.sys.Stdio.write_out("note: $n\n")? } }
+                if project == "" {
+                    if as_json { std.sys.Stdio.write_out("${std.json.encode(plan.job)}\n")? }
+                    else { std.sys.Stdio.write_out("${plan.job.kind}: ${plan.facts.len()} files, ${plan.job.items.len()} set down, for ${plan.job.level}. Say --project X.uproject to bring it in.\n")? }
+                    return 0
+                }
+                let level = plan.job.level.clone()
+                let beside = std.path.join(std.path.parent(std.sys.Process.self_path()?) catch { _ => "." }, "ue_bridge")
+                let bridge = std.sys.Fs.resolve(if std.sys.Fs.exists(beside)? { beside } else { "ue_bridge" })?.replace("\\", "/")
+                let checks = blood_render.ue_import(mut plan, project, engine, bridge, setup, again, { s => if !as_json { std.sys.Stdio.write_out("$s\n") catch { _ => {} } } })?
+                let good = true
+                for r in checks { if !r.ok { good = false } }
+                if as_json { std.sys.Stdio.write_out(blood_render.measured_json(checks))? }
+                else {
+                    for r in checks { std.sys.Stdio.write_out("  ${if r.ok { "PASS" } else { "FAIL" }}  ${r.what}: ${r.says}\n")? }
+                    std.sys.Stdio.write_out("open $level in Unreal\n")?
+                }
+                return if good { 0 } else { 1 }
             }
 
             if args.len() >= 2 && (cmd == "edit" || cmd == "set" || cmd == "apply" || cmd == "render" || cmd == "export" || cmd == "bake" || cmd == "pose" || cmd == "frames") {
