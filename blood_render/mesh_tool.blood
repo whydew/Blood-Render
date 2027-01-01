@@ -235,7 +235,7 @@ priv fn mesh_says(t: Topo) -> str {
     "${c.tris} triangles, ${c.points} points, ${c.parts} parts, $closed, euler ${c.euler}"
 }
 
-pub const MESH_USE: str = "mesh even|fill|smooth|fuse|points|subdivide|levels|triangulate in.obj out.obj [even: --edge MM --sharp DEGREES] [fill: --most EDGES] [smooth: --over MM] [fuse: --step MM --offset MM, below 0 inwards] [points: --cells 16..256] [subdivide: --levels 1..6 --sharp DEGREES --crease LEVELS] [levels: --tris N[,N...] --blend 0..1]"
+pub const MESH_USE: str = "mesh even|fill|smooth|fuse|points|subdivide|levels|triangulate|quads|distance|comb in.obj out.obj [even: --edge MM --sharp DEGREES] [fill: --most EDGES] [smooth: --over MM] [fuse: --step MM --offset MM, below 0 inwards] [points: --cells 16..256] [subdivide: --levels 1..6 --sharp DEGREES --crease LEVELS] [levels: --tris N[,N...] --blend 0..1] [quads: --faces N or --edge MM, --sharp DEGREES] [distance: --from X,Y,Z in MM] [comb: --from X,Y,Z in MM, the nose --hairs N --length MM]"
 
 /// A grid of more nodes than this takes too long and too much memory.
 priv const MOST_NODES: f32 = 2e7
@@ -286,6 +286,53 @@ pub fn mesh_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
         if t.mat.len() == 0 { fail Err { msg: "no surface found; do the normals point outwards?" } }
         std.sys.Stdio.write_out("${from.0.len()} points -> ${mesh_says(t)}\n")?
         write_poly(out, topo_poly(t, ["surface"]))?
+        return
+    }
+    if verb == "quads" || verb == "distance" || verb == "comb" {
+        let t = poly_topo(m)
+        if t.mat.len() == 0 { fail Err { msg: "${args[2]} has no faces" } }
+        std.sys.Stdio.write_out("in:  ${mesh_says(t)}\n")?
+        if verb == "quads" {
+            let area: f32 = 0.0
+            for f in 0..t.mat.len() { area += v_len(topo_area2(t, f)) * 0.5 }
+            let edge = mesh_number(mut given, "--edge", 0.0)? * 0.001
+            let faces = if edge > 0.0 { area / (edge * edge) } else { mesh_number(mut given, "--faces", 2000.0)? }
+            let turn = mesh_number(mut given, "--sharp", 50.0)?
+            mesh_all_used(given)?
+            if faces < 1.0 || faces > 100000.0 { fail Err { msg: "that makes ${faces.round()} quads; 1 to 100000 can be made" } }
+            let q = quads_of(t, faces.round().to_u64(), turn)
+            for n in m.names { q.names.push(n.clone()) }
+            let s = quads_score(q, t)
+            std.sys.Stdio.write_out("out: ${s.quads} quads, ${s.others} triangles, ${s.odd} singular points, at most ${s.far * 1000.0} mm off\n")?
+            write_poly(out, q)?
+            return
+        }
+        // by default from the front: animals face +x
+        let from: Vec<Vec3> = []
+        for p in t.pos { if from.len() == 0 { from.push(p) } else if p.x > from[0].x { from[0] = p } }
+        let text = given.remove("--from")
+        if text is .Some(x) {
+            let c = [parse_f32_or(k, std.f32.NAN) * 0.001 for k in x.split(",")]
+            if c.len() != 3 || !((c[0] + c[1] + c[2]).abs() < 1e9) { fail Err { msg: "--from needs X,Y,Z in millimetres, not $x" } }
+            from[0] = v3(c[0], c[1], c[2])
+        }
+        if verb == "distance" {
+            mesh_all_used(given)?
+            let d = surface_distance(t, from)
+            let most: f64 = 0.0
+            for x in d { if x < std.f64.INFINITY { most = std.f64.max(most, x) } }
+            std.sys.Stdio.write_out("furthest point reached: ${most * 1000.0} mm along the surface\n")?
+            write_poly(out, distance_poly(t, d, most))?
+            return
+        }
+        let hairs = mesh_number(mut given, "--hairs", 4000.0)?
+        let long = mesh_number(mut given, "--length", v_len(v_sub(topo_bounds(t).1, topo_bounds(t).0)) * 30.0)? * 0.001
+        mesh_all_used(given)?
+        if hairs > 200000.0 { fail Err { msg: "--hairs goes up to 200000" } }
+        let c = coat_field(t.pos, topo_tris(t), from[0], [])
+        let q = coat_poly(c, hairs.to_u64(), long)
+        std.sys.Stdio.write_out("out: ${q.mat.len() - c.skin.mat.len()} hairs on ${c.skin.mat.len()} triangles\n")?
+        write_poly(out, q)?
         return
     }
     if verb != "even" && verb != "fill" && verb != "smooth" && verb != "fuse" && verb != "levels" { fail Err { msg: "usage: $MESH_USE" } }

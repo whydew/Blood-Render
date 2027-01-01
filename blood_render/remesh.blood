@@ -228,6 +228,11 @@ pub fn sharp_halves(t: Topo, turn: f32) -> Vec<bool> {
 
 priv fn even_of(move t: Topo, edge: f32, turn: f32) -> Even {
     let sharp = sharp_halves(t, turn)
+    even_marked(t, edge, sharp)
+}
+
+/// The same with the sharp half-edges given.
+priv fn even_marked(move t: Topo, edge: f32, move sharp: Vec<bool>) -> Even {
     let hold: Vec<u8> = Vec.filled(t.pos.len(), LINE_FREE)
     let ring: Vec<u32> = []
     let segs: Vec<Tri> = []
