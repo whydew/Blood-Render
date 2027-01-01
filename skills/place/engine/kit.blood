@@ -5,6 +5,8 @@ pub fn kit_piece(kind: str, size: str, extra: [str]) -> Piece fails { Err } {
     let d = picks(size, 3)?
     for n in d { if n <= 0.0 { fail Err { msg: "expected positive width,depth,height" } } }
     if kind == "paving" || kind == "stonewall" { return stone_kit(kind, d, extra)? }
+    if kind == "wovenfacade" { return patterned_facade(d, extra)? }
+    if FITTINGS.split(" ").contains(kind) { return fitting_kit(kind, d, extra)? }
     let wings = kind == "elbow" || kind == "courtyard"
     if wings && extra.len() != 1 { fail Err { msg: "provide a wing width after the roof dimensions" } }
     if !wings && kind != "panel" && extra.len() > 0 { fail Err { msg: "only panel accepts opening rectangles" } }
@@ -32,7 +34,7 @@ pub fn kit_piece(kind: str, size: str, extra: [str]) -> Piece fails { Err } {
         let count = most(1.0, (d[2] / 0.18).ceil())
         if count > 1024.0 { fail Err { msg: "too many steps" } }
         p.solid = stairs(count.to_u64(), d[0] / count, d[2] / count, d[1], m)
-    } else { fail Err { msg: "expected panel, facade, roof, elbow, courtyard, stairs, cabinet, bench, paving or stonewall" } }
+    } else { fail Err { msg: "expected panel, facade, roof, elbow, courtyard, stairs, cabinet, bench, paving, stonewall, window, door, railing, balcony, stoop, turnstairs or wovenfacade" } }
     p
 }
 
