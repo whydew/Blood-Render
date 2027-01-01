@@ -1,0 +1,176 @@
+namespace place
+
+priv fn test_slope(n: u64) -> Vec<f32> {
+    let h: Vec<f32> = []
+    for j in 0..n { for i in 0..n { h.push(6.0 * num(j) / num(n) + 2.0 * fractal2(v2(num(i) * 0.05, num(j) * 0.05), Fold.Ridged, 4, 0.5, 9)) } }
+    h
+}
+priv fn test_sum(h: [f32]) -> f64 { let s: f64 = 0.0; for x in h { s += x.to_f64() }; s }
+
+test "erosion keeps every grain of material, leaves the border alone and repeats itself" {
+    let n: u64 = 97
+    let was = test_slope(n)
+    let h = was.clone()
+    let b = erode(mut h, n, 0.5, 6.0, 9000, 4)
+    assert b.dug > 20.0 && b.laid > 0.3 * b.dug
+    // what is missing went over the edge
+    assert ((test_sum(was) - test_sum(h)) - b.lost).abs() < 0.002 * b.dug && (b.dug - b.laid - b.lost).abs() < 0.002 * b.dug
+    let moved: f32 = 0.0
+    for i in 0..n * n {
+        if erosion_ease(n, i) == 0.0 { assert h[i] == was[i] }
+        assert h[i] == h[i] && h[i].abs() < 20.0
+        moved = most(moved, (h[i] - was[i]).abs())
+    }
+    assert moved > 0.1 && moved < 4.0
+    let again = was.clone()
+    let _ = erode(mut again, n, 0.5, 6.0, 9000, 4)
+    for i in 0..h.len() { assert again[i] == h[i] }
+    let other = was.clone()
+    let _ = erode(mut other, n, 0.5, 6.0, 9000, 5)
+    assert other[n * 40 + 40] != h[n * 40 + 40]
+}
+
+test "streams never run uphill, reach the border and stand over their beds" {
+    let n: u64 = 97
+    let h = test_slope(n)
+    // a deep pit in the valley must fill and spill
+    for j in 0..n { for i in 0..n { h[j * n + i] -= 4.0 * bell(v2_far(v2(num(i), num(j)), v2(50.0, 45.0)), 7.0) } }
+    let r = rivers_of(h, n, 1.0)
+    assert r.order.len() == n * n
+    let mouths: f32 = 0.0
+    for i in 0..n * n {
+        assert r.level[i] >= h[i] && r.level[i] >= r.level[r.down[i]]
+        if r.down[i] == i { assert erosion_ease(n, i) == 0.0; mouths += r.area[i] }
+    }
+    // all the rain arrives, less what evaporated on the way
+    assert mouths <= num(n * n) && mouths > 0.85 * num(n * n)
+    let was = h.clone()
+    let s = cut_rivers(mut h, n, 1.0, r, 300.0)
+    let count: u64 = 0
+    let pools: u64 = 0
+    for i in 0..n * n {
+        if erosion_ease(n, i) == 0.0 { assert h[i] == was[i] }
+        assert h[i] <= was[i]
+        if r.level[i] > was[i] + 1.0 { pools += 1; if r.level[i] == r.level[r.down[i]] { assert s.level[i] == s.level[r.down[i]] } }
+        if !s.river[i] { continue }
+        count += 1
+        let to = r.down[i]
+        assert s.river[to] && s.surf[i] >= s.surf[to]
+        // the sheet follows the line the stream was given, and the bed under it is never dry
+        let q = s.path[i]
+        if erosion_ease(n, i) == 1.0 {
+            let g = drip_at(was, n, q.x, q.y)
+            assert (drip_at(s.level, n, q.x, q.y).h - s.surf[i]).abs() < 0.1 + 0.5 * (g.gx.abs() + g.gy.abs())
+            assert drip_at(h, n, q.x, q.y).h < s.surf[i] - 0.1
+        }
+        let at = i
+        let steps: u64 = 0
+        while r.down[at] != at { at = r.down[at]; steps += 1; assert steps < n * n }
+    }
+    assert count > 60 && pools > 20
+    // no water hangs in the air: the sheet's rim lies under the ground
+    let p = water_sheet(h, s, n, 0.0, 0.0, 1.0, 3)
+    assert p.solid.tri.len() > 1000
+    let uses: Map<(u32, u32), u64> = Map.new()
+    for t in p.solid.tri { for k in 0..3 { let a = t[k]; let b = t[(k + 1) % 3]; let e = if a < b { (a, b) } else { (b, a) }; uses.insert(e, (uses.lookup(e) ?? 0) + 1) } }
+    for t in p.solid.tri { for k in 0..3 {
+        let a = t[k]
+        let b = t[(k + 1) % 3]
+        if (uses.lookup(if a < b { (a, b) } else { (b, a) }) ?? 0) != 1 { continue }
+        let q = p.solid.pos[a.to_u64()]
+        if q.x < 2.0 || q.y < 2.0 || q.x > 94.0 || q.y > 94.0 { continue }
+        assert q.z < drip_at(h, n, q.x, q.y).h + 0.03
+    } }
+}
+
+test "eroded neighbours with streams still share their seam" {
+    let l = Land { shape: "ridges", feature: 30.0, drops: 6000, stream: 300.0 }
+    let a = land_tile(l, -64.0, 0.0, 64.0, 6.0, 0.02, 11)
+    let b = land_tile(l, 0.0, 0.0, 64.0, 6.0, 0.2, 11)
+    let edge: Map<u32, u64> = Map.new()
+    for i in 0..a.ground.solid.pos.len() { let q = a.ground.solid.pos[i]; if q.x == 0.0 { edge.insert(q.y.to_bits(), i) } }
+    let met: u64 = 0
+    for i in 0..b.ground.solid.pos.len() {
+        let q = b.ground.solid.pos[i]
+        if q.x != 0.0 { continue }
+        let .Some(k) = edge.lookup(q.y.to_bits()) else { assert false; continue }
+        assert a.ground.solid.pos[k].z == q.z && length(sub(a.ground.solid.nrm[k], b.ground.solid.nrm[i])) == 0.0
+        assert length(sub(a.ground.solid.tint[k], b.ground.solid.tint[i])) < 0.00001
+        met += 1
+    }
+    assert met == 257 && a.book.dug > 0.0 && a.water.is_some()
+}
+
+test "the transform matches a direct sum on every sample" {
+    let n: u64 = 16
+    let re: Vec<f32> = []
+    let im: Vec<f32> = []
+    for i in 0..n * n { re.push(chance(i, 1) - 0.5); im.push(chance(i, 2) - 0.5) }
+    let a = re.clone()
+    let b = im.clone()
+    sea_fft2(mut a, mut b, n)
+    for y in 0..n { for x in 0..n {
+        let u: f64 = 0.0
+        let v: f64 = 0.0
+        for j in 0..n { for i in 0..n {
+            let t = (TAU * num((i * x + j * y) % n) / num(n))
+            u += (re[j * n + i] * t.cos() - im[j * n + i] * t.sin()).to_f64()
+            v += (re[j * n + i] * t.sin() + im[j * n + i] * t.cos()).to_f64()
+        } }
+        assert (a[y * n + x].to_f64() - u).abs() < 0.0001 && (b[y * n + x].to_f64() - v).abs() < 0.0001
+    } }
+}
+
+test "the sea is as high as JONSWAP measured, tiles, moves and has true normals" {
+    let s = Sea { wind: 10.0, fetch: 60.0, chop: 0.0 }
+    // the spread over directions adds up to one
+    for w in [0.7f32, 1.1, 2.5] {
+        let sum: f32 = 0.0
+        for i in 0..720 { sum += sea_spread(s, w, (num(i) + 0.5) / 720.0 * TAU - PI) * TAU / 720.0 }
+        assert (sum - 1.0).abs() < 0.04
+    }
+    let n: u64 = 128
+    let width: f32 = 400.0
+    let sq: f32 = 0.0
+    for seed in 0..4 {
+        let p = sea_piece(s, 0.0, 0.0, width, n, seed.to_u32())
+        for j in 0..n { for i in 0..n { let z = p.solid.pos[j * (n + 1) + i].z; sq += z * z / num(n * n * 4) } }
+    }
+    // the published integral of a JONSWAP spectrum with peak factor 3.3: 0.305 alpha g^2 / peak^4, here 1.52 m
+    let alpha = 0.076 * powf(9.81 * 60000.0 / 100.0, -0.22)
+    let peak = 22.0 * powf(10.0 * 60000.0 / (9.81 * 9.81), -0.33)
+    let want = 4.0 * (0.305 * alpha * 9.81 * 9.81 / powf(peak, 4.0)).sqrt()
+    let got = 4.0 * sq.sqrt()
+    assert (got / want - 1.0).abs() < 0.08
+    let c = Sea { wind: 10.0, fetch: 60.0, chop: 0.8, time: 3.0 }
+    let p = sea_piece(c, 5.0, 0.0, width, n, 1)
+    let still = sea_piece(Sea { wind: 10.0, fetch: 60.0, chop: 0.8 }, 5.0, 0.0, width, n, 1)
+    assert p.solid.pos[700].z != still.solid.pos[700].z
+    for j in 0..(n + 1) {
+        let a = p.solid.pos[j * (n + 1)]
+        let b = p.solid.pos[j * (n + 1) + n]
+        assert a.z == b.z && (b.x - a.x - width).abs() < 0.001 && a.y == b.y
+    }
+    // the normals agree with the faces round each point
+    let off: f32 = 0.0
+    for j in 1..n { for i in 1..n {
+        let k = j * (n + 1) + i
+        let m = norm(cross(sub(p.solid.pos[k + 1], p.solid.pos[k - 1]), sub(p.solid.pos[k + n + 1], p.solid.pos[k - n - 1])))
+        off += length(sub(m, p.solid.nrm[k])) / num((n - 1) * (n - 1))
+    } }
+    assert off < 0.05
+}
+
+test "a pond lies about its level and its crests are sharper than its troughs" {
+    let sum: f32 = 0.0
+    let hi: f32 = 0.0
+    let lo: f32 = 0.0
+    for i in 0..20000 {
+        let z = pond_height(num(i % 200) * 0.31, num(i / 200) * 0.37, 0.1, 2.0, 0.1, 1.5, 7)
+        sum += z / 20000.0
+        hi = most(hi, z)
+        lo = least(lo, z)
+    }
+    assert sum.abs() < 0.005 && hi > 0.02 && hi <= 0.1 && -lo < hi
+    assert pond_height(3.0, 4.0, 0.1, 2.0, 0.1, 0.0, 7) != pond_height(3.0, 4.0, 0.1, 2.0, 0.1, 1.0, 7)
+}

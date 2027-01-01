@@ -1,0 +1,70 @@
+namespace place
+
+// Preetham xyY fit and Perez sky as in andrewwillmott/sun-sky SunSky.cpp
+// (Unlicense). Explicit zenith luminance and disk irradiance in scene units.
+@derive(Copy)
+pub struct Daylight {
+    pub sun: Vec3 = v3(0.0, 0.0, 0.0)
+    pub beam: Vec3 = v3(0.0, 0.0, 0.0)
+    norm_xyY: Vec3 = v3(0.0, 0.0, 0.0)
+    pub haze: f32 = 3.0
+    pub zenith: f32 = 0.0
+    pub air: f32 = -1.0        // 0 and up: the physical atmosphere (atmosphere.blood), with this much dust
+    pub above: f32 = 0.0        // its sunlight before the air takes its share
+}
+
+priv fn perez(z: f32, gamma: f32, cc: f32, a: f32, b: f32, c: f32, d: f32, e: f32) -> f32 {
+    (1.0 + a * (b / most(0.01, z)).exp()) * (1.0 + c * (d * gamma).exp() + e * cc)
+}
+
+priv fn sky_fit(t: f32, z: f32, cosine: f32) -> Vec3 {
+    let g = std.f32.acos(clamp(cosine, -1.0, 1.0))
+    let q = cosine * cosine
+    v3(perez(z,g,q,-0.01925*t-0.25922,-0.06651*t+0.00081,-0.00041*t+0.21247,-0.06409*t-0.89887,-0.00325*t+0.04517),
+       perez(z,g,q,-0.01669*t-0.26078,-0.09495*t+0.00921,-0.00792*t+0.21023,-0.04405*t-1.65369,-0.01092*t+0.05291),
+       perez(z,g,q,0.17872*t-1.46303,-0.35540*t+0.42749,-0.02266*t+5.32505,0.12064*t-2.57705,-0.06696*t+0.37027))
+}
+
+fn make_daylight(direction: Vec3, t: f32, power: f32, zenith: f32) -> Daylight fails { Err } {
+    if !(direction.z > 0.0 && length(direction) > 1e-6 && length(direction) < 1e9 && t >= 2.0 && t <= 10.0 && power >= 0.0 && zenith >= 0.0) {
+        fail Err { msg: "sun requires x,y,z above the horizon, turbidity 2..10 and nonnegative sunlight and skylight" }
+    }
+    let s = norm(direction)
+    let a = std.f32.acos(sat(s.z))
+    let b = a * a
+    let c = a * b
+    let x = (0.00165*c-0.00374*b+0.00208*a)*t*t + (-0.02902*c+0.06377*b-0.03202*a+0.00394)*t + 0.11693*c-0.21196*b+0.06052*a+0.25885
+    let y = (0.00275*c-0.00610*b+0.00316*a)*t*t + (-0.04214*c+0.08970*b-0.04153*a+0.00515)*t + 0.15346*c-0.26756*b+0.06669*a+0.26688
+    let den = sky_fit(t, 1.0, s.z)
+    let tint = mix3(v3(1.0, 0.42, 0.15), v3(1.0, 0.96, 0.9), step(0.0, 0.45, s.z))
+    Daylight { sun: s, haze: t, zenith, beam: scale(tint, power), norm_xyY: v3(x / den.x, y / den.y, zenith / den.z) }
+}
+
+// A 0.266 degree angular radius. Uniform solid angle in the cone.
+const DISK_HEIGHT: f32 = 0.00001078
+const DISK_AREA: f32 = TAU * DISK_HEIGHT
+
+fn sun_ray(s: Vec3, u: f32, v: f32) -> Vec3 {
+    let a = norm(cross(if s.x.abs() > 0.7 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }, s))
+    let angle = v * TAU
+    let h = u * DISK_HEIGHT
+    let r = (h * (2.0 - h)).sqrt()
+    add(scale(s, 1.0 - h), add(scale(a, r * angle.cos()), scale(cross(s, a), r * angle.sin())))
+}
+
+// Power heuristic with both PDFs multiplied by disk solid angle.
+fn sun_share(pdf: f32) -> f32 {
+    let r = pdf * DISK_AREA
+    1.0 / (1.0 + r * r)
+}
+
+fn sky_light(day: Daylight, d: Vec3, disk: f32) -> Vec3 {
+    if d.z < 0.0 { return v3(0.0, 0.0, 0.0) }
+    let c = dot(d, day.sun)
+    let q = times(day.norm_xyY, sky_fit(day.haze, d.z, c))
+    let x = q.x * q.z / most(0.001, q.y)
+    let y = q.z
+    let z = (1.0 - q.x - q.y) * y / most(0.001, q.y)
+    let light = v3(most(0.0, 3.2406*x-1.5372*y-0.4986*z), most(0.0, -0.9689*x+1.8758*y+0.0415*z), most(0.0, 0.0557*x-0.2040*y+1.0570*z))
+    if c >= 1.0 - DISK_HEIGHT { add(light, scale(day.beam, disk / DISK_AREA)) } else { light }
+}

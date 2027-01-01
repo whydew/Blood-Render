@@ -1,0 +1,325 @@
+namespace place
+
+// savant117/avbd-demo3d 7701bd4, MIT, Copyright (c) 2025 Chris Giles:
+// fixed gravity substeps and projected contact multipliers. Uses scalar velocity
+// rows in place of AVBD's coupled primal Hessian and adaptive penalties.
+// erincatto/box3d 804557e, MIT, Copyright (c) 2026 Erin Catto:
+// effective-mass impulses, Coulomb disk and five revolute constraint rows.
+// Uses existing Place convex hulls, support points and SAT; no CCD or sleeping.
+
+const SETTLE_DT: f32 = 1.0 / 120.0
+const SETTLE_MARGIN: f32 = 0.012
+const SETTLE_ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+const SETTLE_AXES: [Vec3; 3] = [Vec3 { x: 1.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 1.0 }]
+
+priv struct RestHull { points: Vec<Vec3>, normals: Vec<Vec3>, edges: Vec<Vec3> }
+priv struct WorldHull { points: Vec<Vec3>, normals: Vec<Vec3>, edges: Vec<Vec3>, lo: Vec3, hi: Vec3 }
+
+pub struct SettleBody {
+    hulls: Vec<RestHull>
+    center: Vec3
+    basis: [Vec3; 3]
+    inv_mass: f32
+    inv_inertia: Vec3
+    size: Vec3
+    pub pos: Vec3
+    pub vel: Vec3
+    pub spin: Vec3
+}
+
+priv fn settle_dir(mut dirs: Vec<Vec3>, axis: Vec3) {
+    if length(axis) < 1e-7 { return }
+    let n = norm(axis)
+    for d in dirs { if dot(d,n).abs() > 0.999999 { return } }
+    dirs.push(n)
+}
+
+pub fn settle_body(s: Solid, put: Put, fixed: bool) -> SettleBody fails { Err } {
+    let scaled = s.clone()
+    for i in 0..scaled.pos.len() { scaled.pos[i] = times(scaled.pos[i],put.size) }
+    let .Some(parts) = convex_hulls(scaled) else { fail Err { msg: "settle needs nondegenerate collision hulls" } }
+    if parts.len() == 0 { fail Err { msg: "settle needs at least one collision hull" } }
+    let lo = parts[0].pos[0]
+    let hi = lo
+    let mass: f32 = 0.0
+    for h in parts {
+        mass += solid_volume(h)
+        for p in h.pos {
+            lo = v3(least(lo.x,p.x),least(lo.y,p.y),least(lo.z,p.z))
+            hi = v3(most(hi.x,p.x),most(hi.y,p.y),most(hi.z,p.z))
+        }
+    }
+    let center = scale(add(lo,hi),0.5)
+    let hulls: Vec<RestHull> = []
+    for h in parts {
+        let part = RestHull { points: [], normals: [], edges: [] }
+        for p in h.pos { part.points.push(sub(p,center)) }
+        for t in h.tri {
+            let a = h.pos[t[0].to_u64()]
+            let b = h.pos[t[1].to_u64()]
+            let c = h.pos[t[2].to_u64()]
+            settle_dir(mut part.normals,cross(sub(b,a),sub(c,a)))
+            for d in [sub(b,a),sub(c,b),sub(a,c)] { settle_dir(mut part.edges,d) }
+        }
+        hulls.push(move part)
+    }
+    let d = sub(hi,lo)
+    let inv = if fixed { 0.0 } else { 1.0 / mass }
+    SettleBody {
+        hulls, center, size: put.size, inv_mass: inv,
+        basis: [turned(SETTLE_AXES[0],put.turn),turned(SETTLE_AXES[1],put.turn),turned(SETTLE_AXES[2],put.turn)],
+        pos: add(put.at,turned(center,put.turn)), vel: SETTLE_ZERO, spin: SETTLE_ZERO,
+        inv_inertia: scale(v3(1.0/(d.y*d.y+d.z*d.z),1.0/(d.x*d.x+d.z*d.z),1.0/(d.x*d.x+d.y*d.y)),12.0*inv),
+    }
+}
+
+priv fn settle_world(b: SettleBody, p: Vec3) -> Vec3 {
+    add(add(scale(b.basis[0],p.x),scale(b.basis[1],p.y)),scale(b.basis[2],p.z))
+}
+
+priv fn settle_local(b: SettleBody, p: Vec3) -> Vec3 {
+    v3(dot(b.basis[0],p),dot(b.basis[1],p),dot(b.basis[2],p))
+}
+
+pub fn settle_put(b: SettleBody) -> Put {
+    let x = b.basis[0]
+    let y = b.basis[1]
+    let z = b.basis[2]
+    let flat = (x.x*x.x+x.y*x.y).sqrt()
+    let k = 180.0 / PI
+    let turn = if flat > 1e-5 { v3(atan2f(y.z,z.z),atan2f(-x.z,flat),atan2f(x.y,x.x)) }
+               else { v3(0.0,atan2f(-x.z,flat),atan2f(-y.x,y.y)) }
+    Put { at: sub(b.pos,settle_world(b,b.center)), turn: scale(turn,k), size: b.size }
+}
+
+priv fn settle_hulls(b: SettleBody) -> Vec<WorldHull> {
+    let out: Vec<WorldHull> = []
+    for h in b.hulls {
+        let first = add(b.pos,settle_world(b,h.points[0]))
+        let q = WorldHull { points: [], normals: [], edges: [], lo: first, hi: first }
+        for p in h.points {
+            let x = add(b.pos,settle_world(b,p))
+            q.points.push(x)
+            q.lo = v3(least(q.lo.x,x.x),least(q.lo.y,x.y),least(q.lo.z,x.z))
+            q.hi = v3(most(q.hi.x,x.x),most(q.hi.y,x.y),most(q.hi.z,x.z))
+        }
+        for n in h.normals { q.normals.push(settle_world(b,n)) }
+        for d in h.edges { q.edges.push(settle_world(b,d)) }
+        out.push(move q)
+    }
+    out
+}
+
+priv fn settle_span(p: [Vec3], n: Vec3) -> (f32,f32) {
+    let lo = dot(p[0],n)
+    let hi = lo
+    for x in p { let d = dot(x,n); lo = least(lo,d); hi = most(hi,d) }
+    (lo,hi)
+}
+
+priv fn settle_axis(a: WorldHull, b: WorldHull, n: Vec3) -> (Vec3,f32,f32) {
+    let u = settle_span(a.points,n)
+    let v = settle_span(b.points,n)
+    if v.0-u.1 >= u.0-v.1 { (n,u.1,v.0) } else { (scale(n,-1.0),-u.0,-v.1) }
+}
+
+priv struct SettleContact {
+    a: u64, b: u64, ra: Vec3, rb: Vec3, n: Vec3, gap: f32,
+    pressure: f32 = 0.0, grip: Vec3 = SETTLE_ZERO,
+}
+
+priv fn settle_contact(mut contacts: Vec<SettleContact>, bodies: [SettleBody], i: u64, j: u64, p: Vec3, n: Vec3, gap: f32) {
+    contacts.push(SettleContact { a: i, b: j, ra: sub(p,bodies[i].pos), rb: sub(p,bodies[j].pos), n, gap })
+}
+
+priv fn settle_manifold(mut contacts: Vec<SettleContact>, bodies: [SettleBody], i: u64, j: u64, a: WorldHull, b: WorldHull) {
+    for axis in SETTLE_AXES {
+        if most(dot(sub(a.lo,b.hi),axis),dot(sub(b.lo,a.hi),axis)) > SETTLE_MARGIN { return }
+    }
+    let best: (Vec3,f32,f32) = (SETTLE_ZERO,0.0,-1e30)
+    for axes in [a.normals.clone(),b.normals.clone()] {
+        for n in axes {
+            let p = settle_axis(a,b,n)
+            if p.2-p.1 > SETTLE_MARGIN { return }
+            if p.2-p.1 > best.2-best.1 { best = p }
+        }
+    }
+    for u in a.edges { for v in b.edges {
+        let c = cross(u,v)
+        if length(c) < 1e-5 { continue }
+        let p = settle_axis(a,b,norm(c))
+        if p.2-p.1 > SETTLE_MARGIN { return }
+        if p.2-p.1 > best.2-best.1+0.001 { best = p }
+    } }
+    let n = best.0
+    let gap = best.2-best.1
+    let points: Vec<(Vec3,f32)> = []
+    let support = [SETTLE_ZERO,SETTLE_ZERO]
+    for side in 0..2 {
+        let h = if side == 0 { a } else { b }
+        let other = if side == 0 { b } else { a }
+        let plane = if side == 0 { best.1 } else { best.2 }
+        let count: f32 = 0.0
+        for p in h.points {
+            let d = dot(p,n)
+            let distance = if side == 0 { best.2-d } else { d-best.1 }
+            if distance > SETTLE_MARGIN { continue }
+            let q = add(p,scale(n,if side == 0 { distance*0.5 } else { -distance*0.5 }))
+            if (d-plane).abs() < 0.001 { support[side] = add(support[side],q); count += 1.0 }
+            let inside = true
+            for axis in other.normals {
+                let span = settle_span(other.points,axis)
+                let x = dot(add(q,scale(n,if side == 0 { distance*0.5 } else { -distance*0.5 })),axis)
+                if x < span.0-0.001 || x > span.1+0.001 { inside = false; break }
+            }
+            if !inside { continue }
+            let unique = true
+            for old in points { if length(sub(q,old.0)) < 0.001 { unique = false; break } }
+            if unique { points.push((q,distance)) }
+        }
+        support[side] = scale(support[side],1.0/count)
+    }
+    if points.len() == 0 { points.push((scale(add(support[0],support[1]),0.5),gap)) }
+    for p in points { settle_contact(mut contacts,bodies,i,j,p.0,n,p.1) }
+}
+
+priv fn settle_inertia(b: SettleBody, v: Vec3) -> Vec3 {
+    settle_world(b,times(b.inv_inertia,settle_local(b,v)))
+}
+
+priv fn settle_row_mass(b: SettleBody, r: Vec3, axis: Vec3) -> f32 {
+    let arm = cross(r,axis)
+    b.inv_mass + dot(arm,settle_inertia(b,arm))
+}
+
+priv fn settle_kick(mut bodies: Vec<SettleBody>, i: u64, r: Vec3, imp: Vec3) {
+    bodies[i].vel = add(bodies[i].vel,scale(imp,bodies[i].inv_mass))
+    bodies[i].spin = add(bodies[i].spin,settle_inertia(bodies[i],cross(r,imp)))
+}
+
+priv fn settle_relative(a: SettleBody, b: SettleBody, ra: Vec3, rb: Vec3) -> Vec3 {
+    sub(add(b.vel,cross(b.spin,rb)),add(a.vel,cross(a.spin,ra)))
+}
+
+priv fn settle_pair(mut bodies: Vec<SettleBody>, a: u64, b: u64, ra: Vec3, rb: Vec3, imp: Vec3) {
+    settle_kick(mut bodies,a,ra,scale(imp,-1.0))
+    settle_kick(mut bodies,b,rb,imp)
+}
+
+priv fn settle_solve(mut bodies: Vec<SettleBody>, mut c: SettleContact, friction: f32) {
+    let n = c.n
+    let rel = settle_relative(bodies[c.a],bodies[c.b],c.ra,c.rb)
+    let k = settle_row_mass(bodies[c.a],c.ra,n)+settle_row_mass(bodies[c.b],c.rb,n)
+    let bias = if c.gap > 0.0 { c.gap/SETTLE_DT } else { most(-0.4,least(0.0,c.gap+0.0008)*0.15/SETTLE_DT) }
+    let next = most(0.0,c.pressure-(dot(rel,n)+bias)/k)
+    settle_pair(mut bodies,c.a,c.b,c.ra,c.rb,scale(n,next-c.pressure))
+    c.pressure = next
+    let v = settle_relative(bodies[c.a],bodies[c.b],c.ra,c.rb)
+    let tangent = sub(v,scale(n,dot(v,n)))
+    let slip = length(tangent)
+    let impulse = c.grip
+    if slip > 1e-7 {
+        let t = scale(tangent,1.0/slip)
+        let mass = settle_row_mass(bodies[c.a],c.ra,t)+settle_row_mass(bodies[c.b],c.rb,t)
+        impulse = sub(impulse,scale(t,slip/mass))
+    }
+    let cap = friction*c.pressure
+    let force = length(impulse)
+    if force > cap { impulse = scale(impulse,cap/force) }
+    settle_pair(mut bodies,c.a,c.b,c.ra,c.rb,sub(impulse,c.grip))
+    c.grip = impulse
+}
+
+pub struct SettleHinge { a: u64, b: u64, ra: Vec3, rb: Vec3, aa: Vec3, ab: Vec3 }
+
+pub fn settle_hinge(bodies: [SettleBody], a: u64, b: u64, at: Vec3, axis: Vec3) -> SettleHinge fails { Err } {
+    if a >= bodies.len() || b >= bodies.len() || a == b || length(axis) < 1e-6 || bodies[a].inv_mass+bodies[b].inv_mass == 0.0 {
+        fail Err { msg: "hinge needs two distinct pieces including a moving piece, and a nonzero axis" }
+    }
+    SettleHinge { a,b,ra: settle_local(bodies[a],sub(at,bodies[a].pos)), rb: settle_local(bodies[b],sub(at,bodies[b].pos)),
+        aa: settle_local(bodies[a],norm(axis)), ab: settle_local(bodies[b],norm(axis)) }
+}
+
+priv fn settle_joint(mut bodies: Vec<SettleBody>, h: SettleHinge) {
+    let a = h.a
+    let b = h.b
+    let ra = settle_world(bodies[a],h.ra)
+    let rb = settle_world(bodies[b],h.rb)
+    let drift = sub(add(bodies[b].pos,rb),add(bodies[a].pos,ra))
+    for n in SETTLE_AXES {
+        let k = settle_row_mass(bodies[a],ra,n)+settle_row_mass(bodies[b],rb,n)
+        let speed = dot(settle_relative(bodies[a],bodies[b],ra,rb),n)
+        settle_pair(mut bodies,a,b,ra,rb,scale(n,-(speed+dot(drift,n)*0.15/SETTLE_DT)/k))
+    }
+    let axis = settle_world(bodies[a],h.aa)
+    let u = norm(cross(axis,if axis.x.abs() < 0.7 { SETTLE_AXES[0] } else { SETTLE_AXES[1] }))
+    let error = cross(axis,settle_world(bodies[b],h.ab))
+    for n in [u,cross(axis,u)] {
+        let ia = settle_inertia(bodies[a],n)
+        let ib = settle_inertia(bodies[b],n)
+        let speed = dot(sub(bodies[b].spin,bodies[a].spin),n)
+        let impulse = -(speed+dot(error,n)*0.15/SETTLE_DT)/dot(add(ia,ib),n)
+        bodies[a].spin = sub(bodies[a].spin,scale(ia,impulse))
+        bodies[b].spin = add(bodies[b].spin,scale(ib,impulse))
+    }
+}
+
+pub fn settle_run(mut bodies: Vec<SettleBody>, hinges: [SettleHinge], steps: u64, friction: f32) {
+    let ground = bodies.len()
+    bodies.push(SettleBody { hulls: [], center: SETTLE_ZERO, size: SETTLE_ZERO, basis: SETTLE_AXES,
+        pos: SETTLE_ZERO, vel: SETTLE_ZERO, spin: SETTLE_ZERO, inv_mass: 0.0, inv_inertia: SETTLE_ZERO })
+    let previous: Vec<SettleContact> = []
+    for _ in 0..steps {
+        let hulls: Vec<Vec<WorldHull>> = []
+        let contacts: Vec<SettleContact> = []
+        for i in 0..ground {
+            hulls.push(settle_hulls(bodies[i]))
+            if bodies[i].inv_mass == 0.0 { continue }
+            bodies[i].vel.z -= 9.81*SETTLE_DT
+            for h in hulls[i] { for p in h.points {
+                if p.z <= SETTLE_MARGIN { settle_contact(mut contacts,bodies,ground,i,p,SETTLE_AXES[2],p.z) }
+            } }
+        }
+        for i in 0..ground { for j in (i+1)..ground {
+            if bodies[i].inv_mass+bodies[j].inv_mass == 0.0 { continue }
+            let linked = false
+            for h in hinges { if (h.a == i && h.b == j) || (h.b == i && h.a == j) { linked = true; break } }
+            if linked { continue }
+            for a in hulls[i] { for b in hulls[j] { settle_manifold(mut contacts,bodies,i,j,a,b) } }
+        } }
+        let used: Vec<bool> = Vec.filled(previous.len(),false)
+        for i in 0..contacts.len() {
+            let c = contacts[i]
+            let best: f32 = 0.015
+            let found = previous.len()
+            for j in 0..previous.len() {
+                let p = previous[j]
+                if used[j] || p.a != c.a || p.b != c.b || dot(p.n,c.n) < 0.98 { continue }
+                let drift = length(sub(p.rb,c.rb))
+                if drift < best { best = drift; found = j }
+            }
+            if found < previous.len() {
+                used[found] = true
+                let p = previous[found]
+                contacts[i].pressure = p.pressure
+                contacts[i].grip = sub(p.grip,scale(c.n,dot(c.n,p.grip)))
+                settle_pair(mut bodies,c.a,c.b,c.ra,c.rb,add(scale(c.n,p.pressure),contacts[i].grip))
+            }
+        }
+        for _ in 0..32 {
+            for i in 0..contacts.len() { settle_solve(mut bodies,mut contacts[i],friction) }
+            for i in 0..contacts.len() { settle_solve(mut bodies,mut contacts[contacts.len()-1-i],friction) }
+            for h in hinges { settle_joint(mut bodies,h) }
+        }
+        previous = move contacts
+        for i in 0..ground {
+            if bodies[i].inv_mass == 0.0 { continue }
+            bodies[i].pos = add(bodies[i].pos,scale(bodies[i].vel,SETTLE_DT))
+            let x = norm(add(bodies[i].basis[0],scale(cross(bodies[i].spin,bodies[i].basis[0]),SETTLE_DT)))
+            let y = add(bodies[i].basis[1],scale(cross(bodies[i].spin,bodies[i].basis[1]),SETTLE_DT))
+            let z = norm(cross(x,y))
+            bodies[i].basis = [x,cross(z,x),z]
+        }
+    }
+    bodies.truncate(ground)
+}

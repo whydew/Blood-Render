@@ -1,0 +1,44 @@
+namespace place
+
+// Original Blood tests for the street roof presets adapted from streets-gl 2412c8e (MIT).
+
+priv fn rf_plan(raw: [[f32; 2]]) -> Vec<V2> { let r: Vec<V2> = []; for p in raw { r.push(v2(p[0], p[1])) }; r }
+priv fn rf_parts_closed(s: Solid) -> bool { let .Some(parts) = solid_parts(s) else { return false }; for q in parts { if !solid_closed(q) { return false } }; true }
+
+test "every roof is closed over crooked plans and courts, and stands as high as asked" {
+    let l = rf_plan([[0.0, 0.0], [9.0, 0.5], [8.5, 4.5], [4.0, 4.2], [4.2, 10.0], [0.3, 10.2]])
+    let court: Vec<Vec<V2>> = [rf_plan([[0.0, 0.0], [14.0, 0.0], [14.0, 11.0], [0.0, 11.0]]), rf_plan([[4.0, 4.0], [10.0, 4.0], [10.0, 7.0], [4.0, 7.5]])]
+    let box = rf_plan([[0.0, 0.0], [8.0, 0.0], [8.0, 5.0], [0.0, 5.0]])
+    for kind in ROOF_KINDS.split(" ") { for over in [0.0f32, 0.35] { for k in 0..3 {
+        if (kind == "pyramidal" || kind == "dome") && k > 0 { continue }
+        let plan: Vec<Vec<V2>> = match k { 0 => [box.clone()], 1 => [l.clone()], _ => court.clone() }
+        let s = plan_roof(plan, RoofWish { kind: kind.clone(), high: 2.0, over }, 0, 1)?
+        assert rf_parts_closed(s)
+        assert solid_volume(s) > 0.0
+        let top = solid_top(s)
+        // a gable on a wedge-shaped plan may climb a little on its way out
+        if kind == "saltbox" || kind == "round" || (kind == "gabled" && k == 1) || kind == "gambrel" { assert top > 1.9 && top < 2.7 } else { assert (top - 2.0).abs() < 1e-3 || (kind == "mansard" && top < 2.4) }
+    } } }
+}
+
+test "a gabled roof has the gable's volume and one pitch, and its overhang keeps the slope" {
+    let plan: Vec<Vec<V2>> = [rf_plan([[0.0, 0.0], [10.0, 0.0], [10.0, 6.0], [0.0, 6.0]])]
+    let g = plan_roof(plan, RoofWish { kind: "gabled", high: 3.0, rim: 0.1 }, 0, 1)?
+    assert (solid_volume(g) - (10.0 * 6.0 * 3.0 * 0.5 + 6.0)).abs() < 1e-3
+    let m = plan_roof(plan, RoofWish { kind: "gambrel", high: 3.0, rim: 0.1 }, 0, 1)?
+    // half the cross-section: 0.9 wide to 1.8 high, 2.1 more to 3.0
+    assert (solid_volume(m) - (20.0 * (0.9 * 0.9 + 2.1 * 2.4) + 6.0)).abs() < 2e-3
+    let w = plan_roof(plan, RoofWish { kind: "gabled", high: 3.0, rim: 0.1, over: 0.4 }, 0, 1)?
+    for s in [g, w] { for i in 0..s.tri.len() {
+        let a = s.pos[s.tri[i][0].to_u64()]
+        let n = norm(cross(sub(s.pos[s.tri[i][1].to_u64()], a), sub(s.pos[s.tri[i][2].to_u64()], a)))
+        assert n.z < 0.0 || n.z < 0.001 || (n.z - 0.70711).abs() < 1e-3
+        // the slope passes through the wall's top edge at y = 0 and y = 6
+        if n.z > 0.1 { assert (a.z - least(a.y, 6.0 - a.y)).abs() < 1e-3 }
+    } }
+    // an L has two gables and a valley
+    let l = plan_roof([rf_plan([[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [4.0, 4.0], [4.0, 9.0], [0.0, 9.0]])], RoofWish { kind: "gabled", pitch: 45.0 }, 0, 1)?
+    let walls: f32 = 0.0
+    for i in 0..l.tri.len() { if l.mat[i] == 1 { let a = l.pos[l.tri[i][0].to_u64()]; walls += length(cross(sub(l.pos[l.tri[i][1].to_u64()], a), sub(l.pos[l.tri[i][2].to_u64()], a))) * 0.5 } }
+    assert (walls - 2.0 * (4.0 + 0.12 * 4.0)).abs() < 1e-3
+}

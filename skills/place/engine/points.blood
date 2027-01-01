@@ -74,7 +74,7 @@ pub fn shared_by(all: [Sample]) -> f32 {
 pub fn expected(now: Vec3, by: Vec3, t: Tone) -> Vec3 {
     let c = undevelop(now, t)
     let one = Film { w: 1, h: 1, light: [times(c, by)], base: [], n: [], far: [], unsure: [] }
-    let i = develop(one, Tone { contrast: t.contrast, sat: t.sat, lift: t.lift })
+    let i = develop(one, Tone { contrast: t.contrast, sat: t.sat, lift: t.lift, neutral: t.neutral })
     v3(i.data[0].to_f32(), i.data[1].to_f32(), i.data[2].to_f32())
 }
 /// A cross at the point and its number beside it, on a white ground.

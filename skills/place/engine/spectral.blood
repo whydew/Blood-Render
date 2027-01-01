@@ -1,0 +1,178 @@
+namespace place
+
+// Colour by wavelength: what a wavelength looks like, a smooth spectrum for a colour, and glass that bends blue more than red.
+//
+// Ported from mitsuba-renderer/rgb2spec at 721145d, rgb2spec_opt.cpp, rgb2spec.c and details/cie1931.h (BSD-3-Clause licence):
+// the CIE 1931 curves, daylight (D65), and the smooth spectrum (an S-curve of a parabola) found for a colour by Levenberg-Marquardt in
+// CIELab. Changed: the few colours a scene needs are fitted when it loads, in steps from grey, instead of read from a table of
+// 64 x 64 x 64 x 3; the sum goes in steps of 5 nm. Left out: other colour spaces than sRGB, and the vector code.
+//
+// Copyright (c) 2020 Wenzel Jakob <wenzel.jakob@epfl.ch>, All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+// list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+// WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+// from 360 to 830 nm in steps of 5
+const HUE_X: [f32; 95] = [
+    0.00013, 0.000232, 0.000415, 0.000742, 0.001368, 0.002236, 0.004243, 0.00765, 0.01431, 0.02319, 0.04351, 0.07763, 0.13438, 0.21477, 0.2839, 0.3285,
+    0.34828, 0.34806, 0.3362, 0.3187, 0.2908, 0.2511, 0.19536, 0.1421, 0.09564, 0.05795, 0.03201, 0.0147, 0.0049, 0.0024, 0.0093, 0.0291,
+    0.06327, 0.1096, 0.1655, 0.22575, 0.2904, 0.3597, 0.43345, 0.51205, 0.5945, 0.6784, 0.7621, 0.8425, 0.9163, 0.9786, 1.0263, 1.0567,
+    1.0622, 1.0456, 1.0026, 0.9384, 0.85445, 0.7514, 0.6424, 0.5419, 0.4479, 0.3608, 0.2835, 0.2187, 0.1649, 0.1212, 0.0874, 0.0636,
+    0.04677, 0.0329, 0.0227, 0.01584, 0.011359, 0.008111, 0.00579, 0.004109, 0.002899, 0.002049, 0.00144, 0.001, 0.00069, 0.000476, 0.000332, 0.000235,
+    0.000166, 0.000117, 0.000083, 0.000059, 0.000042, 0.000029, 0.000021, 0.000015, 0.00001, 0.000007, 0.000005, 0.000004, 0.000003, 0.000002, 0.000001,
+]
+const HUE_Y: [f32; 95] = [
+    0.000004, 0.000007, 0.000012, 0.000022, 0.000039, 0.000064, 0.00012, 0.000217, 0.000396, 0.00064, 0.00121, 0.00218, 0.004, 0.0073, 0.0116, 0.01684,
+    0.023, 0.0298, 0.038, 0.048, 0.06, 0.0739, 0.09098, 0.1126, 0.13902, 0.1693, 0.20802, 0.2586, 0.323, 0.4073, 0.503, 0.6082,
+    0.71, 0.7932, 0.862, 0.91485, 0.954, 0.9803, 0.99495, 1.0, 0.995, 0.9786, 0.952, 0.9154, 0.87, 0.8163, 0.757, 0.6949,
+    0.631, 0.5668, 0.503, 0.4412, 0.381, 0.321, 0.265, 0.217, 0.175, 0.1382, 0.107, 0.0816, 0.061, 0.04458, 0.032, 0.0232,
+    0.017, 0.01192, 0.00821, 0.005723, 0.004102, 0.002929, 0.002091, 0.001484, 0.001047, 0.00074, 0.00052, 0.000361, 0.000249, 0.000172, 0.00012, 0.000085,
+    0.00006, 0.000042, 0.00003, 0.000021, 0.000015, 0.000011, 0.000007, 0.000005, 0.000004, 0.000003, 0.000002, 0.000001, 0.000001, 0.000001, 0.0,
+]
+const HUE_Z: [f32; 95] = [
+    0.000606, 0.001086, 0.001946, 0.003486, 0.00645, 0.01055, 0.02005, 0.03621, 0.06785, 0.1102, 0.2074, 0.3713, 0.6456, 1.03905, 1.3856, 1.62296,
+    1.74706, 1.7826, 1.77211, 1.7441, 1.6692, 1.5281, 1.28764, 1.0419, 0.81295, 0.6162, 0.46518, 0.3533, 0.272, 0.2123, 0.1582, 0.1117,
+    0.07825, 0.05725, 0.04216, 0.02984, 0.0203, 0.0134, 0.00875, 0.00575, 0.0039, 0.00275, 0.0021, 0.0018, 0.00165, 0.0014, 0.0011, 0.001,
+    0.0008, 0.0006, 0.00034, 0.00024, 0.00019, 0.0001, 0.00005, 0.00003, 0.00002, 0.00001, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+]
+const HUE_DAY: [f32; 95] = [
+    46.6383, 49.3637, 52.0891, 51.0323, 49.9755, 52.3118, 54.6482, 68.7015, 82.7549, 87.1204, 91.4860, 92.4589, 93.4318, 90.0570, 86.6823, 95.7736,
+    104.8650, 110.9360, 117.0080, 117.4100, 117.8120, 116.3360, 114.8610, 115.3920, 115.9230, 112.3670, 108.8110, 109.0820, 109.3540, 108.5780, 107.8020, 106.2960,
+    104.7900, 106.2390, 107.6890, 106.0470, 104.4050, 104.2250, 104.0460, 102.0230, 100.0000, 98.1671, 96.3342, 96.0611, 95.7880, 92.2368, 88.6856, 89.3459,
+    90.0062, 89.8026, 89.5991, 88.6489, 87.6987, 85.4936, 83.2886, 83.4939, 83.6992, 81.8630, 80.0268, 80.1207, 80.2146, 81.2462, 82.2778, 80.2810,
+    78.2842, 74.0027, 69.7213, 70.6652, 71.6091, 72.9790, 74.3490, 67.9765, 61.6040, 65.7448, 69.8856, 72.4863, 75.0870, 69.3398, 63.5927, 55.0054,
+    46.4182, 56.6118, 66.8054, 65.0941, 63.3828, 63.8434, 64.3040, 61.8779, 59.4519, 55.7054, 51.9590, 54.6998, 57.4406, 58.8765, 60.3125,
+]
+
+/// What each wavelength of daylight gives in red, green and blue (all of them together: 1, 1, 1), the running sum of the odds to pick it,
+/// and the spectrum for `clear_color` of each open stuff whose glass spreads colours.
+pub struct Hues { rgb: Vec<Vec3>, odds: Vec<f32>, tint: Vec<Vec3> }
+
+pub fn hue_table() -> Hues {
+    let t = Hues { rgb: [], odds: [], tint: [] }
+    let all = v3(0.0, 0.0, 0.0)
+    for i in 0..95 {
+        let x = HUE_X[i] * HUE_DAY[i]
+        let y = HUE_Y[i] * HUE_DAY[i]
+        let z = HUE_Z[i] * HUE_DAY[i]
+        let c = v3(3.240479 * x - 1.53715 * y - 0.498535 * z, -0.969256 * x + 1.875991 * y + 0.041556 * z, 0.055648 * x - 0.204043 * y + 1.057311 * z)
+        all = add(all, c)
+        t.rgb.push(c)
+    }
+    let sum: f32 = 0.0
+    for i in 0..95 {
+        let c = v3(t.rgb[i].x / all.x, t.rgb[i].y / all.y, t.rgb[i].z / all.z)
+        t.rgb[i] = c
+        sum += most(c.x.abs(), most(c.y.abs(), c.z.abs()))
+        t.odds.push(sum)
+    }
+    for i in 0..95 { t.odds[i] /= sum }
+    t
+}
+
+/// The wavelength for a number 0..1, and what light of it counts for in red, green and blue: 1, 1, 1 in the mean.
+pub fn hue_pick(t: Hues, u: f32) -> (f32, Vec3) {
+    let i: u64 = 0
+    while i < 94 && t.odds[i] <= u { i += 1 }
+    let low = if i == 0 { 0.0f32 } else { t.odds[i - 1] }
+    let p = most(1e-9, t.odds[i] - low)
+    (360.0 + 5.0 * (num(i) - 0.5 + sat((u - low) / p)), scale(t.rgb[i], 1.0 / p))
+}
+
+/// How strongly glass bends a wavelength: `ior` at 587.6 nm, and its Abbe number (crown glass 60, flint 30).
+pub fn hue_bend(ior: f32, abbe: f32, nm: f32) -> f32 {
+    let b = (ior - 1.0) / abbe / (1.0 / (486.1 * 486.1) - 1.0 / (656.3 * 656.3))
+    most(1.0, ior + b * (1.0 / (nm * nm) - 1.0 / (587.6 * 587.6)))
+}
+
+/// A fitted spectrum at a wavelength, 0..1.
+pub fn hue_at(k: Vec3, nm: f32) -> f32 {
+    let l = (nm - 360.0) / 470.0
+    let x = (k.x * l + k.y) * l + k.z
+    0.5 + 0.5 * x / (1.0 + x * x).sqrt()
+}
+
+/// What daylight through that spectrum looks like.
+pub fn hue_rgb(t: Hues, k: Vec3) -> Vec3 {
+    let sum = v3(0.0, 0.0, 0.0)
+    for i in 0..95 { sum = add(sum, scale(t.rgb[i], hue_at(k, 360.0 + 5.0 * num(i)))) }
+    sum
+}
+
+priv fn hue_root(t: f32) -> f32 { if t > 0.008856452 { powf(t, 1.0 / 3.0) } else { t * 7.787037 + 0.13793103 } }
+priv fn hue_lab(c: Vec3) -> Vec3 {
+    // sRGB to XYZ, each over white
+    let x = hue_root((0.412453 * c.x + 0.35758 * c.y + 0.180423 * c.z) / 0.950456)
+    let y = hue_root(0.212671 * c.x + 0.71516 * c.y + 0.072169 * c.z)
+    let z = hue_root((0.019334 * c.x + 0.119193 * c.y + 0.950227 * c.z) / 1.088754)
+    v3(116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z))
+}
+
+/// The smooth spectrum that looks like `c` in daylight.
+pub fn hue_fit(t: Hues, c: Vec3) -> Vec3 {
+    let k = v3(0.0, 0.0, 0.0)
+    for part in 1..9 {
+        let goal = hue_lab(mix3(v3(0.5, 0.5, 0.5), c, num(part) / 8.0))
+        let miss = sub(goal, hue_lab(hue_rgb(t, k)))
+        let cost = dot(miss, miss)
+        let damp: f32 = 1e-3
+        for _ in 0..40 {
+            if cost < 1e-6 || damp > 1e9 { break }
+            // slopes by small steps, a little wider where the numbers are large
+            let e = 1e-3 * (1.0 + length(k))
+            let here = hue_lab(hue_rgb(t, k))
+            let a = scale(sub(hue_lab(hue_rgb(t, add(k, v3(e, 0.0, 0.0)))), here), 1.0 / e)
+            let b = scale(sub(hue_lab(hue_rgb(t, add(k, v3(0.0, e, 0.0)))), here), 1.0 / e)
+            let d = scale(sub(hue_lab(hue_rgb(t, add(k, v3(0.0, 0.0, e)))), here), 1.0 / e)
+            let m0 = v3(dot(a, a) + damp, dot(a, b), dot(a, d))
+            let m1 = v3(dot(a, b), dot(b, b) + damp, dot(b, d))
+            let m2 = v3(dot(a, d), dot(b, d), dot(d, d) + damp)
+            let g = v3(dot(a, miss), dot(b, miss), dot(d, miss))
+            let det = dot(m0, cross(m1, m2))
+            if det.abs() < 1e-30 { damp *= 10.0; continue }
+            let try = add(k, scale(v3(dot(g, cross(m1, m2)), dot(m0, cross(g, m2)), dot(m0, cross(m1, g))), 1.0 / det))
+            let off = sub(goal, hue_lab(hue_rgb(t, try)))
+            let now = dot(off, off)
+            if now < cost { k = try; cost = now; miss = off; damp = most(damp * 0.5, 1e-9) } else { damp *= 10.0 }
+        }
+    }
+    k
+}
+
+/// For a scene: nothing unless some glass spreads colours.
+pub fn hues_for(opens: [Open]) -> Hues {
+    let any = false
+    for o in opens { if o.clear > 0.0 && o.abbe > 0.0 { any = true } }
+    if !any { return Hues { rgb: [], odds: [], tint: [] } }
+    let t = hue_table()
+    for o in opens {
+        // clear glass stays clear: the curve only comes near 1
+        let c = o.clear_color
+        t.tint.push(if least(c.x, least(c.y, c.z)) >= 1.0 { v3(0.0, 0.0, 1e6) } else { hue_fit(t, c) })
+    }
+    t
+}

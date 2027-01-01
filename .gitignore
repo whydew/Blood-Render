@@ -17,6 +17,7 @@ __pycache__/
 
 # Place skill: built pieces, sorted trees and draft scores
 skills/place/example/out/
+skills/place/vehicle/out/
 **/.build/
 **/.trees/
 **/.scores/
