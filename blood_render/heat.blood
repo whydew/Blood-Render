@@ -1,0 +1,90 @@
+namespace blood_render
+
+// Weights for a skin by heat: every bone warms the skin it can see, and the warmth spreads along the surface.
+//
+// Ported from Surface Heat Diffuse Skinning, github.com/meshonline/Surface-Heat-Diffuse-Skinning at 578fed6
+// (src/main.cpp: add_bone, bone_point_glow, diffuse_vertex, generate_weight_for_vertices), MIT licence,
+// Copyright (c) 2013-2022 Mesh Online.
+// Changed: warmth is shared out between the bones before it spreads, and the spread is solved to its end as one linear
+// system in place of repeated averaging, so weights add up to 1 on any triangle size and nothing is random. The reach is
+// given for every point. What lies between bone and skin is asked of a distance field instead of marching voxels.
+// A bone seen end on still gives a little. Left out: guessing from random rays whether a bone point is inside.
+
+/// A piece of a bone. Several pieces may belong to one bone.
+@derive(Copy)
+pub struct HeatBone { pub a: Vec3, pub b: Vec3, pub bone: u64 }
+
+/// The four strongest bones of every point. `reach`: how far warmth spreads at each point, metres. `lean`: share of each
+/// point that bone 0 holds whatever it sees. `may`: whether a piece
+/// can warm a point at all. `far`: distance to the skin, below 0 inside.
+pub fn heat_weights(t: Topo, pieces: [HeatBone], bones: u64, reach: [f32], lean: [f32], may: (u64, u64) -> bool, far: Vec3 -> f32) -> Vec<Held> {
+    let n = t.pos.len()
+    let from: Vec<Vec<f64>> = []
+    for _ in 0..bones { from.push([]) }
+    let got: Vec<f32> = Vec.filled(bones, 0.0)
+    for i in 0..n {
+        for j in 0..bones { got[j] = 0.0 }
+        let p = t.pos[i]
+        let all: f32 = 0.0
+        let close: f32 = 1e9
+        let nearest: u64 = 0
+        for j in 0..pieces.len() {
+            if !may(i, j) { continue }
+            let s = pieces[j]
+            let line = v_sub(s.b, s.a)
+            let long = v_len(line)
+            let near = seg_dist(p, s.a, s.b)
+            if near < close { close = near; nearest = s.bone }
+            for k in 0..2 {
+                let at = v_add(s.a, v_scale(line, 0.25 + 0.5 * k.to_f32()))
+                let ray = v_sub(at, p)
+                let d = std.f32.max(1e-5, v_len(ray))
+                // in sight when the way stays under the skin
+                let seen = true
+                for q in 1..4 { if far(v_add(p, v_scale(ray, q.to_f32() * 0.25))) > 0.05 * d { seen = false; break } }
+                if !seen { continue }
+                let turn = std.f32.acos(std.f32.clamp(v_dot(ray, line) / std.f32.max(1e-9, d * long), -1.0, 1.0)) / 3.14159265 - 0.5
+                let e = long * std.f32.max(0.1, (-turn * turn / 0.04).exp()) / (d * d * d)
+                got[s.bone] += e
+                all += e
+            }
+        }
+        if all <= 0.0 { got[nearest] = 1.0; all = 1.0 }
+        for j in 0..bones { from[j].push((got[j] / all * (1.0 - lean[i]) + (if j == 0 { lean[i] } else { 0.0 })).to_f64()) }
+    }
+    let c = cotan_weights(t)
+    let hold: Vec<f64> = []
+    let scale: Vec<f64> = []
+    for i in 0..n {
+        let r = std.f32.max(1e-5, reach[i]).to_f64()
+        let h = std.f64.max(1e-14, c.mass[i]) / (r * r)
+        let sum = h
+        for q in c.first[i]..c.first[i + 1] { sum += c.w[q.to_u64()].abs() }
+        hold.push(h)
+        scale.push(sum)
+    }
+    let free: Vec<bool> = Vec.filled(n, true)
+    for j in 0..bones {
+        let b: Vec<f64> = []
+        let any = false
+        for i in 0..n { b.push(hold[i] * from[j][i]); if from[j][i] > 0.0 { any = true } }
+        if !any { continue }
+        solve_even(b, scale, free, mut from[j], 400, 1e-5, { x, mut out =>
+            cotan_apply(c, x, mut out)
+            for i in 0..n { out[i] += hold[i] * x[i] }
+        })
+    }
+    let out: Vec<Held> = []
+    for i in 0..n {
+        for j in 0..bones { got[j] = std.f64.max(0.0, from[j][i]).to_f32(); if got[j] < 0.004 { got[j] = 0.0 } }
+        // four bones at most: what the fifth has goes off all of them, so that none drops out from one point to the next
+        let most: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for w in got {
+            let x = w
+            for k in 0..5 { if x > most[k] { let y = most[k]; most[k] = x; x = y } }
+        }
+        for j in 0..bones { got[j] = std.f32.max(0.0, got[j] - most[4]) }
+        out.push(held_strongest(got))
+    }
+    out
+}
