@@ -3,41 +3,6 @@ namespace blood_render
 // Independent Blood Surface Nets implementation following the crossing
 // centroid and dual face construction in bonsairobo/fast-surface-nets-rs.
 // Units are metres. Field samples surround the shape by at least one cell.
-@derive(Copy)
-priv struct FoxPart { p: Vec3, q: Vec3, radius: f32, end: f32, bone: u64 }
-
-priv fn fox_parts(rig: Rig) -> Vec<FoxPart> {
-    let parts: Vec<FoxPart> = []
-    for i in 0..rig.names.len() {
-        let neck = rig.names[i] == "neck"
-        if !neck && !rig.names[i].starts_with("upper_") { continue }
-        parts.push(FoxPart { p: rig.bones[i].rest, q: rig.bones[i+1].rest, radius: if neck { 0.099 } else { 0.067 }, end: if neck { 0.067 } else { 0.047 }, bone: i })
-    }
-    parts
-}
-
-priv fn fox_shell(p: Vec3, center: Vec3, span: f32) -> f32 {
-    let d = v_sub(p,center)
-    (v_len(v3(d.x / span, d.y / 0.13, d.z / 0.145)) - 1.0) * 0.14
-}
-
-priv fn fox_distance(p: Vec3, link: FoxPart) -> f32 {
-    let axis = v_sub(link.q,link.p)
-    let d = v_sub(p,link.p)
-    let t = std.f32.max(0.0,std.f32.min(1.0,v_dot(d,axis)/v_dot(axis,axis)))
-    v_len(v_sub(d,v_scale(axis,t))) - link.radius - t * (link.end-link.radius)
-}
-
-priv fn fox_field(p: Vec3, center: Vec3, span: f32, parts: [FoxPart]) -> f32 {
-    let d = fox_shell(p,center,span)
-    for link in parts {
-        let e = fox_distance(p,link)
-        let h = std.f32.max(0.0,0.054-(d-e).abs())
-        d = std.f32.min(d,e) - h*h / 0.216
-    }
-    d
-}
-
 // Fixed-transform two-influence specialization of the constrained least
 // squares step of electronicarts/dem-bones, DemBones.h computeWeights.
 // Each row contains the same point transformed by each bone and an observed
@@ -55,51 +20,31 @@ pub fn fit_bone_pair(first: u64, second: u64, prior: f32, rows: [(Vec3,Vec3,Vec3
     held_by(first,1.0-f,second,f)
 }
 
-// Without matching example poses, use the smooth-union derivative as the
-// geometric prior and never let a rear leg pick up an opposite-side bone.
-priv fn fox_bind(p: Vec3, center: Vec3, span: f32, parts: [FoxPart]) -> Held {
-    let body = fox_shell(p,center,span)
-    let best: f32 = 1e8
-    let joint: u64 = 0
-    for link in parts {
-        if link.p.y*p.y < 0.0 { continue }
-        let dist = fox_distance(p,link)
-        if dist < best { best = dist; joint = link.bone }
-    }
-    let share = sstep(-0.065,0.065,body-best)
-    if joint == 1 && share >= 1.0 {
-        return fit_bone_pair(1,2,sstep(0.09,0.17,p.z-center.z),[])
-    }
-    fit_bone_pair(0,joint,share,[])
-}
-
-priv fn fox_quad(mut mesh: Mesh, ids: [u32], k: u64, u: u64, v: u64, inside: bool) {
+priv fn net_quad(mut tris: Vec<Tri>, ids: [u32], k: u64, u: u64, v: u64, inside: bool) {
     let a = ids[k]
     let b = ids[k-u]
     let c = ids[k-u-v]
     let d = ids[k-v]
     if inside {
-        mesh.tris.push(Tri { a,b,c,mat: 0 })
-        mesh.tris.push(Tri { a,b:c,c:d,mat: 0 })
+        tris.push(Tri { a,b,c,mat: 0 })
+        tris.push(Tri { a,b:c,c:d,mat: 0 })
     } else {
-        mesh.tris.push(Tri { a,b:c,c:b,mat: 0 })
-        mesh.tris.push(Tri { a,b:d,c,mat: 0 })
+        tris.push(Tri { a,b:c,c:b,mat: 0 })
+        tris.push(Tri { a,b:d,c,mat: 0 })
     }
 }
 
-priv fn fox_surface(mut a: Animal, span: f32, resolution: u64, parts: [FoxPart]) {
-    let center = a.rig.bones[0].rest
-    let step = 0.72 / resolution.to_f32()
-    let lo = v3(-span-2.5*step,-0.18-2.5*step,-2.5*step)
-    let nx = ((2.0*span+0.16)/step).ceil().to_u64()+7
-    let ny = (0.36/step).ceil().to_u64()+7
-    let nz = ((center.z+0.28)/step).ceil().to_u64()+7
+/// The surface where the grid crosses 0, facing away from what is below it. The rim of the grid has to be above 0.
+priv fn net_surface(f: Field) -> (Vec<Vec3>, Vec<Tri>) {
+    let step = f.step
+    let lo = f.lo
+    let nx = f.nx
+    let ny = f.ny
+    let nz = f.nz
     let stride = nx*ny
-    let field: Vec<f32> = Vec.with_capacity(stride*nz)
-    for z in 0..nz { for y in 0..ny { for x in 0..nx {
-        let p = v_add(lo,v_scale(v3(x.to_f32(),y.to_f32(),z.to_f32()),step))
-        field.push(fox_field(p,center,span,parts))
-    } } }
+    let field = f.d.clone()
+    let pos: Vec<Vec3> = []
+    let tris: Vec<Tri> = []
     let ids: Vec<u32> = Vec.filled(field.len(),0)
     let offsets: [u64;8] = [0,1,nx,nx+1,stride,stride+1,stride+nx,stride+nx+1]
     let axes: [u64;3] = [1,nx,stride]
@@ -147,57 +92,203 @@ priv fn fox_surface(mut a: Animal, span: f32, resolution: u64, parts: [FoxPart])
             }
         }
         let p = v_add(lo,v_scale(v_add(v3(x.to_f32(),y.to_f32(),z.to_f32()),v_scale(sum,1.0/count)),step))
-        ids[k] = a.mesh.pos.len().to_u32()
-        a.mesh.pos.push(p)
-        let n = v_norm(v_sub(p,center))
-        a.mesh.nrm.push(n)
-        let lon = n.y.atan2(n.x)/6.2831853
-        a.mesh.uv.push((lon-lon.floor(),std.f32.acos(std.f32.min(1.0,std.f32.max(-1.0,n.z)))/3.14159265))
-        a.rig.held.push(fox_bind(p,center,span,parts))
+        ids[k] = pos.len().to_u32()
+        pos.push(p)
         for j in 0..3 {
             if (field[k+axes[j]] < 0.0) != inside {
-                fox_quad(mut a.mesh,ids,k,axes[(j+1)%3],axes[(j+2)%3],inside)
+                net_quad(mut tris,ids,k,axes[(j+1)%3],axes[(j+2)%3],inside)
             }
         }
     } } }
+    (pos, tris)
 }
 
-test "organic fox has closed outward skin and blended joints at two resolutions" {
-    let mask = make_image(1,1,255,128,128)
-    let ref_fox = animal_build("fox",animal_size(0),mask)
-    let prior: u64 = 0
-    for res in [24u64,48u64] {
-        let a = Animal { mesh: empty_mesh(), rig: ref_fox.rig.clone() }
-        a.rig.held.clear()
-        let parts = fox_parts(a.rig)
-        fox_surface(mut a,0.36,res,parts)
-        assert a.mesh.tris.len() > prior
-        prior = a.mesh.tris.len()
-        let seen: Map<u64,u32> = Map.new()
-        let volume: f32 = 0.0
-        for t in a.mesh.tris {
-            let ids = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
-            volume += v_dot(a.mesh.pos[ids[0]],v_cross(a.mesh.pos[ids[1]],a.mesh.pos[ids[2]]))/6.0
+/// An animal as one skin. Everything is before `--scale` until `fused_sized`.
+priv struct Fused {
+    a: Animal           // the skin alone, without its coat
+    field: Field        // distance to it at rest
+    fur: Vec<f32>       // length of the coat at every point, 1 on the back
+    coat: Coat
+}
+
+/// Material of the skin at `p`: of the piece nearest to it, or of the underside where it faces down.
+priv fn body_mark(b: Body, p: Vec3, e: f32) -> u32 {
+    let (q, l) = body_owner(b, p)
+    if b.parts[q].under == NO_MAT { return b.parts[q].links[l].mat }
+    let d = body_at(b, p)
+    let g = v_norm(v3(body_at(b, v3(p.x + e, p.y, p.z)) - d, body_at(b, v3(p.x, p.y + e, p.z)) - d, body_at(b, v3(p.x, p.y, p.z + e)) - d))
+    if g.z < -0.62 { b.parts[q].under } else { b.parts[q].links[l].mat }
+}
+
+/// Give the triangles their materials, cut where two materials meet so that the line between them is smooth.
+priv fn marked(t: Topo, b: Body, step: f32) -> Topo {
+    let e = 0.3 * step
+    let pos = t.pos.clone()
+    let mark: Vec<u32> = [body_mark(b, p, e) for p in t.pos]
+    let cuts: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+    let tris: Vec<Tri> = []
+    for f in topo_tris(t) {
+        let v = [f.a, f.b, f.c]
+        let m = [mark[v[0].to_u64()], mark[v[1].to_u64()], mark[v[2].to_u64()]]
+        if m[0] == m[1] && m[1] == m[2] { tris.push(Tri { mat: m[0], ..f }); continue }
+        // where the material changes on each edge, the same from both sides
+        let c: [u32; 3] = [NO_HALF, NO_HALF, NO_HALF]
+        for i in 0..3 {
+            let j = (i + 1) % 3
+            if m[i] == m[j] { continue }
+            let lo = std.num.min(v[i], v[j])
+            let hi = std.num.max(v[i], v[j])
+            if cuts.lookup((lo, hi)) is .Some(old) { c[i] = old; continue }
+            let a = pos[lo.to_u64()]
+            let z = pos[hi.to_u64()]
+            let s0: f32 = 0.0
+            let s1: f32 = 1.0
+            for _ in 0..7 { let s = 0.5 * (s0 + s1); if body_mark(b, v_mix(a, z, s), e) == mark[lo.to_u64()] { s0 = s } else { s1 = s } }
+            c[i] = pos.len().to_u32()
+            pos.push(v_mix(a, z, std.f32.clamp(0.5 * (s0 + s1), 0.1, 0.9)))
+            cuts.insert((lo, hi), c[i])
+        }
+        if c[0] != NO_HALF && c[1] != NO_HALF && c[2] != NO_HALF {
+            let mid = pos.len().to_u32()
+            pos.push(v_scale(v_add(pos[v[0].to_u64()], v_add(pos[v[1].to_u64()], pos[v[2].to_u64()])), 0.3333333))
             for i in 0..3 {
-                let key = (ids[i] << 32) + ids[(i+1)%3]
-                assert seen.get_view(key) is .None
-                seen.insert(key,1)
+                tris.push(Tri { a: v[i], b: c[i], c: mid, mat: m[i] })
+                tris.push(Tri { a: v[i], b: mid, c: c[(i + 2) % 3], mat: m[i] })
             }
+            continue
         }
-        for t in a.mesh.tris {
-            let ids = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
-            for i in 0..3 { assert seen.get_view((ids[(i+1)%3] << 32) + ids[i]) is .Some(_) }
+        // one corner differs from the other two
+        for i in 0..3 {
+            let j = (i + 1) % 3
+            let k = (i + 2) % 3
+            if m[i] == m[j] || m[i] == m[k] { continue }
+            tris.push(Tri { a: v[i], b: c[i], c: c[k], mat: m[i] })
+            tris.push(Tri { a: c[i], b: v[j], c: v[k], mat: m[j] })
+            tris.push(Tri { a: c[i], b: v[k], c: c[k], mat: m[j] })
         }
-        assert volume > 0.02 && volume < 0.07
-        let blended: u64 = 0
-        for h in a.rig.held {
-            if h.w[1] > 0.01 && h.w[1] < 0.99 { blended += 1 }
-            assert (h.w[0]+h.w[1]-1.0).abs() < 1e-6
-        }
-        assert blended > 20
-        animal_coat(mut a,100,mask,res == 24,0,0.36,parts)
-        assert a.mesh.pos.len() == a.rig.held.len()
     }
+    topo_of(pos, tris)
+}
+
+priv fn onto_body(mut t: Topo, b: Body, step: f32, times: u64) {
+    for i in 0..t.pos.len() {
+        let was = t.pos[i]
+        for _ in 0..times {
+            let p = t.pos[i]
+            let e = 0.2 * step
+            let d = body_at(b, p)
+            let g = v_scale(v3(body_at(b, v3(p.x + e, p.y, p.z)) - d, body_at(b, v3(p.x, p.y + e, p.z)) - d, body_at(b, v3(p.x, p.y, p.z + e)) - d), 1.0 / e)
+            let by = v_scale(g, -d / std.f32.max(0.3, v_dot(g, g)))
+            let q = v_sub(v_add(p, by), was)
+            t.pos[i] = v_add(was, v_scale(q, std.f32.min(1.0, 0.7 * step / std.f32.max(1e-9, v_len(q)))))
+        }
+        if t.pos[i].z < 0.02 * step { t.pos[i].z = 0.0 }
+    }
+}
+
+const LEG_APART: f32 = 1.4
+const LEG_TOP: f32 = 1.4
+const LEG_LOW: f32 = 2.8
+
+/// Skin, bones and weights from one description. `surface` is the number of grid cells to 0.72 m.
+priv fn animal_fuse(kind: str, size: AnimalSize) -> Fused {
+    let step = 0.72 / size.surface.to_f32()
+    let b = animal_body(kind, size, 0.95 * step)
+    let f = body_field(b, step)
+    let (pos, tris) = net_surface(f)
+    let t = topo_of(pos, tris)
+    // crumbs cut off by a groove or an ear go
+    let (part, parts) = topo_parts(t)
+    if parts > 1 {
+        let many: Vec<u64> = Vec.filled(parts, 0)
+        for i in 0..t.mat.len() { many[part[i].to_u64()] += 1 }
+        let big: u64 = 0
+        for i in 1..parts { if many[i] > many[big] { big = i } }
+        let keep: Vec<Tri> = []
+        for i in 0..t.mat.len() { if part[i].to_u64() == big { keep.push(Tri { a: t.v[i * 3], b: t.v[i * 3 + 1], c: t.v[i * 3 + 2], mat: 0 }) } }
+        t = topo_of(t.pos, keep)
+        topo_pack(mut t)
+    }
+    // from the grid onto the shape itself, then spread along it: the rims of fins keep the steps of the grid otherwise
+    onto_body(mut t, b, step, 3)
+    let ring: Vec<u32> = []
+    for _ in 0..5 {
+        let old = t.pos.clone()
+        let way = topo_normals(t)
+        for i in 0..old.len() {
+            let _ = topo_near(t, i.to_u32(), mut ring)
+            let sum = v3(0.0, 0.0, 0.0)
+            for j in ring { sum = v_add(sum, old[j.to_u64()]) }
+            let by = v_sub(v_scale(sum, 1.0 / ring.len().to_f32()), old[i])
+            t.pos[i] = v_add(old[i], v_scale(v_sub(by, v_scale(way[i], v_dot(by, way[i]))), 0.5))
+        }
+        onto_body(mut t, b, step, 1)
+    }
+    t = marked(t, b, step)
+    let n = t.pos.len()
+    let nrm = topo_normals(t)
+    let own: Vec<(u32, u32)> = []
+    let fur: Vec<f32> = []
+    let reach: Vec<f32> = []
+    let lean: Vec<f32> = []
+    for i in 0..n {
+        let (q, l) = body_owner(b, t.pos[i])
+        // between two legs the skin hangs on the trunk, less and less down the thigh: legs that swing apart would tear it
+        let top = b.parts[q].links[0]
+        let apart = part_at(b.parts[q], v3(t.pos[i].x, -t.pos[i].y, t.pos[i].z)).0 - part_at(b.parts[q], t.pos[i]).0
+        lean.push(if b.bones[top.bone.to_u64()].parent != 0 || top.a.y == 0.0 || b.parts[q].links[l].bone != top.bone { 0.0 } else { sstep(LEG_APART * top.ra, 0.0, apart) * sstep(LEG_LOW * top.ra, LEG_TOP * top.ra, top.a.z - t.pos[i].z) })
+        own.push((q.to_u32(), l.to_u32()))
+        // no hair under a paw or on a hoof
+        fur.push(if t.pos[i].z < 0.03 { 0.0 } else { b.parts[q].fur })
+        let s = b.parts[q].links[l]
+        reach.push((if s.wa > 2.0 { 0.9 } else { 0.55 }) * s.ra * std.f32.max(1.0, s.wa))
+    }
+    // the coat changes its length over a few centimetres, but bare skin stays bare
+    let near: Vec<u32> = []
+    for _ in 0..(0.03 / step).to_u64() + 1 {
+        let old = fur.clone()
+        for i in 0..n {
+            if old[i] == 0.0 { continue }
+            let _ = topo_near(t, i.to_u32(), mut near)
+            let sum = old[i]
+            for j in near { sum += old[j.to_u64()] }
+            fur[i] = sum / (near.len() + 1).to_f32()
+        }
+    }
+    let pieces: Vec<HeatBone> = []
+    let of: Vec<u32> = []
+    for q in 0..b.parts.len() {
+        if b.parts[q].cut { continue }
+        for l in b.parts[q].links { pieces.push(HeatBone { a: l.a, b: l.b, bone: l.bone.to_u64() }); of.push(q.to_u32()) }
+    }
+    let held = heat_weights(t, pieces, b.bones.len(), reach, lean, { i, j => of[j] == own[i].0 }, { p => field_at(f, p) })
+    // A planted foot's sole follows the foot exactly. Fade the constraint into the heat weights above it.
+    for i in 0..n {
+        let foot = held[i].b[0].to_u64()
+        if !b.names[foot].starts_with("foot_") { continue }
+        let free = sstep(0.0, 1.5 * step, t.pos[i].z)
+        held[i].w[0] = 1.0 - free * (1.0 - held[i].w[0])
+        for j in 1..4 { held[i].w[j] *= free }
+    }
+    let m = Mesh { pos: t.pos.clone(), nrm, uv: [], tris: topo_tris(t) }
+    let center = b.bones[0].rest
+    for p in m.pos {
+        let u = v_norm(v_sub(p, center))
+        let lon = u.y.atan2(u.x) / 6.2831853
+        m.uv.push((lon - lon.floor(), std.f32.acos(std.f32.clamp(u.z, -1.0, 1.0)) / 3.14159265))
+    }
+    Fused { a: Animal { mesh: m, rig: Rig { names: b.names.clone(), bones: b.bones.clone(), held } }, field: f, fur, coat: no_coat() }
+}
+
+/// Grow or shrink everything `s` times.
+priv fn fused_sized(mut f: Fused, s: f32) {
+    for i in 0..f.a.mesh.pos.len() { f.a.mesh.pos[i] = v_scale(f.a.mesh.pos[i], s) }
+    for i in 0..f.a.rig.bones.len() { f.a.rig.bones[i].rest = v_scale(f.a.rig.bones[i].rest, s) }
+    f.field.lo = v_scale(f.field.lo, s)
+    f.field.step = f.field.step * s
+    for i in 0..f.field.d.len() { f.field.d[i] = f.field.d[i] * s }
+    for i in 0..f.coat.pts.len() { f.coat.pts[i] = v_scale(f.coat.pts[i], s) }
+    for i in 0..f.coat.wide.len() { f.coat.wide[i] = f.coat.wide[i] * s }
 }
 
 test "organic two-bone fit recovers a shared weight and projects outliers" {
@@ -209,3 +300,30 @@ test "organic two-bone fit recovers a shared weight and projects outliers" {
     assert fit_bone_pair(0,2,0.1,[(o,x,v_scale(x,2.0))]).w[1] == 1.0
     assert fit_bone_pair(0,2,0.1,[(o,o,x)]).w[1] == 0.1
 }
+
+priv fn fused_size(surface: u64, coat: u64) -> AnimalSize {
+    let size = animal_size(coat)
+    size.surface = surface
+    size
+}
+
+/// What keeps an animal from being one closed body without handles on the ground.
+priv fn closed_faults(kind: str) -> str {
+    let bad = ""
+    for surface in [32u64, 64, 96] {
+        let a = animal_fuse(kind, fused_size(surface, 0)).a
+        let t = topo_of(a.mesh.pos, a.mesh.tris)
+        let c = topo_count(t)
+        if c.parts != 1 || c.borders != 0 || c.euler != 2 || topo_fault(t) != "" { bad.push(" at $surface: ${c.parts} parts, ${c.borders} borders, euler ${c.euler} ${topo_fault(t)};") }
+        let (lo, _) = mesh_bounds(a.mesh)
+        if topo_volume(t) < 0.001 || (kind != "fish" && lo.z != 0.0) { bad.push(" at $surface: volume ${topo_volume(t)}, lowest ${lo.z};") }
+    }
+    bad
+}
+
+test "the fused fox is one closed body without handles" { assert closed_faults("fox") == "" }
+test "the fused deer is one closed body without handles" { assert closed_faults("deer") == "" }
+test "the fused bird is one closed body without handles" { assert closed_faults("bird") == "" }
+test "the fused fish is one closed body without handles" { assert closed_faults("fish") == "" }
+test "the fused lizard is one closed body without handles" { assert closed_faults("lizard") == "" }
+test "the fused beetle is one closed body without handles" { assert closed_faults("beetle") == "" }

@@ -1,0 +1,435 @@
+namespace blood_render
+
+// Coats for fused animals: roots spread evenly, hairs that swing behind the body, and fur as thin shells for a distance.
+//
+// Roots: weighted sample elimination ported from cyCodeBase, github.com/cemyuksel/cyCodeBase at 62da186
+// (cySampleElim.h), MIT licence, Copyright (c) 2016, Cem Yuksel <cem@cemyuksel.com>. Changed: neighbours from a grid of
+// cells. Left out: progressive order, tiling.
+// Movement: ported from TressFX, github.com/GPUOpen-Effects/TressFX at ba0bdac (src/Shaders/TressFXSimulation.hlsl:
+// integration with global shape, velocity shock propagation, local shape, length), MIT licence, Copyright (c) 2020
+// Advanced Micro Devices, Inc. Changed: on the processor and hair by hair; a hair's goal turns stiffly with its root, so
+// blended bones do not shorten it; it is kept off the body by the distance field of the resting skin instead of
+// capsules. Left out: wind, follow hairs (every hair is worked out), rendering.
+// Shells: after github.com/GarrettGunnell/Shell-Texturing at e605836 (Assets/Shell.shader), MIT licence, Copyright (c)
+// 2023 Garrett Gunnell: layers pushed out along the normal and combed by a power of the height, hairs on cells of a grid
+// that thin towards a height of their own, darkness at the root. Changed: worked out beforehand into one picture with a
+// field for every layer, laid on from three sides, because glTF has no shaders.
+
+/// Hairs of `k` points each, all held by the bones of their roots.
+priv struct Coat {
+    k: u64
+    pts: Vec<Vec3>
+    nrm: Vec<Vec3>      // the skin's, at each root
+    wide: Vec<f32>      // at the root, metres
+    mat: Vec<u32>
+    held: Vec<Held>
+}
+
+priv fn no_coat() -> Coat { Coat { k: 5, pts: [], nrm: [], wide: [], mat: [], held: [] } }
+
+/// Keep `n` of the points, those that lie most evenly. `area`: of the surface they lie on. Gives their numbers, growing.
+pub fn even_points(pts: [Vec3], n: u64, area: f32) -> Vec<u32> {
+    let all = pts.len()
+    let out: Vec<u32> = []
+    if n >= all { for i in 0..all { out.push(i.to_u32()) }; return out }
+    if n == 0 { return out }
+    let most = 2.0 * (area / n.to_f32() / 3.4641016).sqrt()
+    let least = most * (1.0 - std.f32.pow(n.to_f32() / all.to_f32(), 1.5)) * 0.65
+    // who is near whom
+    let cells: Map<(i32, i32, i32), u32> = Map.new<(i32, i32, i32), u32>()
+    let after: Vec<u32> = []        // the next point of the same cell
+    let cell: fn(Vec3, f32) -> (i32, i32, i32) = { p, s => ((p.x / s).floor().to_i32(), (p.y / s).floor().to_i32(), (p.z / s).floor().to_i32()) }
+    for i in 0..all {
+        let c = cell(pts[i], most)
+        after.push(cells.lookup(c) ?? NO_HALF)
+        cells.insert(c, i.to_u32())
+    }
+    let first: Vec<u32> = [0]
+    let near: Vec<(u32, f32)> = []
+    let w: Vec<f32> = []
+    for i in 0..all {
+        let c = cell(pts[i], most)
+        let sum: f32 = 0.0
+        for dz in -1i32..2 { for dy in -1i32..2 { for dx in -1i32..2 {
+            let q = cells.lookup((c.0 + dx, c.1 + dy, c.2 + dz)) ?? NO_HALF
+            while q != NO_HALF {
+                let j = q
+                q = after[q.to_u64()]
+                if j.to_u64() == i { continue }
+                let d = v_len(v_sub(pts[i], pts[j.to_u64()]))
+                if d >= most { continue }
+                let x = 1.0 - std.f32.max(d, least) / most
+                let e = x * x * x * x * x * x * x * x
+                near.push((j, e))
+                sum += e
+            }
+        } } }
+        first.push(near.len().to_u32())
+        w.push(sum)
+    }
+    // a heap with the most crowded point on top
+    let heap: Vec<u32> = []
+    let at: Vec<u32> = []
+    for i in 0..all { heap.push(i.to_u32()); at.push(i.to_u32()) }
+    let len = all
+    for i in 0..all / 2 { crowd_down(mut heap, mut at, w, len, all / 2 - 1 - i) }
+    while len > n {
+        let top = heap[0]
+        len -= 1
+        heap[0] = heap[len]
+        at[heap[0].to_u64()] = 0
+        at[top.to_u64()] = NO_HALF
+        crowd_down(mut heap, mut at, w, len, 0)
+        for q in first[top.to_u64()]..first[top.to_u64() + 1] {
+            let e = near[q.to_u64()]
+            let j = e.0.to_u64()
+            if at[j] == NO_HALF { continue }
+            w[j] -= e.1
+            crowd_down(mut heap, mut at, w, len, at[j].to_u64())
+        }
+    }
+    for i in 0..all { if at[i] != NO_HALF { out.push(i.to_u32()) } }
+    out
+}
+
+priv fn crowd_down(mut heap: Vec<u32>, mut at: Vec<u32>, w: [f32], len: u64, from: u64) {
+    let i = from
+    loop {
+        let big = i
+        for c in [2 * i + 1, 2 * i + 2] { if c < len && w[heap[c].to_u64()] > w[heap[big].to_u64()] { big = c } }
+        if big == i { return }
+        let s = heap[i]
+        heap[i] = heap[big]
+        heap[big] = s
+        at[heap[i].to_u64()] = i.to_u32()
+        at[heap[big].to_u64()] = big.to_u32()
+        i = big
+    }
+}
+
+/// Which way the coat lies at a place on the skin. `side` from -0.5 to 0.5 is a hair's own share of disorder.
+/// The one place to change when a smooth field of directions takes over.
+priv fn coat_flow(p: Vec3, normal: Vec3, side: f32) -> Vec3 {
+    let _ = p
+    let flow = v3(-1.0, side * 0.4, -0.35)
+    v_sub(flow, v_scale(normal, v_dot(flow, normal)))
+}
+
+priv fn coat_held(h: [Held; 3], w: [f32; 3], bones: u64) -> Held {
+    let sum: Vec<f32> = Vec.filled(bones, 0.0)
+    for i in 0..3 { for k in 0..4 { sum[h[i].b[k].to_u64()] += h[i].w[k] * w[i] } }
+    held_strongest(sum)
+}
+
+/// `n` hairs wherever `fur` is above 0. `mask` as in `animal_coat`: cover, length and turn round the body.
+priv fn coat_grow(f: Fused, n: u64, mask: Image) -> Coat {
+    let out = no_coat()
+    let m = f.a.mesh
+    let sums: Vec<f32> = []
+    let total: f32 = 0.0
+    for t in m.tris {
+        let p = m.pos[t.a.to_u64()]
+        let bare = f.fur[t.a.to_u64()] <= 0.0 || f.fur[t.b.to_u64()] <= 0.0 || f.fur[t.c.to_u64()] <= 0.0
+        if !bare { total += 0.5 * v_len(v_cross(v_sub(m.pos[t.b.to_u64()], p), v_sub(m.pos[t.c.to_u64()], p))) }
+        sums.push(total)
+    }
+    if n == 0 || total <= 0.0 { return out }
+    // four times as many as wanted to choose from
+    let tries: Vec<(u32, f32, f32)> = []
+    let pts: Vec<Vec3> = []
+    let at: u64 = 0
+    for i in 0..4 * n {
+        let goal = total * (i.to_f32() + rnd(i, 901)) / (4 * n).to_f32()
+        while at + 1 < sums.len() && sums[at] < goal { at += 1 }
+        let t = m.tris[at]
+        let u = rnd(i, 902).sqrt()
+        let v = rnd(i, 903)
+        tries.push((at.to_u32(), u * (1.0 - v), u * v))
+        pts.push(v_add(v_scale(m.pos[t.a.to_u64()], 1.0 - u), v_add(v_scale(m.pos[t.b.to_u64()], u * (1.0 - v)), v_scale(m.pos[t.c.to_u64()], u * v))))
+    }
+    for id in even_points(pts, n, total) {
+        let i = id.to_u64()
+        let (ti, wb, wc) = tries[i]
+        let t = m.tris[ti.to_u64()]
+        let c: [u64; 3] = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
+        let w: [f32; 3] = [1.0 - wb - wc, wb, wc]
+        let nrm = v_norm(v_add(v_scale(m.nrm[c[0]], w[0]), v_add(v_scale(m.nrm[c[1]], w[1]), v_scale(m.nrm[c[2]], w[2]))))
+        let thick = f.fur[c[0]] * w[0] + f.fur[c[1]] * w[1] + f.fur[c[2]] * w[2]
+        // long guard hairs only stand in a long coat
+        let guard = rnd(i, 904) < 0.25 * sstep(0.3, 0.9, thick)
+        let long = (if guard { 0.045 } else { 0.03 }) * (0.8 + 0.4 * rnd(i, 905)) * thick
+        let angle: f32 = 0.0
+        if mask.w != 0 {
+            let q = v_norm(v_sub(pts[i], f.a.rig.bones[0].rest))
+            let lon = q.y.atan2(q.x) / 6.2831853
+            let ix = ((lon - lon.floor()) * mask.w.to_f32()).to_u64() % mask.w
+            let iy = std.num.min(mask.h - 1, (std.f32.acos(std.f32.clamp(q.z, -1.0, 1.0)) / 3.14159265 * mask.h.to_f32()).to_u64())
+            let px = (iy * mask.w + ix) * 3
+            if rnd(i, 906) * 255.0 >= mask.data[px].to_f32() || mask.data[px + 1] == 0 { continue }
+            long = long * mask.data[px + 1].to_f32() / 128.0
+            angle = (mask.data[px + 2].to_f32() - 128.0) * 0.024543693
+        }
+        let way = v_norm(coat_flow(pts[i], nrm, rnd(i, 907) - 0.5))
+        let comb = v_add(v_scale(way, angle.cos()), v_scale(v_cross(nrm, way), angle.sin()))
+        let p = pts[i]
+        out.pts.push(p)
+        for j in 1..out.k {
+            // up from the skin, then over
+            let over = (if guard { 1.9 } else { 1.5 + 2.0 * sstep(0.8, 0.3, thick) }) * (0.45 + 1.1 * j.to_f32() / (out.k - 1).to_f32())
+            p = v_add(p, v_scale(v_norm(v_add(nrm, v_scale(comb, over))), long / (out.k - 1).to_f32()))
+            out.pts.push(p)
+        }
+        out.nrm.push(nrm)
+        out.wide.push(if guard { 0.0017 } else { 0.0022 * (0.55 + 0.45 * std.f32.min(1.0, thick)) })
+        out.mat.push(if guard && t.mat == 0 { 1 } else { t.mat })
+        out.held.push(coat_held([f.a.rig.held[c[0]], f.a.rig.held[c[1]], f.a.rig.held[c[2]]], w, f.a.rig.bones.len()))
+    }
+    out
+}
+
+/// Add the hairs to the animal's mesh with their weights, as three-sided spikes or as cards of four hairs.
+priv fn coat_onto(mut a: Animal, c: Coat, cards: bool) {
+    let n = c.wide.len()
+    let k = c.k
+    if cards {
+        let s = Strands { k, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+        // one material after the other, so that no card mixes two
+        for mat in 0u32..4 {
+            s.pts.clear()
+            s.tone.clear()
+            let ids: Vec<u64> = []
+            for i in 0..n { if c.mat[i] == mat { ids.push(i); s.tone.push(s.root); for j in 0..k { s.pts.push(v_scale(c.pts[i * k + j], 100.0)) } } }
+            let groups = clumps(s, 4)
+            add_cards(mut a.mesh, s, groups, v_scale(a.rig.bones[0].rest, 100.0), 3, 0.7, 1, mat)
+            for g in groups { for _ in 0..6 { a.rig.held.push(c.held[ids[g[0].to_u64()]]) } }
+        }
+        return
+    }
+    for i in 0..n {
+        let base = a.mesh.pos.len().to_u32()
+        let p = c.pts[i * k..(i + 1) * k]
+        let side = v_norm(v_cross(v_sub(p[k - 1], p[0]), c.nrm[i]))
+        if v_len(side) < 0.5 { side = any_normal(c.nrm[i]) }
+        // thickest at a third of its length, a point at the tip; the middle three points shape it
+        for j in [0u64, 1, 2, 3] {
+            let t = v_norm(v_sub(p[j + 1], p[if j == 0 { 0 } else { j - 1 }]))
+            let up = v_cross(side, t)
+            let r = c.wide[i] * (if j == 0 { 0.7f32 } else if j == 1 { 1.0 } else if j == 2 { 0.85 } else { 0.5 })
+            for e in [(1.0f32, -0.4f32), (-1.0, -0.4), (0.0, 0.8)] {
+                a.mesh.pos.push(v_add(p[j], v_add(v_scale(side, r * e.0), v_scale(up, r * e.1))))
+                a.mesh.nrm.push(c.nrm[i])
+                a.mesh.uv.push((0.5, j.to_f32() / (k - 1).to_f32()))
+                a.rig.held.push(c.held[i])
+            }
+        }
+        a.mesh.pos.push(p[k - 1])
+        a.mesh.nrm.push(c.nrm[i])
+        a.mesh.uv.push((0.5, 1.0))
+        a.rig.held.push(c.held[i])
+        for j in 0u32..3 { for e in 0u32..3 {
+            let q = base + j * 3
+            let g = (e + 1) % 3
+            a.mesh.tris.push(Tri { a: q + e, b: q + g, c: q + 3 + g, mat: c.mat[i] })
+            a.mesh.tris.push(Tri { a: q + e, b: q + 3 + g, c: q + 3 + e, mat: c.mat[i] })
+        } }
+        for e in 0u32..3 { a.mesh.tris.push(Tri { a: base + 9 + e, b: base + 9 + (e + 1) % 3, c: base + 12, mat: c.mat[i] }) }
+    }
+}
+
+/// Where every bone is at frame `i` of a clip: its turn, and what is added after turning. Loops go on for ever.
+priv fn clip_places(r: Rig, c: Clip, i: u64) -> Vec<(Quat, Vec3)> {
+    let n = c.turns.len()
+    let f = if c.looped { i % n } else { std.num.min(i, n - 1) }
+    let shift = v_add(v_sub(c.root[f], r.bones[0].rest), v_scale(c.travel, if c.looped { (i / n).to_f32() } else { 0.0 }))
+    let out: Vec<(Quat, Vec3)> = []
+    for j in 0..r.bones.len() {
+        let b = r.bones[j]
+        let q = c.turns[f][j]
+        let by = v_sub(b.rest, q_turned(q, b.rest))
+        if b.parent >= 0 {
+            let up = out[b.parent.to_u64()]
+            by = v_add(q_turned(up.0, by), up.1)
+            q = q_mul(up.0, q)
+        } else { by = v_add(by, shift) }
+        out.push((q_unit(q), by))
+    }
+    out
+}
+
+/// A place on the skin and the turn there.
+priv fn held_place(places: [(Quat, Vec3)], h: Held, p: Vec3) -> (Vec3, Quat) {
+    let at = v3(0.0, 0.0, 0.0)
+    let q = Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    let lead = places[h.b[0].to_u64()].0
+    for k in 0..4 {
+        let w = h.w[k]
+        if w <= 0.0 { continue }
+        let (r, by) = places[h.b[k].to_u64()]
+        at = v_add(at, v_scale(v_add(q_turned(r, p), by), w))
+        let s: f32 = if r.x * lead.x + r.y * lead.y + r.z * lead.z + r.w * lead.w < 0.0 { -w } else { w }
+        q = Quat { x: q.x + s * r.x, y: q.y + s * r.y, z: q.z + s * r.z, w: q.w + s * r.w }
+    }
+    (at, q_unit(q))
+}
+
+const COAT_DAMP: f32 = 0.12         // share of speed lost in 1/60 s, about
+const COAT_GLOBAL: f32 = 0.12       // pull towards the groomed shape in every step
+const COAT_RANGE: f32 = 0.8         // share of a hair, from the root, that feels it
+const COAT_LOCAL: f32 = 0.8         // keeps the bends between neighbouring pieces
+const COAT_SHOCK: f32 = 0.5         // how much of the root's own movement passes on at once
+
+/// The hairs at frame `frame` of a clip after moving with the body from its start; loops run once round before.
+priv fn coat_moved(f: Fused, clip: Clip, frame: u64) -> Vec<Vec3> {
+    let c = f.coat
+    let k = c.k
+    let n = clip.turns.len()
+    let last = if clip.looped { frame + n } else { frame }
+    let places: Vec<Vec<(Quat, Vec3)>> = []
+    for i in 0..last + 1 { places.push(clip_places(f.a.rig, clip, i)) }
+    let between = clip.seconds / (if clip.looped { n } else { n - 1 }).to_f32()
+    let subs = std.num.max(1, (between * 90.0).ceil().to_u64())
+    let dt = between / subs.to_f32()
+    let keep = (-COAT_DAMP * dt * 60.0).exp()
+    // the pull is meant for steps of 1/60 s
+    let pull = 1.0 - std.f32.pow(1.0 - COAT_GLOBAL, dt * 60.0)
+    let back = if clip.looped { v_scale(clip.travel, -1.0) } else { v3(0.0, 0.0, 0.0) }
+    let out: Vec<Vec3> = Vec.with_capacity(c.pts.len())
+    let cur: Vec<Vec3> = Vec.filled(k, v3(0.0, 0.0, 0.0))
+    let prev: Vec<Vec3> = Vec.filled(k, v3(0.0, 0.0, 0.0))
+    let goal: Vec<Vec3> = Vec.filled(k, v3(0.0, 0.0, 0.0))
+    let long: Vec<f32> = Vec.filled(k, 0.0)
+    for s in 0..c.wide.len() {
+        let rest = c.pts[s * k..(s + 1) * k]
+        for j in 1..k { long[j] = v_len(v_sub(rest[j], rest[j - 1])) }
+        for i in 0..last + 1 { for sub in 0..(if i == 0 { 1u64 } else { subs }) {
+            let (root, turn) = held_place(places[i], c.held[s], rest[0])
+            if i > 0 && sub + 1 < subs {
+                let (r0, t0) = held_place(places[i - 1], c.held[s], rest[0])
+                let u = (sub + 1).to_f32() / subs.to_f32()
+                root = v_mix(r0, root, u)
+                turn = q_unit(q_mul(t0, q_less(q_mul(q_back(t0), turn), 1.0 - u)))
+            }
+            for j in 0..k { goal[j] = v_add(root, q_turned(turn, v_sub(rest[j], rest[0]))) }
+            if i == 0 { for j in 0..k { cur[j] = goal[j]; prev[j] = goal[j] }; continue }
+            // on by its own speed, then towards the groomed shape
+            for j in 0..k {
+                let q = goal[j]
+                if j > 1 {
+                    q = v_add(cur[j], v_add(v_scale(v_sub(cur[j], prev[j]), keep), v3(0.0, 0.0, -9.81 * dt * dt)))
+                    if j.to_f32() < COAT_RANGE * k.to_f32() { q = v_mix(q, goal[j], pull) }
+                }
+                prev[j] = cur[j]
+                cur[j] = q
+            }
+            // the root's movement goes up the hair
+            let shock = fauna_align(v_sub(prev[1], prev[0]), v_sub(cur[1], cur[0]))
+            for j in 2..k {
+                cur[j] = v_mix(cur[j], v_add(cur[0], q_turned(shock, v_sub(cur[j], prev[0]))), COAT_SHOCK)
+                prev[j] = v_mix(prev[j], v_add(cur[0], q_turned(shock, v_sub(prev[j], prev[0]))), COAT_SHOCK)
+            }
+            // bends
+            for j in 1..k - 1 {
+                let r = fauna_align(v_sub(goal[j], goal[j - 1]), v_sub(cur[j], cur[j - 1]))
+                let want = v_add(cur[j], q_turned(r, v_sub(goal[j + 1], goal[j])))
+                let by = v_scale(v_sub(want, cur[j + 1]), 0.5 * COAT_LOCAL)
+                if j > 1 { cur[j] = v_sub(cur[j], by) }
+                cur[j + 1] = v_add(cur[j + 1], by)
+            }
+            // off the skin, asked in the resting body round the root, then back to its length from the root on
+            for j in 2..k {
+                let q = v_add(rest[0], q_turned(q_back(turn), v_sub(cur[j], root)))
+                let d = field_at(f.field, q)
+                let free = std.f32.min(field_at(f.field, rest[j]), 0.15 * long[j])
+                if d < free {
+                    let e = f.field.step
+                    let g = v_norm(v3(field_at(f.field, v3(q.x + e, q.y, q.z)) - field_at(f.field, v3(q.x - e, q.y, q.z)), field_at(f.field, v3(q.x, q.y + e, q.z)) - field_at(f.field, v3(q.x, q.y - e, q.z)), field_at(f.field, v3(q.x, q.y, q.z + e)) - field_at(f.field, v3(q.x, q.y, q.z - e))))
+                    cur[j] = v_add(cur[j], q_turned(turn, v_scale(g, free - d)))
+                }
+                cur[j] = v_add(cur[j - 1], v_scale(v_norm(v_sub(cur[j], cur[j - 1])), long[j]))
+            }
+        } }
+        for j in 0..k { out.push(v_add(cur[j], back)) }
+    }
+    out
+}
+
+const SHELLS: u64 = 12              // the skin itself and 11 layers over it
+
+/// Layers of fur on the skin of `f`. Triangles that carry fur get the materials 4 to 7 in place of 0 to 3; the picture
+/// (width, height, 4 bytes a pixel) goes with those. Needs no hairs.
+priv fn coat_shells(f: Fused, step: f32, scale: f32) -> (Animal, u64, u64, Vec<u8>) {
+    let m = f.a.mesh
+    let out = Animal { mesh: empty_mesh(), rig: Rig { names: f.a.rig.names.clone(), bones: f.a.rig.bones.clone(), held: [] } }
+    let s = step * scale
+    // the picture repeats after `tile` of skin; each field goes on past that by the widest triangle
+    let tile = 4.0 * s
+    // A long triangle can cross the tile boundary. Reserve space for its full projected span.
+    let reach: f32 = 0.0
+    for t in m.tris {
+        for (a, b) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            let d = v_sub(m.pos[a.to_u64()], m.pos[b.to_u64()])
+            reach = std.f32.max(reach, std.f32.max(d.x.abs(), std.f32.max(d.y.abs(), d.z.abs())))
+        }
+    }
+    let hairs = std.num.max(4, (tile / (0.0042 * scale)).round().to_u64())
+    let px: u64 = hairs * 8
+    let more = (px.to_f32() * reach / tile).ceil().to_u64()
+    let side = px + more + 2
+    let w = side * 4
+    let h = side * 3
+    let pic: Vec<u8> = Vec.filled(w * h * 4, 0)
+    for layer in 0..SHELLS {
+        let high = layer.to_f32() / SHELLS.to_f32()
+        let lit = (255.0 * std.f32.min(1.0, 0.42 + 0.62 * high)).to_u8()
+        for y in 0..side { for x in 0..side {
+            let gx = ((x + px - 1) % px) / 8
+            let gy = ((y + px - 1) % px) / 8
+            let dx = (((x + px - 1) % px) % 8).to_f32() / 4.0 - 0.875
+            let dy = (((y + px - 1) % px) % 8).to_f32() / 4.0 - 0.875
+            let tall = 0.5 + 0.65 * rnd(gy * hairs + gx, 911)
+            let at = ((layer / 4 * side + y) * w + layer % 4 * side + x) * 4
+            pic[at] = lit
+            pic[at + 1] = lit
+            pic[at + 2] = lit
+            pic[at + 3] = if layer == 0 || (dx * dx + dy * dy).sqrt() <= 1.5 * (tall - high) { 255 } else { 0 }
+        } }
+    }
+    let furry: [bool] = [f.fur[t.a.to_u64()] > 0.0 && f.fur[t.b.to_u64()] > 0.0 && f.fur[t.c.to_u64()] > 0.0 for t in m.tris]
+    let made: Map<(u32, i32, i32, i32), u32> = Map.new<(u32, i32, i32, i32), u32>()
+    for layer in 0..SHELLS {
+        let high = layer.to_f32() / SHELLS.to_f32()
+        made.clear()
+        for i in 0..m.tris.len() {
+            let t = m.tris[i]
+            if !furry[i] && layer > 0 { continue }
+            let ids = [t.a, t.b, t.c]
+            let g = v_cross(v_sub(m.pos[t.b.to_u64()], m.pos[t.a.to_u64()]), v_sub(m.pos[t.c.to_u64()], m.pos[t.a.to_u64()]))
+            let axis: i32 = if !furry[i] { 3 } else if g.x.abs() >= g.y.abs() && g.x.abs() >= g.z.abs() { 0 } else if g.y.abs() >= g.z.abs() { 1 } else { 2 }
+            let flat: fn(Vec3, i32) -> (f32, f32) = { p, a => if a == 0 { (p.y, p.z) } else if a == 1 { (p.x, p.z) } else { (p.x, p.y) } }
+            let lu: f32 = 1e9
+            let lv: f32 = 1e9
+            for q in ids { let e = flat(m.pos[q.to_u64()], axis); lu = std.f32.min(lu, e.0); lv = std.f32.min(lv, e.1) }
+            let cu = (lu / tile).floor()
+            let cv = (lv / tile).floor()
+            let got: [u32; 3] = [0, 0, 0]
+            for c in 0..3 {
+                let key = (ids[c], axis, cu.to_i32(), cv.to_i32())
+                if made.lookup(key) is .Some(old) { got[c] = old; continue }
+                let q = ids[c].to_u64()
+                let long = 0.03 * scale * f.fur[q]
+                let comb = coat_flow(m.pos[q], m.nrm[q], 0.0)
+                let e = flat(m.pos[q], axis)
+                let u = ((layer % 4 * side + 1).to_f32() + (e.0 / tile - cu) * px.to_f32()) / w.to_f32()
+                let v = ((layer / 4 * side + 1).to_f32() + (e.1 / tile - cv) * px.to_f32()) / h.to_f32()
+                got[c] = out.mesh.pos.len().to_u32()
+                out.mesh.pos.push(v_add(m.pos[q], v_add(v_scale(m.nrm[q], long * high * 0.7), v_scale(comb, long * high * high * 0.75))))
+                out.mesh.nrm.push(m.nrm[q])
+                out.mesh.uv.push((u, 1.0 - v))
+                out.rig.held.push(f.a.rig.held[q])
+                made.insert(key, got[c])
+            }
+            out.mesh.tris.push(Tri { a: got[0], b: got[1], c: got[2], mat: if furry[i] { t.mat + 4 } else { t.mat } })
+        }
+    }
+    (out, w, h, pic)
+}
