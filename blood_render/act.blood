@@ -1,0 +1,291 @@
+// `act`: give any skinned glTF that Blood exported a new clip, over one it has or standing. The parts are in
+// life.blood (eyes, blinks, breath, gestures), lips.blood and speech.blood (mouth), track.blood (landmarks),
+// ik.blood (--hold), chain.blood (--bend) and keys.blood (--keys). Order: body, landmarks, idle, holds, look, mouth.
+namespace blood_render
+
+priv const ACT_USAGE: str = "usage: act in.gltf out.gltf [--over Clip] [--seconds N] [--name Act] [--speech line.wav|cues.json] [--alive SEED] [--look X,Y,Z] [--track points.json] [--hold BONE=X,Y,Z[,FROM,TO]]... [--bend TIP=X,Y,Z[,FROM,TO]]... [--keys MM]"
+
+// Let the arms of a skeleton that rests with them out hang, elbows a little bent.
+priv fn act_hang(rig: Rig, mut row: Vec<Quat>) {
+    for s in [("_l", -1.0f32), ("_r", 1.0)] {
+        let arm = life_bone(rig, "upperarm${s.0}") ?? return
+        let fore = life_bone(rig, "lowerarm${s.0}") ?? return
+        if ik_out(rig, arm) < 0.25 { continue }
+        let want = v3(s.1 * 0.14, 0.02, -1.0)
+        row[arm] = capture_align(v_sub(rig.bones[fore].rest, rig.bones[arm].rest), want)
+        row[fore] = track_hinge(v_sub(rig.bones[fore].rest, rig.bones[arm].rest), 0.2)
+    }
+}
+
+// A bone that has to be somewhere, from one moment to another.
+priv struct ActPull {
+    bone: u64
+    name: str
+    at: Vec3
+    from: f32
+    to: f32
+}
+
+priv fn act_pull(rig: Rig, s: str) -> ActPull fails { Err } {
+    let bad = "expected BONE=X,Y,Z or BONE=X,Y,Z,FROM,TO in metres and seconds, not $s"
+    let p = s.split("=")
+    if p.len() != 2 { fail Err { msg: bad } }
+    let n: Vec<f32> = []
+    for x in p[1].split(",") { let v = parse_f32_or(x, 1e9); if v.abs() > 1000.0 { fail Err { msg: bad } }; n.push(v) }
+    if (n.len() != 3 && n.len() != 5) || (n.len() == 5 && (n[3] < 0.0 || n[4] <= n[3])) { fail Err { msg: bad } }
+    let bone = life_bone(rig, p[0]) ?? fail Err { msg: "the skeleton has no bone ${p[0]}" }
+    ActPull { bone, name: p[0].clone(), at: v3(n[0], n[1], n[2]), from: if n.len() == 5 { n[3] } else { -1.0 }, to: if n.len() == 5 { n[4] } else { 1e9 } }
+}
+
+// 0.35 s in and out.
+priv fn act_much(p: ActPull, t: f32) -> f32 { sstep(p.from - 0.001, p.from + 0.35, t) * (1.0 - sstep(p.to - 0.35, p.to + 0.001, t)) }
+
+// The middle of the palm or of a bone's own points, from its joint.
+priv fn act_tip(r: Reel, bone: u64) -> Vec3 {
+    let up = r.rig.bones[bone].parent
+    if r.rig.names[bone].starts_with("hand_") && up >= 0 {
+        return v_scale(v_norm(v_sub(r.rig.bones[bone].rest, r.rig.bones[up.to_u64()].rest)), 0.08 * r.rig.bones[bone].rest.z / 0.9)
+    }
+    v3(0.0, 0.0, 0.0)
+}
+
+// The end of the last bone of a chain: the far side of its points, along the bone.
+priv fn act_end(r: Reel, tip: u64) -> Vec3 {
+    let up = r.rig.bones[tip].parent
+    let dir = if up < 0 { v3(0.0, 0.0, 1.0) } else { v_norm(v_sub(r.rig.bones[tip].rest, r.rig.bones[up.to_u64()].rest)) }
+    let far: f32 = 0.02
+    if r.lo[tip].x <= r.hi[tip].x { for c in 0..8 { far = std.f32.max(far, v_dot(dir, v_sub(keys_corner(r, tip, c), r.rig.bones[tip].rest)) * 0.8) } }
+    v_scale(dir, far)
+}
+
+/// Bring bones to their places in every frame. Feet that are not pulled themselves stay where the clip has them. Gives
+/// for each pull the farthest it stayed away while fully on.
+priv fn act_holds(r: Reel, mut rows: Vec<Vec<Quat>>, mut roots: Vec<Vec3>, holds: [ActPull]) -> Vec<f32> {
+    let limits = ik_limits(r.rig)
+    let worst: Vec<f32> = Vec.filled(holds.len(), 0.0)
+    for f in 0..rows.len() {
+        let t = f.to_f32() / LIFE_FPS
+        let (at, world) = ik_stand(r.rig, rows[f], roots[f])
+        let goals: Vec<Goal> = []
+        let which: Vec<u64> = []
+        for k in 0..holds.len() {
+            let m = act_much(holds[k], t)
+            if m <= 0.0 { continue }
+            let b = holds[k].bone
+            let tip = act_tip(r, b)
+            goals.push(Goal { bone: b, tip, at: v_mix(v_add(at[b], q_turned(world[b], tip)), holds[k].at, m) })
+            which.push(k)
+        }
+        if goals.len() == 0 { continue }
+        let pinned = false
+        for n in ["foot_l", "foot_r"] { if life_bone(r.rig, n) is .Some(b) {
+            let own = false
+            for h in holds { if h.bone == b { own = true } }
+            if !own { goals.push(Goal { bone: b, tip: v3(0.0, 0.0, 0.0), at: at[b], turn: .Some(world[b]), weight: 30.0 }); pinned = true }
+        } }
+        let got = ik_reach(r.rig, limits, rows[f], roots[f], goals, pinned)
+        rows[f] = got.turns.clone()
+        roots[f] = got.root
+        for i in 0..which.len() { if act_much(holds[which[i]], t) > 0.999 { worst[which[i]] = std.f32.max(worst[which[i]], got.miss[i]) } }
+    }
+    worst
+}
+
+priv fn act_bends(r: Reel, mut rows: Vec<Vec<Quat>>, roots: [Vec3], bends: [ActPull]) -> Vec<f32> {
+    let worst: Vec<f32> = Vec.filled(bends.len(), 0.0)
+    for f in 0..rows.len() { for k in 0..bends.len() {
+        let t = f.to_f32() / LIFE_FPS
+        let m = act_much(bends[k], t)
+        if m <= 0.0 { continue }
+        let b = bends[k].bone
+        let end = act_end(r, b)
+        let (at, world) = ik_stand(r.rig, rows[f], roots[f])
+        // a fork of the spine and everything above it bends up to the head, a tail from the root on
+        let (turns, miss) = chain_reach(r.rig, rows[f], roots[f], b, end, v_mix(v_add(at[b], q_turned(world[b], end)), bends[k].at, m), if r.rig.names[b].starts_with("tail") { CHAIN_CONE } else { 0.44 })
+        rows[f] = turns
+        if m > 0.999 { worst[k] = std.f32.max(worst[k], miss) }
+    } }
+    worst
+}
+
+pub fn act_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Err, std.sys.IoError } {
+    if args.len() < 5 || args.len() % 2 != 1 || args[1].starts_with("--") || args[2].starts_with("--") { fail Err { msg: ACT_USAGE } }
+    let r = reel_open(args[1])?
+    let over = ""
+    let name = "Act"
+    let speech = ""
+    let track = ""
+    let seconds: f32 = 0.0
+    let thin: f32 = 0.0
+    let seed: Option<u32> = .None
+    let look: Option<Vec3> = .None
+    let holds: Vec<ActPull> = []
+    let bends: Vec<ActPull> = []
+    let makes = false
+    for i in 0..((args.len() - 3) / 2) {
+        let k = args[3 + i * 2]
+        let v = args[4 + i * 2]
+        if k != "--keys" { makes = true }
+        if k == "--over" { over = v.clone() }
+        else if k == "--name" { name = v.clone() }
+        else if k == "--speech" { speech = v.clone() }
+        else if k == "--track" { track = v.clone() }
+        else if k == "--hold" { holds.push(act_pull(r.rig, v)?) }
+        else if k == "--bend" { bends.push(act_pull(r.rig, v)?) }
+        else if k == "--seconds" { seconds = parse_f32_or(v, 0.0); if !(seconds >= 0.1 && seconds <= 600.0) { fail Err { msg: "--seconds is 0.1 to 600" } } }
+        else if k == "--keys" { thin = parse_f32_or(v, 0.0); if !(thin >= 0.01 && thin <= 100.0) { fail Err { msg: "--keys is the most a point may move, 0.01 to 100 mm" } } }
+        else if k == "--alive" { let s = parse_f32_or(v, -1.0); if !(s >= 0.0 && s < 1000000.0) { fail Err { msg: "--alive takes a seed, 0 to 999999" } }; seed = .Some(s.to_u32()) }
+        else if k == "--look" {
+            let n: Vec<f32> = []
+            for x in v.split(",") { n.push(parse_f32_or(x, 1e9)) }
+            if n.len() != 3 || n[0].abs() > 1e6 || n[1].abs() > 1e6 || n[2].abs() > 1e6 { fail Err { msg: "--look is X,Y,Z in metres" } }
+            look = .Some(v3(n[0], n[1], n[2]))
+        } else { fail Err { msg: "unknown option $k\n$ACT_USAGE" } }
+    }
+    let told = ""
+    if makes {
+        let (made, says) = act_make(r, over, name, seconds, speech, track, seed, look, holds, bends)?
+        told = says
+        let kept: Vec<ReelAnim> = []
+        for a in r.anims { if a.name != name { kept.push(a.clone()) } }
+        kept.push(made)
+        r.anims = kept
+    }
+    if thin > 0.0 {
+        if r.anims.len() == 0 { fail Err { msg: "${args[1]} has no clips to thin" } }
+        for i in 0..r.anims.len() {
+            if makes && r.anims[i].name != name { continue }
+            let was = keys_count(r.anims[i])
+            let (a, left) = keys_thin(r, r.anims[i], thin * 0.001)?
+            told.push("${a.name}: keys $was -> ${keys_count(a)}, no skinned point moves more than ${(left * 1e6).round() / 1000.0} mm\n")
+            r.anims[i] = a
+        }
+    }
+    reel_save(r, args[2])?
+    std.sys.Stdio.write_out("${args[2]}\n$told")?
+}
+
+priv fn act_make(r: Reel, over: str, name: str, length: f32, speech: str, track: str, seed: Option<u32>, look: Option<Vec3>, holds: [ActPull], bends: [ActPull]) -> (ReelAnim, str) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let none = ReelAnim { name: "", tracks: [] }
+    let base = if over == "" { none } else { r.anims[reel_find(r, over)?].clone() }
+    let shapes: Vec<Morph> = []
+    for s in r.shapes { shapes.push(Morph { name: s.clone(), at: [], by: [] }) }
+    if speech != "" && !r.shapes.contains("jawOpen") { fail Err { msg: "--speech needs a face with a jawOpen shape: export the person with --faces" } }
+    let talk = load_speech(speech, shapes)?
+    let points = if track == "" { "" } else { std.sys.Fs.read_text(track) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 $track" }
+    } }
+    let end = reel_end(base)
+    let seconds = if length > 0.0 { length } else if talk.len() > 0 { talk[0].seconds } else if track != "" { let (fps, frames) = track_read(points)?; std.f32.max(0.1, (frames.len() - 1).to_f32() / fps) } else if end > 0.0 { end } else { 6.0 }
+    let n = std.num.max(1, (seconds * LIFE_FPS).round().to_u64())
+    let times: Vec<f32> = []
+    let rows: Vec<Vec<Quat>> = []
+    let roots: Vec<Vec3> = []
+    let weights: Vec<Vec<f32>> = []
+    let first = reel_pose(r, base, 0.0).1
+    let gone = if end > 0.0 { v_sub(reel_pose(r, base, end).1, first) } else { first }
+    for f in 0..=n {
+        let t = seconds * f.to_f32() / n.to_f32()
+        times.push(t)
+        // a clip that is too short goes on where it ended
+        let round = if end > 0.0 { std.f32.max(0.0, ((t - 0.0005) / end).floor()) } else { 0.0 }
+        let p = reel_pose(r, base, t - round * end)
+        let row = p.0.clone()
+        if end == 0.0 { act_hang(r.rig, mut row) }
+        rows.push(row)
+        roots.push(v_add(p.1, v_scale(v3(gone.x, gone.y, 0.0), round)))
+        weights.push(p.2)
+    }
+    if end == 0.0 { for f in 0..roots.len() { roots[f] = r.rig.bones[0].rest } }
+    let jaw: Vec<f32> = []
+    let mouth: Vec<Vec<f32>> = []
+    if talk.len() > 0 {
+        let m = r.shapes.len()
+        let frames = talk[0].weights.len() / m
+        for f in 0..rows.len() {
+            let i = (times[f] / talk[0].seconds * (frames - 1).to_f32()).round().to_u64()
+            let w = if i < frames { talk[0].weights[(i * m)..(i * m + m)].to_vec() } else { Vec.filled(m, 0.0) }
+            for k in 0..m { if r.shapes[k] == "jawOpen" { jaw.push(w[k]) } }
+            mouth.push(w)
+        }
+    }
+    let says = "$name: $seconds s${if over == "" { "" } else { " over $over" }}\n"
+    if track != "" { track_clip(r.rig, points, mut rows, mut roots, r.shapes, mut weights)? }
+    if seed is .Some(s) {
+        life_idle(r.rig, mut rows, r.shapes, mut weights, jaw, s)
+        if over == "" && track == "" && jaw.len() > 0 { life_gestures(r.rig, mut rows, roots, jaw, s)? }
+    }
+    let off = act_holds(r, mut rows, mut roots, holds)
+    for i in 0..holds.len() { says.push("hold ${holds[i].name}: at most ${(off[i] * 1000.0).round()} mm off\n") }
+    off = act_bends(r, mut rows, roots, bends)
+    for i in 0..bends.len() { says.push("bend ${bends[i].name}: at most ${(off[i] * 1000.0).round()} mm off\n") }
+    if seed is .Some(s) { life_look(r.rig, mut rows, roots, r.shapes, mut weights, look, life_glances(rows.len(), s, if look.is_some() { 0.3 } else { 1.0 }))? }
+    else if look.is_some() { life_look(r.rig, mut rows, roots, r.shapes, mut weights, look, Vec.filled(rows.len(), (0.0f32, 0.0f32)))? }
+    for f in 0..mouth.len() { for k in 0..mouth[f].len() { weights[f][k] = life_cap(weights[f][k] * (if r.shapes[k].starts_with("mouth") || r.shapes[k] == "jawOpen" { 0.5 } else { 1.0 }) + mouth[f][k], 0.0, 1.0) } }
+    (reel_anim(name, times, rows, roots, weights), says)
+}
+
+test "act: a walking person looks, blinks, speaks and holds on, and the feet stay where the clip had them" {
+    provide { std.sys.Host } {
+        let rig = perform_rig()?
+        let walk = capture_clip(walk_bvh(3.0, 0.0, 0.0), rig, 0.01)?
+        walk.name = "Walk"
+        let dir = "test_run/act_test"
+        reel_sample("$dir/in.gltf", [walk])?
+        std.sys.write_text("$dir/cues.json", "{\"mouthCues\":[{\"start\":0,\"end\":0.7,\"value\":\"D\"},{\"start\":0.7,\"end\":1,\"value\":\"A\"}]}")?
+        act_cli(["act", "$dir/in.gltf", "$dir/out.gltf", "--over", "Walk", "--name", "Talk", "--alive", "4", "--look", "-1,4,1.6", "--speech", "$dir/cues.json", "--seconds", "1.5", "--keys", "0.5"])?
+        validate_export("$dir/out.gltf")?
+        let r = reel_open("$dir/out.gltf")?
+        assert r.anims.len() == 2 && (reel_end(r.anims[1]) - 1.5).abs() < 0.0001
+        let jaw: f32 = 0.0
+        for i in 0..40 {
+            let t = i.to_f32() * 0.037
+            let a = reel_pose(r, r.anims[0], t)
+            let b = reel_pose(r, r.anims[1], t)
+            let (at, _) = ik_stand(rig, a.0, a.1)
+            let (bt, world) = ik_stand(rig, b.0, b.1)
+            for j in [BONE_FOOT_L, BONE_FOOT_R, BONE_CALF_L] { assert v_len(v_sub(at[j], bt[j])) < 0.004 }       // the capture has 50 or so frames a second, the act 30
+            assert turn_yaw(world[BONE_HEAD]) > 0.02
+            if t < 0.6 { jaw = std.f32.max(jaw, b.2[0]) }
+        }
+        assert jaw > 0.8
+        // standing, a hand on a rail for a while; then everything is thinned and still passes
+        act_cli(["act", "$dir/out.gltf", "$dir/rail.gltf", "--name", "Rail", "--seconds", "2", "--hold", "hand_r=0.35,0.35,1.05,0.5,1.5"])?
+        let q = reel_open("$dir/rail.gltf")?
+        let c = q.anims[reel_find(q, "Rail")?].clone()
+        let last: Vec<Quat> = []
+        for i in 0..=60 {
+            let p = reel_pose(q, c, i.to_f32() / 30.0)
+            let (at, world) = ik_stand(rig, p.0, p.1)
+            let palm = v_add(at[BONE_HAND_R], q_turned(world[BONE_HAND_R], act_tip(q, BONE_HAND_R)))
+            let far = v_len(v_sub(palm, v3(0.35, 0.35, 1.05)))
+            if i >= 27 && i <= 33 { assert far < 0.002 }
+            if i == 0 || i == 60 { assert far > 0.3 && v_len(v_sub(p.1, rig.bones[0].rest)) < 0.0001 }
+            for b in [BONE_FOOT_L, BONE_FOOT_R] { assert v_len(v_sub(at[b], rig.bones[b].rest)) < 0.002 }
+            if i > 0 { for j in 0..last.len() { assert v_len(turn_log(q_mul(p.0[j], q_back(last[j])))) < 0.35 } }
+            last = p.0.clone()
+        }
+        // the chest gives the neck its bend: the head's top at a place to the side
+        act_cli(["act", "$dir/in.gltf", "$dir/bend.gltf", "--seconds", "1", "--bend", "head=0.25,0.10,1.55"])?
+    }
+}
+
+test "act: refuses what it cannot do" {
+    provide { std.sys.Host } {
+        reel_sample("test_run/act_bad/in.gltf", [])?
+        let i = "test_run/act_bad/in.gltf"
+        let o = "test_run/act_bad/out.gltf"
+        for bad in [("--over", "Nope"), ("--hold", "hand_x=1,2,3"), ("--hold", "hand_l=1,2"), ("--keys", "1"), ("--keys", "nan"), ("--seconds", "-3"), ("--what", "1"), ("--look", "1,2")] {
+            assert act_refused(["act", i.clone(), o.clone(), bad.0.clone(), bad.1.clone()])?
+        }
+    }
+}
+
+priv fn act_refused(args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    act_cli(args) catch {
+        Err { .. } => return true
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    false
+}

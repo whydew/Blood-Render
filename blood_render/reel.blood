@@ -1,0 +1,391 @@
+// A skinned glTF taken apart into its skeleton and its clips, and put together again with other clips. `act` and key
+// reduction work on this. Everything but animations goes through untouched, text for text and byte for byte.
+// Skeletons as Blood exports them: one skin, parents before children, no turn or scale in the rest pose, and clips that
+// turn bones, move the root and blend shapes.
+namespace blood_render
+
+// The keys of one bone's turn, of the root's place or of all shape weights. Z up, as everywhere in Blood.
+priv struct ReelTrack {
+    bone: u64               // in the skeleton; 0 for weights
+    path: str               // rotation, translation or weights
+    step: bool
+    times: Vec<f32>
+    data: Vec<f32>
+}
+
+priv struct ReelAnim {
+    name: str
+    tracks: Vec<ReelTrack>
+}
+
+priv struct Reel {
+    raw: str
+    dir: str
+    uri: str
+    bin: Vec<u8>
+    rig: Rig                // no `held`
+    nodes: Vec<u64>         // the node of every bone
+    face: u64               // the node whose mesh has the shapes
+    shapes: Vec<str>
+    swing: Vec<f32>         // the farthest each shape moves any point
+    lo: Vec<Vec3>           // the box round the points a bone holds, in the rest pose, whatever the shapes do;
+    hi: Vec<Vec3>           // lo.x above hi.x when it holds none
+    anims: Vec<ReelAnim>
+    keep_acc: u64           // accessors, views and bytes that do not belong to clips
+    keep_view: u64
+    keep_bin: u64
+}
+
+priv fn reel_zero(v: std.json.Value, key: str, last: f32) -> bool {
+    let a = v.get_view(key) ?? return true
+    for i in 0..a.len() { if (json_f32(a, i) - (if i == 3 { last } else if key == "scale" { 1.0 } else { 0.0 })).abs() > 0.00001 { return false } }
+    true
+}
+
+priv fn reel_open(path: str) -> Reel needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail Err { msg: "invalid UTF-8 $path" }
+    }
+    raw = strip_bom(raw)
+    let doc = std.json.Value.parse(raw) catch { _ => fail Err { msg: "invalid glTF $path" } }
+    let bad = "needs a glTF with one skin and one .bin beside it: $path"
+    let buffers = doc.get_view("buffers") ?? fail Err { msg: bad }
+    let uri = check_field(buffers.at_view(0) ?? fail Err { msg: bad }, "uri")
+    if buffers.len() != 1 || !uri.lower().ends_with(".bin") || uri.contains(":") || uri.contains("..") || uri.contains("\\") || uri.starts_with("/") { fail Err { msg: bad } }
+    let dir = std.path.parent_in(.Windows, path) catch { std.NotFound => "." }
+    let bin = std.sys.Fs.read(std.path.join(dir, uri))?
+    let layout = check_layout(doc, bin.len(), bin)?
+    let nodes = doc.get_view("nodes") ?? fail Err { msg: bad }
+    let skins = doc.get_view("skins") ?? fail Err { msg: bad }
+    if skins.len() != 1 { fail Err { msg: bad } }
+    let joints = (skins.at_view(0) ?? fail Err { msg: bad }).get_view("joints") ?? fail Err { msg: bad }
+    let out = Reel { raw: raw.clone(), dir, uri, bin: [], rig: Rig { names: [], bones: [], held: [] }, nodes: [], face: 0, shapes: [], swing: [], lo: [], hi: [], anims: [], keep_acc: layout.len(), keep_view: 0, keep_bin: bin.len() }
+    let bone_of: Vec<u64> = Vec.filled(nodes.len(), nodes.len())
+    for j in 0..joints.len() {
+        let n = check_uint(joints.at_view(j) ?? fail Err { msg: bad }, "joint")?
+        if n >= nodes.len() { fail Err { msg: bad } }
+        bone_of[n] = j
+        out.nodes.push(n)
+        out.lo.push(v3(1e9, 1e9, 1e9))
+        out.hi.push(v3(-1e9, -1e9, -1e9))
+    }
+    let up: Vec<u64> = Vec.filled(nodes.len(), nodes.len())
+    for n in 0..nodes.len() {
+        let kids = (nodes.at_view(n) ?? continue).get_view("children") ?? continue
+        for k in 0..kids.len() { let c = check_uint(kids.at_view(k) ?? fail Err { msg: bad }, "child")?; if c < nodes.len() { up[c] = n } }
+    }
+    for j in 0..joints.len() {
+        let n = out.nodes[j]
+        let node = nodes.at_view(n) ?? fail Err { msg: bad }
+        let name = check_field(node, "name")
+        if node.get_view("matrix") is .Some(_) || !reel_zero(node, "rotation", 1.0) || !reel_zero(node, "scale", 1.0) { fail Err { msg: "bone $name has a turn or a scale in its rest pose; only skeletons as Blood exports them can be used" } }
+        let at = if node.get_view("translation") is .Some(t) { v3(json_f32(t, 0), -json_f32(t, 2), json_f32(t, 1)) } else { v3(0.0, 0.0, 0.0) }
+        let p = -1
+        if up[n] < nodes.len() {
+            if bone_of[up[n]] < j { p = bone_of[up[n]].to_i32(); at = v_add(at, out.rig.bones[bone_of[up[n]]].rest) }
+            else {
+                let over = nodes.at_view(up[n]) ?? fail Err { msg: bad }
+                if j > 0 || over.get_view("matrix") is .Some(_) || !reel_zero(over, "rotation", 1.0) || !reel_zero(over, "scale", 1.0) || !reel_zero(over, "translation", 0.0) { fail Err { msg: "bone $name does not come after its parent" } }
+            }
+        } else if j > 0 { fail Err { msg: "the skeleton has more than one root" } }
+        out.rig.names.push(mannequin_bone(name))
+        out.rig.bones.push(Bone { parent: p, rest: at })
+    }
+    for j in 0..out.rig.names.len() { if out.rig.names[j] == "upperarm_l" && out.rig.bones[j].rest.x > 0.0 { fail Err { msg: "the person looks the other way; only people as Blood exports them can be used" } } }
+
+    let meshes = doc.get_view("meshes") ?? fail Err { msg: bad }
+    for n in 0..nodes.len() {
+        let node = nodes.at_view(n) ?? continue
+        if node.get_view("mesh") is .None || node.get_view("skin") is .None { continue }
+        let mesh = meshes.at_view(check_number(node, "mesh", "node")?) ?? fail Err { msg: bad }
+        if mesh.get_view("extras") is .Some(x) { if x.get_view("targetNames") is .Some(l) {
+            if l.len() > 0 && out.shapes.len() > 0 { fail Err { msg: "only one mesh may have shapes" } }
+            out.face = n
+            for k in 0..l.len() { out.shapes.push((l.at_view(k) ?? fail Err { msg: bad }).as_str() ?? ""); out.swing.push(0.0) }
+        } }
+        let prims = mesh.get_view("primitives") ?? fail Err { msg: bad }
+        for q in 0..prims.len() {
+            let prim = prims.at_view(q) ?? fail Err { msg: bad }
+            check_primitive(prim, layout, bin, "primitive", joints.len())?
+            let has = prim.get_view("attributes") ?? fail Err { msg: bad }
+            let p = accessor_values(doc, bin, check_number(has, "POSITION", "attributes")?)?
+            let b = accessor_values(doc, bin, check_number(has, "JOINTS_0", "attributes")?)?
+            let w = accessor_values(doc, bin, check_number(has, "WEIGHTS_0", "attributes")?)?
+            let wide: Vec<f32> = Vec.filled(p.len(), 0.0)
+            if prim.get_view("targets") is .Some(targets) { for k in 0..targets.len() {
+                let id = check_number(targets.at_view(k) ?? continue, "POSITION", "target")?
+                if layout[id].stride == 0 { continue }
+                let d = accessor_values(doc, bin, id)?
+                for i in 0..(d.len() / 3) {
+                    if k < out.swing.len() { out.swing[k] = std.f32.max(out.swing[k], v_len(motion_triple(d, i * 3))) }
+                    for h in 0..3 { wide[i * 3 + h] += d[i * 3 + h].abs() }
+                }
+            } }
+            for i in 0..(p.len() / 3) { for k in 0..4 {
+                if w[i * 4 + k] <= 0.0 { continue }
+                let j = b[i * 4 + k].to_u64()
+                let at = v3(p[i * 3], -p[i * 3 + 2], p[i * 3 + 1])
+                let d = v3(wide[i * 3], wide[i * 3 + 2], wide[i * 3 + 1])
+                out.lo[j] = v3(std.f32.min(out.lo[j].x, at.x - d.x), std.f32.min(out.lo[j].y, at.y - d.y), std.f32.min(out.lo[j].z, at.z - d.z))
+                out.hi[j] = v3(std.f32.max(out.hi[j].x, at.x + d.x), std.f32.max(out.hi[j].y, at.y + d.y), std.f32.max(out.hi[j].z, at.z + d.z))
+            } }
+        }
+    }
+
+    let views = doc.get_view("bufferViews") ?? fail Err { msg: bad }
+    out.keep_view = views.len()
+    if doc.get_view("animations") is .Some(anims) {
+        check_clips(doc, layout, bin, nodes.len())?
+        let used: Vec<bool> = Vec.filled(layout.len(), false)
+        for i in 0..anims.len() {
+            let a = anims.at_view(i) ?? fail Err { msg: bad }
+            let anim = ReelAnim { name: check_field(a, "name"), tracks: [] }
+            let samplers = a.get_view("samplers") ?? fail Err { msg: bad }
+            let channels = a.get_view("channels") ?? fail Err { msg: bad }
+            for c in 0..channels.len() {
+                let ch = channels.at_view(c) ?? fail Err { msg: bad }
+                let t = ch.get_view("target") ?? fail Err { msg: bad }
+                let s = samplers.at_view(check_number(ch, "sampler", "channel")?) ?? fail Err { msg: bad }
+                let mode = check_field(s, "interpolation")
+                let kind = check_field(t, "path")
+                let n = check_number(t, "node", "target")?
+                let bone = if kind == "weights" { 0 } else { bone_of[n] }
+                if (mode != "" && mode != "LINEAR" && mode != "STEP") || kind == "scale" || (kind == "translation" && bone != 0) || bone >= joints.len() || (kind == "weights" && n != out.face) {
+                    fail Err { msg: "clip ${anim.name} has keys that are not a bone's turn, the root's place or shape weights between straight keys" }
+                }
+                let input = check_number(s, "input", "sampler")?
+                let output = check_number(s, "output", "sampler")?
+                used[input] = true
+                used[output] = true
+                let d = accessor_values(doc, bin, output)?
+                if kind == "rotation" { for k in 0..(d.len() / 4) { let y = d[k * 4 + 1]; d[k * 4 + 1] = -d[k * 4 + 2]; d[k * 4 + 2] = y } }
+                if kind == "translation" { for k in 0..(d.len() / 3) { let y = d[k * 3 + 1]; d[k * 3 + 1] = -d[k * 3 + 2]; d[k * 3 + 2] = y } }
+                anim.tracks.push(ReelTrack { bone, path: kind, step: mode == "STEP", times: accessor_values(doc, bin, input)?, data: d })
+            }
+            out.anims.push(anim)
+        }
+        // Blood writes clips last, so their old numbers can go; anyone else's stay in the file, unused
+        let accs = doc.get_view("accessors") ?? fail Err { msg: bad }
+        let first = layout.len()
+        while first > 0 && used[first - 1] { first -= 1 }
+        let clean = first < layout.len()
+        for i in 0..first { if used[i] { clean = false } }
+        if clean {
+            let v = json_whole(accs.at_view(first) ?? fail Err { msg: bad }, "bufferView", 0)
+            let from = json_whole(views.at_view(v) ?? fail Err { msg: bad }, "byteOffset", 0)
+            for i in 0..first {
+                let a = accs.at_view(i) ?? continue
+                if json_whole(a, "bufferView", 0) >= v { clean = false }
+                if a.get_view("sparse") is .Some(sp) { for key in ["indices", "values"] { if sp.get_view(key) is .Some(x) { if json_whole(x, "bufferView", 0) >= v { clean = false } } } }
+            }
+            for i in 0..v { let w = views.at_view(i) ?? continue; if json_whole(w, "byteOffset", 0) + json_whole(w, "byteLength", 0) > from { clean = false } }
+            if clean { out.keep_acc = first; out.keep_view = v; out.keep_bin = from }
+        }
+    }
+    out.bin = bin
+    out
+}
+
+priv fn reel_row(t: ReelTrack, seconds: f32) -> (u64, u64, f32) {
+    let a: u64 = 0
+    let b = t.times.len() - 1
+    if seconds >= t.times[b] { return (b, b, 0.0) }
+    while b - a > 1 { let m = (a + b) / 2; if t.times[m] <= seconds { a = m } else { b = m } }
+    if t.step || seconds <= t.times[a] { (a, a, 0.0) } else { (a, b, (seconds - t.times[a]) / (t.times[b] - t.times[a])) }
+}
+
+priv fn reel_quat(d: [f32], k: u64) -> Quat { q_unit(Quat { x: d[k * 4], y: d[k * 4 + 1], z: d[k * 4 + 2], w: d[k * 4 + 3] }) }
+
+// Between two keys. `turn_between` takes an arc cosine, which is half a millimetre off at the hand for tiny turns.
+priv fn reel_mix(a: Quat, b: Quat, u: f32) -> Quat { q_unit(q_mul(a, turn_exp(v_scale(turn_log(q_mul(q_back(a), b)), u)))) }
+
+// How the bones are turned, where the root is and which shapes are on.
+priv fn reel_pose(r: Reel, a: ReelAnim, seconds: f32) -> (Vec<Quat>, Vec3, Vec<f32>) {
+    let turns: Vec<Quat> = Vec.filled(r.rig.bones.len(), q_none())
+    let root = r.rig.bones[0].rest
+    let weights: Vec<f32> = Vec.filled(r.shapes.len(), 0.0)
+    for t in a.tracks {
+        let (i, j, u) = reel_row(t, seconds)
+        if t.path == "rotation" { turns[t.bone] = if i == j { reel_quat(t.data, i) } else { reel_mix(reel_quat(t.data, i), reel_quat(t.data, j), u) } }
+        else if t.path == "translation" { root = v_mix(motion_triple(t.data, i * 3), motion_triple(t.data, j * 3), u) }
+        else { let n = weights.len(); for k in 0..n { weights[k] = (1.0 - u) * t.data[i * n + k] + u * t.data[j * n + k] } }
+    }
+    (turns, root, weights)
+}
+
+priv fn reel_end(a: ReelAnim) -> f32 {
+    let end: f32 = 0.0
+    for t in a.tracks { end = std.f32.max(end, t.times[t.times.len() - 1]) }
+    end
+}
+
+priv fn reel_find(r: Reel, name: str) -> u64 fails { Err } {
+    let have: Vec<str> = []
+    for i in 0..r.anims.len() { if r.anims[i].name == name { return i }; have.push(r.anims[i].name.clone()) }
+    fail Err { msg: "no clip $name; the file has ${if have.len() == 0 { "none" } else { std.text.join(have, ", ") }}" }
+}
+
+/// A clip with a key at every given moment.
+priv fn reel_anim(name: str, times: [f32], turns: [Vec<Quat>], root: [Vec3], weights: [Vec<f32>]) -> ReelAnim {
+    let out = ReelAnim { name: name.clone(), tracks: [] }
+    for b in 0..turns[0].len() {
+        let d: Vec<f32> = []
+        for row in turns { let q = row[b]; for x in [q.x, q.y, q.z, q.w] { d.push(x) } }
+        out.tracks.push(ReelTrack { bone: b, path: "rotation", step: false, times: times.to_vec(), data: d })
+    }
+    let p: Vec<f32> = []
+    for v in root { for x in [v.x, v.y, v.z] { p.push(x) } }
+    out.tracks.push(ReelTrack { bone: 0, path: "translation", step: false, times: times.to_vec(), data: p })
+    if weights[0].len() > 0 {
+        let w: Vec<f32> = []
+        for row in weights { for x in row { w.push(x) } }
+        out.tracks.push(ReelTrack { bone: 0, path: "weights", step: false, times: times.to_vec(), data: w })
+    }
+    out
+}
+
+priv fn reel_json(c: std.json.Cursor) -> str fails { Err } {
+    let b = std.json.Cursor.raw(c) catch { _ => fail Err { msg: "invalid glTF" } }
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail Err { msg: "invalid glTF" } }
+}
+
+// The first `n` elements of a JSON list as they were written.
+priv fn reel_first(c: std.json.Cursor, n: u64) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    let at = c
+    while out.len() < n {
+        let e = (std.json.Cursor.next_elem(mut at) catch { _ => fail Err { msg: "invalid glTF" } }) ?? break
+        out.push("    ${reel_json(e)?}")
+    }
+    out
+}
+
+/// Write the file with the clips it now has. Pictures come along when the folder is another one.
+priv fn reel_save(r: Reel, path: str) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let dir = std.path.parent_in(.Windows, path) catch { std.NotFound => "." }
+    let name = (std.path.file_name_in(.Windows, path) catch { std.NotFound => fail Err { msg: "no file name in $path" } })
+    if !name.ends_with(".gltf") { fail Err { msg: "expected a .gltf to write, not $path" } }
+    let bin_name = name.replace(".gltf", ".bin")
+    let bin = std.bytes.Bytes.with_capacity(r.bin.len())
+    bin.push_bytes(r.bin[0..r.keep_bin])
+    while bin.len() % 4 != 0 { bin.push_byte(0) }
+    let acc: Vec<str> = []
+    let views: Vec<str> = []
+    let moves: Vec<str> = []
+    for a in r.anims {
+        let samplers: Vec<str> = []
+        let channels: Vec<str> = []
+        let clocks: Vec<(u64, u64)> = []        // track, accessor: tracks with the same key times share them
+        for i in 0..a.tracks.len() {
+            let t = a.tracks[i]
+            let when = r.keep_acc + acc.len()
+            let known = false
+            for c in clocks { if a.tracks[c.0].times == t.times { when = c.1; known = true; break } }
+            if !known {
+                clocks.push((i, when))
+                let from = bin.len()
+                for x in t.times { push_f32_le(mut bin, x) }
+                acc.push("    { \"bufferView\": ${r.keep_view + views.len()}, \"componentType\": 5126, \"count\": ${t.times.len()}, \"type\": \"SCALAR\", \"min\": [${t.times[0]}], \"max\": [${t.times[t.times.len() - 1]}] }")
+                views.push("    { \"buffer\": 0, \"byteOffset\": $from, \"byteLength\": ${bin.len() - from} }")
+            }
+            let from = bin.len()
+            let wide: u64 = if t.path == "rotation" { 4 } else if t.path == "translation" { 3 } else { 1 }
+            for k in 0..(t.data.len() / wide) {
+                if wide == 1 { push_f32_le(mut bin, t.data[k]); continue }
+                push_f32_le(mut bin, t.data[k * wide])
+                push_f32_le(mut bin, t.data[k * wide + 2])
+                push_f32_le(mut bin, -t.data[k * wide + 1])
+                if wide == 4 { push_f32_le(mut bin, t.data[k * wide + 3]) }
+            }
+            let out = r.keep_acc + acc.len()
+            acc.push("    { \"bufferView\": ${r.keep_view + views.len()}, \"componentType\": 5126, \"count\": ${t.data.len() / wide}, \"type\": \"${if wide == 4 { "VEC4" } else if wide == 3 { "VEC3" } else { "SCALAR" }}\" }")
+            views.push("    { \"buffer\": 0, \"byteOffset\": $from, \"byteLength\": ${bin.len() - from} }")
+            samplers.push("{ \"input\": $when, \"output\": $out${if t.step { ", \"interpolation\": \"STEP\"" } else { "" }} }")
+            channels.push("{ \"sampler\": $i, \"target\": { \"node\": ${if t.path == "weights" { r.face } else { r.nodes[t.bone] }}, \"path\": \"${t.path}\" } }")
+        }
+        moves.push("{ \"name\": ${std.json.encode(a.name)}, \"samplers\": [${std.text.join(samplers, ", ")}], \"channels\": [${std.text.join(channels, ", ")}] }")
+    }
+    let parts: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(r.raw).view_of())
+    let pics: Vec<str> = []
+    while true {
+        let f = (std.json.Cursor.next_field(mut c) catch { _ => fail Err { msg: "invalid glTF" } }) ?? break
+        let key = std.json.Field.key_str(f) catch { _ => fail Err { msg: "invalid glTF" } }
+        if key == "animations" { continue }
+        let body = if key == "accessors" || key == "bufferViews" {
+            let list = reel_first(f.value, if key == "accessors" { r.keep_acc } else { r.keep_view })?
+            for s in (if key == "accessors" { acc.clone() } else { views.clone() }) { list.push(s.clone()) }
+            "[\n${std.text.join(list, ",\n")}\n  ]"
+        } else if key == "buffers" { "[{ \"uri\": ${std.json.encode(bin_name)}, \"byteLength\": ${bin.len()} }]" } else { reel_json(f.value)? }
+        if key == "images" {
+            let l = std.json.Value.parse(body) catch { _ => fail Err { msg: "invalid glTF" } }
+            for i in 0..l.len() { if l.at_view(i) is .Some(p) { pics.push(check_field(p, "uri")) } }
+        }
+        parts.push("  \"$key\": $body")
+    }
+    if moves.len() > 0 { parts.push("  \"animations\": [\n${std.text.join(moves, ",\n")}\n  ]") }
+    std.sys.Fs.make_dir_all(dir)?
+    for p in pics {
+        if p == "" || p.starts_with("data:") || p.contains("..") || p.contains(":") { continue }
+        let to = std.path.join(dir, p)
+        if std.sys.Fs.exists(to)? || !std.sys.Fs.exists(std.path.join(r.dir, p))? { continue }
+        std.sys.Fs.make_dir_all(std.path.parent_in(.Windows, to) catch { std.NotFound => "." })?
+        std.sys.Fs.write(to, std.sys.Fs.read(std.path.join(r.dir, p))?)?
+    }
+    std.sys.Fs.write(std.path.join(dir, bin_name), std.bytes.Bytes.into_vec(move bin))?
+    std.sys.write_text(path, "{\n${std.text.join(parts, ",\n")}\n}\n")?
+}
+
+// A small person-like rig with a skinned box round every bone, one shape and two clips, as a file.
+priv fn reel_sample(path: str, clips: [Clip]) needs { std.sys.Fs } fails { Err, std.sys.IoError } {
+    let rig = perform_rig()?
+    let m = empty_mesh()
+    rig.held = []
+    for b in 0..rig.bones.len() {
+        let p = rig.bones[b].rest
+        for k in 0..4 {
+            m.pos.push(v_add(p, v3(if k == 1 { 0.06 } else { -0.03 }, if k == 2 { 0.06 } else { -0.03 }, if k == 3 { 0.06 } else { -0.03 })))
+            m.nrm.push(v3(0.0, 0.0, 1.0))
+            m.uv.push((0.0, 0.0))
+            rig.held.push(held_by(b, 1.0, 0, 0.0))
+        }
+        let i = (b * 4).to_u32()
+        for t in [(0u32, 2u32, 1u32), (0, 1, 3), (0, 3, 2), (1, 2, 3)] { m.tris.push(Tri { a: i + t.0, b: i + t.1, c: i + t.2, mat: 0 }) }
+    }
+    let mats: Vec<GltfMaterial> = [GltfMaterial { name: "skin", r: 0.8, g: 0.6, b: 0.5, rough: 0.5, color: "", normal: "", metal: false, cut: false }]
+    let shapes: Vec<Morph> = []
+    for s in ["jawOpen", "eyeBlinkLeft", "eyeBlinkRight", "eyeLookInLeft", "eyeLookOutLeft", "eyeLookUpLeft", "eyeLookDownLeft", "eyeLookInRight", "eyeLookOutRight", "eyeLookUpRight", "eyeLookDownRight"] {
+        shapes.push(Morph { name: s.clone(), at: [(BONE_HEAD * 4).to_u32()], by: [v3(0.0, 0.0, -0.01)] })
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { std.NotFound => "." })?
+    let bin = path.replace(".gltf", ".bin")
+    write_gltf_with(path, std.path.file_name(bin) catch { std.NotFound => "a.bin" }, bin, "sample", mats, m, rig, shapes, clips)?
+}
+
+test "reel: a file goes through unchanged and keeps its clips" {
+    provide { std.sys.Host } {
+        let clip = capture_clip(walk_bvh(3.0, 0.0, 0.0), perform_rig()?, 0.01)?
+        clip.name = "Walk"
+        reel_sample("test_run/reel/a.gltf", [clip])?
+        let r = reel_open("test_run/reel/a.gltf")?
+        assert r.keep_bin < r.bin.len() && r.anims.len() == 1 && r.shapes.len() == 11
+        reel_save(r, "test_run/reel/b.gltf")?
+        validate_export("test_run/reel/b.gltf")?
+        let size = std.sys.Fs.read("test_run/reel/b.bin")?.len()
+        assert size == std.sys.Fs.read("test_run/reel/a.bin")?.len()
+        for t in [0.0f32, 0.313, 1.2] {
+            let a = motion_pose("test_run/reel/a.gltf", "Walk", t, 1.0)?.0
+            let b = motion_pose("test_run/reel/b.gltf", "Walk", t, 1.0)?.0
+            let p = reel_pose(r, r.anims[0], t)
+            let (at, world) = ik_stand(r.rig, p.0, p.1)
+            for i in 0..a.pos.len() {
+                assert v_len(v_sub(a.pos[i], b.pos[i])) < 0.000001
+                // and the pose worked out here is the one `motion` shows
+                let j = i / 4
+                let corner = v3(if i % 4 == 1 { 0.06 } else { -0.03 }, if i % 4 == 2 { 0.06 } else { -0.03 }, if i % 4 == 3 { 0.06 } else { -0.03 })
+                assert v_len(v_sub(a.pos[i], v_add(at[j], q_turned(world[j], corner)))) < 0.00003
+            }
+        }
+    }
+}
