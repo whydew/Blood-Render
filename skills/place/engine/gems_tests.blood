@@ -144,19 +144,24 @@ test "a brilliant seen from above shows its cut: eight dark arrows, light betwee
     }
 }
 priv fn spot(turn: f32, r: f32) -> u64 { (50.0 - r * deg(turn).sin()).to_u64() * 100 + (50.0 + r * deg(turn).cos()).to_u64() }
-test "a diamond has fire: under one small lamp some of its light is coloured" {
+test "a diamond has fire: the edge of a dark card seen through it is red or blue" {
     provide { std.tasks.PoolTasks } {
         let w = new_world()
         let g = plain_surface()
         g.glass = 2.42
         let s = new_solid()
-        s.join(brilliant(0.01, 0.01, 0), Put { turn: v3(80.0, 8.0, 0.0) })
+        s.join(brilliant(0.008, 0.008, 0), Put { turn: v3(80.0, 8.0, 0.0) })
         w.have(s, g)
-        w.lamps.push(Lamp { at: v3(0.1, -0.5, 0.3), u: v3(0.03, 0.006, 0.0), v: v3(0.0, -0.015, -0.026), power: v3(10.0, 10.0, 10.0), seen: false, shine: true })
+        let black = plain_surface()
+        black.color = v3(0.0, 0.0, 0.0)
+        w.have(block(v3(-0.055, -0.207, -0.055), v3(0.055, -0.205, 0.055), 0.0, 0, 0), black)
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.back = v3(1.0, 1.0, 1.0)
         w.ready()
-        let c = Lens { at: v3(0.0, -0.2, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 400.0, cx: 20.0, cy: 20.0, w: 40.0, h: 40.0, open: 0.0, focus: 1.0 }
+        let c = Lens { at: v3(0.0, -0.2, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 400.0, cx: 15.0, cy: 15.0, w: 30.0, h: 30.0, open: 0.0, focus: 1.0 }
+        // without fire red and blue differ by noise alone, at most about 0.2
         let apart: f32 = 0.0
-        for q in shoot(w, c, 40, [0.0, 0.0, 1.0, 1.0], 400, 4, 100.0, 0.0).light { apart = most(apart, (q.x - q.z).abs()) }
-        assert apart > 0.5
+        for q in shoot(w, c, 30, [0.0, 0.0, 1.0, 1.0], 1500, 4, 100.0, 0.0).light { apart = most(apart, (q.x - q.z).abs()) }
+        assert apart > 0.4
     }
 }
