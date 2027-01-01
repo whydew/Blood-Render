@@ -32,7 +32,7 @@ Met a new fault while building a place? Add a row: what you see, the cause, what
    ./place.exe points scene.txt hall points.txt now=round3.png light=0.70 column_marble=0.92
    # 1 floor_front .. now 233,233,234 .. expect 221,221,222, still off -3,-3,-2
    ```
-   Round 3 went in on guesses and came out far too bright. Run afterwards on that picture, the command gives x 0.72 in 9 seconds; the crew settled on 0.70. Two later rounds were forecast from the picture before each and held against what Unreal drew, at all 18 points: where only paint changed, off by 0.5 of 255 on average and 3 at most. Where a lamp changed too, red and green were off by 0.8 on average and 5 at most, blue by 4.8 and 12: a changed lamp is not in the forecast unless you put it in `light=`, and that counts for every point. A forecast is not yet a match: it also says what will stay off.
+   Round 3 went in on guesses and came out far too bright. Run afterwards on that picture, the command gives x 0.72 in 9 seconds; the crew settled on 0.70. Two later rounds were forecast from the picture before each and held against what Unreal drew, at all 18 points: where only paint changed, off by 0.5 of 255 on average and 3 at most. Where a lamp changed too, red and green were off by 0.8 on average and 5 at most, blue by 4.8 and 12: a changed lamp is not in the forecast unless you put it in `light=`, and that counts for every point. A paint factor is forecast as if all light from the stuff went through its colour: shine and sheen do not, so a blue cloth with sheen came out 8 darker than forecast. Glossy or dark stuff needs a second look. A forecast is not yet a match: it also says what will stay off.
 
 ## Light and colour
 
