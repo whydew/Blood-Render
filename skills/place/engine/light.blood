@@ -308,7 +308,9 @@ priv fn shares(s: Spot, nv: f32) -> Shares {
     let sp = lum + (1.0 - lum) * fifth(nv) * (1.0 - s.rough * 0.8)
     let co = s.s.coat * (0.04 + 0.96 * fifth(nv))
     let df = (s.base.x + s.base.y + s.base.z) / 3.0 * (1.0 - s.s.metal) + s.s.sheen * 0.2
-    let a = Shares { coat: co, spec: most(sp, 0.05), diff: df * (1.0 - s.s.through), back: df * s.s.through }
+    // a stuff that mirrors nothing sends no look that way: it would bring home less than its place
+    let mirrors = s.s.spec > 0.0 || s.s.metal > 0.0
+    let a = Shares { coat: co, spec: if mirrors { most(sp, 0.05) } else { 0.0 }, diff: df * (1.0 - s.s.through), back: df * s.s.through }
     let sum = 1.0 / most(1e-6, a.coat + a.spec + a.diff + a.back)
     Shares { coat: a.coat * sum, spec: a.spec * sum, diff: a.diff * sum, back: a.back * sum }
 }
@@ -570,7 +572,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
         // glass takes plain chance: light may come through several times before it counts as another place
         let even = if kind is .clear(_, _) { EVEN_DEEP } else { deep }
         let off = add(s.p, scale(s.flat, 2e-5 + way * 2e-6))
-        // the way to a lamp (0, 1) and the next way (2, 3); the sun (0, 1), which lamp (2) and which shine (3)
+        // the way to a lamp (0, 1) and the next way (2, 3); the sun or the sky's map, never both (0, 1), which lamp (2) and which shine (3)
         let ways = even_group(dice.look, 1 + deep.to_u32() * 2, dice.seed)
         let picks = even_group(dice.look, 2 + deep.to_u32() * 2, dice.seed)
         if w.day.sun.z > 0.0 && w.day.beam.x > 0.0 {
@@ -601,7 +603,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
                     let clear = passes(w, start, dir, t - 1e-3, s.id)
                     if clear.x + clear.y + clear.z > 0.0 {
                         let pq = lamp_odds(w, i, dir, t)
-                        let share = pq * pq / (pq * pq + f.2 * f.2)
+                        let share = if deep >= bounces { 1.0 } else { pq * pq / (pq * pq + f.2 * f.2) }
                         let got = times(times(left, both), times(clear, scale(l.power, share / pq)))
                         sum = add(sum, if lens { got } else { cap(got, most_one) })
                     }
@@ -609,7 +611,7 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             }
         }
         if w.around.w > 0 && w.around.rows[w.around.h] > 0.0 {
-            let dir = around_dir(w.around, roll(mut dice), roll(mut dice))
+            let dir = around_dir(w.around, spread_roll(mut dice, picks, even, 0), spread_roll(mut dice, picks, even, 1))
             let f = lit_as(w, kind, s, sh, v, dir)
             if f.2 > 0.0 {
                 let sky = outside(w.around, dir)
@@ -643,8 +645,9 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             if through { within = if s.front && w.opens[s.s.open.to_u64()].clear_depth > 0.0 { s.s.open } else { NO } }
         } else { deep += 1 }
         wide = most(wide, if mirrored { s.rough * s.rough * 0.3 } else { 0.05 })
-        if deep > 2 {
-            let k = least(0.95, most(left.x, most(left.y, left.z)))
+        // the root of what is left: by all of it the few that go on weigh so much that they are the grain
+        if deep > 3 {
+            let k = least(0.95, most(left.x, most(left.y, left.z)).sqrt())
             if roll(mut dice) >= k { break }
             left = scale(left, 1.0 / k)
         }
