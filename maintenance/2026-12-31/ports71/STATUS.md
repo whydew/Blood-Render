@@ -6,11 +6,11 @@ Branch t3/port-71-repos, stacked on t3/find-renderer-repos-additions (PR #21). T
 |---|---|---|---|
 | 1 | meshes | pmp-library, SDFGen, PoissonRecon, OpenSubdiv, hhoppe, delaunator, CDT | running |
 | 1 | props | three-bvh-csg, Deform, voronoi, OpenFracture, three-pinata, sdfx | running |
-| 1 | outdoors | Hydraulic-Erosion, terrain-erosion-3-ways, SimpleHydrology, Grass, SeedThree, both skies, Water, FFT-Ocean, FastNoise2 | running |
+| 1 | outdoors | Hydraulic-Erosion, terrain-erosion-3-ways, SimpleHydrology, Grass, SeedThree, both skies, Water, FFT-Ocean, FastNoise2 | merged (9e1ac90): 65/65 Place tests in its checkout, 4 done, 6 partial |
 | 1 | animation | momentum, pymotion, TheComet/ik, fullik, acl, GenoView, uLipSync, kalidokit, three-vrm, TalkingHead | running |
 | 1 | rendering | openpbr-bsdf, stochastic-generation, ToneMapping, three-mesh-bvh, bvh, separable-sss, ltc_code, BlueNoise, tungsten, openpgl | running |
 | 2 | flow (after meshes) | instant-meshes, QuadriFlow, autoremesher, geometry-central | waiting |
 | 2 | animals (after meshes) | sdf, dust3d, Surface-Heat-Diffuse-Skinning, Shell-Texturing, TressFX, cyCodeBase | waiting |
 | 2 | materials (after rendering) | MaterialX, texture-synthesis, procedural-tileable-shaders, webgl-noise, rgb2spec | waiting |
 | 2 | buildings (after props) | straight-skeleton, WaveFunctionCollapse, DeBroglie, MarkovJunior, procthor, building_tools, streets-gl, Elements | waiting |
-| 2 | cloth (any time) | Gaia, ipc-toolkit, freesewing, avbd-demo3d, box3d | waiting |
+| 2 | cloth (any time) | Gaia, ipc-toolkit, freesewing, avbd-demo3d, box3d | running |
