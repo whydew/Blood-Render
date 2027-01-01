@@ -30,6 +30,27 @@ blood build blood_render.cli.main -o blood_render.exe
 
 `blood test` runs the tests inside the modules. `validate`, `measure` and the checks printed by `carry` test the characters themselves. `blood_render.exe help` lists every command and option.
 
+## Use it from an AI client
+
+`blood_render.exe mcp` is a Model Context Protocol server on standard input and output. Build both programs, then register it, here for Claude Code:
+
+```powershell
+claude mcp add blood-render -- C:\full\path\blood_render\blood_render.exe mcp
+```
+
+Other clients take JSON: `{"mcpServers": {"blood-render": {"command": "C:\\full\\path\\blood_render\\blood_render.exe", "args": ["mcp"]}}}`.
+
+| Tool | What it does |
+|---|---|
+| `commands` | Every command, option and project field of `blood_render`, or the help of `place` |
+| `run` | Runs one command and returns what it printed, its exit code and the pictures named in `show` |
+
+- It finds `skills/place/place.exe` of this repository. `BLOOD_PLACE` names another one.
+- One command runs at a time and the client waits for it. Raise the client's time limit for path-traced pictures.
+- Pictures over 3.7 MB are not sent: write them smaller.
+- Commands write and overwrite the files they are told to, so only connect an agent you trust.
+- Scene and patch files must already be on disk. The server has no tool to write them.
+
 ## Live review on Windows
 
 Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the small desktop host with the Windows .NET Framework compiler. It shows its page in Microsoft Edge WebView2, which Windows 11 includes. The window follows the Windows light or dark setting. Set `BLOOD_REVIEW=0` for unattended builds.
@@ -470,6 +491,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | Place `solids.blood`, `solids_collision.blood` | Convex booleans and axis-aligned collision boxes |
 | Place `camera.blood`, `stage.blood` | Two-point perspective and static scene assembly |
 | `agent.blood` | `schema` and `apply` |
+| `mcp.blood` | `mcp`: the server for AI clients |
 | `kit.blood` | Reads `humans/<who>.py`, preset names, `humans/settings.json` |
 | `scene.blood` | The project file, presets, colours, landmarks, manifest |
 | `mesh.blood` | The mannequin, landmark deformation, `.obj` in and out |
