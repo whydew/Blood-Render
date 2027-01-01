@@ -1,0 +1,732 @@
+namespace blood_render
+
+// Distances along a surface, and directions that run smoothly over it: the lay of a coat, the edges of quads.
+//
+// Ported from geometry-central, github.com/nmwsharp/geometry-central at d30963c (src/surface/heat_method_distance.cpp,
+// vector_heat_method.cpp, direction_fields.cpp, intrinsic_geometry_interface.cpp, extrinsic_geometry_interface.cpp),
+// MIT licence, Copyright (c) 2017-2019 Nicholas Sharp and the geometry-central contributors. The methods are those of
+// Crane et al. 2013 (heat method), Sharp et al. 2019 (vector heat method) and Knoeppel et al. 2013 (optimal directions).
+// Changed: no matrix is factorised. The short heat step is swept outwards from its source, which keeps the tiny values far
+// away right to the last digit, where conjugate gradients would lose them; the rest uses conjugate gradients. Guides have a
+// weight of their own at every point. Left out: intrinsic triangulations, the logarithmic map, directions per triangle.
+//
+// Lay a coat:
+//     let c = coat_field(m.pos, m.tris, nose, [])      // any mesh, overlapping parts too; hair runs away from `nose`
+//     let way = coat_at(c, root, normal)              // for every hair: unit length, along the skin
+
+// ---- Directions at points ----
+
+/// Flat coordinates round every point. A direction at point i is an angle: 0 is `x[i]`, a quarter turn is `y[i]`.
+pub struct Tangents {
+    pub x: Vec<Vec3>
+    pub y: Vec<Vec3>
+    pub n: Vec<Vec3>
+    pub ang: Vec<f64>       // per half-edge, the angle at which it leaves its start
+    pub turn: Vec<f64>      // per half-edge: add this to an angle at its start to get the same direction at its end
+}
+
+/// The angles round each point are stretched to a full turn, so that curved surfaces lie flat. On a border they stay as
+/// they are, and a corner of a sheet stays a corner.
+pub fn tangents_of(t: Topo) -> Tangents {
+    let np = t.pos.len()
+    let g = Tangents { x: Vec.filled(np, v3(1.0, 0.0, 0.0)), y: Vec.filled(np, v3(0.0, 1.0, 0.0)), n: topo_normals(t), ang: Vec.filled(t.v.len(), 0.0), turn: Vec.filled(t.v.len(), 0.0) }
+    let ring: Vec<u32> = []
+    let last: Vec<f64> = Vec.filled(np, 0.0)     // on a border, the angle of the last edge
+    for p in 0..np {
+        let open = topo_ring(t, p.to_u32(), mut ring)
+        if ring.len() == 0 { continue }
+        let sum: f64 = 0.0
+        for h in ring {
+            g.ang[h.to_u64()] = sum
+            sum += flow_corner(t, h)
+        }
+        let stretch = if open { 1.0 } else { 2.0 * PI64 / std.f64.max(sum, 1e-9) }
+        last[p] = sum
+        // the 3D direction of angle 0 that fits all edges best
+        let n = g.n[p]
+        let side = v_norm(v_cross(if n.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(0.0, 1.0, 0.0) }, n))
+        let up = v_cross(n, side)
+        let c: f64 = 0.0
+        let s: f64 = 0.0
+        for h in ring {
+            g.ang[h.to_u64()] *= stretch
+            let e = flow_unit(v_sub(t.pos[topo_to(t, h).to_u64()], t.pos[p]))
+            let a = v_dot(e, up).to_f64().atan2(v_dot(e, side).to_f64()) - g.ang[h.to_u64()]
+            c += a.cos()
+            s += a.sin()
+        }
+        let l = std.f64.max((c * c + s * s).sqrt(), 1e-12)
+        g.x[p] = v_norm(v_add(v_scale(side, (c / l).to_f32()), v_scale(up, (s / l).to_f32())))
+        g.y[p] = v_cross(n, g.x[p])
+    }
+    for h in 0..t.v.len() {
+        if t.v[h] == NO_HALF { continue }
+        // on a border the edge back is the last one round its point
+        let back = if t.opp[h] == NO_HALF { last[topo_to(t, h.to_u32()).to_u64()] } else { g.ang[t.opp[h].to_u64()] }
+        g.turn[h] = flow_wrap(back + PI64 - g.ang[h])
+    }
+    g
+}
+
+const PI64: f64 = std.f64.PI
+
+/// An angle between -pi and pi.
+pub fn flow_wrap(a: f64) -> f64 { a - ((a + PI64) / (2.0 * PI64)).floor() * 2.0 * PI64 }
+
+/// Unit length, however short. `v_norm` takes the edges of a fine mesh for nothing.
+priv fn flow_unit(v: Vec3) -> Vec3 {
+    let l = std.f32.max(v.x.abs(), std.f32.max(v.y.abs(), v.z.abs()))
+    if l > 0.0 { v_norm(v_scale(v, 1.0 / l)) } else { v }
+}
+
+/// Angle of the triangle of `h` at the start of `h`.
+priv fn flow_corner(t: Topo, h: u32) -> f64 {
+    let p = t.pos[t.v[h.to_u64()].to_u64()]
+    let a = flow_unit(v_sub(t.pos[topo_to(t, h).to_u64()], p))
+    let b = flow_unit(v_sub(t.pos[t.v[topo_prev(h).to_u64()].to_u64()], p))
+    len64(v_cross(a, b)).atan2(dot64(a, b))
+}
+
+/// The direction in space of an angle at point `i`.
+pub fn way_of(g: Tangents, i: u64, a: f64) -> Vec3 { v_add(v_scale(g.x[i], a.cos().to_f32()), v_scale(g.y[i], a.sin().to_f32())) }
+
+/// The angle at point `i` of a direction in space.
+pub fn angle_of(g: Tangents, i: u64, v: Vec3) -> f64 { v_dot(v, g.y[i]).to_f64().atan2(v_dot(v, g.x[i]).to_f64()) }
+
+/// What joins neighbouring points when directions are compared: point i owns first[i] .. first[i + 1]; the value at `to`
+/// turned by (c, s) is the value carried over to i. With power 0 nothing turns; with power n a direction counts as equal
+/// to those a whole n-th of a turn away.
+struct Bonds { first: Vec<u32>, to: Vec<u32>, w: Vec<f64>, c: Vec<f64>, s: Vec<f64>, mass: Vec<f64> }
+
+priv fn bonds_of(t: Topo, g: Tangents, power: f64) -> Bonds {
+    let n = t.pos.len()
+    let first: Vec<u32> = Vec.filled(n + 1, 0)
+    let pairs: Vec<u32> = []
+    for i in 0..t.v.len() {
+        if t.v[i] == NO_HALF || (t.opp[i] != NO_HALF && t.opp[i].to_u64() < i) { continue }
+        pairs.push(i.to_u32())
+        first[t.v[i].to_u64() + 1] += 1
+        first[topo_to(t, i.to_u32()).to_u64() + 1] += 1
+    }
+    for i in 1..=n { first[i] += first[i - 1] }
+    let size = first[n].to_u64()
+    let b = Bonds { to: Vec.filled(size, 0), w: Vec.filled(size, 0.0), c: Vec.filled(size, 1.0), s: Vec.filled(size, 0.0), mass: cotan_weights(t).mass, first: first.clone() }
+    let most: f64 = 0.0
+    for h in pairs {
+        let o = t.opp[h.to_u64()]
+        // blunt corners would give less than nothing and make neighbours repel each other
+        let w = std.f64.max(flow_cotan(t, h) + (if o == NO_HALF { 0.0 } else { flow_cotan(t, o) }), 1e-3)
+        let turn = g.turn[h.to_u64()] * power
+        let p = t.v[h.to_u64()]
+        let q = topo_to(t, h)
+        for e in [(p, q, -turn), (q, p, turn)] {
+            let at = first[e.0.to_u64()].to_u64()
+            first[e.0.to_u64()] += 1
+            b.to[at] = e.1
+            b.w[at] = w
+            b.c[at] = e.2.cos()
+            b.s[at] = e.2.sin()
+        }
+        most = std.f64.max(most, b.mass[p.to_u64()])
+    }
+    for i in 0..n { b.mass[i] = std.f64.max(b.mass[i], most * 1e-6) }
+    b
+}
+
+/// Half the cotangent of the corner across from `h`. A needle would swamp everything else, so its three are scaled down
+/// together: held one by one, as `cotan_weights` does, they can pull the wrong way and a solve runs off.
+priv fn flow_cotan(t: Topo, h: u32) -> f64 {
+    let area = std.f64.max(len64(topo_area2(t, (h / 3).to_u64())), 1e-300)
+    let most: f64 = 0.0
+    let own: f64 = 0.0
+    for k in [h, topo_next(h), topo_prev(h)] {
+        let c = t.pos[t.v[topo_prev(k).to_u64()].to_u64()]
+        let x = 0.5 * dot64(v_sub(t.pos[t.v[k.to_u64()].to_u64()], c), v_sub(t.pos[topo_to(t, k).to_u64()], c)) / area
+        if k == h { own = x }
+        most = std.f64.max(most, x.abs())
+    }
+    if most > 50.0 { own * 50.0 / most } else { own }
+}
+
+/// One short step of heat from a few points: (mass + time * spread) u = b, for values of two numbers. Sweeps from the
+/// sources outwards, so that the share of error is the same everywhere, however small the values.
+priv fn heat_step(b: Bonds, from: [(u32, f64, f64)], long: f64) -> Vec<(f64, f64)> {
+    let n = b.mass.len()
+    let rhs: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u32> = []
+    for f in from {
+        let i = f.0.to_u64()
+        rhs[i] = (rhs[i].0 + f.1, rhs[i].1 + f.2)
+        if !seen[i] { seen[i] = true; order.push(f.0) }
+    }
+    let at: u64 = 0
+    let rings: u64 = 0
+    while at < order.len() {
+        let end = order.len()
+        while at < end {
+            let i = order[at].to_u64()
+            for q in b.first[i]..b.first[i + 1] { let j = b.to[q.to_u64()]; if !seen[j.to_u64()] { seen[j.to_u64()] = true; order.push(j) } }
+            at += 1
+        }
+        rings += 1
+    }
+    // values fall by about e for every edge; a longer time keeps them above the smallest number there is
+    let time = long * long * std.f64.max(1.0, (rings.to_f64() / 400.0) * (rings.to_f64() / 400.0))
+    let u: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    for _ in 0..(if time > long * long { 400u64 } else { 100u64 }) {
+        for o in order {
+            let i = o.to_u64()
+            let x = rhs[i].0
+            let y = rhs[i].1
+            let all = b.mass[i]
+            for k in b.first[i]..b.first[i + 1] {
+                let q = k.to_u64()
+                let v = u[b.to[q].to_u64()]
+                let w = b.w[q] * time
+                x += w * (b.c[q] * v.0 - b.s[q] * v.1)
+                y += w * (b.s[q] * v.0 + b.c[q] * v.1)
+                all += w
+            }
+            u[i] = (x / all, y / all)
+        }
+    }
+    u
+}
+
+priv fn mean_edge(t: Topo) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for h in 0..t.v.len() { if t.v[h] != NO_HALF { sum += even_length(t, h.to_u32()).to_f64(); n += 1.0 } }
+    sum / std.f64.max(n, 1.0)
+}
+
+// ---- Distance ----
+
+/// Distance along the surface from the nearest of some places, for every point; each place is first put on the surface.
+/// Infinite on parts without a place. The mesh may be open; long thin triangles cost accuracy, so make it even first.
+pub fn surface_distance(t: Topo, from: [Vec3]) -> Vec<f64> {
+    let near = flow_near(t)
+    let spots: Vec<Spot> = []
+    for p in from { for s in flow_spot(near, p) { spots.push(s) } }
+    surface_distance_at(t, spots)
+}
+
+/// Triangles that carry their own number as material.
+priv fn flow_near(t: Topo) -> Nearby {
+    let tris: Vec<Tri> = []
+    for f in 0..t.mat.len() { if !topo_gone(t, f) { tris.push(Tri { a: t.v[f * 3], b: t.v[f * 3 + 1], c: t.v[f * 3 + 2], mat: f.to_u32() }) } }
+    nearby(t.pos, tris, mean_edge(t).to_f32() * 1.5)
+}
+
+priv fn flow_spot(n: Nearby, p: Vec3) -> Vec<Spot> {
+    let hit = nearest_spot(n, p, 1e9)
+    if hit is .Some(s) { [s] } else { [] }
+}
+
+priv fn surface_distance_at(t: Topo, spots: [Spot]) -> Vec<f64> {
+    let n = t.pos.len()
+    let far: Vec<f64> = Vec.filled(n, std.f64.INFINITY)
+    if spots.len() == 0 { return far }
+    let heat: Vec<(u32, f64, f64)> = []
+    for s in spots { for e in [(s.tri.a, s.w.x), (s.tri.b, s.w.y), (s.tri.c, s.w.z)] { if e.1 > 1e-4 { heat.push((e.0, e.1.to_f64(), 0.0)) } } }
+    let flat = Tangents { x: [], y: [], n: [], ang: [], turn: Vec.filled(t.v.len(), 0.0) }
+    let u = heat_step(bonds_of(t, flat, 0.0), heat, mean_edge(t))
+    // the way the heat went, one unit long in every triangle, then the distance that rises that way
+    let part = topo_parts(t).0
+    let hot: Map<u32, bool> = Map.new<u32, bool>()
+    for s in spots { hot.insert(part[s.tri.mat.to_u64()], true) }
+    let b: Vec<f64> = Vec.filled(n, 0.0)
+    let free: Vec<bool> = Vec.filled(n, false)
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) || hot.get_view(part[f]) is .None { continue }
+        let way = flow_rise(t, f, { i => -u[i].0 })
+        for k in 0..3 {
+            let h = (f * 3 + k).to_u32()
+            let p = t.v[h.to_u64()].to_u64()
+            let q = topo_to(t, h).to_u64()
+            let rise = flow_cotan(t, h) * dot64(v_sub(t.pos[q], t.pos[p]), way)
+            b[p] -= rise
+            b[q] += rise
+            free[p] = true
+        }
+    }
+    let w: Vec<f64> = [if t.v[h] == NO_HALF { 0.0 } else { flow_cotan(t, h.to_u32()) } for h in 0..t.v.len()]
+    let scale: Vec<f64> = Vec.filled(n, 1e-9)
+    for h in 0..t.v.len() { if t.v[h] != NO_HALF { scale[t.v[h].to_u64()] += w[h]; scale[topo_to(t, h.to_u32()).to_u64()] += w[h] } }
+    for i in 0..n { scale[i] = std.f64.max(scale[i], 1e-9) }
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let _ = solve_even(b, scale, free, mut x, 5000, 1e-7, { p, mut out =>
+        for i in 0..n { out[i] = 0.0 }
+        for h in 0..t.v.len() {
+            if t.v[h] == NO_HALF { continue }
+            let i = t.v[h].to_u64()
+            let j = topo_to(t, h.to_u32()).to_u64()
+            let d = w[h] * (p[i] - p[j])
+            out[i] += d
+            out[j] -= d
+        }
+    })
+    // each part was solved up to a constant: what its own places say
+    let off: Map<u32, (f64, f64)> = Map.new<u32, (f64, f64)>()
+    for s in spots {
+        let name = part[s.tri.mat.to_u64()]
+        let sum = off.lookup(name) ?? (0.0, 0.0)
+        for e in [(s.tri.a, s.w.x), (s.tri.b, s.w.y), (s.tri.c, s.w.z)] {
+            let i = e.0.to_u64()
+            sum = (sum.0 + e.1.to_f64() * (x[i] - len64(v_sub(t.pos[i], s.p))), sum.1 + e.1.to_f64())
+        }
+        off.insert(name, sum)
+    }
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        let hit = off.lookup(part[f])
+        if hit is .Some(o) { for k in 0..3 { let i = t.v[f * 3 + k].to_u64(); far[i] = std.f64.max(x[i] - o.0 / o.1, 0.0) } }
+    }
+    far
+}
+
+/// The direction in triangle `f` in which a value at its points rises fastest, one unit long; nothing when it is level.
+priv fn flow_rise(t: Topo, f: u64, value: (u64) -> f64) -> Vec3 {
+    let i = [t.v[f * 3].to_u64(), t.v[f * 3 + 1].to_u64(), t.v[f * 3 + 2].to_u64()]
+    let v = [value(i[0]), value(i[1]), value(i[2])]
+    let most = std.f64.max((v[1] - v[0]).abs(), (v[2] - v[0]).abs())
+    if !(most > 0.0) { return v3(0.0, 0.0, 0.0) }
+    let n = flow_unit(topo_area2(t, f))
+    // the value at the first point counts as nothing
+    let a = v_cross(n, v_sub(t.pos[i[0]], t.pos[i[2]]))
+    let b = v_cross(n, v_sub(t.pos[i[1]], t.pos[i[0]]))
+    flow_unit(v_add(v_scale(a, ((v[1] - v[0]) / most).to_f32()), v_scale(b, ((v[2] - v[0]) / most).to_f32())))
+}
+
+// ---- Directions over a whole surface ----
+
+/// Carry directions from a few points to all others, each along the shortest way and turning as little as it can: parallel
+/// transport. Gives angles; where two ways meet the field may jump.
+pub fn carried_directions(t: Topo, g: Tangents, from: [(u32, Vec3)]) -> Vec<f64> {
+    let heat: Vec<(u32, f64, f64)> = []
+    for f in from { let a = angle_of(g, f.0.to_u64(), f.1); heat.push((f.0, a.cos(), a.sin())) }
+    [u.1.atan2(u.0) for u in heat_step(bonds_of(t, g, 1.0), heat, mean_edge(t))]
+}
+
+/// The smoothest directions that follow a guide. Directions that differ by an n-th of a turn (n = `power`) count as equal:
+/// 1 for hair, 2 for lines, 4 for the edges of quads. `want` is the guide at each point as `power` times its angle, and its
+/// length says how much it counts; (0, 0) is no guide. `over` is the length within which the guide is evened out. Points in
+/// `hold` keep their guide. A part with no guide at all gets its smoothest field. Gives `power` times the angle.
+pub fn smooth_directions(t: Topo, g: Tangents, power: u64, want: [(f64, f64)], hold: [bool], over: f64) -> Vec<f64> {
+    let n = t.pos.len()
+    let b = bonds_of(t, g, power.to_f64())
+    let x: Vec<f64> = Vec.filled(n * 2, 0.0)
+    let rhs: Vec<f64> = Vec.filled(n * 2, 0.0)
+    let pull: Vec<f64> = Vec.filled(n, 0.0)
+    let free: Vec<bool> = Vec.filled(n * 2, true)
+    let found = topo_parts(t)
+    let guided: Vec<bool> = Vec.filled(found.1, false)
+    let home: Vec<u32> = Vec.filled(n, NO_HALF)
+    for h in 0..t.v.len() { if t.v[h] != NO_HALF { home[t.v[h].to_u64()] = found.0[h / 3] } }
+    for i in 0..n {
+        let size = (want[i].0 * want[i].0 + want[i].1 * want[i].1).sqrt()
+        if home[i] == NO_HALF || size < 1e-9 { continue }
+        guided[home[i].to_u64()] = true
+        if hold[i] {
+            x[i * 2] = want[i].0 / size
+            x[i * 2 + 1] = want[i].1 / size
+            free[i * 2] = false
+            free[i * 2 + 1] = false
+            continue
+        }
+        pull[i] = b.mass[i] * size / (over * over)
+        rhs[i * 2] = b.mass[i] * want[i].0 / (over * over)
+        rhs[i * 2 + 1] = b.mass[i] * want[i].1 / (over * over)
+    }
+    let all: f64 = 0.0
+    for m in b.mass { all += m }
+    // without a guide: the field that differs least from its neighbours, found by solving again and again
+    let scale: Vec<f64> = Vec.filled(n * 2, 1.0)
+    for i in 0..n {
+        let sum = pull[i]
+        for q in b.first[i]..b.first[i + 1] { sum += b.w[q.to_u64()] }
+        if sum > 0.0 { scale[i * 2] = sum; scale[i * 2 + 1] = sum }
+    }
+    let _ = solve_even(rhs, scale, free, mut x, 3000, 1e-6, { p, mut out => bonds_apply(b, pull, p, mut out) })
+    let lost = false
+    for i in 0..n { if home[i] != NO_HALF && !guided[home[i].to_u64()] { lost = true } }
+    if lost {
+        let y: Vec<f64> = Vec.filled(n * 2, 0.0)
+        let seed: u64 = 1
+        for i in 0..(n * 2) { seed = seed * 48271 % 2147483647; y[i] = seed.to_f64() / 2147483647.0 - 0.5 }
+        let little: Vec<f64> = [m * 0.01 / all for m in b.mass]
+        let every: Vec<bool> = Vec.filled(n * 2, true)
+        for _ in 0..12 {
+            let size: Vec<f64> = Vec.filled(found.1, 0.0)
+            for i in 0..n { if home[i] != NO_HALF { size[home[i].to_u64()] += b.mass[i] * (y[i * 2] * y[i * 2] + y[i * 2 + 1] * y[i * 2 + 1]) } }
+            let r: Vec<f64> = Vec.filled(n * 2, 0.0)
+            for i in 0..n {
+                if home[i] == NO_HALF { continue }
+                let k = 1.0 / std.f64.max(size[home[i].to_u64()].sqrt(), 1e-300)
+                for d in 0..2 { y[i * 2 + d] *= k; r[i * 2 + d] = b.mass[i] * y[i * 2 + d] }
+            }
+            let _ = solve_even(r, scale, every, mut y, 2000, 1e-5, { p, mut out => bonds_apply(b, little, p, mut out) })
+        }
+        for i in 0..n { if home[i] != NO_HALF && !guided[home[i].to_u64()] { x[i * 2] = y[i * 2]; x[i * 2 + 1] = y[i * 2 + 1] } }
+    }
+    [x[i * 2 + 1].atan2(x[i * 2]) for i in 0..n]
+}
+
+priv fn bonds_apply(b: Bonds, pull: [f64], p: [f64], mut out: Vec<f64>) {
+    for i in 0..b.mass.len() {
+        let x = pull[i] * p[i * 2]
+        let y = pull[i] * p[i * 2 + 1]
+        for k in b.first[i]..b.first[i + 1] {
+            let q = k.to_u64()
+            let j = b.to[q].to_u64() * 2
+            x += b.w[q] * (p[i * 2] - b.c[q] * p[j] + b.s[q] * p[j + 1])
+            y += b.w[q] * (p[i * 2 + 1] - b.s[q] * p[j] - b.c[q] * p[j + 1])
+        }
+        out[i * 2] = x
+        out[i * 2 + 1] = y
+    }
+}
+
+/// How often the directions turn round within each triangle, in n-ths of a turn. Anything but 0 is a singular point; they
+/// sum to `power` times the euler number on a closed surface, so a closed ball must have some.
+pub fn direction_index(t: Topo, g: Tangents, power: u64, a: [f64]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.filled(t.mat.len(), 0)
+    for f in 0..t.mat.len() {
+        if topo_gone(t, f) { continue }
+        let bend: f64 = 0.0
+        let sum: f64 = 0.0
+        for k in 0..3 {
+            let h = f * 3 + k
+            bend += g.turn[h]
+            sum += flow_wrap(a[topo_to(t, h.to_u32()).to_u64()] - a[t.v[h].to_u64()] - g.turn[h] * power.to_f64())
+        }
+        out[f] = ((sum + flow_wrap(bend) * power.to_f64()) / (2.0 * PI64)).round().to_i32()
+    }
+    out
+}
+
+/// Which way the surface bends most at each point, as twice its angle, and as long as the bends along and across differ
+/// (1 over a length).
+pub fn bend_ways(t: Topo, g: Tangents) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.filled(t.pos.len(), (0.0, 0.0))
+    let mass = cotan_weights(t).mass
+    for h in 0..t.v.len() {
+        let o = t.opp[h]
+        if t.v[h] == NO_HALF || o == NO_HALF { continue }
+        let p = t.pos[t.v[h].to_u64()]
+        let e = v_sub(t.pos[topo_to(t, h.to_u32()).to_u64()], p)
+        let m = flow_unit(topo_area2(t, h / 3))
+        let n = flow_unit(topo_area2(t, (o / 3).to_u64()))
+        let fold = v_dot(v_cross(m, n), flow_unit(e)).to_f64().atan2(v_dot(m, n).to_f64())
+        let i = t.v[h].to_u64()
+        let k = -0.5 * fold * len64(e) / std.f64.max(mass[i] * 3.0, 1e-300)
+        out[i] = (out[i].0 + k * (2.0 * g.ang[h]).cos(), out[i].1 + k * (2.0 * g.ang[h]).sin())
+    }
+    out
+}
+
+// ---- The lay of a coat ----
+
+/// Which way hair lies, everywhere on a body.
+pub struct CoatField {
+    pub skin: Topo          // the surface the directions belong to
+    pub way: Vec<Vec3>      // one a point, unit length
+    near: Nearby
+}
+
+/// Lay a coat over any mesh in any unit: hair runs along the skin away from `nose`, over the neck and back and down the legs
+/// to the paws and the tail, smoothly. It can only jump at single points, as real coats do (a whorl; `direction_index` with
+/// power 1 finds them). `strokes` are places and directions in space to comb by hand, and win over the rest near them.
+/// Parts that overlap are fused into one skin first, so build the body without its fur. The mesh must be closed, or in one
+/// piece (a scalp).
+pub fn coat_field(pos: [Vec3], tris: [Tri], nose: Vec3, strokes: [(Vec3, Vec3)]) -> CoatField {
+    let t = coat_skin(pos, tris)
+    let near = flow_near(t)
+    let n = t.pos.len()
+    if t.mat.len() == 0 { return CoatField { skin: t, way: [], near } }
+    // every part starts where it is nearest to the nose
+    let part = topo_parts(t)
+    let start: Vec<(f32, u32)> = Vec.filled(part.1, (std.f32.INFINITY, 0))
+    for h in 0..t.v.len() {
+        let d = v_len(v_sub(t.pos[t.v[h].to_u64()], nose))
+        let k = part.0[h / 3].to_u64()
+        if d < start[k].0 { start[k] = (d, t.v[h]) }
+    }
+    let far = surface_distance(t, [t.pos[s.1.to_u64()] for s in start])
+    let g = tangents_of(t)
+    let sum: Vec<Vec3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let mass: Vec<f32> = Vec.filled(n, 0.0)
+    for f in 0..t.mat.len() {
+        let way = flow_rise(t, f, { i => far[i] })
+        let area = v_len(topo_area2(t, f))
+        for k in 0..3 { let i = t.v[f * 3 + k].to_u64(); sum[i] = v_add(sum[i], v_scale(way, area)); mass[i] += area }
+    }
+    let want: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    for i in 0..n {
+        // where ways from both sides meet they cancel, and the smooth field decides
+        let k = 1.0 / std.f32.max(mass[i], 1e-30)
+        want[i] = (v_dot(sum[i], g.x[i]).to_f64() * k.to_f64(), v_dot(sum[i], g.y[i]).to_f64() * k.to_f64())
+    }
+    // ways that meet along a seam, as on the nape, are blended over a few points to both sides
+    for _ in 0..10 {
+        let next = want.clone()
+        let all: Vec<f64> = Vec.filled(n, 1.0)
+        for h in 0..t.v.len() {
+            let i = t.v[h].to_u64()
+            let j = topo_to(t, h.to_u32()).to_u64()
+            let c = g.turn[h].cos()
+            let s = g.turn[h].sin()
+            next[j] = (next[j].0 + c * want[i].0 - s * want[i].1, next[j].1 + s * want[i].0 + c * want[i].1)
+            all[j] += 1.0
+        }
+        for i in 0..n { want[i] = (next[i].0 / all[i], next[i].1 / all[i]) }
+    }
+    let box = topo_bounds(t)
+    let size = v_len(v_sub(box.1, box.0)).to_f64()
+    let hold: Vec<bool> = Vec.filled(n, false)
+    for s in strokes {
+        for at in flow_spot(near, s.0) {
+            let i = (if at.w.x >= at.w.y && at.w.x >= at.w.z { at.tri.a } else if at.w.y >= at.w.z { at.tri.b } else { at.tri.c }).to_u64()
+            let a = angle_of(g, i, s.1)
+            want[i] = (a.cos(), a.sin())
+            hold[i] = true
+        }
+    }
+    let a = smooth_directions(t, g, 1, want, hold, size * 0.03)
+    // Opposing guides can cancel along a seam. Relax angles directly after
+    // normalizing, so the turn spreads across neighbours even there.
+    let delta: Vec<f64> = Vec.filled(n, 0.0)
+    let count: Vec<f64> = Vec.filled(n, 0.0)
+    for _ in 0..48 {
+        for h in 0..t.v.len() {
+            let i = t.v[h].to_u64()
+            let j = topo_to(t, h.to_u32()).to_u64()
+            let turn = flow_wrap(a[j] - a[i] - g.turn[h])
+            let weight = 0.05 + turn * turn
+            delta[i] += weight * turn
+            count[i] += weight
+        }
+        for i in 0..n {
+            if !hold[i] && count[i] > 0.0 { a[i] += 0.32 * delta[i] / count[i] }
+            count[i] = 0.0
+            delta[i] = 0.0
+        }
+    }
+    CoatField { way: [way_of(g, i, a[i]) for i in 0..n], skin: t, near }
+}
+
+/// The way a hair lies that grows at `p` where the skin faces `normal`: unit length, at right angles to `normal`.
+pub fn coat_at(c: CoatField, p: Vec3, normal: Vec3) -> Vec3 {
+    let n = v_norm(normal)
+    let b = topo_bounds(c.skin)
+    let size = v_len(v_sub(b.1, b.0))
+    let hit = nearest_facing(c.near, p, size * 0.05, n, 0.2) ?? (nearest_spot(c.near, p, 1e9) ?? { return n_side(n) })
+    let e = [(hit.tri.a, hit.w.x), (hit.tri.b, hit.w.y), (hit.tri.c, hit.w.z)]
+    let sum = v3(0.0, 0.0, 0.0)
+    let best = 0u64
+    for k in 0..3 {
+        sum = v_add(sum, v_scale(c.way[e[k].0.to_u64()], e[k].1))
+        if e[k].1 > e[best].1 { best = k }
+    }
+    // in the middle of a whorl the three cancel: take the nearest
+    if v_len(sum) < 0.2 { sum = c.way[e[best].0.to_u64()] }
+    let flat = v_sub(sum, v_scale(n, v_dot(sum, n)))
+    if v_len(flat) > 1e-4 { v_norm(flat) } else { n_side(n) }
+}
+
+priv fn n_side(n: Vec3) -> Vec3 { v_norm(v_cross(n, if n.x.abs() < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) })) }
+
+/// One even skin for directions: coarse, as they change slowly.
+priv fn coat_skin(pos: [Vec3], tris: [Tri]) -> Topo {
+    let t = topo_of(pos, tris)
+    let all = topo_bounds(t)
+    let w = weld_points(pos, tris, v_len(v_sub(all.1, all.0)) * 1e-6)
+    t = topo_of(w.0, w.1)
+    topo_pack(mut t)
+    if t.mat.len() == 0 { return t }
+    let b = topo_bounds(t)
+    let size = v_sub(b.1, b.0)
+    let step = std.f32.max(size.x, std.f32.max(size.y, size.z)) / 90.0
+    if topo_parts(t).1 > 1 { t = field_surface(mesh_field(t.pos, topo_tris(t), step, step * 2.0), 0.0) }
+    t = remesh_even(t, step, 180.0)
+    // a bubble in the fused skin may be left as a few triangles on top of each other
+    let part = topo_parts(t)
+    let count: Vec<u64> = Vec.filled(part.1, 0)
+    for f in 0..t.mat.len() { count[part.0[f].to_u64()] += 1 }
+    let tris_left = topo_tris(t)
+    topo_of(t.pos, [tris_left[f] for f in 0..t.mat.len() if count[part.0[f].to_u64()] >= 8 || part.1 == 1])
+}
+
+/// A surface striped by distance: twenty bands to the furthest point, and the distance in metres as first picture
+/// coordinate. What was not reached is grey and has -1.
+pub fn distance_poly(t: Topo, d: [f64], most: f64) -> PolyMesh {
+    let m = topo_poly(t.clone(), ["rgb_236_226_204", "rgb_176_58_46", "rgb_128_128_128"])
+    for f in 0..t.mat.len() {
+        let mean: f64 = 0.0
+        for k in 0..3 { let x = d[t.v[f * 3 + k].to_u64()]; mean += x / 3.0; m.uv.push((if x < std.f64.INFINITY { x.to_f32() } else { -1.0 }, 0.0)) }
+        m.mat[f] = if mean < std.f64.INFINITY { (mean / std.f64.max(most, 1e-9) * 20.0).to_u32() % 2 } else { 2 }
+    }
+    m
+}
+
+/// The skin of a coat with `n` hairs on it, one long triangle each, spread evenly and lying close.
+pub fn coat_poly(c: CoatField, n: u64, long: f32) -> PolyMesh {
+    let t = c.skin
+    let m = topo_poly(t.clone(), ["rgb_120_60_30", "rgb_224_150_84"])
+    for f in 0..m.mat.len() { m.mat[f] = 0 }
+    let sums: Vec<f32> = []
+    let total: f32 = 0.0
+    for f in 0..t.mat.len() { total += v_len(topo_area2(t, f)); sums.push(total) }
+    let f: u64 = 0
+    for i in 0..n {
+        let want = total * (i.to_f32() + 0.5) / n.to_f32()
+        while f + 1 < sums.len() && sums[f] < want { f += 1 }
+        let a = t.pos[t.v[f * 3].to_u64()]
+        let b = v_sub(t.pos[t.v[f * 3 + 1].to_u64()], a)
+        let e = v_sub(t.pos[t.v[f * 3 + 2].to_u64()], a)
+        let u = (((i * 7919 + 587) % 10007).to_f32() / 10007.0).sqrt()
+        let v = ((i * 5333 + 209) % 9973).to_f32() / 9973.0
+        let root = v_add(a, v_add(v_scale(b, u * (1.0 - v)), v_scale(e, u * v)))
+        let normal = flow_unit(topo_area2(t, f))
+        let way = coat_at(c, root, normal)
+        let side = v_scale(v_cross(normal, way), long * 0.06)
+        let base = v_add(root, v_scale(normal, long * 0.02))
+        let at = m.pos.len().to_u32()
+        m.pos.push(v_add(base, side))
+        m.pos.push(v_sub(base, side))
+        m.pos.push(v_add(base, v_scale(v_add(way, v_scale(normal, 0.2)), long)))
+        for k in 0..3u32 { m.v.push(at + k) }
+        m.first.push(m.v.len().to_u32())
+        m.mat.push(1)
+    }
+    m
+}
+
+// ---- Tests ----
+
+/// The furthest neighbouring directions are apart, in degrees, leaving out edges within `rings` edges of a singular point.
+/// Also how many singular points there are, and what they sum to.
+priv fn flow_jump(t: Topo, g: Tangents, power: u64, a: [f64], rings: u64) -> (f64, u64, i32) {
+    let index = direction_index(t, g, power, a)
+    let close: Vec<bool> = Vec.filled(t.pos.len(), false)
+    let count: u64 = 0
+    let sum: i32 = 0
+    for f in 0..index.len() { if index[f] != 0 { count += 1; sum += index[f]; for k in 0..3 { close[t.v[f * 3 + k].to_u64()] = true } } }
+    for _ in 0..rings {
+        let next = close.clone()
+        for h in 0..t.v.len() { if close[t.v[h].to_u64()] { next[topo_to(t, h.to_u32()).to_u64()] = true } }
+        close = next
+    }
+    let worst: f64 = 0.0
+    for h in 0..t.v.len() {
+        let i = t.v[h].to_u64()
+        let j = topo_to(t, h.to_u32()).to_u64()
+        if close[i] || close[j] { continue }
+        worst = std.f64.max(worst, flow_wrap(a[j] - a[i] - g.turn[h] * power.to_f64()).abs() / power.to_f64() * 180.0 / PI64)
+    }
+    (worst, count, sum)
+}
+
+test "distance on a ball is the arc, on a sheet the straight line, and parts without a source stay out of reach" {
+    let t = even_test_ball(2.0, -2.0, 0.06)
+    let from = v_norm(v3(0.3, -0.5, 0.8))
+    let d = surface_distance(t, [from])
+    let worst: f64 = 0.0
+    let mean: f64 = 0.0
+    for i in 0..t.pos.len() {
+        let off = (d[i] - std.f32.acos(std.f32.clamp(v_dot(v_norm(t.pos[i]), from), -1.0, 1.0)).to_f64()).abs()
+        worst = std.f64.max(worst, off)
+        mean += off / t.pos.len().to_f64()
+    }
+    assert worst < 0.05 && mean < 0.015
+    let b = topo_test_sheet(40)
+    let s = remesh_even(topo_of(b.0, b.1), 0.025, 60.0)
+    // two sources: whichever is nearer
+    let p = v3(0.2, 0.3, 0.0)
+    let q = v3(0.9, 0.9, 0.0)
+    let e = surface_distance(s, [p, q])
+    worst = 0.0
+    for i in 0..s.pos.len() { worst = std.f64.max(worst, (e[i] - std.f32.min(v_len(v_sub(s.pos[i], p)), v_len(v_sub(s.pos[i], q))).to_f64()).abs()) }
+    assert worst < 0.03
+    let pos = t.pos.clone()
+    let tris = topo_tris(t)
+    topo_test_box(mut pos, mut tris, v3(3.0, 0.0, 0.0), v3(4.0, 1.0, 1.0))
+    let two = surface_distance(topo_of(pos, tris), [from])
+    assert two[two.len() - 1] == std.f64.INFINITY && two[0] < 4.0
+}
+
+test "a direction carried over a ball keeps its angle to the way it came" {
+    let t = even_test_ball(2.0, -2.0, 0.08)
+    let g = tangents_of(t)
+    let pole = t.pos[0]
+    let a = carried_directions(t, g, [(0, way_of(g, 0, 0.7))])
+    let worst: f64 = 0.0
+    for i in 1..t.pos.len() {
+        let p = t.pos[i]
+        let c = v_dot(p, pole)
+        if c < -0.8 || c > 0.98 { continue }
+        // the great circle from the pole, as it leaves and as it arrives
+        let out = angle_of(g, 0, v_sub(p, v_scale(pole, c)))
+        let here = angle_of(g, i, v_sub(v_scale(p, c), pole))
+        worst = std.f64.max(worst, flow_wrap((a[i] - here) - (0.7 - out)).abs())
+    }
+    assert worst < 0.1
+}
+
+test "smooth directions have as few singular points as the shape allows" {
+    let t = even_test_ball(2.0, -2.0, 0.12)
+    let g = tangents_of(t)
+    let none: Vec<(f64, f64)> = Vec.filled(t.pos.len(), (0.0, 0.0))
+    let hold: Vec<bool> = Vec.filled(t.pos.len(), false)
+    // a ball needs two whorls, or eight points where the edges of quads meet by three
+    for w in [(1u64, 2u64), (4, 8)] {
+        let j = flow_jump(t, g, w.0, smooth_directions(t, g, w.0, none, hold, 1.0), 2)
+        assert j.1 == w.1 && j.2 == w.1.to_i32() && j.0 < 30.0
+    }
+    // a ring needs none
+    let b = topo_test_torus(1.0, 0.35, 60, 24)
+    let r = topo_of(b.0, b.1)
+    let k = tangents_of(r)
+    let want = [(w.0, w.1) for w in bend_ways(r, k)]
+    let j = flow_jump(r, k, 2, smooth_directions(r, k, 2, want, Vec.filled(r.pos.len(), false), 0.3), 0)
+    assert j.1 == 0 && j.0 < 15.0
+}
+
+test "a coat on an animal runs from the nose to the tail and jumps nowhere but at whorls" {
+    // the fox as built: 23 parts that overlap, without its fur
+    let a = animal_build("fox", animal_size(0), make_image(1, 1, 255, 128, 128))
+    let b = mesh_bounds(a.mesh)
+    let long = b.1.x - b.0.x
+    let nose = v3(b.1.x, 0.0, b.0.z + (b.1.z - b.0.z) * 0.6)
+    let c = coat_field(a.mesh.pos, a.mesh.tris, nose, [])
+    let t = c.skin
+    assert topo_parts(t).1 == 1
+    let g = tangents_of(t)
+    let way = [angle_of(g, i, c.way[i]) for i in 0..t.pos.len()]
+    let j = flow_jump(t, g, 1, way, 3)
+    assert j.0 < 35.0 && j.1 < 40
+    // on the trunk hair lies towards the tail
+    let back: u64 = 0
+    let all: u64 = 0
+    for i in 0..t.pos.len() {
+        let x = (t.pos[i].x - b.0.x) / long
+        if x < 0.3 || x > 0.6 || t.pos[i].z < b.0.z + (b.1.z - b.0.z) * 0.45 { continue }
+        all += 1
+        if c.way[i].x < 0.0 { back += 1 }
+    }
+    assert all > 100 && back.to_f32() > 0.97 * all.to_f32()
+    // asked at the animal's own points and normals: flat on the skin and one unit long
+    for i in 0..a.mesh.pos.len() {
+        let n = v_norm(v3(a.mesh.pos[i].x - b.0.x + 0.1, a.mesh.pos[i].y, a.mesh.pos[i].z))
+        let w = coat_at(c, a.mesh.pos[i], n)
+        assert v_dot(w, n).abs() < 1e-3 && (v_len(w) - 1.0).abs() < 1e-3
+    }
+    // a stroke turns the hair where it is made, and nowhere far away
+    let spot = v3(b.0.x + long * 0.45, b.1.y, b.0.z + (b.1.z - b.0.z) * 0.6)
+    let d = coat_field(a.mesh.pos, a.mesh.tris, nose, [(spot, v3(0.0, 0.0, 1.0))])
+    let side = v3(0.0, 1.0, 0.0)
+    assert coat_at(d, spot, side).z > 0.9 && coat_at(c, spot, side).z < 0.5
+    let tail = v3(b.0.x, 0.0, b.0.z + (b.1.z - b.0.z) * 0.5)
+    assert v_dot(coat_at(c, tail, v3(0.0, 0.0, 1.0)), coat_at(d, tail, v3(0.0, 0.0, 1.0))) > 0.95
+}
