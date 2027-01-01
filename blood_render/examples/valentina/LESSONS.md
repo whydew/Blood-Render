@@ -15,6 +15,8 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 | Four faces meet along one edge near a fused limb | A coarse grid face alternates inside and outside samples | Resolve the shallower inside samples before extracting the dual mesh | `organic.blood` |
 | Dark gaps where an animal tail bends | The tube has open ends and adjacent sections turn independently | Cap each end and cover the pivot with a rounded joint | `fauna.blood` |
 | A fused animal's paws move during a planted step | Heat diffusion gives sole vertices some lower-leg weight | Pin the sole to the foot bone and fade into the heat weights above it | `organic.blood` |
+| Legs under a tunic take its colour, a forehead takes the hat's | The round end of a chain was cut away, but still counted as the nearest skin | Set `trims` on the cut, so that what it took no longer owns the place | `body_owner` in `body.blood` |
+| A belt buckle stretches 1.6 cm in a squat | It was one skin with the belt, and heat gave its points to several bones. One bone for it alone moved the stretch into the cloth around it | A loose piece with the weights of the belt under it | `gnome_make` in `gnome.blood` |
 | Hips fold in and thighs come through shorts in a deep squat; lumps on the thighs in a run | Skin bent by the main bones alone loses about 11 cm of the front of the hip into a crease | Bend with MetaHuman's corrective joints. Better cloth weights or cloth simulation do not cure it | `stand_soft` in `dna_pose.blood` |
 | Skin pokes through tight clothes | Cloth and skin follow slightly different bones | Give tight cloth the exact weights of the nearest skin **that faces the same way**, eight bones a point | `valentina_hold.blood` |
 | Trouser and stocking legs shoot out as strings in a wide squat | The nearest skin inside the thigh can be the other leg | Keep each leg tied to the leg it was cut from. Left or right of the middle is no test, loose legs cross it | `valentina_hold.blood` |
@@ -72,6 +74,8 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 | Strands at the nape stand off when she leans | Hair bound to the skin turns with the neck | Hang hair on the head bone; bind only the lashes | `swing` in `line_up.py` |
 | A halo of loose strands on one side, even standing still | The hair began to swing before she had taken her first pose | Start its simulation again 0.2 s later | `NativeUpdateAnimation` in `BloodMotion.cpp` |
 | Pictures show the same moment again and again, and the face seems dead | The editor's clock hardly runs between two screenshots | Judge motion with `-game -UseFixedTimeStep -FPS=30`, a picture a frame | |
+| Creases between cheeks and nose look grey, white hair near skin is too dark | A fixed fill light knows nothing of what stands beside a place | Let points throw light on each other once for the whole figure: `ways: .Some(light_ways(s))` | `bounce.blood` |
+| Gold looks like silver or brass | Its mirror image of the lamps was white | Metal tints what it mirrors | `pure` in `studio.blood` and `trace.blood` |
 
 ## Tried and dropped
 

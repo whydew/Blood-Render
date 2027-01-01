@@ -6,6 +6,11 @@
 - Checked: a woman and a man of the kit, face and figure, laid beside their Unreal pictures.
 - Open: clear glass is not drawn and metal is lit like cloth.
 
+## 2027-01-01: a server for AI clients
+
+- `blood_render.exe mcp` (`mcp.blood`) lets an MCP client list and run the commands of blood_render and Place and get the pictures back. Checked with the official Python MCP SDK as the client, see [README](README.md#use-it-from-an-ai-client).
+- Open: one command at a time, no progress or cancelling while it runs.
+
 ## 2026-12-31: the MetaHuman face rig
 
 | Source, commit, licence | Now in | What it does here |

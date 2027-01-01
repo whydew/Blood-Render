@@ -10,7 +10,7 @@ priv fn fused_clips(r: Rig, kind: str) -> Vec<Clip> {
 }
 
 /// What is wrong with the weights of an animal and with its skin in every fourth frame of its clips.
-priv fn fused_faults(kind: str) -> str {
+priv fn fused_faults(kind: str) -> str needs { std.tasks.Tasks } {
     let bad = ""
     let a = animal_fuse(kind, fused_size(64, 0)).a
     let used: Vec<bool> = Vec.filled(a.rig.bones.len(), false)
@@ -39,15 +39,15 @@ priv fn fused_faults(kind: str) -> str {
     bad
 }
 
-test "weights of the fused fox add up to 1 and no clip tears its skin" { assert fused_faults("fox") == "" }
-test "weights of the fused deer add up to 1 and no clip tears its skin" { assert fused_faults("deer") == "" }
-test "weights of the fused bird add up to 1 and no clip tears its skin" { assert fused_faults("bird") == "" }
-test "weights of the fused fish add up to 1 and no clip tears its skin" { assert fused_faults("fish") == "" }
-test "weights of the fused lizard add up to 1 and no clip tears its skin" { assert fused_faults("lizard") == "" }
-test "weights of the fused beetle add up to 1 and no clip tears its skin" { assert fused_faults("beetle") == "" }
+test "weights of the fused fox add up to 1 and no clip tears its skin" { provide { std.tasks.PoolTasks } { assert fused_faults("fox") == "" } }
+test "weights of the fused deer add up to 1 and no clip tears its skin" { provide { std.tasks.PoolTasks } { assert fused_faults("deer") == "" } }
+test "weights of the fused bird add up to 1 and no clip tears its skin" { provide { std.tasks.PoolTasks } { assert fused_faults("bird") == "" } }
+test "weights of the fused fish add up to 1 and no clip tears its skin" { provide { std.tasks.PoolTasks } { assert fused_faults("fish") == "" } }
+test "weights of the fused lizard add up to 1 and no clip tears its skin" { provide { std.tasks.PoolTasks } { assert fused_faults("lizard") == "" } }
+test "weights of the fused beetle add up to 1 and no clip tears its skin" { provide { std.tasks.PoolTasks } { assert fused_faults("beetle") == "" } }
 
 /// Soles that slip or sink while they are down.
-priv fn sole_faults(kind: str) -> str {
+priv fn sole_faults(kind: str) -> str needs { std.tasks.Tasks } {
     let bad = ""
     let a = animal_fuse(kind, fused_size(64, 0)).a
     for c in fused_clips(a.rig, kind) {
@@ -81,10 +81,10 @@ priv fn sole_faults(kind: str) -> str {
     bad
 }
 
-test "soles of the fused fox stay where they are set down" { assert sole_faults("fox") == "" }
-test "soles of the fused deer stay where they are set down" { assert sole_faults("deer") == "" }
-test "soles of the fused lizard stay where they are set down" { assert sole_faults("lizard") == "" }
-test "soles of the fused beetle stay where they are set down" { assert sole_faults("beetle") == "" }
+test "soles of the fused fox stay where they are set down" { provide { std.tasks.PoolTasks } { assert sole_faults("fox") == "" } }
+test "soles of the fused deer stay where they are set down" { provide { std.tasks.PoolTasks } { assert sole_faults("deer") == "" } }
+test "soles of the fused lizard stay where they are set down" { provide { std.tasks.PoolTasks } { assert sole_faults("lizard") == "" } }
+test "soles of the fused beetle stay where they are set down" { provide { std.tasks.PoolTasks } { assert sole_faults("beetle") == "" } }
 
 test "sample elimination keeps roots apart where chance puts them together" {
     // on a unit square, then on a fused fox
@@ -108,7 +108,7 @@ test "sample elimination keeps roots apart where chance puts them together" {
     }
     assert even_points(pts[0..5], 9, 1.0).len() == 5 && even_points(pts, 0, 1.0).len() == 0
     let size = fused_size(48, 0)
-    let f = animal_fuse("fox", size)
+    let f = provide { std.tasks.PoolTasks } { animal_fuse("fox", size) }
     f.coat = coat_grow(f, 1500, make_image(0, 0, 0, 0, 0))
     let area: f32 = 0.0
     for t in f.a.mesh.tris {
@@ -144,7 +144,7 @@ priv fn hair_fault(f: Fused, c: Clip, frame: u64) -> (f32, f32, f32, Vec<Vec3>) 
 }
 
 test "hairs hold on to the moving skin, keep their length, stay out of the body and lag behind" {
-    let f = animal_fuse("fox", fused_size(48, 0))
+    let f = provide { std.tasks.PoolTasks } { animal_fuse("fox", fused_size(48, 0)) }
     f.coat = coat_grow(f, 300, make_image(0, 0, 0, 0, 0))
     let clips = fused_clips(f.a.rig, "fox")
     // standing still they hang a little and no more
@@ -170,7 +170,7 @@ test "hairs hold on to the moving skin, keep their length, stay out of the body 
 }
 
 test "a hair file comes back as it was, and broken ones are refused by name" {
-    let f = animal_fuse("fox", fused_size(32, 0))
+    let f = provide { std.tasks.PoolTasks } { animal_fuse("fox", fused_size(32, 0)) }
     f.coat = coat_grow(f, 200, make_image(0, 0, 0, 0, 0))
     let mats = animal_palette("fox")
     let bytes = hair_bytes(coat_hair(f.coat, mats))?
@@ -198,7 +198,7 @@ test "a hair file comes back as it was, and broken ones are refused by name" {
 }
 
 test "shell fur stays inside its field of the picture, moves with the skin and leaves bare parts bare" {
-    let f = animal_fuse("fox", fused_size(32, 0))
+    let f = provide { std.tasks.PoolTasks } { animal_fuse("fox", fused_size(32, 0)) }
     let (a, w, h, pic) = coat_shells(f, 0.72 / 32.0, 1.0)
     assert pic.len() == w * h * 4 && a.rig.held.len() == a.mesh.pos.len() && a.mesh.uv.len() == a.mesh.pos.len()
     let layers: Vec<u32> = Vec.filled(SHELLS, 0)

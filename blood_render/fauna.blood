@@ -162,7 +162,7 @@ priv fn animal_scale(kind: str, size: AnimalSize) -> f32 {
     size.scale * (if kind == "beetle" { 0.08 } else if kind == "lizard" { 0.42 } else if kind == "deer" { 1.5 } else { 1.0 })
 }
 
-priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
+priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal needs { std.tasks.Tasks } {
     if size.surface > 0 {
         let f = animal_whole(kind, size, mask)
         coat_onto(mut f.a, f.coat, size.cards)
@@ -242,7 +242,7 @@ priv fn animal_build(kind: str, size: AnimalSize, mask: Image) -> Animal {
 }
 
 /// A fused animal at its size, with its coat beside it.
-priv fn animal_whole(kind: str, size: AnimalSize, mask: Image) -> Fused {
+priv fn animal_whole(kind: str, size: AnimalSize, mask: Image) -> Fused needs { std.tasks.Tasks } {
     let f = animal_fuse(kind, size)
     if size.coat > 0 { f.coat = coat_grow(f, size.coat, mask) }
     fused_sized(mut f, animal_scale(kind, size))
@@ -302,7 +302,7 @@ priv fn animal_size(n: u64) -> AnimalSize {
     AnimalSize { scale: 1.0, spine: 1.0, legs: 1.0, muzzle: 1.0, tail: 1.0, coat: n }
 }
 
-pub fn fauna_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
+pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
     if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
     let kind = args[1]
     if kind != "fox" && kind != "deer" && kind != "bird" && kind != "fish" && kind != "lizard" && kind != "beetle" { fail Err { msg: "unknown animal $kind" } }
@@ -456,7 +456,7 @@ test "fauna pole plane and unreachable target preserve both bone lengths" {
 test "fauna layouts keep skin weights and grounded feet" {
     let mask = make_image(1, 1, 255, 128, 128)
     for kind in ["fox", "deer", "bird", "fish", "lizard", "beetle"] {
-        let a = animal_build(kind, animal_size(0), mask)
+        let a = provide { std.tasks.PoolTasks } { animal_build(kind, animal_size(0), mask) }
         let (lo, hi) = mesh_bounds(a.mesh)
         if kind != "fish" { assert lo.z.abs() < 0.0001 }
         assert hi.z > lo.z
@@ -466,16 +466,16 @@ test "fauna layouts keep skin weights and grounded feet" {
         let clip = fauna_idle(a.rig, false)
         assert clip.turns[0].len() == a.rig.bones.len()
     }
-    let fox = animal_build("fox", animal_size(0), mask)
-    let furry = animal_build("fox", animal_size(50), mask)
+    let fox = provide { std.tasks.PoolTasks } { animal_build("fox", animal_size(0), mask) }
+    let furry = provide { std.tasks.PoolTasks } { animal_build("fox", animal_size(50), mask) }
     assert furry.mesh.tris.len() == fox.mesh.tris.len() + 300
     assert furry.mesh.pos.len() == furry.rig.held.len()
     let lod = animal_size(50)
     lod.cards = true
-    let cards = animal_build("fox", lod, mask)
+    let cards = provide { std.tasks.PoolTasks } { animal_build("fox", lod, mask) }
     assert cards.mesh.tris.len() > fox.mesh.tris.len() && cards.mesh.tris.len() < furry.mesh.tris.len()
     assert cards.mesh.pos.len() == cards.rig.held.len()
-    let bare = animal_build("fox", animal_size(50), make_image(1, 1, 0, 128, 128))
+    let bare = provide { std.tasks.PoolTasks } { animal_build("fox", animal_size(50), make_image(1, 1, 0, 128, 128)) }
     assert bare.mesh.tris.len() == fox.mesh.tris.len()
 }
 
@@ -524,7 +524,7 @@ priv fn fauna_rotate(q: Quat, p: Vec3) -> Vec3 {
 
 test "fauna walk holds stance height and speed and clears paws in swing" {
     for kind in ["fox", "deer"] {
-        let a = animal_build(kind, animal_size(0), make_image(1, 1, 0, 0, 0))
+        let a = provide { std.tasks.PoolTasks } { animal_build(kind, animal_size(0), make_image(1, 1, 0, 0, 0)) }
         let c = fauna_walk(a.rig)
         for j in 0..a.rig.names.len() {
             if a.rig.names[j] != "upper_0_0" { continue }
@@ -603,7 +603,7 @@ priv fn fit_walk(mut a: Animal, clip: Clip, observations: [(u64,Mesh)]) fails { 
 test "walk corrections recover weights on an unseen frame" {
     let size = animal_size(0)
     size.surface = 24
-    let a = animal_build("fox",size,make_image(1,1,0,128,128))
+    let a = provide { std.tasks.PoolTasks } { animal_build("fox",size,make_image(1,1,0,128,128)) }
     let clip = fauna_walk(a.rig)
     let original = walk_frame(a,clip,12)
     for i in 0..a.rig.held.len() {
@@ -616,7 +616,7 @@ test "walk corrections recover weights on an unseen frame" {
     }
     let target = walk_frame(a,clip,12)
     let examples: Vec<(u64,Mesh)> = [(0,walk_frame(a,clip,0)),(8,walk_frame(a,clip,8))]
-    let b = animal_build("fox",size,make_image(1,1,0,128,128))
+    let b = provide { std.tasks.PoolTasks } { animal_build("fox",size,make_image(1,1,0,128,128)) }
     fit_walk(mut b,clip,examples)?
     let got = walk_frame(b,clip,12)
     let change: f32 = 0.0

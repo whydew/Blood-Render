@@ -1,0 +1,83 @@
+# Place against Cycles
+
+Three scenes that Place and Blender's Cycles draw alike, so that time can be compared. Cycles is also the renderer of [Bloodclay](https://github.com/Steve524/bloodclay), a Blender with parts of its math in Blood.
+
+## Result
+
+Ryzen 9 7900X, 24 threads, Windows 11, measured 2027-01-01. Bloodclay 0.1.4 against Place at `e3bb558`, 640 x 480, each time as a new program from start to saved picture, middle of five runs.
+
+| Time until the picture is as clean as Cycles with 64 samples | Place | Cycles | Quicker |
+|---|---|---|---|
+| `box`: matte room, one lamp, 84 triangles | **1.6 s** | 3.1 s | Place, 2.0 times |
+| `metal`: five metal balls under a sky | **1.6 s** | 2.7 s | Place, 1.7 times |
+| `car`: 6.8 million triangles in plain grey | 3.8 s | **3.4 s** | Cycles, 1.1 times |
+
+Where that comes from:
+
+| | `box` Place / Cycles | `metal` Place / Cycles | `car` Place / Cycles |
+|---|---|---|---|
+| Start and load | 0.1 / 1.0 s | 0.2 / 1.1 s | 2.4 / 2.0 s |
+| One sample for every pixel | 30 / 34 ms | 27 / 26 ms | 29 / 21 ms |
+| Samples for the same noise | 52 / 64 | 54 / 64 | 49 / 64 |
+| Drawing alone | 1.5 / 2.2 s | 1.4 / 1.6 s | 1.4 / 1.4 s |
+| Most memory, 64 samples, at `c0d71fc` | 40 / 412 MB | 73 / 819 MB | 1.0 / 2.3 GB |
+
+- **Place starts at once and needs less than half the memory.**
+- **Place needs a fifth fewer samples than Cycles for the same noise.** What is left to gain is the speed of a ray among many triangles, and loading them.
+- Start and a sample come from a line through the times at 16 and 256 samples. The goal is the noise of Cycles at 64 samples; Place's count for it is read between its own measured counts.
+
+Place before its better sampling (`c0d71fc`, same day and PC), against its own clean picture each time:
+
+| | `box` | `metal` | `car` |
+|---|---|---|---|
+| Noise at 64 samples, before / after | 6.51 / 5.00% | 8.02 / 5.11% | 1.92 / 1.01% |
+| Samples for the noise of Cycles at 64 | 83 / 52 | 125 / 54 | 157 / 49 |
+| Time to it | 1.9 / 1.6 s | 3.2 / 1.6 s | 6.8 / 3.8 s |
+
+What did it, and what did not:
+
+- **Paths end later and more gently**: from the fourth bounce in place of the third, and by the root of the light they still carry. Helps everywhere. A sample costs more for it, most in the box.
+- **Ways to a sky map are spread evenly** like those to lamps. Helps `metal`.
+- **A stuff that mirrors nothing (`spec=0`, no metal) no longer sends 1 look in 10 to find a mirror image.** Helps `box` and `car`, not stuffs with shine.
+- Left out because they cost the time they saved: drawing a lamp evenly as seen from the spot (Urena 2013), and weighing 4 or 8 ways to a sky map before one is followed (Talbot 2005). Even draws past the fourth bounce changed nothing.
+
+Three whole runs each with 256 samples, middle one. These have equal samples, not equal noise. The two rows of Place are new, the others were measured earlier the same day:
+
+| | `box` | `metal` | `car` |
+|---|---|---|---|
+| Place, sorted triangles kept from an earlier run | 7.2 s | 7.1 s | 8.2 s |
+| Place built with `BLOOD_CPU=native`, also kept | 7.0 s | 6.9 s | 7.8 s |
+| Bloodclay | 9.8 s | 7.6 s | 7.3 s |
+| Blender 5.3.1 | 8.4 s | 7.0 s | 6.6 s |
+| Bloodclay on an RTX 4070 (OptiX) | 2.1 s | 1.7 s | 3.0 s |
+
+Bloodclay was no quicker than Blender here. Place has no way to draw on a graphics card.
+
+## Why it is fair
+
+- **The same picture.** With 4096 samples the light of the whole picture differs by 0.01% at most, and no field of 16 x 16 pixels by more than 1.1%. `truth` prints this and writes a sheet: Place, Cycles, and the difference.
+- **The same scene.** Cycles reads Place's own triangles, normals, lens, lamp and sky. `spec=0` leaves plain Lambert and plain GGX in Place, which Cycles has too.
+- **The same work.** 32 bounces, no denoising, no early stop, no limit on bright samples, 24 threads, in both.
+- **The same goal.** Time to the same noise, not to the same count. Noise is the root mean square error against each one's own clean picture, as a share of the light, without the worst pixel in a thousand. With that pixel the order is the same.
+- **No head start.** `.trees`, where Place keeps sorted triangles, is emptied before each timed run, because Cycles sorts them every time. The two take turns at going first.
+
+What it does not say:
+
+- Starting Blender takes about 0.9 s of its time. In an open Blender that is gone.
+- The sky of `metal` has a large, soft sun. A small one throws sparks off the metal onto the floor that neither finds reliably, so there is no clean picture to measure against.
+- No glass, textures, hair, skin or denoising.
+
+## Run it
+
+From `skills/place`, with Blood and clang on PATH and nothing else running. Give full paths without spaces. `truth` took about 12 minutes here and `run` about 7.
+
+```bash
+W=C:/bench; B=C:/bloodclay/blender/blender.exe; mkdir -p $W/v
+bash build.sh
+bash build.sh vehicle/vehicle.blood $W/v name=car slider=0.4
+bash build.sh bench/bench.blood make $W $W/v/car.pm     # leave the car out to skip that scene
+bench/.build/bench.exe truth $W $B 24 4096              # first: do they show the same?
+bench/.build/bench.exe run $W $B 24 5                   # then: how long do they take?
+```
+
+Put a scene's name at the end of `truth` or `run` for that one alone. `24` is for Cycles; Place takes all threads, or `BLOOD_THREADS`.

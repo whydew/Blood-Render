@@ -16,9 +16,28 @@ namespace blood_render
 /// the body has one of that name; "" keeps the bone of the ball before.
 priv struct Ball { p: Vec3, r: f32, wide: f32, mat: u32, bone: str }
 
-/// A piece between two balls.
+/// A piece between two balls. What follows from the first line alone is worked out once, in `link_of`.
 @derive(Copy)
-priv struct Link { a: Vec3, b: Vec3, ra: f32, rb: f32, wa: f32, wb: f32, side: Vec3, bone: u32, mat: u32 }
+priv struct Link {
+    a: Vec3, b: Vec3, ra: f32, rb: f32, wa: f32, wb: f32, side: Vec3, bone: u32, mat: u32
+    h: f32 = 0.0        // length
+    axis: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    across: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }  // `side` square to the axis
+    mid: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    most: f32 = 0.0     // no point of it is farther from its line than this,
+    thin: f32 = 1.0     // and no half thickness is below this
+}
+
+priv fn link_of(l: Link) -> Link {
+    let line = v_sub(l.b, l.a)
+    let h = std.f32.max(1e-6, v_len(line))
+    let axis = v_scale(line, 1.0 / h)
+    // the stretch is across the chain
+    let side = v_sub(l.side, v_scale(axis, v_dot(l.side, axis)))
+    let sl = v_len(side)
+    Link { h, axis, across: if sl > 1e-4 { v_scale(side, 1.0 / sl) } else { v3(0.0, 0.0, 0.0) }, mid: v_mix(l.a, l.b, 0.5),
+        most: std.f32.max(l.ra, l.rb) * std.f32.max(1.0, std.f32.max(l.wa, l.wb)), thin: std.f32.min(l.ra, l.rb) * std.f32.min(1.0, std.f32.min(l.wa, l.wb)), ..l }
+}
 
 priv struct BodyPart {
     links: Vec<Link>
@@ -28,6 +47,7 @@ priv struct BodyPart {
     fur: f32            // length of the coat here, 1 is the back's
     lo: Vec3
     hi: Vec3
+    trims: bool = false // a cut whose place no longer counts as the skin of what it cut
 }
 
 priv struct Body { names: Vec<str>, bones: Vec<Bone>, parts: Vec<BodyPart> }
@@ -90,8 +110,8 @@ priv fn body_part(mut b: Body, on: str, side: Vec3, blend: f32, under: u32, fur:
             // sizes run smoothly from ball to ball and never past either
             let f0 = sstep(0.0, 1.0, k.to_f32() / steps.to_f32())
             let f1 = sstep(0.0, 1.0, u)
-            links.push(Link { a: last, b: next, ra: s0.0 + (s1.0 - s0.0) * f0, rb: s0.0 + (s1.0 - s0.0) * f1, wa: s0.1 + (s1.1 - s0.1) * f0, wb: s0.1 + (s1.1 - s0.1) * f1,
-                side: v_norm(side), bone: now.to_u32(), mat: if k * 2 < steps { q.mat } else { e.mat } })
+            links.push(link_of(Link { a: last, b: next, ra: s0.0 + (s1.0 - s0.0) * f0, rb: s0.0 + (s1.0 - s0.0) * f1, wa: s0.1 + (s1.1 - s0.1) * f0, wb: s0.1 + (s1.1 - s0.1) * f1,
+                side: v_norm(side), bone: now.to_u32(), mat: if k * 2 < steps { q.mat } else { e.mat } }))
             last = next
         }
     }
@@ -121,16 +141,10 @@ priv fn body_pair(mut b: Body, on: str, side: Vec3, blend: f32, under: u32, fur:
 /// Distance to one piece, and how far along it the nearest ball is (0..1).
 @inline
 priv fn link_at(l: Link, p: Vec3) -> (f32, f32) {
-    let line = v_sub(l.b, l.a)
-    let h = std.f32.max(1e-6, v_len(line))
-    let axis = v_scale(line, 1.0 / h)
-    // the stretch is across the chain
-    let side = v_sub(l.side, v_scale(axis, v_dot(l.side, axis)))
-    let sl = v_len(side)
-    side = if sl > 1e-4 { v_scale(side, 1.0 / sl) } else { v3(0.0, 0.0, 0.0) }
+    let h = l.h
     let d = v_sub(p, l.a)
-    let z = v_dot(d, axis)
-    let s = v_dot(d, side)
+    let z = v_dot(d, l.axis)
+    let s = v_dot(d, l.across)
     let o2 = std.f32.max(0.0, v_dot(d, d) - z * z - s * s)
     // rounded_cone: the nearest ball is not the one straight across when the radius changes
     let w = l.wa + (l.wb - l.wa) * std.f32.clamp(z / h, 0.0, 1.0)
@@ -158,11 +172,19 @@ priv fn link_at(l: Link, p: Vec3) -> (f32, f32) {
     (d1 + (d2 - d1) * flat, t)
 }
 
-priv fn part_at(b: BodyPart, p: Vec3) -> (f32, u64) {
-    let d: f32 = 1e9
+priv fn part_at(b: BodyPart, p: Vec3) -> (f32, u64) { part_within(b, p, 1e9) }
+
+/// The same when it is nearer than `far`, and `far` otherwise.
+priv fn part_within(b: BodyPart, p: Vec3, far: f32) -> (f32, u64) {
+    let d = far
     let at: u64 = 0
     for i in 0..b.links.len() {
-        let e = link_at(b.links[i], p).0
+        let l = b.links[i]
+        // `link_at` never falls below thin (x / most - 1), x from the line: too far away to be nearer than `d`?
+        let out = l.h * 0.5 + l.most * (1.001 + std.f32.max(0.0, d) / l.thin) + 1e-4
+        let m = v_sub(p, l.mid)
+        if v_dot(m, m) > out * out { continue }
+        let e = link_at(l, p).0
         if e < d { d = e; at = i }
     }
     (d, at)
@@ -179,6 +201,15 @@ priv fn melt(d1: f32, d2: f32, k: f32, cut: bool) -> f32 {
     d2 + (d1 - d2) * h - k * h * (1.0 - h)
 }
 
+/// Distance to a body of which only what is `d` away was there before, with part `b`.
+@inline
+priv fn with_part(d: f32, b: BodyPart, p: Vec3) -> f32 {
+    // farther off than this it changes nothing
+    let far = if b.cut { b.blend - d } else { d + b.blend }
+    let e = part_within(b, p, far).0
+    if e >= far { d } else { melt(d, e, b.blend, b.cut) }
+}
+
 priv fn near_box(b: BodyPart, p: Vec3, room: f32) -> bool {
     p.x > b.lo.x - room && p.y > b.lo.y - room && p.z > b.lo.z - room && p.x < b.hi.x + room && p.y < b.hi.y + room && p.z < b.hi.z + room
 }
@@ -188,15 +219,16 @@ const BODY_BAND: f32 = 0.1          // distances are right this close to the ski
 /// Distance to the whole body, below 0 inside. It stands on z = 0: soles are flat.
 priv fn body_at(b: Body, p: Vec3) -> f32 {
     let d = BODY_BAND
-    for q in b.parts { if near_box(q, p, BODY_BAND) { d = melt(d, part_at(q, p).0, q.blend, q.cut) } }
+    for q in b.parts { if near_box(q, p, BODY_BAND) { d = with_part(d, q, p) } }
     std.f32.max(d, -p.z)
 }
 
 /// The same on a grid.
-priv fn body_field(b: Body, step: f32) -> Field {
+priv fn body_field(b: Body, step: f32) -> Field needs { std.tasks.Tasks } {
     let lo = b.parts[0].lo
     let hi = b.parts[0].hi
     for q in b.parts {
+        if q.cut { continue }       // it only takes away
         lo = v3(std.f32.min(lo.x, q.lo.x), std.f32.min(lo.y, q.lo.y), 0.0)
         hi = v3(std.f32.max(hi.x, q.hi.x), std.f32.max(hi.y, q.hi.y), std.f32.max(hi.z, q.hi.z))
     }
@@ -205,19 +237,23 @@ priv fn body_field(b: Body, step: f32) -> Field {
     let size = v_scale(v_sub(v_add(hi, v3(pad, pad, pad)), lo), 1.0 / step)
     let f = Field { lo, step, nx: size.x.ceil().to_u64() + 1, ny: size.y.ceil().to_u64() + 1, nz: size.z.ceil().to_u64() + 1, d: [] }
     f.d = Vec.filled(f.nx * f.ny * f.nz, BODY_BAND)
-    for q in b.parts {
-        let a = v_scale(v_sub(v_sub(q.lo, v3(BODY_BAND, BODY_BAND, BODY_BAND)), lo), 1.0 / step)
-        let e = v_scale(v_sub(v_add(q.hi, v3(BODY_BAND, BODY_BAND, BODY_BAND)), lo), 1.0 / step)
-        for z in std.f32.max(0.0, a.z.ceil()).to_u64()..std.num.min(f.nz, std.f32.max(0.0, e.z.ceil()).to_u64()) {
-            for y in std.f32.max(0.0, a.y.ceil()).to_u64()..std.num.min(f.ny, std.f32.max(0.0, e.y.ceil()).to_u64()) {
-                for x in std.f32.max(0.0, a.x.ceil()).to_u64()..std.num.min(f.nx, std.f32.max(0.0, e.x.ceil()).to_u64()) {
-                    let at = x + f.nx * (y + f.ny * z)
-                    f.d[at] = melt(f.d[at], part_at(q, field_node(f, x, y, z)).0, q.blend, q.cut)
+    // every layer of the grid by itself
+    let (nx, ny) = (f.nx, f.ny)
+    let bare = Field { lo, step, nx, ny, nz: f.nz, d: [] }
+    std.tasks.par_for_chunks_mut(mut f.d, nx * ny, { z, mut d =>
+        for q in b.parts {
+            let a = v_scale(v_sub(v_sub(q.lo, v3(BODY_BAND, BODY_BAND, BODY_BAND)), lo), 1.0 / step)
+            let e = v_scale(v_sub(v_add(q.hi, v3(BODY_BAND, BODY_BAND, BODY_BAND)), lo), 1.0 / step)
+            if z < std.f32.max(0.0, a.z.ceil()).to_u64() || z >= std.f32.max(0.0, e.z.ceil()).to_u64() { continue }
+            for y in std.f32.max(0.0, a.y.ceil()).to_u64()..std.num.min(ny, std.f32.max(0.0, e.y.ceil()).to_u64()) {
+                for x in std.f32.max(0.0, a.x.ceil()).to_u64()..std.num.min(nx, std.f32.max(0.0, e.x.ceil()).to_u64()) {
+                    let at = x + nx * y
+                    d[at] = with_part(d[at], q, field_node(bare, x, y, z))
                 }
             }
         }
-    }
-    for i in 0..f.d.len() { f.d[i] = std.f32.max(f.d[i], -(lo.z + (i / (f.nx * f.ny)).to_f32() * step)) }
+        for i in 0..d.len() { d[i] = std.f32.max(d[i], -(lo.z + z.to_f32() * step)) }
+    })
     f
 }
 
@@ -228,6 +264,8 @@ priv fn body_owner(b: Body, p: Vec3) -> (u64, u64) {
     for i in 0..b.parts.len() {
         if b.parts[i].cut || !near_box(b.parts[i], p, BODY_BAND) { continue }
         let (d, l) = part_at(b.parts[i], p)
+        // what a later part trimmed away is not there any more
+        for j in i + 1..b.parts.len() { if b.parts[j].trims && near_box(b.parts[j], p, 0.0) { d = std.f32.max(d, -part_at(b.parts[j], p).0) } }
         // the later part wins where both touch: it was put on top
         if d <= best + 1e-5 { best = d; out = (i, l) }
     }
@@ -388,4 +426,24 @@ priv fn animal_body(kind: str, size: AnimalSize, least: f32) -> Body {
         }
     }
     b
+}
+
+test "parts too far off to matter are left out without moving the skin" {
+    let size = animal_size(0)
+    size.surface = 48
+    for kind in ["fox", "beetle"] {
+        let b = animal_body(kind, size, 0.014)
+        for i in 0..4000 {
+            let p = v3(rnd(i, 1) * 1.4 - 0.7, rnd(i, 2) * 0.6 - 0.3, rnd(i, 3) * 0.8)
+            let d = BODY_BAND
+            for q in b.parts { if near_box(q, p, BODY_BAND) { d = melt(d, part_at(q, p).0, q.blend, q.cut) } }
+            assert (body_at(b, p) - std.f32.max(d, -p.z)).abs() < 1e-6
+            for q in b.parts {
+                // the piece found is the nearest of all
+                let (e, l) = part_at(q, p)
+                for j in 0..q.links.len() { assert link_at(q.links[j], p).0 >= e }
+                assert link_at(q.links[l], p).0 == e
+            }
+        }
+    }
 }

@@ -107,4 +107,4 @@ Building a whole room, or taking one into Unreal: read [the lessons from a marbl
 
 ## Work on the engine
 
-`cd engine && blood test`. The BVH comes from this repo's port of tinybvh (MIT); the cloth follows Open Cloth Sim (Apache-2.0).
+`cd engine && blood test`. Speed and noise against Cycles: [bench](bench/README.md). The BVH comes from this repo's port of tinybvh (MIT); the cloth follows Open Cloth Sim (Apache-2.0).

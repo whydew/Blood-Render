@@ -20,6 +20,21 @@ priv fn volume(s: Solid) -> f32 {
     for t in s.tri { vol += dot(s.pos[t[0].to_u64()], cross(s.pos[t[1].to_u64()], s.pos[t[2].to_u64()])) / 6.0 }
     vol
 }
+test "the last bounce keeps all of a lamp's light: a lone floor is as bright with no bounce as with four" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        w.surf.push(Surface { color: v3(0.5, 0.5, 0.5), emit: v3(0.0, 0.0, 0.0), rough: 0.6, metal: 0.0, spec: 0.0, coat: 0.0, coat_rough: 0.1, sheen: 0.0, through: 0.0, glass: 0.0, bump_much: 0.0, tu: 1.0, tv: 1.0, pic: NO, bump: NO, rpic: NO })
+        let b = block(v3(-5.0, -5.0, -0.1), v3(5.0, 5.0, 0.0), 0.0, 0, 0)
+        for i in 0..b.pos.len() { w.pos.push(b.pos[i]); w.nrm.push(b.nrm[i]); w.uv.push(b.uv[i]); w.tint.push(b.tint[i]) }
+        for t in b.tri { w.tri.push(t); w.mat.push(0) }
+        w.lamps.push(Lamp { at: v3(0.0, 0.0, 0.5), u: v3(1.0, 0.0, 0.0), v: v3(0.0, -1.0, 0.0), power: v3(1.0, 1.0, 1.0), seen: false, shine: true })
+        w.ready()
+        let c = Lens { at: v3(0.0, 0.0, 3.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), ahead: v3(0.0, 0.0, -1.0), f: 1000.0, cx: 2.0, cy: 2.0, w: 4.0, h: 4.0, open: 0.0, focus: 1.0 }
+        let none = shoot(w, c, 4, [0.0, 0.0, 1.0, 1.0], 1024, 0, 100.0, 0.0).light[5].x
+        let four = shoot(w, c, 4, [0.0, 0.0, 1.0, 1.0], 1024, 4, 100.0, 0.0).light[5].x
+        assert four > 0.2 && (none / four - 1.0).abs() < 0.01
+    }
+}
 test "a white room gives back all light: a grey ball in even sky is as bright as its colour" {
     provide { std.tasks.PoolTasks } {
         let w = new_world()

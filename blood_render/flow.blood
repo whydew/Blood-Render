@@ -694,7 +694,7 @@ test "smooth directions have as few singular points as the shape allows" {
 
 test "a coat on an animal runs from the nose to the tail and jumps nowhere but at whorls" {
     // the fox as built: 23 parts that overlap, without its fur
-    let a = animal_build("fox", animal_size(0), make_image(1, 1, 255, 128, 128))
+    let a = provide { std.tasks.PoolTasks } { animal_build("fox", animal_size(0), make_image(1, 1, 255, 128, 128)) }
     let b = mesh_bounds(a.mesh)
     let long = b.1.x - b.0.x
     let nose = v3(b.1.x, 0.0, b.0.z + (b.1.z - b.0.z) * 0.6)

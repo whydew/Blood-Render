@@ -121,13 +121,36 @@ priv fn body_mark(b: Body, p: Vec3, e: f32) -> u32 {
 }
 
 /// Give the triangles their materials, cut where two materials meet so that the line between them is smooth.
-priv fn marked(t: Topo, b: Body, step: f32) -> Topo {
+priv fn marked(t: Topo, b: Body, step: f32) -> Topo needs { std.tasks.Tasks } {
     let e = 0.3 * step
     let pos = t.pos.clone()
-    let mark: Vec<u32> = [body_mark(b, p, e) for p in t.pos]
+    let mark = std.tasks.par_map_dynamic(t.pos, 256, { p => body_mark(b, p, e) })
+    let all = topo_tris(t)
+    // where the material changes along every edge that needs it
+    let seen: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+    let edges: Vec<(u32, u32)> = []
+    for f in all {
+        let v = [f.a, f.b, f.c]
+        for i in 0..3 {
+            let j = (i + 1) % 3
+            if mark[v[i].to_u64()] == mark[v[j].to_u64()] { continue }
+            let key = (std.num.min(v[i], v[j]), std.num.max(v[i], v[j]))
+            if seen.lookup(key) is .Some(_) { continue }
+            seen.insert(key, edges.len().to_u32())
+            edges.push(key)
+        }
+    }
+    let change = std.tasks.par_map_dynamic(edges, 16, { g =>
+        let a = t.pos[g.0.to_u64()]
+        let z = t.pos[g.1.to_u64()]
+        let s0: f32 = 0.0
+        let s1: f32 = 1.0
+        for _ in 0..7 { let s = 0.5 * (s0 + s1); if body_mark(b, v_mix(a, z, s), e) == mark[g.0.to_u64()] { s0 = s } else { s1 = s } }
+        v_mix(a, z, std.f32.clamp(0.5 * (s0 + s1), 0.1, 0.9))
+    })
     let cuts: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
     let tris: Vec<Tri> = []
-    for f in topo_tris(t) {
+    for f in all {
         let v = [f.a, f.b, f.c]
         let m = [mark[v[0].to_u64()], mark[v[1].to_u64()], mark[v[2].to_u64()]]
         if m[0] == m[1] && m[1] == m[2] { tris.push(Tri { mat: m[0], ..f }); continue }
@@ -139,13 +162,8 @@ priv fn marked(t: Topo, b: Body, step: f32) -> Topo {
             let lo = std.num.min(v[i], v[j])
             let hi = std.num.max(v[i], v[j])
             if cuts.lookup((lo, hi)) is .Some(old) { c[i] = old; continue }
-            let a = pos[lo.to_u64()]
-            let z = pos[hi.to_u64()]
-            let s0: f32 = 0.0
-            let s1: f32 = 1.0
-            for _ in 0..7 { let s = 0.5 * (s0 + s1); if body_mark(b, v_mix(a, z, s), e) == mark[lo.to_u64()] { s0 = s } else { s1 = s } }
             c[i] = pos.len().to_u32()
-            pos.push(v_mix(a, z, std.f32.clamp(0.5 * (s0 + s1), 0.1, 0.9)))
+            pos.push(if seen.lookup((lo, hi)) is .Some(k) { change[k.to_u64()] } else { pos[lo.to_u64()] })
             cuts.insert((lo, hi), c[i])
         }
         if c[0] != NO_HALF && c[1] != NO_HALF && c[2] != NO_HALF {
@@ -170,20 +188,19 @@ priv fn marked(t: Topo, b: Body, step: f32) -> Topo {
     topo_of(pos, tris)
 }
 
-priv fn onto_body(mut t: Topo, b: Body, step: f32, times: u64) {
-    for i in 0..t.pos.len() {
-        let was = t.pos[i]
+priv fn onto_body(mut t: Topo, b: Body, step: f32, times: u64) needs { std.tasks.Tasks } {
+    t.pos = std.tasks.par_map_dynamic(t.pos, 256, { was =>
+        let p = was
         for _ in 0..times {
-            let p = t.pos[i]
             let e = 0.2 * step
             let d = body_at(b, p)
             let g = v_scale(v3(body_at(b, v3(p.x + e, p.y, p.z)) - d, body_at(b, v3(p.x, p.y + e, p.z)) - d, body_at(b, v3(p.x, p.y, p.z + e)) - d), 1.0 / e)
             let by = v_scale(g, -d / std.f32.max(0.3, v_dot(g, g)))
             let q = v_sub(v_add(p, by), was)
-            t.pos[i] = v_add(was, v_scale(q, std.f32.min(1.0, 0.7 * step / std.f32.max(1e-9, v_len(q)))))
+            p = v_add(was, v_scale(q, std.f32.min(1.0, 0.7 * step / std.f32.max(1e-9, v_len(q)))))
         }
-        if t.pos[i].z < 0.02 * step { t.pos[i].z = 0.0 }
-    }
+        if p.z < 0.02 * step { v3(p.x, p.y, 0.0) } else { p }
+    })
 }
 
 const LEG_APART: f32 = 1.4
@@ -191,9 +208,13 @@ const LEG_TOP: f32 = 1.4
 const LEG_LOW: f32 = 2.8
 
 /// Skin, bones and weights from one description. `surface` is the number of grid cells to 0.72 m.
-priv fn animal_fuse(kind: str, size: AnimalSize) -> Fused {
+priv fn animal_fuse(kind: str, size: AnimalSize) -> Fused needs { std.tasks.Tasks } {
     let step = 0.72 / size.surface.to_f32()
-    let b = animal_body(kind, size, 0.95 * step)
+    body_fuse(animal_body(kind, size, 0.95 * step), step)
+}
+
+/// The same for any body, on a grid of `step` metres.
+priv fn body_fuse(b: Body, step: f32) -> Fused needs { std.tasks.Tasks } {
     let f = body_field(b, step)
     let (pos, tris) = net_surface(f)
     let t = topo_of(pos, tris)
@@ -227,17 +248,20 @@ priv fn animal_fuse(kind: str, size: AnimalSize) -> Fused {
     t = marked(t, b, step)
     let n = t.pos.len()
     let nrm = topo_normals(t)
-    let own: Vec<(u32, u32)> = []
+    let own: Vec<u32> = []
     let fur: Vec<f32> = []
     let reach: Vec<f32> = []
     let lean: Vec<f32> = []
+    let owns = std.tasks.par_map_dynamic(t.pos, 256, { p =>
+        let (q, l) = body_owner(b, p)
+        (q, l, part_at(b.parts[q], v3(p.x, -p.y, p.z)).0 - part_at(b.parts[q], p).0)
+    })
     for i in 0..n {
-        let (q, l) = body_owner(b, t.pos[i])
+        let (q, l, apart) = owns[i]
         // between two legs the skin hangs on the trunk, less and less down the thigh: legs that swing apart would tear it
         let top = b.parts[q].links[0]
-        let apart = part_at(b.parts[q], v3(t.pos[i].x, -t.pos[i].y, t.pos[i].z)).0 - part_at(b.parts[q], t.pos[i]).0
         lean.push(if b.bones[top.bone.to_u64()].parent != 0 || top.a.y == 0.0 || b.parts[q].links[l].bone != top.bone { 0.0 } else { sstep(LEG_APART * top.ra, 0.0, apart) * sstep(LEG_LOW * top.ra, LEG_TOP * top.ra, top.a.z - t.pos[i].z) })
-        own.push((q.to_u32(), l.to_u32()))
+        own.push(q.to_u32())
         // no hair under a paw or on a hoof
         fur.push(if t.pos[i].z < 0.03 { 0.0 } else { b.parts[q].fur })
         let s = b.parts[q].links[l]
@@ -261,7 +285,7 @@ priv fn animal_fuse(kind: str, size: AnimalSize) -> Fused {
         if b.parts[q].cut { continue }
         for l in b.parts[q].links { pieces.push(HeatBone { a: l.a, b: l.b, bone: l.bone.to_u64() }); of.push(q.to_u32()) }
     }
-    let held = heat_weights(t, pieces, b.bones.len(), reach, lean, { i, j => of[j] == own[i].0 }, { p => field_at(f, p) })
+    let held = heat_weights(t, pieces, b.bones.len(), reach, lean, own, of, f)
     // A planted foot's sole follows the foot exactly. Fade the constraint into the heat weights above it.
     for i in 0..n {
         let foot = held[i].b[0].to_u64()
@@ -308,7 +332,7 @@ priv fn fused_size(surface: u64, coat: u64) -> AnimalSize {
 }
 
 /// What keeps an animal from being one closed body without handles on the ground.
-priv fn closed_faults(kind: str) -> str {
+priv fn closed_faults(kind: str) -> str needs { std.tasks.Tasks } {
     let bad = ""
     for surface in [32u64, 64, 96] {
         let a = animal_fuse(kind, fused_size(surface, 0)).a
@@ -321,9 +345,9 @@ priv fn closed_faults(kind: str) -> str {
     bad
 }
 
-test "the fused fox is one closed body without handles" { assert closed_faults("fox") == "" }
-test "the fused deer is one closed body without handles" { assert closed_faults("deer") == "" }
-test "the fused bird is one closed body without handles" { assert closed_faults("bird") == "" }
-test "the fused fish is one closed body without handles" { assert closed_faults("fish") == "" }
-test "the fused lizard is one closed body without handles" { assert closed_faults("lizard") == "" }
-test "the fused beetle is one closed body without handles" { assert closed_faults("beetle") == "" }
+test "the fused fox is one closed body without handles" { provide { std.tasks.PoolTasks } { assert closed_faults("fox") == "" } }
+test "the fused deer is one closed body without handles" { provide { std.tasks.PoolTasks } { assert closed_faults("deer") == "" } }
+test "the fused bird is one closed body without handles" { provide { std.tasks.PoolTasks } { assert closed_faults("bird") == "" } }
+test "the fused fish is one closed body without handles" { provide { std.tasks.PoolTasks } { assert closed_faults("fish") == "" } }
+test "the fused lizard is one closed body without handles" { provide { std.tasks.PoolTasks } { assert closed_faults("lizard") == "" } }
+test "the fused beetle is one closed body without handles" { provide { std.tasks.PoolTasks } { assert closed_faults("beetle") == "" } }

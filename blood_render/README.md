@@ -30,6 +30,27 @@ blood build blood_render.cli.main -o blood_render.exe
 
 `blood test` runs the tests inside the modules. `validate`, `measure` and the checks printed by `carry` test the characters themselves. `blood_render.exe help` lists every command and option.
 
+## Use it from an AI client
+
+`blood_render.exe mcp` is a Model Context Protocol server on standard input and output. Build both programs, then register it, here for Claude Code:
+
+```powershell
+claude mcp add blood-render -- C:\full\path\blood_render\blood_render.exe mcp
+```
+
+Other clients take JSON: `{"mcpServers": {"blood-render": {"command": "C:\\full\\path\\blood_render\\blood_render.exe", "args": ["mcp"]}}}`.
+
+| Tool | What it does |
+|---|---|
+| `commands` | Every command, option and project field of `blood_render`, or the help of `place` |
+| `run` | Runs one command and returns what it printed, its exit code and the pictures named in `show` |
+
+- It finds `skills/place/place.exe` of this repository. `BLOOD_PLACE` names another one.
+- One command runs at a time and the client waits for it. Raise the client's time limit for path-traced pictures.
+- Pictures over 3.7 MB are not sent: write them smaller.
+- Commands write and overwrite the files they are told to, so only connect an agent you trust.
+- Scene and patch files must already be on disk. The server has no tool to write them.
+
 ## Live review on Windows
 
 Build Blood as above. On Windows, creating, editing or rendering a project through the CLI opens Blood Review automatically. Each working T3 thread gets one window, with a tab per project even across folders. The first launch compiles the small desktop host with the Windows .NET Framework compiler. It shows its page in Microsoft Edge WebView2, which Windows 11 includes. The window follows the Windows light or dark setting. Set `BLOOD_REVIEW=0` for unattended builds.
@@ -266,6 +287,15 @@ $mpfb = 'anny\src\anny\data\mpfb2'       # from a clone of naver/anny; MakeHuman
 - Writes the picture, and `person.gltf` with the 17 bones beside it. Sliders run from 0 to 1; ages are 0 baby, 0.33 child, 0.67 young adult, 1 old.
 - `--wear` takes a pattern file of [GarmentCode](https://github.com/maria-korosteleva/GarmentCode) (`assets/Patterns/*_specification.json`), sizes it to the person, sews it and lets it hang. Give it more than once for several pieces.
 
+## A garden gnome
+
+```powershell
+.\blood_render.exe gnome DIR                          # gnome.gltf with Idle, Wave and Walk, and three pictures
+.\blood_render.exe gnome DIR --look 0 --height 0.5    # the model alone, 50 cm high
+```
+
+One description in chains of balls, as for the fused animals, gives his skin, clothes, boots and hat on the 17 bones of a person, so `trials`, `act` and `import` take him too. `DIR` has to exist. `--surface` sets how fine he is, `--pose wave|rest|walk` how he stands in the pictures. Start from `gnome_body` in `gnome.blood` for another clothed figure. [The same gnome in Blender and Bloodclay](examples/gnome/README.md).
+
 ## MetaHumans from other people
 
 ```powershell
@@ -457,6 +487,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `skills/place/engine/points.blood` | Named colour samples and light forecasts |
 | `skills/place/engine/gems.blood` | Cut gemstones and metal settings |
 | `skills/place/engine/even.blood` | Sampling for the Place path tracer |
+| `gnome.blood` | `gnome`: a clothed, bearded figure from chains of balls, rigged, with clips and studio pictures |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
 | `body.blood`, `organic.blood` | Joint-linked shapes and smooth animal surfaces for `fauna --surface` |
 | `heat.blood` | Diffuse skin weights from visible bones and anchor soles |
@@ -478,7 +509,9 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | Place `architecture.blood`, `architecture_furniture.blood`, `kit.blood` | Panels, roofs, stairs, glazing and furniture |
 | Place `solids.blood`, `solids_collision.blood` | Convex booleans and axis-aligned collision boxes |
 | Place `camera.blood`, `stage.blood` | Two-point perspective and static scene assembly |
+| Place `bench/bench.blood` | Times Place against Blender's Cycles on pictures both draw alike, see [bench](../skills/place/bench/README.md) |
 | `agent.blood` | `schema` and `apply` |
+| `mcp.blood` | `mcp`: the server for AI clients |
 | `kit.blood` | Reads `humans/<who>.py`, preset names, `humans/settings.json` |
 | `scene.blood` | The project file, presets, colours, landmarks, manifest |
 | `mesh.blood` | The mannequin, landmark deformation, `.obj` in and out |
@@ -542,6 +575,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `sewing.blood` | Clothes sewn from GarmentCode's pattern files |
 | `bra.blood` | `bra`: parametric sports/regular bra patterns (`evolved-bra`), measured fabric/tissue constants, tightness scoring, Pareto + GP surrogate, Q1/P0 Mooney-Rivlin + ligament FEM and 2-stage membrane kernels |
 | `shape_hair.blood` | Single hairs traced along a sculpted hair shape |
+| `bounce.blood` | Light that skin, cloth and hair throw on each other, without grain, in a fraction of a second a picture: set `ways: .Some(light_ways(s))` on a `Studio`. `gnome` uses it |
 | `bvh.blood`, `trace.blood` | `studio --trace`: what a ray hits, and light followed through skin and hair |
 | `unreal.blood` | `import`: works out what goes where in Unreal, starts it, and checks what arrived against the files |
 | `ue_bridge/bring.py` | Inside Unreal: does what `import` worked out and reports what is there |

@@ -1,0 +1,262 @@
+namespace place.bench
+
+// Place against Cycles on pictures both can draw alike. See README.md beside this.
+
+const LOOKS: [u64; 3] = [16, 64, 256]
+const NAMES: [str; 3] = ["box", "metal", "car"]
+
+priv fn stuff(name: str, color: place.Vec3) -> place.Stuff { place.Stuff { name: name.clone(), color, rough: 1.0, spec: 0.0 } }
+priv fn metal(name: str, color: place.Vec3, rough: f32) -> place.Stuff { place.Stuff { name: name.clone(), color, rough, metal: 1.0, spec: 0.0 } }
+priv fn lay(mut p: place.Piece, lo: place.Vec3, hi: place.Vec3, turn: f32, at: place.Vec3, mat: u32) { p.solid.join(place.block(lo, hi, 0.0, 0, mat), place.Put { at, turn: place.v3(0.0, 0.0, turn) }) }
+
+priv fn show(v: place.Vec3) -> str { "${v.x},${v.y},${v.z}" }
+/// A lens at `at` that looks at `to`, as words of a scene.
+priv fn lens(at: place.Vec3, to: place.Vec3, w: u64, h: u64, f: f32) -> str {
+    let ahead = place.norm(place.sub(to, at))
+    let right = place.norm(place.cross(ahead, place.v3(0.0, 0.0, 1.0)))
+    let up = place.cross(right, ahead)
+    "w=$w pw=$w ph=$h f=$f at=${show(at)} right=${show(right)} up=${show(up)} ahead=${show(ahead)} bounces=32 cap=1000000000"
+}
+
+/// Plain walls, two blocks, one lamp.
+priv fn box_piece() -> place.Piece {
+    let p = place.new_piece("box")
+    let white = p.stuff(stuff("white", place.v3(0.73, 0.73, 0.73)))
+    let red = p.stuff(stuff("red", place.v3(0.63, 0.065, 0.05)))
+    let green = p.stuff(stuff("green", place.v3(0.14, 0.45, 0.091)))
+    let o = place.v3(0.0, 0.0, 0.0)
+    lay(mut p, place.v3(-1.1, -1.0, -0.1), place.v3(1.1, 1.1, 0.0), 0.0, o, white)
+    lay(mut p, place.v3(-1.1, -1.0, 2.0), place.v3(1.1, 1.1, 2.1), 0.0, o, white)
+    lay(mut p, place.v3(-1.1, 1.0, -0.1), place.v3(1.1, 1.1, 2.1), 0.0, o, white)
+    lay(mut p, place.v3(-1.1, -1.0, -0.1), place.v3(-1.0, 1.1, 2.1), 0.0, o, red)
+    lay(mut p, place.v3(1.0, -1.0, -0.1), place.v3(1.1, 1.1, 2.1), 0.0, o, green)
+    lay(mut p, place.v3(-0.3, -0.3, 0.0), place.v3(0.3, 0.3, 1.2), 18.0, place.v3(-0.35, 0.3, 0.0), white)
+    lay(mut p, place.v3(-0.3, -0.3, 0.0), place.v3(0.3, 0.3, 0.6), -17.0, place.v3(0.36, -0.3, 0.0), white)
+    p
+}
+
+/// Five balls from smooth to rough on a plain floor, for a sky with a soft sun.
+priv fn metal_piece() -> place.Piece {
+    let p = place.new_piece("metal")
+    let floor = p.stuff(stuff("floor", place.v3(0.4, 0.4, 0.4)))
+    lay(mut p, place.v3(-6.0, -6.0, -0.1), place.v3(6.0, 6.0, 0.0), 0.0, place.v3(0.0, 0.0, 0.0), floor)
+    let rough: [f32; 5] = [0.1, 0.15, 0.2, 0.28, 0.36]
+    for i in 0..5 {
+        let m = p.stuff(metal("metal$i", if i % 2 == 0 { place.v3(0.95, 0.93, 0.88) } else { place.v3(0.9, 0.62, 0.3) }, rough[i]))
+        p.solid.join(place.ball(place.v3((place.num(i) - 2.0) * 1.05, 0.0, 0.5), place.v3(0.5, 0.5, 0.5), 192, m), place.Put {})
+    }
+    p
+}
+
+/// A made-up sky: pale above, dark below, two broad windows and a soft sun 24 degrees wide. A small sun
+/// would throw sparks off the metal that neither finds reliably, so no clean picture could be made to compare with. 1024 x 512, Radiance without packing.
+priv fn sky() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 512 +X 1024\n")
+    let sun = place.norm(place.v3(-0.5, -0.6, 0.75))
+    for y in 0..512 { for x in 0..1024 {
+        let t = (place.num(y) + 0.5) * place.PI / 512.0
+        let p = (0.5 - (place.num(x) + 0.5) / 1024.0) * place.TAU
+        let d = place.v3(t.sin() * p.cos(), t.sin() * p.sin(), t.cos())
+        let c = if d.z > 0.0 { place.mix3(place.v3(0.5, 0.55, 0.6), place.v3(0.15, 0.25, 0.5), d.z) } else { place.v3(0.12, 0.1, 0.08) }
+        if d.z > 0.2 && d.z < 0.6 && ((p > 0.3 && p < 0.9) || (p > -2.6 && p < -2.2)) { c = place.v3(4.0, 3.8, 3.4) }
+        if place.dot(d, sun) > 0.9781 { c = place.v3(12.0, 10.8, 8.8) }
+        // the largest part gets 128..255, the last byte its power of two
+        let top = place.most(c.x, place.most(c.y, c.z))
+        let e: u64 = 128
+        let k = top
+        while k >= 1.0 { k *= 0.5; e += 1 }
+        while k < 0.5 { k *= 2.0; e -= 1 }
+        for v in [c.x, c.y, c.z] { b.push_byte((v * k / top * 256.0).to_u8()) }
+        b.push_byte(e.to_u8())
+    } }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Any piece in one plain grey: no pictures and no tints. Triangles without an area are left out, as Cycles does.
+priv fn grey(move from: place.Piece) -> place.Piece {
+    let p = place.new_piece("car")
+    let g = p.stuff(stuff("grey", place.v3(0.5, 0.5, 0.5)))
+    for t in from.solid.tri {
+        let a = from.solid.pos[t[0].to_u64()]
+        let n = place.cross(place.sub(from.solid.pos[t[1].to_u64()], a), place.sub(from.solid.pos[t[2].to_u64()], a))
+        if place.length(n) < 1e-14 { continue }
+        p.solid.tri.push(t)
+        p.solid.mat.push(g)
+    }
+    for q in from.solid.pos { p.solid.pos.push(q); p.solid.uv.push(place.v2(0.0, 0.0)); p.solid.tint.push(place.v3(1.0, 1.0, 1.0)) }
+    for q in from.solid.nrm { p.solid.nrm.push(q) }
+    p
+}
+
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+priv fn make(dir: str, car: str) needs { std.sys.Fs } fails { place.Err, std.sys.IoError } {
+    place.save_piece("$dir/box.pm", box_piece())?
+    std.sys.Fs.write("$dir/box.txt", text("view v ${lens(place.v3(0.0, -4.4, 1.0), place.v3(0.0, 0.0, 1.0), 640, 480, 800.0)}\npiece $dir/box.pm\nlamp all at=0,0,1.99 u=0.3,0,0 v=0,-0.3,0 power=15,13,10\n"))?
+    place.save_piece("$dir/metal.pm", metal_piece())?
+    std.sys.Fs.write("$dir/sky.hdr", sky())?
+    std.sys.Fs.write("$dir/metal.txt", text("view v ${lens(place.v3(0.0, -6.5, 2.0), place.v3(0.0, 0.0, 0.45), 640, 480, 740.0)}\npiece $dir/metal.pm\naround all file=$dir/sky.hdr\n"))?
+    if car != "" {
+        let p = grey(place.load_piece(car)?)
+        let g = p.stuff(stuff("ground", place.v3(0.3, 0.3, 0.3)))
+        lay(mut p, place.v3(-20.0, -20.0, -0.1), place.v3(20.0, 20.0, -0.001), 0.0, place.v3(0.0, 0.0, 0.0), g)
+        place.save_piece("$dir/car.pm", p)?
+        std.sys.Fs.write("$dir/car.txt", text("view v ${lens(place.v3(6.0, 4.5, 2.2), place.v3(0.0, 0.0, 0.6), 640, 480, 850.0)} sky=0.4,0.45,0.5\npiece $dir/car.pm\nlamp all at=2,3,5 u=1.5,0,0 v=0,-1.5,0 power=8,7.5,7\n"))?
+    }
+}
+
+/// How far `f` is from `truth`, as a share of the light: the root of the mean square, a little added in the dark.
+/// The worst pixel in a thousand is left out, so that one stray dot does not decide. Also without leaving any out.
+priv fn noise(f: place.Film, truth: place.Film) -> (f32, f32) fails { place.Err } {
+    if f.w != truth.w || f.h != truth.h { fail place.Err { msg: "films differ in size" } }
+    let all: Vec<f32> = []
+    for i in 0..f.light.len() {
+        let t = truth.light[i]
+        let d = place.sub(f.light[i], t)
+        all.push((d.x * d.x / (t.x * t.x + 0.01) + d.y * d.y / (t.y * t.y + 0.01) + d.z * d.z / (t.z * t.z + 0.01)) / 3.0)
+    }
+    std.sort.sort_by_key(mut all, { x => x })
+    let keep = all.len() - all.len() / 1000
+    let sum: f64 = 0.0
+    for i in 0..keep { sum += all[i].to_f64() }
+    let trimmed = (sum / keep.to_f64()).sqrt().to_f32()
+    for i in keep..all.len() { sum += all[i].to_f64() }
+    (trimmed, (sum / all.len().to_f64()).sqrt().to_f32())
+}
+
+priv fn pc(x: f32) -> str { "${(x * 10000.0).round() / 100.0}%" }
+
+/// Whether two clean pictures show the same: overall light, and fields of 16 x 16 pixels, where grain and the lens filter no longer count.
+priv fn alike(a: place.Film, b: place.Film) -> str fails { place.Err } {
+    if a.w != b.w || a.h != b.h { fail place.Err { msg: "films differ in size" } }
+    let ta: f64 = 0.0
+    let tb: f64 = 0.0
+    let off: Vec<f32> = []
+    for y in 0..(a.h / 16) { for x in 0..(a.w / 16) {
+        let sa: f32 = 0.0
+        let sb: f32 = 0.0
+        for j in 0..16 { for i in 0..16 { let k = (y * 16 + j) * a.w + x * 16 + i; sa += place.lum(a.light[k]); sb += place.lum(b.light[k]) } }
+        ta += sa.to_f64()
+        tb += sb.to_f64()
+        off.push((sa - sb).abs() / place.most(sb, 0.256))
+    } }
+    std.sort.sort_by_key(mut off, { x => x })
+    "light ${pc((ta / tb - 1.0).to_f32())}; fields: half under ${pc(off[off.len() / 2])}, 99 in 100 under ${pc(off[off.len() * 99 / 100])}, worst ${pc(off[off.len() - 1])}"
+}
+
+priv fn byte(x: f32) -> u8 { (place.sat(x) * 255.0).round().to_u8() }
+
+/// Place's picture, Cycles' picture, and how far apart they are: grey is the same, red more light in Place, blue more in Cycles, full at 10%.
+/// The third is over fields of 4 x 4, so that it shows shapes and not grain.
+priv fn sheet(a: place.Film, b: place.Film, path: str) needs { std.sys.Fs } fails { place.Err, std.sys.IoError } {
+    let i = place.make_image(a.w * 3, a.h, 128, 128, 128)
+    for y in 0..a.h { for x in 0..a.w {
+        let n: u64 = 0
+        for f in [a.light[y * a.w + x], b.light[y * a.w + x]] {
+            let at = (y * i.w + n * a.w + x) * 3
+            i.data[at] = byte(place.to_srgb(f.x / (1.0 + 0.3 * f.x)))
+            i.data[at + 1] = byte(place.to_srgb(f.y / (1.0 + 0.3 * f.y)))
+            i.data[at + 2] = byte(place.to_srgb(f.z / (1.0 + 0.3 * f.z)))
+            n += 1
+        }
+        let sa: f32 = 0.0
+        let sb: f32 = 0.0
+        for j in 0..4 { for k in 0..4 { let q = (y / 4 * 4 + j) * a.w + x / 4 * 4 + k; sa += place.lum(a.light[q]); sb += place.lum(b.light[q]) } }
+        let d = place.clamp((sa - sb) / place.most(sb, 0.016) * 10.0, -1.0, 1.0)
+        let at = (y * i.w + 2 * a.w + x) * 3
+        i.data[at] = byte(0.5 + 0.5 * d)
+        i.data[at + 1] = byte(0.5 - 0.5 * d.abs())
+        i.data[at + 2] = byte(0.5 - 0.5 * d)
+    } }
+    place.write_png(path, i)?
+}
+
+priv fn call(program: str, args: [str]) -> f64 needs { std.sys.Process } fails { place.Err, std.sys.IoError } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    let from = std.perf.now_ns()
+    let r = std.sys.Process.run_status(c)?
+    let took = (std.perf.now_ns() - from).to_f64() / 1e9
+    if r.status != (std.sys.Exit.Code { code: 0 }) { fail place.Err { msg: "$program ${std.text.join(args.to_vec(), " ")}\n${r.stdout}${r.stderr}" } }
+    took
+}
+
+priv fn middle(t: [f64]) -> f64 { let q = t.to_vec(); std.sort.sort_by_key(mut q, { x => x }); q[q.len() / 2] }
+priv fn tidy(x: f64) -> str { let k = (x * 100.0).round().to_u64(); "${k / 100}.${if k % 100 < 10 { "0" } else { "" }}${k % 100}" }
+
+/// The clean pictures: sets Cycles up, draws both with many looks, and says whether they show the same. Nothing is timed.
+priv fn truth(dir: str, blender: str, threads: str, looks: str, only: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { place.Err, std.sys.IoError } {
+    for s in NAMES {
+        if (only != "" && only != s) || !std.sys.Fs.exists("$dir/$s.txt")? { continue }
+        let _ = call(blender, ["-b", "--factory-startup", "-P", "bench/cycles.py", "--", "prepare", "$dir/$s.txt", "$dir/$s.blend"])?
+        let _ = call("./place.exe", ["shot", "$dir/$s.txt", "v", "$dir/p.png", "looks=$looks", "clean=0", "enough=0", "film=$dir/pr_$s.film"])?
+        let _ = call(blender, ["-b", "$dir/$s.blend", "-P", "bench/cycles.py", "--", "shot", looks.clone(), "99", threads.clone(), "$dir/cr_$s.exr"])?
+        let _ = call(blender, ["-b", "--factory-startup", "-P", "bench/cycles.py", "--", "film", "$dir/cr_$s.exr"])?
+        let a = place.load_film("$dir/pr_$s.film")?
+        let b = place.load_film("$dir/cr_$s.film")?
+        sheet(a, b, "$dir/$s.png")?
+        std.sys.Stdio.write_out("$s: ${alike(a, b)?}\n")?
+    }
+}
+
+/// Both on every scene, in turns, each time as a new program from start to saved picture.
+priv fn run(dir: str, blender: str, threads: str, rounds: u64, only: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { place.Err, std.sys.IoError } {
+    for s in NAMES {
+        if (only != "" && only != s) || !std.sys.Fs.exists("$dir/$s.txt")? { continue }
+        let truths: Vec<place.Film> = [place.load_film("$dir/pr_$s.film")?, place.load_film("$dir/cr_$s.film")?]
+        let cost: [Vec<f64>; 2] = [[], []]
+        let left: [Vec<f64>; 2] = [[], []]
+        for n in LOOKS {
+            let times: [Vec<f64>; 2] = [[], []]
+            for r in 0..rounds {
+                for turn in 0..2 {
+                    // who goes first changes every round
+                    let who = (turn + r) % 2
+                    if who == 0 {
+                        // Place keeps its sorted triangles on disk; Cycles sorts them every time
+                        if std.sys.Fs.exists("$dir/.trees")? { std.sys.Fs.remove_tree("$dir/.trees")? }
+                        times[0].push(call("./place.exe", ["shot", "$dir/$s.txt", "v", "$dir/p.png", "looks=$n", "clean=0", "enough=0", "film=$dir/p_${s}_$n.film"])?)
+                    } else { times[1].push(call(blender, ["-b", "$dir/$s.blend", "-P", "bench/cycles.py", "--", "shot", "$n", "0", threads.clone(), "$dir/c_${s}_$n.exr"])?) }
+                }
+            }
+            let _ = call(blender, ["-b", "--factory-startup", "-P", "bench/cycles.py", "--", "film", "$dir/c_${s}_$n.exr"])?
+            for who in 0..2 {
+                let q = noise(place.load_film("$dir/${if who == 0 { "p" } else { "c" }}_${s}_$n.film")?, truths[who])?
+                cost[who].push(middle(times[who]))
+                left[who].push(q.0.to_f64())
+                let all = ""
+                for t in times[who] { all.push(" ${tidy(t)}") }
+                std.sys.Stdio.write_out("$s ${if who == 0 { "place " } else { "cycles" }} looks=$n middle=${tidy(middle(times[who]))} s noise=${tidy(q.0.to_f64() * 100.0)}% (all pixels ${tidy(q.1.to_f64() * 100.0)}%) runs:$all\n")?
+            }
+        }
+        // both reach the noise that Cycles has with the middle count; between two counts, and a little beyond, noise and looks are a line in logarithms
+        let goal = left[1][1]
+        for who in 0..2 {
+            let k = if left[who][1] > goal { 1 } else { 0 }
+            let slope = (left[who][k + 1] / left[who][k]).ln() / (LOOKS[k + 1].to_f64() / LOOKS[k].to_f64()).ln()
+            let need = LOOKS[k].to_f64() * ((goal / left[who][k]).ln() / slope).exp()
+            let each = (cost[who][2] - cost[who][0]) / (LOOKS[2] - LOOKS[0]).to_f64()
+            let fixed = std.f64.max(0.0, cost[who][0] - each * LOOKS[0].to_f64())
+            std.sys.Stdio.write_out("$s ${if who == 0 { "place " } else { "cycles" }} start and load ${tidy(fixed)} s, a look ${tidy(each * 1000.0)} ms, to ${tidy(goal * 100.0)}% noise: ${need.round().to_u64()} looks, drawing ${tidy(need * each)} s, in all ${tidy(fixed + need * each)} s\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        try {
+            if a.len() >= 2 && a[0] == "make" { make(a[1], if a.len() > 2 { a[2] } else { "" })? }
+            else if a.len() == 3 && a[0] == "alike" { std.sys.Stdio.write_out("${alike(place.load_film(a[1])?, place.load_film(a[2])?)?}\n")? }
+            else if a.len() == 4 && a[0] == "sheet" { sheet(place.load_film(a[1])?, place.load_film(a[2])?, a[3])? }
+            else if a.len() == 3 && a[0] == "noise" { let n = noise(place.load_film(a[1])?, place.load_film(a[2])?)?; std.sys.Stdio.write_out("${n.0} ${n.1}\n")? }
+            else if a.len() >= 5 && a[0] == "truth" { truth(a[1], a[2], a[3], a[4], if a.len() > 5 { a[5] } else { "" })? }
+            else if a.len() >= 5 && a[0] == "run" { run(a[1], a[2], a[3], std.num.parse_u64(a[4]) ?? 5, if a.len() > 5 { a[5] } else { "" })? }
+            else { fail place.Err { msg: "make <folder> [car.pm] | truth <folder> <blender> <threads> <looks> [scene] | run <folder> <blender> <threads> <rounds> [scene] | alike a.film b.film | noise a.film truth.film | sheet a.film b.film out.png" } }
+            0
+        } catch {
+            place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("FAILED: cannot read or write $path"); 1 }
+        }
+    }
+}

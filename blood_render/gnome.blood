@@ -1,0 +1,538 @@
+namespace blood_render
+
+// A garden gnome, made like the fused animals: one description in chains of balls gives his skin, clothes, boots and
+// hat as one surface with weights on the 17 bones of a person. Beard and hair are single hairs in the studio's picture
+// and solid locks in the files. He is built four times his size, because the grid, the studio's shadows and the light
+// in his skin are made for the size of a person, and shrunk when he is written.
+//
+// The measures are centimetres of a gnome 31 high: x to his left, y behind him, z up. `gn` turns them into metres of the
+// large one that faces +X as the animals do; the finished mesh is turned to face +Y as people do.
+
+const GN_BIG: f32 = 4.0
+const GN_U: f32 = 0.04              // GN_BIG centimetres in metres
+const GN_TALL: f32 = 0.31
+
+const GN_SKIN: u32 = 0
+const GN_HAIR: u32 = 1
+const GN_RED: u32 = 2
+const GN_BLUE: u32 = 3
+const GN_CREAM: u32 = 4
+const GN_TROUSERS: u32 = 5
+const GN_BOOTS: u32 = 6
+const GN_LEATHER: u32 = 7
+const GN_GOLD: u32 = 8
+const GN_EYE: u32 = 9
+
+priv fn gn(x: f32, y: f32, z: f32, r: f32, wide: f32, mat: u32, bone: str) -> Ball { ball(-y * GN_U, x * GN_U, z * GN_U, r * GN_U, wide, mat, bone) }
+
+/// The same place on the finished gnome, in the studio's centimetres.
+priv fn gn_at(x: f32, y: f32, z: f32) -> Vec3 { v3(-x * GN_BIG, -y * GN_BIG, z * GN_BIG) }
+
+/// A closed band round him: `n` balls at (`x`, `y`) from the middle, in and out by `wave` eleven times.
+priv fn gn_ring(mut b: Body, on: str, mid: Vec3, x: f32, y: f32, r: f32, wide: f32, wave: f32, n: u64, mat: u32, blend: f32, least: f32) {
+    let balls: Vec<Ball> = []
+    for i in 0..=n {
+        let a = i.to_f32() / n.to_f32() * 6.2831853
+        let k = 1.0 + wave * gn_fold(a)
+        balls.push(gn(mid.x + x * k * a.cos(), mid.y + y * k * a.sin(), mid.z, r, wide, mat, ""))
+    }
+    body_part(mut b, on, v3(0.0, 0.0, 1.0), blend, NO_MAT, 0.0, least, balls)
+}
+
+priv fn gn_fold(a: f32) -> f32 { (a * 11.0 + 0.8 * (a * 3.0).sin()).cos() }
+
+/// The middle of his hat: up, then over to his left.
+priv fn gn_hat(t: f32) -> (f32, f32, f32) { (4.3 * t * t * t, 1.3 * t * t, 22.0 + 11.6 * t - 2.9 * t * t * t * t) }
+
+priv fn gnome_body(least: f32) -> Body {
+    let b = Body { names: [], bones: [], parts: [] }
+    let y = v3(0.0, 1.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let fore = v3(1.0, 0.0, 0.0)
+    // the bones of rig.blood in their order; `_0` is his right, as body_pair names them
+    let joint: fn(str, i32, f32, f32, f32) -> (str, i32, f32, f32, f32) = { n, p, x, y, z => (n.clone(), p, x, y, z) }
+    for j in [joint("pelvis", -1, 0.0, 0.0, 8.2), joint("spine_01", 0, 0.0, 0.0, 10.6), joint("spine_03", 1, 0.0, 0.0, 13.0), joint("neck_01", 2, 0.0, 0.2, 16.2), joint("head", 3, 0.0, 0.2, 17.4),
+        joint("upperarm_1", 2, 4.2, 0.2, 15.0), joint("lowerarm_1", 5, 7.3, 0.3, 12.5), joint("hand_1", 6, 10.3, 0.0, 10.1),
+        joint("upperarm_0", 2, -4.2, 0.2, 15.0), joint("lowerarm_0", 8, -7.3, 0.3, 12.5), joint("hand_0", 9, -10.3, 0.0, 10.1),
+        joint("thigh_1", 0, 2.7, 0.2, 8.6), joint("calf_1", 11, 2.95, 0.0, 5.4), joint("foot_1", 12, 3.15, 0.5, 2.0),
+        joint("thigh_0", 0, -2.7, 0.2, 8.6), joint("calf_0", 14, -2.95, 0.0, 5.4), joint("foot_0", 15, -3.15, 0.5, 2.0)] {
+        b.names.push(j.0.clone())
+        b.bones.push(Bone { parent: j.1, rest: gn(j.2, j.3, j.4, 1.0, 1.0, 0, "").p })
+    }
+    // hat: rings that swell and shrink are its folds; the ball it starts from is cut off below the brim
+    let hat: Vec<Ball> = []
+    for i in 0..23 {
+        let t = i.to_f32() / 22.0
+        let c = gn_hat(t)
+        let fold = (-((t - 0.5) / 0.27) * ((t - 0.5) / 0.27)).exp() * (if i % 2 == 0 { 1.0 } else { -1.0 })
+        let r = 4.25 * std.f32.pow(1.0 - 0.985 * t, 0.92) * (1.0 + 0.1 * (t * 3.14159).sin()) * (1.0 + 0.1 * fold) + 0.12
+        hat.push(gn(c.0 - 0.45 * fold * r / 4.0, c.1, c.2, r, 1.0, GN_RED, ""))
+    }
+    body_part(mut b, "head", y, 0.1 * GN_U, NO_MAT, 0.0, least, hat)
+    body_part(mut b, "head", y, 0.05 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.0, 1.9, 20.0, 1.0, GN_RED, "")])
+    b.parts[b.parts.len() - 1].cut = true
+    b.parts[b.parts.len() - 1].trims = true
+    // tunic, its folds, and the hollow under its hem
+    body_part(mut b, "pelvis", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.0, 7.6, 5.9, 1.08, GN_BLUE, "pelvis"), gn(0.0, 0.0, 10.2, 5.45, 1.08, GN_BLUE, "spine_01"), gn(0.0, 0.0, 12.4, 5.0, 1.1, GN_BLUE, "spine_03"), gn(0.0, 0.1, 14.4, 3.9, 1.14, GN_BLUE, "")])
+    for i in 0..11 {
+        // where `gn_fold` swells
+        let a = i.to_f32() / 11.0 * 6.2831853
+        for _ in 0..4 { a = (i.to_f32() * 6.2831853 - 0.8 * (a * 3.0).sin()) / 11.0 }
+        body_part(mut b, "pelvis", y, 0.75 * GN_U, NO_MAT, 0.0, least, [gn(5.5 * a.cos(), 5.1 * a.sin(), 9.3, 0.3, 1.0, GN_BLUE, ""), gn(6.15 * a.cos(), 5.7 * a.sin(), 7.4, 0.52, 1.0, GN_BLUE, ""), gn(6.15 * a.cos(), 5.7 * a.sin(), 5.9, 0.55, 1.0, GN_BLUE, "")])
+    }
+    body_part(mut b, "pelvis", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.0, -13.1, 20.0, 1.0, GN_BLUE, "")])
+    b.parts[b.parts.len() - 1].cut = true
+    b.parts[b.parts.len() - 1].trims = true
+    gn_ring(mut b, "pelvis", v3(0.0, 0.0, 6.2), 6.5, 6.05, 0.5, 1.15, 0.04, 66, GN_CREAM, 0.08 * GN_U, least)
+    gn_ring(mut b, "spine_01", v3(0.0, 0.0, 10.2), 5.95, 5.5, 0.3, 2.2, 0.0, 28, GN_LEATHER, 0.05 * GN_U, least)
+    // legs, boots and soles
+    body_pair(mut b, "pelvis", y, 0.15 * GN_U, NO_MAT, 0.0, least, [gn(2.7, 0.2, 7.6, 2.3, 1.0, GN_TROUSERS, "thigh"), gn(2.85, 0.1, 6.3, 2.2, 1.0, GN_TROUSERS, ""), gn(2.95, 0.1, 5.4, 2.2, 1.0, GN_TROUSERS, "calf"), gn(3.05, 0.25, 4.6, 1.8, 1.0, GN_TROUSERS, "")])
+    body_pair(mut b, "calf", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(3.05, 0.25, 4.6, 2.3, 1.0, GN_BOOTS, "calf"), gn(3.1, 0.35, 3.2, 1.95, 1.0, GN_BOOTS, ""), gn(3.15, 0.5, 1.9, 1.8, 1.0, GN_BOOTS, "foot")])
+    body_pair(mut b, "foot", y, 0.7 * GN_U, NO_MAT, 0.0, least, [gn(3.15, 0.7, 1.55, 1.6, 1.05, GN_BOOTS, ""), gn(3.3, -1.3, 1.8, 1.8, 1.05, GN_BOOTS, ""), gn(3.65, -3.4, 1.5, 1.55, 1.25, GN_BOOTS, "")])
+    body_pair(mut b, "foot", y, 0.05 * GN_U, NO_MAT, 0.0, least, [gn(3.15, 0.8, 0.32, 0.34, 5.6, GN_LEATHER, ""), gn(3.3, -1.3, 0.32, 0.34, 5.8, GN_LEATHER, ""), gn(3.67, -3.5, 0.32, 0.34, 6.3, GN_LEATHER, "")])
+    for s in [1.0f32, -1.0] { gn_ring(mut b, if s > 0.0 { "calf_1" } else { "calf_0" }, v3(3.05 * s, 0.25, 5.0), 2.2, 2.2, 0.48, 1.25, 0.0, 16, GN_BOOTS, 0.05 * GN_U, least) }
+    // arms hang a little away from him, palms to his sides
+    body_pair(mut b, "spine_03", y, 0.5 * GN_U, NO_MAT, 0.0, least, [gn(4.2, 0.2, 15.0, 1.85, 1.0, GN_BLUE, "upperarm"), gn(5.8, 0.3, 13.75, 1.9, 1.0, GN_BLUE, ""), gn(7.3, 0.3, 12.5, 1.75, 1.0, GN_BLUE, "lowerarm"), gn(8.8, 0.15, 11.25, 1.72, 1.0, GN_BLUE, ""), gn(9.5, 0.1, 10.7, 1.6, 1.0, GN_BLUE, "")])
+    body_pair(mut b, "lowerarm", y, 0.05 * GN_U, NO_MAT, 0.0, least, [gn(9.45, 0.08, 10.75, 1.82, 1.0, GN_CREAM, ""), gn(9.95, 0.04, 10.33, 1.8, 1.0, GN_CREAM, "")])
+    let palm = 0.25 * GN_U
+    body_pair(mut b, "hand", fore, palm, NO_MAT, 0.0, least, [gn(10.5, 0.0, 9.9, 0.95, 1.1, GN_SKIN, "hand"), gn(11.75, -0.1, 8.95, 0.98, 1.35, GN_SKIN, "")])
+    for i in 0..4 {
+        let k = i.to_f32() - 1.5
+        let long: f32 = if i == 0 || i == 3 { 1.5 } else { 1.9 }
+        body_pair(mut b, "hand", fore, 0.12 * GN_U, NO_MAT, 0.0, least, [gn(11.9, -0.1 + 0.72 * k, 8.85, 0.46, 1.0, GN_SKIN, ""), gn(11.9 + 0.78 * long * 0.6, -0.1 + 0.84 * k, 8.85 - 0.62 * long * 0.6, 0.46, 1.0, GN_SKIN, ""), gn(11.9 + 0.68 * long, -0.1 + 0.95 * k, 8.85 - 0.82 * long, 0.4, 1.0, GN_SKIN, "")])
+    }
+    body_pair(mut b, "hand", fore, 0.2 * GN_U, NO_MAT, 0.0, least, [gn(10.9, -0.7, 9.5, 0.5, 1.0, GN_SKIN, ""), gn(11.25, -1.65, 8.9, 0.5, 1.0, GN_SKIN, ""), gn(11.6, -2.2, 8.2, 0.42, 1.0, GN_SKIN, "")])
+    // neck and head
+    body_part(mut b, "spine_03", y, 0.2 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.2, 15.6, 2.3, 1.0, GN_SKIN, "neck_01"), gn(0.0, 0.1, 17.6, 2.4, 1.0, GN_SKIN, "")])
+    body_part(mut b, "head", y, 0.3 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.1, 19.3, 3.85, 1.07, GN_SKIN, ""), gn(0.0, 0.0, 20.6, 3.8, 1.06, GN_SKIN, "")])
+    body_pair(mut b, "head", y, 0.7 * GN_U, NO_MAT, 0.0, least, [gn(2.2, -3.0, 18.75, 1.15, 1.15, GN_SKIN, "")])
+    body_pair(mut b, "head", y, 0.6 * GN_U, NO_MAT, 0.0, least, [gn(0.8, -3.55, 21.3, 0.45, 1.0, GN_SKIN, ""), gn(2.3, -3.0, 21.3, 0.42, 1.0, GN_SKIN, "")])
+    for s in [1.0f32, -1.0] {
+        body_part(mut b, "head", y, 0.45 * GN_U, NO_MAT, 0.0, least, [gn(1.5 * s, -4.3, 20.35, 0.75, 1.15, GN_SKIN, "")])
+        b.parts[b.parts.len() - 1].cut = true
+        // the upper lid, over the eyeball that comes later
+        body_part(mut b, "head", y, 0.12 * GN_U, NO_MAT, 0.0, least, [gn(1.5 * s, -3.5, 20.95, 0.7, 1.1, GN_SKIN, "")])
+        // ears: thin towards where they face
+        body_part(mut b, "head", v3(0.75, 0.66 * s, 0.0), 0.25 * GN_U, NO_MAT, 0.0, least, [gn(4.15 * s, 0.1, 18.7, 0.6, 0.6, GN_SKIN, ""), gn(4.55 * s, 0.25, 19.6, 1.0, 0.42, GN_SKIN, ""), gn(4.95 * s, 0.45, 20.7, 0.75, 0.42, GN_SKIN, ""), gn(5.25 * s, 0.6, 21.6, 0.3, 0.6, GN_SKIN, "")])
+        body_part(mut b, "head", y, 0.2 * GN_U, NO_MAT, 0.0, least, [gn(4.6 * s, -0.35, 19.4, 0.42, 1.0, GN_SKIN, ""), gn(4.95 * s, -0.15, 20.5, 0.32, 1.0, GN_SKIN, "")])
+        b.parts[b.parts.len() - 1].cut = true
+    }
+    body_part(mut b, "head", y, 0.5 * GN_U, NO_MAT, 0.0, least, [gn(0.0, -3.7, 20.3, 0.6, 1.0, GN_SKIN, ""), gn(0.0, -4.55, 19.2, 1.2, 1.1, GN_SKIN, "")])
+    gn_ring(mut b, "head", v3(0.0, 0.0, 22.05), 4.25, 4.15, 0.68, 1.0, 0.0, 24, GN_RED, 0.12 * GN_U, least)
+    b
+}
+
+/// A lock of hair: its middle line, and how thick it is where it is fullest. Studio centimetres.
+priv struct GnLock { pts: Vec<Vec3>, thick: f32 }
+
+const GN_K: u64 = 12
+
+priv fn gn_lock(pts: [Vec3], thick: f32, wave: f32, seed: u64) -> GnLock {
+    let n = pts.len()
+    let turn = rnd(seed, 5) * 6.2831853
+    let out: Vec<Vec3> = []
+    for i in 0..GN_K {
+        let t = i.to_f32() / (GN_K - 1).to_f32()
+        let j = std.num.min((t * (n - 1).to_f32()).to_u64(), n - 2)
+        let f = t * (n - 1).to_f32() - j.to_f32()
+        let b = pts[j]
+        let c = pts[j + 1]
+        let a = if j > 0 { pts[j - 1] } else { v_sub(v_scale(b, 2.0), c) }
+        let d = if j + 2 < n { pts[j + 2] } else { v_sub(v_scale(c, 2.0), b) }
+        // Catmull-Rom
+        let p = v_scale(v_add(v_add(v_scale(b, 2.0), v_scale(v_sub(c, a), f)), v_add(v_scale(v_add(v_sub(v_scale(a, 2.0), v_scale(b, 5.0)), v_sub(v_scale(c, 4.0), d)), f * f), v_scale(v_add(v_sub(v_scale(b, 3.0), a), v_sub(d, v_scale(c, 3.0))), f * f * f))), 0.5)
+        out.push(v_add(p, v3((t * 7.5 + turn).sin() * wave * t * GN_BIG, (t * 6.0 + turn * 2.0).cos() * wave * t * 0.5 * GN_BIG, 0.0)))
+    }
+    GnLock { pts: out, thick: thick * GN_BIG }
+}
+
+priv fn gnome_locks() -> Vec<GnLock> {
+    let out: Vec<GnLock> = []
+    for i in 0..460 {
+        let a = (rnd(i, 1) * 2.0 - 1.0) * 1.85
+        let side = a.abs() / 1.85
+        let row = i.to_f32() / 460.0            // 0 hangs lowest and deepest, 1 lies on top
+        let r2 = rnd(i, 3)
+        let x = 3.75 * a.sin()
+        let y = -3.7 * a.cos() + 0.1
+        let z = 16.6 + 1.5 * row + 2.9 * side * side * side
+        let b = a * 0.62
+        let wide = 5.0 + 0.9 * row
+        let low = 8.9 + 3.7 * (row * 0.75 + 0.25 * rnd(i, 2)) + 4.3 * side.sqrt() * side
+        let tip = gn_at(wide * 0.82 * b.sin() + (r2 - 0.5) * 0.7, -(wide + 0.9) * b.cos(), low)
+        let puff = gn_at(x * 1.27, y * 1.3 - 0.25, z - 1.3)
+        let mid = v_add(v_mix(puff, tip, 0.52), gn_at(0.5 * b.sin(), -0.5 * b.cos(), 0.0))
+        out.push(gn_lock([gn_at(x, y, z), puff, mid, tip], 0.42 + 0.14 * r2, 0.28, i))
+    }
+    // from under the hat down to the collar
+    for i in 0..230 {
+        let a = 1.75 + 2.78 * rnd(i, 21)
+        let r = rnd(i, 22)
+        let pts: Vec<Vec3> = []
+        for q in [(3.6f32, 22.2f32), (4.3 + 0.3 * r, 20.4), (4.5 + 0.4 * r, 18.3), (4.6 + 0.7 * r, 15.9 - 1.9 * rnd(i, 23))] { pts.push(gn_at(q.0 * a.sin(), 0.1 - q.0 * a.cos(), q.1)) }
+        out.push(gn_lock(pts, 0.5 + 0.12 * r, 0.25, i + 600))
+    }
+    // the chin, from under the nose down over the core
+    for i in 0..150 {
+        let a = (rnd(i, 31) * 2.0 - 1.0) * 0.95
+        let r = rnd(i, 32)
+        let row = i.to_f32() / 150.0
+        let z = 17.0 + 1.5 * row
+        let b = 0.7 * a
+        out.push(gn_lock([gn_at(3.4 * a.sin(), -3.6 * a.cos(), z), gn_at(4.6 * a.sin(), -5.1 * a.cos(), z - 1.1), gn_at(5.0 * b.sin(), -5.9 * b.cos(), 13.9 + 0.8 * row), gn_at(4.3 * b.sin() + r - 0.5, -6.2 * b.cos(), 10.4 + 2.2 * r)], 0.42 + 0.12 * r, 0.28, i + 1500))
+    }
+    // moustache and brows
+    for i in 0..34 {
+        let s: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let k = (i / 2).to_f32() / 16.0
+        let r = rnd(i, 9)
+        out.push(gn_lock([gn_at(s * (0.1 + 0.5 * k), -4.75 - 0.35 * k, 18.25 - 0.3 * r), gn_at(s * (1.5 + 0.3 * r), -5.35 - 0.25 * k, 17.95 - 0.8 * k), gn_at(s * (3.2 + 0.4 * r), -5.1 - 0.2 * k, 17.1 - 0.9 * k), gn_at(s * (4.7 + 0.6 * r), -4.5, 17.25 - 0.7 * k + 0.4 * r)], 0.4, 0.1, i + 900))
+    }
+    for i in 0..26 {
+        let s: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let k = (i / 2).to_f32() / 12.0
+        let r = rnd(i, 11)
+        let x = 0.55 + 1.5 * k
+        out.push(gn_lock([gn_at(s * x, -4.0 + 0.45 * k * k, 21.55 + 0.2 * r - 0.25 * k), gn_at(s * (x + 0.5), -4.4 + 0.5 * k * k, 21.8 + 0.2 * r - 0.35 * k), gn_at(s * (x + 1.2), -4.05 + 0.7 * k * k, 21.5 + 0.25 * r - 0.5 * k)], 0.27, 0.05, i + 1200))
+    }
+    out
+}
+
+/// Half the thickness of a lock `t` of the way along, as a share of `thick`.
+priv fn gn_full(t: f32) -> f32 { (0.45 + 0.9 * t.sqrt() * (1.0 - t)) * std.f32.max(0.06, 1.0 - t * t * t) }
+
+/// Single hairs filling the locks.
+priv fn gnome_hairs(locks: [GnLock], each: u64) -> Strands {
+    let s = Strands { k: GN_K, pts: [], tone: [], wide: [], taper: 0.3, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+    for i in 0..locks.len() { for h in 0..each {
+        let id = i * each + h
+        let a = rnd(id, 41) * 6.2831853
+        let r = rnd(id, 42).sqrt()
+        let far = 0.86 + 0.14 * rnd(id, 43)       // some end earlier
+        for j in 0..GN_K {
+            let x = j.to_f32() * far
+            let q = std.num.min(x.to_u64(), GN_K - 2)
+            let p = v_mix(locks[i].pts[q], locks[i].pts[q + 1], x - q.to_f32())
+            let way = v_norm(v_sub(locks[i].pts[q + 1], locks[i].pts[q]))
+            let side = any_normal(way)
+            let wide = locks[i].thick * gn_full(x / (GN_K - 1).to_f32()) * r
+            let turn = a + 1.2 * x / (GN_K - 1).to_f32()
+            s.pts.push(v_add(p, v_add(v_scale(side, wide * turn.cos()), v_scale(v_cross(way, side), wide * turn.sin()))))
+        }
+        let g = 0.9 + 0.2 * rnd(id, 44)
+        s.tone.push(v3(0.80 * g, 0.76 * g, 0.69 * g))
+        s.wide.push(0.045)
+    } }
+    s
+}
+
+/// The locks as solid spikes of eight sides, in metres.
+priv fn gn_solid(mut m: Mesh, l: GnLock) {
+    let base = m.pos.len().to_u32()
+    let side = any_normal(v_norm(v_sub(l.pts[1], l.pts[0])))
+    for j in 0..GN_K {
+        let way = v_norm(v_sub(l.pts[std.num.min(j + 1, GN_K - 1)], l.pts[if j == 0 { 0 } else { j - 1 }]))
+        side = carry_normal(side, way)
+        let t = j.to_f32() / (GN_K - 1).to_f32()
+        for e in 0..8 {
+            let a = e.to_f32() * 0.78539816
+            let out = v_add(v_scale(side, a.cos()), v_scale(v_cross(way, side), a.sin()))
+            m.pos.push(v_scale(v_add(l.pts[j], v_scale(out, l.thick * gn_full(t) + 0.02)), 0.01))
+            m.nrm.push(out)
+            m.uv.push((0.0, t))
+        }
+    }
+    for j in 0..GN_K.to_u32() - 1 { for e in 0u32..8 {
+        let q = base + j * 8
+        let g = (e + 1) % 8
+        m.tris.push(Tri { a: q + e, b: q + g, c: q + 8 + g, mat: GN_HAIR })
+        m.tris.push(Tri { a: q + e, b: q + 8 + g, c: q + 8 + e, mat: GN_HAIR })
+    } }
+    for end in 0u32..2 { for e in 1u32..7 {
+        let q = base + (if end == 0 { 0u32 } else { (GN_K.to_u32() - 1) * 8 })
+        m.tris.push(if end == 0 { Tri { a: q, b: q + e + 1, c: q + e, mat: GN_HAIR } } else { Tri { a: q, b: q + e, c: q + e + 1, mat: GN_HAIR } })
+    } }
+}
+
+const GN_EYE_R: f32 = 2.4           // studio centimetres
+
+priv fn gn_eye(side: f32) -> Vec3 { gn_at(1.5 * side, -3.55, 20.4) }
+
+priv struct Gnome {
+    a: Animal               // metres, large, facing +Y; skin and clothes, the core of the beard, the eyes
+    locks: Vec<GnLock>
+}
+
+/// A loose piece in one material and with one set of weights.
+priv fn gn_add(mut a: Animal, m: Mesh, mat: u32, held: Held) {
+    let base = a.mesh.pos.len().to_u32()
+    for i in 0..m.pos.len() { a.mesh.pos.push(m.pos[i]); a.mesh.nrm.push(m.nrm[i]); a.mesh.uv.push((0.0, 0.0)); a.rig.held.push(held) }
+    for t in m.tris { a.mesh.tris.push(Tri { a: t.a + base, b: t.b + base, c: t.c + base, mat }) }
+}
+
+/// `surface`: grid cells to 0.72 m of the large one.
+pub fn gnome_make(surface: u64) -> Gnome needs { std.tasks.Tasks } {
+    let step = 0.72 / surface.to_f32()
+    let b = gnome_body(0.95 * step)
+    // the beard's core swings with the head over the chest, so it is a skin of its own
+    let y = v3(0.0, 1.0, 0.0)
+    let chin = Body { names: b.names.clone(), bones: b.bones.clone(), parts: [] }
+    body_part(mut chin, "head", y, 0.01, NO_MAT, 0.0, 0.95 * step, [gn(0.0, -3.0, 16.6, 1.2, 2.3, GN_HAIR, ""), gn(0.0, -3.8, 15.0, 1.4, 2.4, GN_HAIR, ""), gn(0.0, -4.6, 13.0, 1.25, 2.0, GN_HAIR, ""), gn(0.0, -5.1, 11.2, 0.8, 1.3, GN_HAIR, "")])
+    let a = body_fuse(b, step).a
+    // and the buckle is hard: it goes where the belt under it goes
+    let buckle = Body { names: b.names.clone(), bones: b.bones.clone(), parts: [] }
+    let up = v3(0.0, 0.0, 1.0)
+    for q in [(-1.15f32, 9.3f32, 1.15f32, 9.3f32), (1.15, 9.3, 1.15, 11.1), (1.15, 11.1, -1.15, 11.1), (-1.15, 11.1, -1.15, 9.3), (0.0, 10.2, 1.1, 10.2)] {
+        body_part(mut buckle, "spine_01", up, 0.02 * GN_U, NO_MAT, 0.0, 0.95 * step, [gn(q.0, -5.9, q.1, 0.23, 1.0, GN_GOLD, ""), gn(q.2, -5.9, q.3, 0.23, 1.0, GN_GOLD, "")])
+    }
+    let belt: u64 = 0
+    let near: f32 = 1e9
+    for t in a.mesh.tris { if t.mat == GN_LEATHER {
+        let d = v_len(v_sub(a.mesh.pos[t.a.to_u64()], gn(0.0, -5.9, 10.2, 1.0, 1.0, 0, "").p))
+        if d < near { near = d; belt = t.a.to_u64() }
+    } }
+    gn_add(mut a, body_fuse(chin, step).a.mesh, GN_HAIR, held_by(BONE_HEAD, 1.0, 0, 0.0))
+    gn_add(mut a, body_fuse(buckle, step).a.mesh, GN_GOLD, a.rig.held[belt])
+    // face +Y, and say left and right as people's bones do
+    for i in 0..a.mesh.pos.len() {
+        let p = a.mesh.pos[i]
+        let n = a.mesh.nrm[i]
+        a.mesh.pos[i] = v3(-p.y, p.x, p.z)
+        a.mesh.nrm[i] = v3(-n.y, n.x, n.z)
+        // `u` is how red the skin is there: cheeks, nose and the tips of the ears
+        let q = v_scale(a.mesh.pos[i], 1.0 / GN_U)
+        let m = v3(q.x.abs(), q.y, q.z)
+        let red: fn(Vec3, Vec3, f32) -> f32 = { p, c, w => let d = v_len(v_sub(p, c)) / w; (-d * d).exp() }
+        a.mesh.uv[i] = (std.f32.min(0.98, red(m, v3(2.4, 3.9, 18.9), 1.3) * 0.7 + red(m, v3(0.0, 5.6, 19.1), 1.4) * 0.85 + red(m, v3(5.2, -0.5, 21.4), 1.2) * 0.5) + 0.01, 0.5)
+    }
+    for i in 0..a.rig.bones.len() {
+        let p = a.rig.bones[i].rest
+        a.rig.bones[i].rest = v3(-p.y, p.x, p.z)
+        a.rig.names[i] = a.rig.names[i].replace("_0", "_r").replace("_1", "_l").replace("_r1", "_01").replace("_r3", "_03")
+    }
+    for s in [-1.0f32, 1.0] { add_ellipsoid(mut a.mesh, v_scale(gn_eye(s), 0.01), GN_EYE_R * 0.01, GN_EYE_R * 0.01, GN_EYE_R * 0.01, 20, 32, GN_EYE, false, 1.0) }
+    while a.rig.held.len() < a.mesh.pos.len() { a.rig.held.push(held_by(BONE_HEAD, 1.0, 0, 0.0)) }
+    Gnome { a, locks: gnome_locks() }
+}
+
+/// What bends in a pose. `t` runs from 0 to 1 over a clip.
+priv fn gnome_bends(name: str, t: f32) -> Vec<Bend> {
+    let across = v3(1.0, 0.0, 0.0)
+    let ahead = v3(0.0, 1.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let a = t * 6.2831853
+    let out: Vec<Bend> = []
+    if name == "walk" {
+        // short legs under a tunic take short steps, and a round body rolls over them
+        for b in stride(t, false) { if !b.bone.starts_with("upperarm") || v_dot(b.axis, ahead) == 0.0 { out.push(Bend { bone: b.bone.clone(), axis: b.axis, deg: b.deg * (if b.bone.starts_with("thigh") || b.bone.starts_with("calf") || b.bone.starts_with("foot") { 0.6 } else { 1.0 }) }) } }
+        out.push(Bend { bone: "pelvis", axis: ahead, deg: 4.0 * a.sin() })
+        out.push(Bend { bone: "head", axis: ahead, deg: -3.0 * a.sin() })
+    }
+    if name == "idle" || name == "wave" {
+        out.push(Bend { bone: "spine_03", axis: across, deg: 1.2 * a.sin() })
+        out.push(Bend { bone: "head", axis: across, deg: -1.2 * a.sin() })
+    }
+    if name == "wave" {
+        // his right arm up with the palm ahead, the left hand on the belt
+        out.push(Bend { bone: "upperarm_r", axis: ahead, deg: -55.0 })
+        out.push(Bend { bone: "lowerarm_r", axis: v3(0.78, 0.0, -0.62), deg: 88.0 })
+        out.push(Bend { bone: "lowerarm_r", axis: ahead, deg: -68.0 + 9.0 * (2.0 * a).sin() })
+        out.push(Bend { bone: "upperarm_l", axis: ahead, deg: -4.0 })
+        out.push(Bend { bone: "upperarm_l", axis: up, deg: 12.0 })
+        out.push(Bend { bone: "lowerarm_l", axis: up, deg: -116.0 })
+        out.push(Bend { bone: "lowerarm_l", axis: ahead, deg: -24.0 })
+        out.push(Bend { bone: "head", axis: ahead, deg: 5.0 })
+    }
+    out
+}
+
+/// Those bends as one moment of a clip. Each bone turns against its parent.
+priv fn gnome_row(rig: Rig, bends: [Bend]) -> Vec<Quat> {
+    let row: Vec<Quat> = []
+    for n in rig.names {
+        let q = q_none()
+        for b in bends { if b.bone == n {
+            let s = (b.deg / 114.59156).sin()
+            let v = v_scale(v_norm(b.axis), s)
+            q = q_mul(Quat { x: v.x, y: v.y, z: v.z, w: (b.deg / 114.59156).cos() }, q)
+        } }
+        row.push(q)
+    }
+    row
+}
+
+/// How far he has to come down for his soles to touch the ground.
+priv fn gnome_drop(a: Animal, f: [Frame]) -> f32 {
+    let low: f32 = 1e9
+    for t in a.mesh.tris { if t.mat == GN_LEATHER { let i = t.a.to_u64(); low = std.f32.min(low, stood(f, a.rig.held[i..i + 1], a.mesh.pos[i..i + 1])[0].z) } }
+    low
+}
+
+priv fn gnome_clip(a: Animal, name: str, called: str, seconds: f32) -> Clip {
+    let c = Clip { name: called.clone(), seconds, turns: [], root: [], first: .None }
+    for i in 0..32 {
+        let bends = gnome_bends(name, i.to_f32() / 32.0)
+        c.turns.push(gnome_row(a.rig, bends))
+        c.root.push(v_sub(a.rig.bones[0].rest, v3(0.0, 0.0, gnome_drop(a, stand(a.rig, bends)))))
+    }
+    c
+}
+
+/// sRGB colours, and how dull each is.
+priv fn gnome_colours() -> [(str, f32, f32, f32, f32); 10] {
+    [("skin", 236.0, 186.0, 156.0, 0.48), ("hair", 236.0, 231.0, 221.0, 0.6), ("red_felt", 178.0, 30.0, 28.0, 0.9), ("blue_wool", 44.0, 84.0, 140.0, 0.9), ("cream", 226.0, 208.0, 170.0, 0.9),
+     ("trousers", 110.0, 86.0, 62.0, 0.9), ("boots", 84.0, 50.0, 30.0, 0.42), ("leather", 44.0, 27.0, 18.0, 0.5), ("gold", 226.0, 176.0, 84.0, 0.3), ("eye", 28.0, 18.0, 14.0, 0.12)]
+}
+
+/// Skin from pale to flushed.
+priv fn gnome_skin() -> Image {
+    let img = make_image(64, 4, 0, 0, 0)
+    for y in 0..4 { for x in 0..64 {
+        let f = x.to_f32() / 63.0
+        let q = (y * 64 + x) * 3
+        img.data[q] = (236.0 - 12.0 * f).to_u8()
+        img.data[q + 1] = (186.0 - 62.0 * f).to_u8()
+        img.data[q + 2] = (156.0 - 54.0 * f).to_u8()
+    } }
+    img
+}
+
+/// He in the studio, standing in a pose.
+priv fn gnome_studio(g: Gnome, bends: [Bend], hairs: u64) -> Studio needs { std.tasks.Tasks } {
+    let f = stand(g.a.rig, bends)
+    let low = gnome_drop(g.a, f)
+    let pos = stood(f, g.a.rig.held, g.a.mesh.pos)
+    let m = Mesh { pos, nrm: [], uv: [], tris: g.a.mesh.tris.clone() }
+    for p in g.a.mesh.nrm { m.nrm.push(p) }
+    recompute_normals(mut m)
+    let s = Studio { rim: 0.0, surf: Surf { verts: [], tris: [] }, maps: [], iris: paint_iris(v3(74.0, 46.0, 28.0), 1), sclera: make_image(4, 4, 200, 190, 180), eyes: [], hair: gnome_hairs(g.locks, hairs),
+        lashes: no_hair(), lin: srgb_table(), paper: v3(0.973, 0.853, 0.691), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    for c in gnome_colours() { s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(4, 4, c.1.to_u8(), c.2.to_u8(), c.3.to_u8()), normal: make_image(4, 4, 128, 128, 255) }) }
+    s.maps[0].color = gnome_skin()
+    s.maps[0].normal = make_image(64, 4, 128, 128, 255)
+    let flat = v3(0.0, 0.0, 0.0)
+    for i in 0..m.pos.len() { s.surf.verts.push(SurfVert { p: v_scale(v_sub(m.pos[i], v3(0.0, 0.0, low)), 100.0), n: m.nrm[i], t: flat, b: flat, u: g.a.mesh.uv[i].0, v: 0.5 }) }
+    for t in m.tris {
+        let kind = if t.mat == GN_SKIN { SURF_SKIN } else if t.mat == GN_EYE { SURF_EYE } else if t.mat == GN_BOOTS || t.mat == GN_LEATHER { SURF_LEATHER } else if t.mat == GN_GOLD { SURF_METAL } else { SURF_CLOTH }
+        let left = m.pos[t.a.to_u64()].x < framed(f[BONE_HEAD], v3(0.0, 0.8, 0.8)).x
+        s.surf.tris.push(SurfTri { a: t.a, b: t.b, c: t.c, kind, tex: if t.mat == GN_EYE { if left { 1 } else { 0 } } else { t.mat } })
+    }
+    let h = f[BONE_HEAD]
+    for i in 0..s.hair.pts.len() { s.hair.pts[i] = v_sub(v_scale(framed(h, v_scale(s.hair.pts[i], 0.01)), 100.0), v3(0.0, 0.0, low * 100.0)) }
+    for e in [-1.0f32, 1.0] { s.eyes.push(Eyeball { c: v_sub(v_scale(framed(h, v_scale(gn_eye(e), 0.01)), 100.0), v3(0.0, 0.0, low * 100.0)), gaze: h.y, r: GN_EYE_R, iris: 1.75, portrait: false }) }
+    s
+}
+
+/// The studio's figure for other programs (examples/gnome/same.py), little-endian: how many points, triangles, hairs and points
+/// a hair (u32); then of every point its place in studio centimetres, linear colour and blush (f32); the triangles and their
+/// materials (u32); the points of the hairs (f32).
+priv fn posed_bytes(s: Studio) -> Vec<u8> {
+    let (pos, tone, blush): (Vec<Vec3>, Vec<Vec3>, Vec<f32>) = ([], [], [])
+    let tris: Vec<[u32; 3]> = []
+    let mats: Vec<u32> = []
+    for v in s.surf.verts { pos.push(v.p); tone.push(v3(1.0, 1.0, 1.0)); blush.push(v.u) }
+    for t in s.surf.tris { if t.kind != SURF_EYE { tris.push([t.a, t.b, t.c]); mats.push(t.tex) } }
+    // the painted eyes, on points close enough to hold the iris
+    for e in 0..s.eyes.len() {
+        let m = empty_mesh()
+        add_ellipsoid(mut m, s.eyes[e].c, s.eyes[e].r, s.eyes[e].r, s.eyes[e].r, 300, 600, GN_EYE, false, 1.0)
+        let base = pos.len().to_u32()
+        for p in m.pos { pos.push(p); tone.push(eye_color(s, e, p, s.eyes[e].gaze, 0.5, 0.5).0); blush.push(0.0) }
+        for t in m.tris { tris.push([t.a + base, t.b + base, t.c + base]); mats.push(GN_EYE) }
+    }
+    let b = std.bytes.Bytes.with_capacity(16 + pos.len() * 28 + tris.len() * 16 + s.hair.pts.len() * 12)
+    for n in [pos.len(), tris.len(), s.hair.tone.len(), s.hair.k] { b.push_u32_le(n.to_u32()) }
+    for list in [pos, tone] { for p in list { push_f32_le(mut b, p.x); push_f32_le(mut b, p.y); push_f32_le(mut b, p.z) } }
+    for u in blush { push_f32_le(mut b, u) }
+    for t in tris { for i in t { b.push_u32_le(i) } }
+    for m in mats { b.push_u32_le(m) }
+    for p in s.hair.pts { push_f32_le(mut b, p.x); push_f32_le(mut b, p.y); push_f32_le(mut b, p.z) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn gnome_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1]" } }
+    let surface: u64 = 128
+    let pose = "wave"
+    let look: u64 = 1000
+    let lights: u64 = 80
+    let paths: u64 = 0
+    let tall = GN_TALL
+    let posed = false
+    let i: u64 = 2
+    while i < args.len() {
+        let v = args[i + 1]
+        let k = args[i]
+        i += 2
+        if k == "--surface" { surface = parse_u64_or(v, 0) }
+        else if k == "--pose" { pose = v.clone() }
+        else if k == "--look" { look = parse_u64_or(v, 1) }
+        else if k == "--lights" { lights = parse_u64_or(v, 0) }
+        else if k == "--trace" { paths = parse_u64_or(v, 0) }
+        else if k == "--height" { tall = parse_f32_or(v, 0.0) }
+        else if k == "--posed" { posed = v == "1" }
+        else { fail Err { msg: "unknown gnome option $k" } }
+    }
+    if surface < 48 || surface > 200 || lights < 8 || (look != 0 && look < 100) || look > 4000 || !(tall >= 0.05 && tall <= 3.0) || (pose != "wave" && pose != "rest" && pose != "walk") { fail Err { msg: "gnome: --surface 48..200, --pose wave|rest|walk, --look 100..4000 or 0 for no pictures, --lights 8 or more, --height 0.05..3" } }
+    let g = gnome_make(surface)
+    let out = Animal { mesh: g.a.mesh.clone(), rig: g.a.rig.clone() }
+    for l in g.locks { gn_solid(mut out.mesh, l) }
+    while out.rig.held.len() < out.mesh.pos.len() { out.rig.held.push(held_by(BONE_HEAD, 1.0, 0, 0.0)) }
+    let clips: Vec<Clip> = [gnome_clip(g.a, "idle", "Idle", 3.0), gnome_clip(g.a, "wave", "Wave", 2.0), gnome_clip(g.a, "walk", "Walk", 0.9)]
+    let s = tall / mesh_bounds(out.mesh).1.z
+    for j in 0..out.mesh.pos.len() { out.mesh.pos[j] = v_scale(out.mesh.pos[j], s) }
+    for j in 0..out.rig.bones.len() { out.rig.bones[j].rest = v_scale(out.rig.bones[j].rest, s) }
+    for c in 0..clips.len() { for j in 0..clips[c].root.len() { clips[c].root[j] = v_scale(clips[c].root[j], s) } }
+    let mats: Vec<GltfMaterial> = []
+    for c in gnome_colours() { mats.push(GltfMaterial { name: c.0.clone(), r: linear(c.1 / 255.0), g: linear(c.2 / 255.0), b: linear(c.3 / 255.0), rough: c.4, color: "", normal: "", metal: c.0 == "gold", cut: false }) }
+    mats[0] = GltfMaterial { r: 1.0, g: 1.0, b: 1.0, color: "gnome_skin.png", ..mats[0].clone() }
+    let dir = args[1]
+    write_png("$dir/gnome_skin.png", gnome_skin())?
+    write_gltf_with("$dir/gnome.gltf", "gnome.bin", "$dir/gnome.bin", "gnome", mats, out.mesh, out.rig, [], [], clips)?
+    std.sys.Stdio.write_out("$dir/gnome.gltf: ${out.rig.bones.len()} joints, ${out.mesh.pos.len()} points, ${out.mesh.tris.len()} triangles, clips Idle, Wave and Walk\n")?
+    if look == 0 && !posed { return }
+    let st = gnome_studio(g, gnome_bends(pose, 0.0), 44)
+    if posed { std.sys.Fs.write("$dir/gnome_posed.bin", posed_bytes(st))? }
+    if look == 0 { return }
+    if paths == 0 { st.ways = .Some(light_ways(st)) }
+    for v in [("front", 0.0f32, 0.0f32, 62.0f32, 138.0f32), ("back", 205.0, 4.0, 62.0, 138.0), ("face", -12.0, 2.0, 78.0, 48.0)] {
+        let wide = look * 4 / 5
+        let img = make_image(wide, look, 0, 0, 0)
+        let px = look.to_f32() / v.4
+        shoot(mut img, st, Shot { yaw: v.1, pitch: v.2, x0: 0.0, x1: wide.to_f32(), at_x: wide.to_f32() * 0.5, at_y: look.to_f32() * 0.5, focus: v3(0.0, 0.0, v.3), px_cm: px, cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: 0.42, floor_y: look.to_f32() * 0.5 + 62.0 * px }, 1.0, 3, lights, 78.0, v3(0.0, 0.0, 62.0), paths)
+        write_png("$dir/gnome_${v.0}.png", img)?
+    }
+    std.sys.Stdio.write_out("$dir/gnome_front.png, gnome_back.png and gnome_face.png\n")?
+}
+
+test "the gnome is one closed skin whose weights add up, with a beard of its own" {
+    let b = gnome_body(0.95 * 0.72 / 64.0)
+    let a = provide { std.tasks.PoolTasks } { body_fuse(b, 0.72 / 64.0).a }
+    let c = topo_count(topo_of(a.mesh.pos, a.mesh.tris))
+    assert c.parts == 1 && c.borders == 0 && topo_fault(topo_of(a.mesh.pos, a.mesh.tris)) == ""
+    let g = provide { std.tasks.PoolTasks } { gnome_make(64).a }
+    assert g.rig.held.len() == g.mesh.pos.len() && g.mesh.uv.len() == g.mesh.pos.len()
+    for i in 0..NUM_BONES { assert g.rig.names[i] == bone_name(i) }
+    for h in g.rig.held { assert (h.w[0] + h.w[1] + h.w[2] + h.w[3] - 1.0).abs() < 1e-4 }
+    // his left is at -X, as on everybody else here
+    assert g.rig.bones[BONE_HAND_L].rest.x < 0.0 && g.rig.bones[BONE_FOOT_L].rest.x < 0.0
+    let seen: Vec<bool> = Vec.filled(10, false)
+    for t in g.mesh.tris { seen[t.mat.to_u64()] = true }
+    for s in seen { assert s }
+}
+
+test "the gnome stands on the ground in every clip, and waves with his right hand above his shoulder" {
+    let g = provide { std.tasks.PoolTasks } { gnome_make(48) }
+    for n in ["idle", "wave", "walk"] {
+        let c = gnome_clip(g.a, n, n, 1.0)
+        for i in [0u64, 7, 16, 25] {
+            let m = walk_frame(g.a, c, i)
+            let low: f32 = 1.0
+            for t in m.tris { if t.mat == GN_LEATHER { low = std.f32.min(low, m.pos[t.a.to_u64()].z) } }
+            assert low.abs() < 1e-3
+        }
+    }
+    let f = stand(g.a.rig, gnome_bends("wave", 0.0))
+    assert joint_at(g.a.rig, f, "hand_r")?.z > joint_at(g.a.rig, f, "upperarm_r")?.z + 0.05
+    assert joint_at(g.a.rig, f, "hand_l")?.z < joint_at(g.a.rig, f, "upperarm_l")?.z
+}

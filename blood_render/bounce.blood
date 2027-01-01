@@ -1,0 +1,193 @@
+namespace blood_render
+
+// Light that cloth, skin and hair throw on each other, worked out once for every point of a figure and not for every pixel.
+//
+// Where the ways from each point end is asked once for a figure (`light_ways`) and holds for every shot of it. Each shot then
+// passes its light along those ways a few times (`bounced`), which takes hundredths of a second and leaves no grain.
+// It stands in for the fixed `fill` of a shot, and for part of what fiber.blood guesses about the hairs around one.
+
+const WAYS: u64 = 32                // from every point of the surface, over the half above it
+const HAIR_WAYS: u64 = 4            // from every point of a hair, all round
+const HAIR_FEW: u64 = 4             // one hair of so many, and that much wider, stands in a way: as much is hidden, far quicker found
+const WAY_TIMES: u64 = 8            // light is thrown on this often
+const WAY_HAIR: u32 = 0x80000000    // a way that ends at a hair point
+
+/// Where ways end: at the nearest corner of the surface there, at a hair point, or nowhere (NONE).
+pub struct Ways {
+    skin: Vec<u32>
+    hair: Vec<u32>
+}
+
+/// Way `q` from hair point `i`.
+@inline
+priv fn hair_way(i: u64, q: u64) -> Vec3 {
+    let z = 1.0 - 2.0 * (q.to_f32() + rnd(i, 72)) / HAIR_WAYS.to_f32()
+    let a = 6.2831853 * (rnd(i, 73) + q.to_f32() * 0.61803399)
+    let r = std.f32.max(0.0, 1.0 - z * z).sqrt()
+    v3(r * a.cos(), r * a.sin(), z)
+}
+
+priv fn way_end(s: Studio, t: Tracer, from: Vec3, d: Vec3, least: f32, root: bool) -> u32 {
+    // the root of a hair is under the skin, and sees no sky through it
+    let w = if root { hit_wall(t.all, from, d, BVH_FAR, NONE) } else { path_wall(t, s, from, d, NONE) }
+    let h = hit_thread(t.hair, from, d, least, w.far)
+    if h.far < BVH_FAR {
+        let k = s.hair.k - 1
+        return WAY_HAIR | (h.id.to_u64() / k * HAIR_FEW * s.hair.k + h.id.to_u64() % k + (if h.b > 0.5 { 1 } else { 0 })).to_u32()
+    }
+    if w.far == BVH_FAR { return NONE }
+    let f = s.surf.tris[t.all_id[w.id.to_u64()].to_u64()]
+    if w.b > 0.5 { f.b } else if w.c > 0.5 { f.c } else { f.a }
+}
+
+/// What comes along a way that ends at `w`.
+@inline
+priv fn way_light(hair: [Vec3], sent: [Vec3], w: u32) -> Vec3 { if w & WAY_HAIR != 0 { hair[(w & 0x7FFFFFFF).to_u64()] } else { sent[w.to_u64()] } }
+
+pub fn light_ways(s: Studio) -> Ways needs { std.tasks.Tasks } {
+    let few = Strands { k: s.hair.k, pts: [], tone: [], wide: [], taper: s.hair.taper, root: s.hair.root, grown: [], tint: [] }
+    for i in 0..(s.hair.tone.len() / HAIR_FEW) {
+        let h = i * HAIR_FEW
+        for j in 0..s.hair.k { few.pts.push(s.hair.pts[h * s.hair.k + j]) }
+        few.tone.push(s.hair.tone[h])
+        few.wide.push(s.hair.wide[h] * HAIR_FEW.to_f32())
+    }
+    let t = tracer_with(s, Vec.filled(s.surf.tris.len(), true), few)
+    let skin: Vec<u32> = Vec.filled(s.surf.verts.len() * WAYS, NONE)
+    std.tasks.par_for_chunks_mut(mut skin, WAYS * 64, { c, mut run =>
+        for i in 0..(run.len() / WAYS) {
+            let n = s.surf.verts[c * 64 + i].n
+            let from = v_add(s.surf.verts[c * 64 + i].p, v_scale(n, 0.03))
+            let turn = rnd(c * 64 + i, 71)
+            for q in 0..WAYS { run[i * WAYS + q] = way_end(s, t, from, toward(n, (1.0 - (q.to_f32() + 0.5) / WAYS.to_f32()).sqrt(), turn + q.to_f32() * 0.61803399), 0.0, false) }
+        }
+    })
+    let hair: Vec<u32> = Vec.filled(s.hair.pts.len() * HAIR_WAYS, NONE)
+    std.tasks.par_for_chunks_mut(mut hair, HAIR_WAYS * 64, { c, mut run =>
+        for i in 0..(run.len() / HAIR_WAYS) { for q in 0..HAIR_WAYS { run[i * HAIR_WAYS + q] = way_end(s, t, s.hair.pts[c * 64 + i], hair_way(c * 64 + i, q), 0.1, true) } }
+    })
+    Ways { skin, hair }
+}
+
+const HAIR_KEEPS: f32 = 0.2         // one hair colours light by this power of the colour of many
+const HAIR_OWN: f32 = 0.15          // this share of a hair's light is the lamps' by the formulas of fiber.blood, the rest comes along the ways
+
+/// The light every point gets from the figure itself, in the measure of `Lit.irr`, and the light of every hair point.
+/// `st.hair_lit` has to hold the lamps' light on all of them.
+priv fn bounced(s: Studio, st: Stage, ways: Ways) -> (Vec<Vec3>, Vec<Vec3>) needs { std.tasks.Tasks } {
+    let n = s.surf.verts.len()
+    let none = v3(0.0, 0.0, 0.0)
+    // one triangle of every point, for its colour
+    let of: Vec<u32> = Vec.filled(n, NONE)
+    for i in 0..s.surf.tris.len() { let t = s.surf.tris[i]; of[t.a.to_u64()] = i.to_u32(); of[t.b.to_u64()] = i.to_u32(); of[t.c.to_u64()] = i.to_u32() }
+    let ids: Vec<u64> = [i for i in 0..n]
+    let lamps = std.tasks.par_map_dynamic(ids, 256, { i =>
+        if of[i] == NONE { return (none, none) }
+        let t = s.surf.tris[of[i].to_u64()]
+        let look = surface_look(s, t, if t.b.to_u64() == i { 1.0 } else { 0.0 }, if t.c.to_u64() == i { 1.0 } else { 0.0 }, s.surf.verts[i].n)
+        let tone = if t.kind == SURF_METAL { v_scale(look.alb, 1.0 / 0.16) } else { look.alb }
+        let o = v_add(look.p, v_scale(look.ng, 0.10))
+        let sum = none
+        for q in 0..st.lamps.lights.len() {
+            let l = st.lamps.lights[q]
+            let g = v_dot(look.ng, l.dir)
+            if g > 0.0 { sum = v_add(sum, v_scale(l.rad, g * lit(l, st, q, o, 0.0, 0.0, 0.10 + 0.12 * (1.0 - g), 2.6))) }
+        }
+        (sum, tone)
+    })
+    // the open sky, in the measure of the lamps: a white wall that faces the camera sends back 1
+    let sky: f32 = 0.0
+    for i in 0..4096 {
+        let y = 1.0 - (i.to_f32() + 0.5) / 2048.0
+        let r = (1.0 - y * y).sqrt()
+        let a = i.to_f32() * 2.3999632
+        sky += studio_light(r * a.cos(), y, r * a.sin()).y * std.f32.max(0.0, r * a.sin()) / 1024.0
+    }
+    let k = s.hair.k
+    let points: Vec<u64> = [i for i in 0..s.hair.pts.len()]
+    let along: Vec<Vec3> = [v_norm(v_sub(s.hair.pts[if i % k + 1 < k { i + 1 } else { i }], s.hair.pts[if i % k > 0 { i - 1 } else { i }])) for i in points]
+    let open = std.tasks.par_map_dynamic(points, 256, { i =>
+        let sum = none
+        for q in 0..HAIR_WAYS {
+            if ways.hair[i * HAIR_WAYS + q] != NONE { continue }
+            let d = hair_way(i, q)
+            let c = v_dot(d, along[i])
+            sum = v_add(sum, v_scale(studio_light(v_dot(d, st.v.r), v_dot(d, st.v.u), v_dot(d, st.v.d)), (1.0 - c * c).sqrt() / sky))
+        }
+        sum
+    })
+    // a hair takes very little of the light that passes: what looks like `tone` is the sum of many hairs
+    let pale: Vec<Vec3> = [v3(std.f32.pow(c.x, HAIR_KEEPS), std.f32.pow(c.y, HAIR_KEEPS), std.f32.pow(c.z, HAIR_KEEPS)) for c in s.hair.tone]
+    let got: Vec<Vec3> = Vec.filled(n, none)
+    let hair: Vec<Vec3> = [v_scale(c, HAIR_OWN) for c in st.hair_lit]
+    for _ in 0..WAY_TIMES {
+        let sent = std.tasks.par_map(ids, { i => v_mul(v_add(lamps[i].0, got[i]), lamps[i].1) })
+        let new = std.tasks.par_map(points, { i =>
+            let sum = open[i]
+            for q in 0..HAIR_WAYS {
+                let w = ways.hair[i * HAIR_WAYS + q]
+                if w == NONE { continue }
+                let c = v_dot(hair_way(i, q), along[i])
+                sum = v_add(sum, v_scale(way_light(hair, sent, w), (1.0 - c * c).sqrt()))
+            }
+            v_scale(v_mul(sum, pale[i / k]), 1.2732395 / HAIR_WAYS.to_f32())
+        })
+        got = std.tasks.par_map(ids, { i =>
+            let sum = none
+            for w in ways.skin[(i * WAYS)..((i + 1) * WAYS)] { if w != NONE { sum = v_add(sum, way_light(hair, sent, w)) } }
+            v_scale(sum, 1.0 / WAYS.to_f32())
+        })
+        // few ways a point, but light changes slowly along a hair
+        std.tasks.par_for_chunks_mut(mut new, k * 64, { _, mut run =>
+            for h in 0..(run.len() / k) { for _ in 0..3 {
+                let was = run[h * k]
+                for j in 1..(k - 1) { let m = run[h * k + j]; run[h * k + j] = v_add(v_scale(m, 0.5), v_scale(v_add(was, run[h * k + j + 1]), 0.25)); was = m }
+            } }
+        })
+        hair = std.tasks.par_map(points, { i => v_add(v_scale(st.hair_lit[i], HAIR_OWN), v_scale(new[i], 1.0 - HAIR_OWN)) })
+    }
+    // what 32 ways leave uneven is shared out between neighbours
+    for _ in 0..3 {
+        let sum: Vec<Vec4> = [Vec4 { x: g.x, y: g.y, z: g.z, w: 1.0 } for g in got]
+        for t in s.surf.tris {
+            let (a, b, c) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+            let m = v_add(got[a], v_add(got[b], got[c]))
+            for i in [a, b, c] { sum[i] = Vec4 { x: sum[i].x + m.x, y: sum[i].y + m.y, z: sum[i].z + m.z, w: sum[i].w + 3.0 } }
+        }
+        for i in 0..n { got[i] = v_scale(v3(sum[i].x, sum[i].y, sum[i].z), 1.0 / sum[i].w) }
+    }
+    (got, hair)
+}
+
+test "a red wall reddens the white floor beside it, and a figure alone sees only sky" {
+    provide { std.tasks.PoolTasks } {
+        let o = v3(0.0, 0.0, 0.0)
+        let none = Strands { k: 2, pts: [], tone: [], wide: [], taper: 1.0, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
+        let flat = make_image(4, 4, 128, 128, 255)
+        let s = Studio { rim: 0.0, surf: Surf { verts: [], tris: [] }, maps: [Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(4, 4, 230, 230, 230), normal: flat.clone() }, Maps { gain: v3(1.0, 1.0, 1.0), color: make_image(4, 4, 220, 10, 10), normal: flat }],
+            iris: [], sclera: make_image(1, 1, 0, 0, 0), eyes: [], hair: none.clone(), lashes: none, lin: srgb_table(), paper: o, paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+        let add: fn(mut Studio, Vec3, Vec3, Vec3, u32) -> () = { mut s, a, u, w, tex =>
+            let base = s.surf.verts.len().to_u32()
+            let n = v_norm(v_cross(u, w))
+            for i in 0..5 { for j in 0..5 { s.surf.verts.push(SurfVert { p: v_add(a, v_add(v_scale(u, j.to_f32() * 0.25), v_scale(w, i.to_f32() * 0.25))), n, t: v3(0.0, 0.0, 0.0), b: v3(0.0, 0.0, 0.0), u: 0.5, v: 0.5 }) } }
+            for i in 0u32..4 { for j in 0u32..4 {
+                let q = base + i * 5 + j
+                s.surf.tris.push(SurfTri { a: q, b: q + 1, c: q + 6, kind: SURF_CLOTH, tex })
+                s.surf.tris.push(SurfTri { a: q, b: q + 6, c: q + 5, kind: SURF_CLOTH, tex })
+            } }
+        }
+        add(mut s, v3(-10.0, -10.0, 0.0), v3(20.0, 0.0, 0.0), v3(0.0, 20.0, 0.0), 0)
+        for w in light_ways(s).skin { assert w == NONE }
+        // facing +X, at the left edge of the floor
+        add(mut s, v3(-10.0, -10.0, 0.0), v3(0.0, 20.0, 0.0), v3(0.0, 0.0, 20.0), 1)
+        let sh = Shot { yaw: 0.0, pitch: 50.0, x0: 0.0, x1: 40.0, at_x: 20.0, at_y: 20.0, focus: o, px_cm: 1.0, cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: 0.0, floor_y: 0.0 }
+        let red: [f32; 2] = [0.0, 0.0]
+        for k in 0..2 {
+            if k == 1 { s.ways = .Some(light_ways(s)) }
+            let img = make_image(40, 40, 0, 0, 0)
+            shoot(mut img, s, sh, 1.0, 2, 24, 30.0, o, 0)
+            for y in 17..23 { for x in 10..30 { let q = (y * 40 + x) * 3; red[k] += img.data[q].to_f32() - img.data[q + 1].to_f32() } }
+        }
+        assert red[1] > red[0] + 120.0
+    }
+}
