@@ -63,6 +63,7 @@ pub struct World {
     pub pics: Vec<Pic>
     pub lamps: Vec<Lamp>
     pub day: Daylight = Daylight {}
+    pub air: Air = Air {}
     pub sky: Vec3           // light from everywhere outside
     pub back: Vec3          // what the lens sees where there is nothing
     walls: Walls
@@ -416,10 +417,11 @@ priv fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bo
             }
         }
         if h.far >= BVH_FAR {
-            let sky = if w.day.sun.z > 0.0 { sky_light(w.day, d, disk) } else if lens { w.back } else { w.sky }
+            let sky = if w.air.on { air_light(w.air, w.day, d, disk) } else if w.day.sun.z > 0.0 { sky_light(w.day, d, disk) } else if lens { w.back } else { w.sky }
             sum = add(sum, times(left, sky))
             break
         }
+        if lens && w.air.on { let q = air_between(w.air, o, d, h.far); sum = add(sum, times(left, q.0)); left = times(left, q.1) }
         way += h.far
         let s = spot_of(w, h, o, d, way * wide)
         if s.s.glass > 0.0 {
