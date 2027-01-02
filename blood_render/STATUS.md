@@ -1,11 +1,15 @@
 # Status
 
+## 2027-01-01: rooms with many lamps in Blood Renderer
+
+- Each place now asks the lamps that matter to it, by a tree of lamps (`skills/place/engine/lamps.blood`), not any lamp at random. No setting needed.
+- Checked: 158 tests. Hall with 120 lamps: noise 12.1% to 6.1% at 32 looks, same light, same time. Three lamps: same noise, about 8% slower.
+
 ## 2027-01-01: one renderer for everything
 
 - Blood Renderer (`skills/place`) draws skin, hair and fur, and is now the default of `studio` and `gnome`; `--quick` is the old studio light. `--place` hands people, the gnome and animals to any scene (`place_out.blood`, `place_shot.blood`).
 - Checked: 155 and 191 tests, a person, the gnome, and both with a fox in a room.
 - Open: pale hair is slow (gnome 61 s against 3 s with `--quick 1`), and light deep in hair is about 4% too dim. Blood Review still previews with the studio.
-- Next: choosing among many lamps.
 
 ## 2027-01-01: soft edges in Place
 

@@ -450,38 +450,19 @@ priv fn passes(w: World, o: Vec3, d: Vec3, far: f32, from: u32, clear: f32) -> V
     v3(0.0, 0.0, 0.0)
 }
 
-/// The nearest lamp a ray meets before `far`: which, and where.
-priv fn lamp_hit(w: World, o: Vec3, d: Vec3, far: f32) -> (u64, f32) {
-    let best = far
-    let who: u64 = 99999
-    for i in 0..w.lamps.len() {
-        let l = w.lamps[i]
-        let n = cross(l.u, l.v)
-        let c = dot(n, d)
-        if c >= 0.0 { continue }
-        let t = dot(n, sub(l.at, o)) / c
-        if t <= 1e-4 || t >= best { continue }
-        let q = sub(add(o, scale(d, t)), l.at)
-        if dot(q, l.u).abs() > dot(l.u, l.u) || dot(q, l.v).abs() > dot(l.v, l.v) { continue }
-        best = t
-        who = i
-    }
-    (who, best)
-}
+/// How likely a point on lamp `i` is asked along `d`, `t` metres off, when the lamp itself is taken with `picked`.
 @inline
-priv fn lamp_odds(w: World, i: u64, d: Vec3, t: f32) -> f32 {
-    let l = w.lamps[i]
-    let n = cross(l.u, l.v)
-    let big = length(n)
-    t * t / most(1e-9, 4.0 * dot(n, d).abs()) / num(w.lamps.len()) * (if big > 0.0 { 1.0 } else { 0.0 })
+priv fn lamp_odds(w: World, i: u64, d: Vec3, t: f32, picked: f32) -> f32 {
+    let n = cross(w.lamps[i].u, w.lamps[i].v)
+    picked * t * t / most(1e-9, 4.0 * dot(n, d).abs())
 }
 
 // One ideal reflection per pixel keeps the cleaner from crossing a reflected edge.
-priv fn reflected(w: World, s: Spot, d: Vec3) -> Vec3 {
+priv fn reflected(w: World, t: LampTree, s: Spot, d: Vec3) -> Vec3 {
     let dir = sub(d, scale(s.n, 2.0 * dot(d, s.n)))
     let h = hit_wall(w.walls, s.p, dir, BVH_FAR, s.id)
-    let lamp = lamp_hit(w, s.p, dir, h.far)
-    if lamp.0 != 99999 && w.lamps[lamp.0].shine { return cap(w.lamps[lamp.0].power, 1.0) }
+    let lamp = lamp_hit(w, t, s.p, dir, h.far)
+    if lamp.0 != NO_LAMP && w.lamps[lamp.0].shine { return cap(w.lamps[lamp.0].power, 1.0) }
     if h.far >= BVH_FAR {
         if w.around.w == 0 { return w.sky }
         let c = outside(w.around, dir).0
@@ -494,7 +475,7 @@ priv fn reflected(w: World, s: Spot, d: Vec3) -> Vec3 {
 pub struct Look { reflection: Vec3 = v3(0.0, 0.0, 0.0), light: Vec3, base: Vec3, n: Vec3, far: f32, hair: Vec3 = v3(0.0, 0.0, 0.0), bare: bool = false }
 
 /// One path. `most_one` cuts off the rare bright ones after the first bounce.
-fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces: u64, most_one: f32, pane: u32, guide: bool, glow: Glow) -> Look {
+fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces: u64, most_one: f32, pane: u32, guide: bool, aid: Aid) -> Look {
     let sum = v3(0.0, 0.0, 0.0)
     let left = v3(1.0, 1.0, 1.0)
     let o = from
@@ -514,6 +495,7 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
     let hue: f32 = 0.0          // its wavelength, once it met glass that spreads colours
     let clear_of: f32 = 0.0     // nearer than this is the hair the path starts on
     let locks: u64 = 0          // hairs met
+    let asked = (o, v3(0.0, 0.0, 0.0))     // the last place that asked a lamp, and its side if it has one
     while true {
         let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
         let on_hair = false
@@ -528,11 +510,12 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
             left = if hue > 0.0 && g.abbe > 0.0 { scale(left, powf(hue_at(w.hues.tint[within.to_u64()], hue), k)) } else { times(left, v3(powf(g.clear_color.x, k), powf(g.clear_color.y, k), powf(g.clear_color.z, k))) }
         }
         // lamps in the way
-        let lh = lamp_hit(w, o, d, h.far)
-        if lh.0 != 99999 {
+        let lh = lamp_hit(w, aid.lamps, o, d, h.far)
+        if lh.0 != NO_LAMP {
             let l = w.lamps[lh.0]
             if lens { if l.seen { sum = add(sum, times(left, l.power)); break } } else if l.shine || !mirrored {
-                let q = lamp_odds(w, lh.0, d, lh.1)
+                // as likely as the place before would have asked it
+                let q = if odds == 0.0 { 0.0 } else { lamp_odds(w, lh.0, d, lh.1, lamp_picked(aid.lamps, lh.0, asked.0, asked.1)) }
                 let share = if odds == 0.0 { 1.0 } else { odds * odds / (odds * odds + q * q) }
                 sum = add(sum, cap(times(left, scale(l.power, share)), most_one))
             }
@@ -555,7 +538,7 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
         way += h.far
         let s = if on_hair { hair_spot(w, h, o, d) } else { spot_of(w, h, o, d, way * wide) }
         if guide && lens && panes == 0 && (s.s.glass > 0.0 || s.s.coat > 0.0 || s.rough < 0.25) {
-            reflection = reflected(w, s, d)
+            reflection = reflected(w, aid.lamps, s, d)
         }
         // only where it can be seen: straight, or in a mirror, and not from so far that an edge is lost in a pixel
         if s.s.edge > 0.0 && wide < 0.02 && way * wide < s.s.edge * 8.0 {
@@ -571,7 +554,7 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
             if panes > 24 { break }
             if lens && panes <= 2 {
                 let dir = sub(d, scale(s.n, 2.0 * dot(d, s.n)))
-                let branch = path(w, s.p, dir, spread, mut dice, bounces, most_one, s.id, false, glow)
+                let branch = path(w, s.p, dir, spread, mut dice, bounces, most_one, s.id, false, aid)
                 sum = add(sum, scale(times(left, branch.light), r))
                 left = scale(times(left, s.s.color), 1.0 - r)
             } else if roll(mut dice) < r && deep < 3 {
@@ -590,8 +573,8 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
         let nv = most(1e-3, dot(s.n, v))
         let kind = Ways.plain
         clear_of = 0.0
-        if on_hair && locks >= GLOW_FROM && glow.light.len() > 0 {
-            sum = add(sum, cap(times(left, glow.near(s.p, roll(mut dice), roll(mut dice), roll(mut dice))), most_one))
+        if on_hair && locks >= GLOW_FROM && aid.glow.light.len() > 0 {
+            sum = add(sum, cap(times(left, aid.glow.near(s.p, roll(mut dice), roll(mut dice), roll(mut dice))), most_one))
             break
         }
         if on_hair {
@@ -669,8 +652,9 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
             }
         }
         // one lamp, straight
-        if w.lamps.len() > 0 {
-            let i = std.num.min((spread_roll(mut dice, picks, even, 2) * num(w.lamps.len())).to_u64(), w.lamps.len() - 1)
+        asked = (s.p, if on_hair || s.s.through > 0.0 || kind is .clear(_, _) { v3(0.0, 0.0, 0.0) } else { s.n })
+        if w.lamps.len() > 0 && pick_lamp(aid.lamps, asked.0, asked.1, spread_roll(mut dice, picks, even, 2)) is .Some(one) {
+            let i = one.0
             let l = w.lamps[i]
             let q = add(l.at, add(scale(l.u, spread_roll(mut dice, ways, even, 0) * 2.0 - 1.0), scale(l.v, spread_roll(mut dice, ways, even, 1) * 2.0 - 1.0)))
             let to = sub(q, s.p)
@@ -683,7 +667,7 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
                     let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
                     let clear = passes(w, start, dir, t - 1e-3, s.id, clear_of)
                     if clear.x + clear.y + clear.z > 0.0 {
-                        let pq = lamp_odds(w, i, dir, t)
+                        let pq = lamp_odds(w, i, dir, t, one.1)
                         let share = if last { 1.0 } else { pq * pq / (pq * pq + f.2 * f.2) }
                         let got = times(times(left, both), times(clear, scale(l.power, share / pq)))
                         sum = add(sum, if lens { got } else { cap(got, most_one) })
@@ -771,7 +755,8 @@ pub fn shoot(w: World, c: Lens, width: u64, part: [f32; 4], looks: u64, bounces:
     let pw = (part[2] * num(width)).round().to_u64() - px0
     let ph = (part[3] * num(full_h)).round().to_u64() - py0
     let k = c.w / num(width)
-    let glow = hair_glow(w, bounces, most_one)
+    let aid = Aid { glow: no_glow(), lamps: lamp_tree(w.lamps) }
+    hair_glow(w, mut aid, bounces, most_one)
     let rows: Vec<u64> = []
     for y in 0..ph { rows.push(y) }
     let done = std.tasks.par_map_dynamic(rows, 1, { y =>
@@ -814,7 +799,7 @@ pub fn shoot(w: World, c: Lens, width: u64, part: [f32; 4], looks: u64, bounces:
                     o = add(o, shift)
                     d = sub(scale(d, c.focus), shift)
                 }
-                let l = path(w, o, norm(d), k / c.f, mut dice, bounces, most_one, NO, i == 0, glow)
+                let l = path(w, o, norm(d), k / c.f, mut dice, bounces, most_one, NO, i == 0, aid)
                 if i == 0 { reflection = l.reflection }
                 if l.bare && w.paper.is_some() { bare += 1; continue }
                 sum = add(sum, l.light)

@@ -297,9 +297,10 @@ fn Glow.near(g: Glow, p: Vec3, a: f32, b: f32, c: f32) -> Vec3 {
     if i >= g.box.len() || g.box[i] == NO { v3(0.0, 0.0, 0.0) } else { g.light[g.box[i].to_u64()] }
 }
 
-fn hair_glow(w: World, bounces: u64, most_one: f32) -> Glow needs { std.tasks.Tasks } {
+/// Measures it into `aid`, with the lamps that are there.
+fn hair_glow(w: World, mut aid: Aid, bounces: u64, most_one: f32) needs { std.tasks.Tasks } {
     let h = w.hairs
-    if h.a.len() == 0 { return no_glow() }
+    if h.a.len() == 0 { return }
     let lo = h.tree.nodes[0].lo
     let e = sub(h.tree.nodes[0].hi, lo)
     let per = GLOW_SIDE / most(1e-6, most(e.x, most(e.y, e.z)))
@@ -319,6 +320,7 @@ fn hair_glow(w: World, bounces: u64, most_one: f32) -> Glow needs { std.tasks.Ta
     }
     let ids: Vec<u32> = []
     for i in 0..of.len() { ids.push(i.to_u32()) }
+    aid.glow = g
     let more: f32 = 0.0
     for round in 0..GLOW_ROUNDS {
         let found = std.tasks.par_map_dynamic(ids, 4, { b =>
@@ -336,21 +338,21 @@ fn hair_glow(w: World, bounces: u64, most_one: f32) -> Glow needs { std.tasks.Ta
                 let d = v3(s * t.cos(), s * t.sin(), z)
                 // from just beside the hair, on to it
                 let p = add(h.a[i], scale(h.ab[i], one.1))
-                sum = add(sum, path(w, sub(p, scale(d, 1.5 * most(h.ra[i], h.rb[i]))), d, 0.0, mut dice, bounces, most_one, NO, false, g).light)
+                sum = add(sum, path(w, sub(p, scale(d, 1.5 * most(h.ra[i], h.rb[i]))), d, 0.0, mut dice, bounces, most_one, NO, false, aid).light)
             }
             scale(sum, 1.0 / num(GLOW_LOOKS))
         })
         // so few looks leave every box a shade of its own: it takes the mean with those round it
         let calm: Vec<Vec3> = Vec.filled(found.len(), v3(0.0, 0.0, 0.0))
-        for z in 0..g.nz { for y in 0..g.ny { for x in 0..g.nx {
-            let b = g.box[(z * g.ny + y) * g.nx + x]
+        for z in 0..aid.glow.nz { for y in 0..aid.glow.ny { for x in 0..aid.glow.nx {
+            let b = aid.glow.box[(z * aid.glow.ny + y) * aid.glow.nx + x]
             if b == NO { continue }
             let sum = v3(0.0, 0.0, 0.0)
             let all: f32 = 0.0
             for k in 0..27 {
                 let q = (x + k % 3, y + k / 3 % 3, z + k / 9)
-                if q.0 == 0 || q.1 == 0 || q.2 == 0 || q.0 > g.nx || q.1 > g.ny || q.2 > g.nz { continue }
-                let c = g.box[((q.2 - 1) * g.ny + q.1 - 1) * g.nx + q.0 - 1]
+                if q.0 == 0 || q.1 == 0 || q.2 == 0 || q.0 > aid.glow.nx || q.1 > aid.glow.ny || q.2 > aid.glow.nz { continue }
+                let c = aid.glow.box[((q.2 - 1) * aid.glow.ny + q.1 - 1) * aid.glow.nx + q.0 - 1]
                 if c == NO { continue }
                 sum = add(sum, found[c.to_u64()])
                 all += 1.0
@@ -359,11 +361,10 @@ fn hair_glow(w: World, bounces: u64, most_one: f32) -> Glow needs { std.tasks.Ta
         } } }
         // what each round adds shrinks by the same share: the rounds that are left out follow from that
         let added: f32 = 0.0
-        for i in 0..calm.len() { added += lum(calm[i]) - (if round > 0 { lum(g.light[i]) } else { 0.0 }) }
+        for i in 0..calm.len() { added += lum(calm[i]) - (if round > 0 { lum(aid.glow.light[i]) } else { 0.0 }) }
         let share = if round > 0 { clamp(added / most(more, 1e-9), 0.0, 0.97) } else { 0.0 }
         more = added
-        if round + 1 == GLOW_ROUNDS { for i in 0..calm.len() { calm[i] = v_most(calm[i], add(calm[i], scale(sub(calm[i], g.light[i]), share / (1.0 - share)))) } }
-        g.light = calm
+        if round + 1 == GLOW_ROUNDS { for i in 0..calm.len() { calm[i] = v_most(calm[i], add(calm[i], scale(sub(calm[i], aid.glow.light[i]), share / (1.0 - share)))) } }
+        aid.glow.light = calm
     }
-    g
 }
