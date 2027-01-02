@@ -62,6 +62,9 @@ pub fn load_piece(path: str) -> Piece needs { std.sys.Fs } fails { std.sys.IoErr
     unpack_piece(raw.view_of(), path)?
 }
 
+/// A picture named ./ lies beside its piece.
+fn beside_piece(path: str, name: str) -> str { if name.starts_with("./") { std.path.join(std.path.parent(path) ?? ".", name[2..].clone()).clone() } else { name.clone() } }
+
 fn unpack_piece(d: [u8], path: str) -> Piece fails { Err } {
     if path.ends_with(".obj") { return piece_of_obj(d, stem_of(path))? }
     if d.len() < 16 || d[0] != 'P' || d[1] != 'M' { fail Err { msg: "not a piece: $path" } }
@@ -87,7 +90,7 @@ fn unpack_piece(d: [u8], path: str) -> Piece fails { Err } {
         let q = lines[i].split("|")
         if q.len() < 16 { fail Err { msg: "bad stuff line in $path" } }
         let t = q[12].split(",")
-        p.stuffs.push(Stuff { name: q[0].clone(), color: v3_of(q[1]), rough: f_of(q[2]), metal: f_of(q[3]), spec: f_of(q[4]), coat: f_of(q[5]), coat_rough: f_of(q[6]), sheen: f_of(q[7]), through: f_of(q[8]), glass: f_of(q[9]), emit: v3_of(q[10]), bump_much: f_of(q[11]), tile: v2(f_of(t[0]), f_of(t[1])), picture: q[13].clone(), bump: q[14].clone(), rough_picture: q[15].clone(), open: if q.len() > 16 { open_of(q[16]) } else { .None }, metal_picture: if q.len() > 17 { q[17].clone() } else { "" }, flake: if q.len() > 18 { sat(f_of(q[18])) } else { 0.0 } })
+        p.stuffs.push(Stuff { name: q[0].clone(), color: v3_of(q[1]), rough: f_of(q[2]), metal: f_of(q[3]), spec: f_of(q[4]), coat: f_of(q[5]), coat_rough: f_of(q[6]), sheen: f_of(q[7]), through: f_of(q[8]), glass: f_of(q[9]), emit: v3_of(q[10]), bump_much: f_of(q[11]), tile: v2(f_of(t[0]), f_of(t[1])), picture: beside_piece(path, q[13]), bump: beside_piece(path, q[14]), rough_picture: beside_piece(path, q[15]), open: if q.len() > 16 { open_of(q[16]) } else { .None }, metal_picture: if q.len() > 17 { beside_piece(path, q[17]) } else { "" }, flake: if q.len() > 18 { sat(f_of(q[18])) } else { 0.0 } })
     }
     let at = 16 + h
     for i in 0..n { p.solid.pos.push(get_v3(d, at + i * 12)) }

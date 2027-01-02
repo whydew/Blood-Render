@@ -66,8 +66,8 @@ priv fn side_by_side(like: Shot, yaws: [f32], seen: [Vec3], least: f32) -> Vec<S
 /// Is there such a person in this folder? Otherwise it holds the fitted parts of sheet.blood.
 pub fn is_person(dir: str, who: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists(std.path.join(dir, "${who}_all_v.bin"))? }
 
-/// Portrait from the front, from the side ahead and from the side (`body`: the four standing figures).
-pub fn photograph_person(dir: str, who: str, body: bool, scale: f32, ss: u64, lights: u64, with_hair: bool, paths: u64) -> Image needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+/// Such a person in the studio.
+pub fn studio_person(dir: str, who: str, with_hair: bool) -> Studio needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let p = load_part(dir, who, "all")?
     // the eyes are two slots for the studio
     let eyes: Vec<Eyeball> = [eyeball_of(p, -1.0), eyeball_of(p, 1.0)]
@@ -104,10 +104,12 @@ pub fn photograph_person(dir: str, who: str, body: bool, scale: f32, ss: u64, li
     add_part(mut surf, p, [6], SURF_CARUNCLE, 0, 0.0)
     let none = Strands { k: HAIR_POINTS, pts: [], tone: [], wide: [], taper: 1.0, root: v3(1.0, 1.0, 1.0), grown: [], tint: [] }
     let hair = if with_hair { load_hairs(std.path.join(dir, "${who}_hairs.bin"))? } else { none.clone() }
-    let mid = v3(0.0, 0.0, (eyes[0].c.z + eyes[1].c.z) * 0.5)
-    let s = Studio { rim: 0.0, surf, maps, iris: [], sclera, eyes, hair, lashes: none, lin: srgb_table(), paper: v3(0.80, 0.80, 0.80), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    Studio { rim: 0.0, surf, maps, iris: [], sclera, eyes, hair, lashes: none, lin: srgb_table(), paper: v3(0.80, 0.80, 0.80), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+}
 
-    let h: f32 = if body { 1024.0 } else { 700.0 }
+/// Portrait from the front, from the side ahead and from the side (`body`: the four standing figures).
+pub fn person_shots(s: Studio, body: bool) -> Vec<Shot> {
+    let mid = v3(0.0, 0.0, (s.eyes[0].c.z + s.eyes[1].c.z) * 0.5)
     let a = if body {
         // whoever is tall as well
         Shot { px_cm: 900.0 / (mid.z + 14.0), ..body_shots(mid)[0] }
@@ -120,6 +122,15 @@ pub fn photograph_person(dir: str, who: str, body: bool, scale: f32, ss: u64, li
     for q in s.hair.pts { if body || q.z > mid.z - 8.0 { seen.push(q) } }
     let yaws: Vec<f32> = if body { [0.0, 34.0, 95.0, 180.0] } else { [0.0, -35.0, -90.0] }
     let shots = side_by_side(a, yaws, seen, if body { 200.0 } else { 600.0 })
+    shots
+}
+
+/// The same in the studio's own quick light.
+pub fn photograph_person(dir: str, who: str, body: bool, scale: f32, ss: u64, lights: u64, with_hair: bool, paths: u64) -> Image needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let s = studio_person(dir, who, with_hair)?
+    let mid = v3(0.0, 0.0, (s.eyes[0].c.z + s.eyes[1].c.z) * 0.5)
+    let h: f32 = if body { 1024.0 } else { 700.0 }
+    let shots = person_shots(s, body)
     let w = shots[shots.len() - 1].x1
     let img = make_image((w * scale + 0.5).to_u64(), (h * scale + 0.5).to_u64(), 0, 0, 0)
     let center = if body { v3(0.0, 0.0, mid.z * 0.5) } else { v3(0.0, 0.0, mid.z - 6.0) }

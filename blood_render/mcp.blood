@@ -40,7 +40,7 @@ priv fn mcp_fresh(own: str) -> str {
 }
 
 /// This program, or the one built in its place, or Place beside it in the repository. `BLOOD_PLACE` names another place.exe.
-priv fn mcp_program(name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Err } {
+fn mcp_program(name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Err } {
     let own = std.sys.Process.self_path()?
     if name == "blood_render" {
         let fresh = mcp_fresh(own)
@@ -62,7 +62,7 @@ priv fn mcp_from(folder: str, path: str) -> str {
 }
 
 /// What a command printed and how it ended, as (text, worked).
-priv fn mcp_child(program: str, args: Vec<str>, folder: str) -> (str, bool) needs { std.sys.Process } fails { std.sys.IoError } {
+fn mcp_child(program: str, args: Vec<str>, folder: str) -> (str, bool) needs { std.sys.Process } fails { std.sys.IoError } {
     let c = std.sys.command(program)
     for a in args { std.sys.arg(mut c, a) }
     if folder != "" { std.sys.in_dir(mut c, folder) }

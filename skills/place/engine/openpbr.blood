@@ -11,7 +11,7 @@ namespace place
 // instead of the repo's stored ones; what lies under a layer is dimmed by what the layer returns both ways, so that light may be followed
 // from either end; fuzz is the mean of both ways for the same reason, with its return summed anew; the fuzz table is kept to 10 bits
 // a number. Glass facets are picked as the eye sees them (Heitz 2018), not by tungsten's wider lobe. Left out: thin films,
-// scattering inside, brushed directions, and varnish or fuzz on glass.
+// brushed directions, and varnish or fuzz on glass.
 
 /// What OpenPBR adds to a stuff. The stuff's own `spec`, `coat`, `coat_rough` and `sheen` (how much fuzz) still count.
 @derive(Copy)
@@ -27,16 +27,18 @@ pub struct Open {
     pub clear_depth: f32 = 0.0
     pub dull: f32 = 0.0                         // 1: scatters like dust or clay, flat to the edge
     pub abbe: f32 = 0.0                         // solid glass: spreads colours the more the lower it is (crown 60, flint 30); 0: not at all
+    pub under: f32 = 0.0                        // share of the scattered light that wanders under the surface first: skin, wax, marble (flesh.blood)
+    pub under_far: Vec3 = SKIN_FAR              // how far red, green and blue get there, metres
 }
 
 /// For a .pm file: the fields above in order.
 pub fn open_line(o: Open) -> str {
-    "${show3(o.edge)};${show3(o.coat_color)};${o.coat_ior};${show3(o.fuzz_color)};${o.fuzz_rough};${o.clear};${o.ior};${show3(o.clear_color)};${o.clear_depth};${o.dull}${if o.abbe > 0.0 { ";${o.abbe}" } else { "" }}"
+    "${show3(o.edge)};${show3(o.coat_color)};${o.coat_ior};${show3(o.fuzz_color)};${o.fuzz_rough};${o.clear};${o.ior};${show3(o.clear_color)};${o.clear_depth};${o.dull}${if o.under > 0.0 { ";${o.abbe};${o.under};${show3(o.under_far)}" } else if o.abbe > 0.0 { ";${o.abbe}" } else { "" }}"
 }
 pub fn open_of(line: str) -> Option<Open> {
     let q = line.split(";")
-    if q.len() != 10 && q.len() != 11 { return .None }
-    .Some(Open { edge: v3_of(q[0]), coat_color: v3_of(q[1]), coat_ior: f_of(q[2]), fuzz_color: v3_of(q[3]), fuzz_rough: f_of(q[4]), clear: f_of(q[5]), ior: f_of(q[6]), clear_color: v3_of(q[7]), clear_depth: f_of(q[8]), dull: f_of(q[9]), abbe: if q.len() == 11 { f_of(q[10]) } else { 0.0 } })
+    if q.len() != 10 && q.len() != 11 && q.len() != 13 { return .None }
+    .Some(Open { edge: v3_of(q[0]), coat_color: v3_of(q[1]), coat_ior: f_of(q[2]), fuzz_color: v3_of(q[3]), fuzz_rough: f_of(q[4]), clear: f_of(q[5]), ior: f_of(q[6]), clear_color: v3_of(q[7]), clear_depth: f_of(q[8]), dull: f_of(q[9]), abbe: if q.len() > 10 { f_of(q[10]) } else { 0.0 }, under: if q.len() > 12 { sat(f_of(q[11])) } else { 0.0 }, under_far: if q.len() > 12 { v3_of(q[12]) } else { SKIN_FAR } })
 }
 
 /// The same for scene.json, with a comma before it; nothing where there is none.
@@ -238,6 +240,11 @@ pub fn open_view(t: OpenTable, from: OpenSpot, nv: f32) -> OpenView {
         fuzz: 1.0 - s.sheen * (if s.sheen > 0.0 { fuzz_back(t, nv, s.o.fuzz_rough) } else { 0.0 }),
     }
 }
+
+/// What of the light that wanders under the surface gets in there and out to the eye again, before its own colour.
+pub fn open_enters(q: OpenView) -> Vec3 { scale(q.vary, (1.0 - q.s.metal) * (1.0 - q.s.through) * q.tc * q.ts * q.fuzz) }
+/// The same place with the light that stays on the surface, `keep` of it all.
+pub fn open_keeps(q: OpenView, keep: f32) -> OpenView { let r = q; r.s.base = scale(r.s.base, mix(keep, 1.0, r.s.metal)); r }
 
 /// How often to look for the next way by varnish, shine, scattering and the back.
 pub fn open_shares(q: OpenView) -> Shares {
@@ -447,7 +454,7 @@ pub fn surface_cli(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Err, st
 fn surface_set(mut s: Stuff, arg: str) fails { Err } {
     let q = arg.split("=")
     if q.len() != 2 { fail Err { msg: "expected key=value: $arg" } }
-    let colour = q[0] == "color" || q[0] == "edge" || q[0] == "coat_color" || q[0] == "fuzz_color" || q[0] == "clear_color"
+    let colour = q[0] == "color" || q[0] == "edge" || q[0] == "coat_color" || q[0] == "fuzz_color" || q[0] == "clear_color" || q[0] == "under_far"
     let c = if colour { let c = picks(q[1], 3)?; v3(c[0], c[1], c[2]) } else { v3(0.0, 0.0, 0.0) }
     if colour && (least(c.x, least(c.y, c.z)) < 0.0 || most(c.x, most(c.y, c.z)) > 1.0) { fail Err { msg: "expected r,g,b in 0..1: $arg" } }
     let free = q[0] == "ior" || q[0] == "coat_ior" || q[0] == "clear_depth" || q[0] == "abbe"
@@ -475,6 +482,8 @@ fn surface_set(mut s: Stuff, arg: str) fails { Err } {
         "clear_depth" => { o.clear_depth = n }
         "abbe" => { o.abbe = n }
         "dull" => { o.dull = n }
+        "under" => { o.under = n }
+        "under_far" => { o.under_far = c }
         _ => fail Err { msg: "unknown surface option: $arg" }
     }
     s.open = .Some(o)

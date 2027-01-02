@@ -1,0 +1,369 @@
+namespace place
+
+// Single hairs: beards, heads of hair and fur, as curves with a colour, each lit as a real hair is.
+//
+// The light of one hair is ported from Cycles in Bloodclay (Apache-2.0 licence, Copyright 2018-2022 Blender Foundation),
+// closure/bsdf_principled_hair_chiang.h: setup, eval and sample, after Chiang and others 2016. The .hair file is ported from
+// cyCodeBase at 62da186 (MIT licence, Copyright 2016 Cem Yuksel), as blood_render/hair_file.blood here has it. Changes: a hair
+// is a row of straight pieces that face the ray; what is the same for every light is worked out once; the first
+// highlight is as rough as the others.
+
+const HAIR_IOR: f32 = 1.55
+const HAIR_TILT: f32 = 0.0349065        // of its scales: 2 degrees
+const HAIR_CUT: u64 = 3
+const HAIR_MOST: u64 = 32               // hairs a path may pass through, beside its bounces
+
+/// How a head of hair is made: one for each `hair` line of a scene.
+@derive(Copy)
+pub struct HairKind {
+    pub rough: f32 = 0.3        // along the hair
+    pub round: f32 = 0.3        // and round it
+    pub tint: Vec3 = v3(1.0, 1.0, 1.0)
+    pub wide: f32 = 1.0         // times the widths in the file
+}
+
+/// The pieces of all hairs, in the order of the leaves.
+pub struct Hairs {
+    tree: Bvh
+    a: Vec<Vec3>
+    ab: Vec<Vec3>
+    ra: Vec<f32>                // half its width at both ends
+    rb: Vec<f32>
+    ca: Vec<Vec3>               // colour at both ends
+    cb: Vec<Vec3>
+    kind: Vec<u32>
+    pub kinds: Vec<HairKind>
+}
+fn no_hairs() -> Hairs { Hairs { tree: Bvh { nodes: [], order: [] }, a: [], ab: [], ra: [], rb: [], ca: [], cb: [], kind: [], kinds: [] } }
+
+/// Hairs as they come in: loose pieces, until `tie_hairs` sorts them.
+fn add_hairs(mut h: Hairs, d: [u8], path: str, put: Put, kind: HairKind) fails { Err } {
+    if d.len() < 128 || d[0] != 'H' || d[1] != 'A' || d[2] != 'I' || d[3] != 'R' { fail Err { msg: "not a .hair file: $path" } }
+    let n = get_u32(d, 4).to_u64()
+    let all = get_u32(d, 8).to_u64()
+    let has = get_u32(d, 12)
+    if has & 2 == 0 { fail Err { msg: "no points in $path" } }
+    let pts: u64 = 128 + (if has & 1 != 0 { n * 2 } else { 0 })
+    let wide = pts + all * 12
+    let tone = wide + (if has & 4 != 0 { all * 4 } else { 0 }) + (if has & 8 != 0 { all * 4 } else { 0 })
+    if d.len() < tone + (if has & 16 != 0 { all * 12 } else { 0 }) { fail Err { msg: "cut short: $path" } }
+    let who = h.kinds.len().to_u32()
+    h.kinds.push(kind)
+    let grow = kind.wide * 0.5 * most(put.size.x.abs(), most(put.size.y.abs(), put.size.z.abs()))
+    let at: u64 = 0
+    for i in 0..n {
+        let k = (if has & 1 != 0 { std.bytes.load_u16_le(d, 128 + i * 2).to_u32() } else { get_u32(d, 16) }).to_u64()
+        if at + k + 1 > all { fail Err { msg: "more hairs than points in $path" } }
+        for j in at..(at + k) {
+            let p = put.of(get_v3(d, pts + j * 12))
+            let q = put.of(get_v3(d, pts + j * 12 + 12))
+            if !(length(p) < 1e6 && length(q) < 1e6) { fail Err { msg: "point $j is no number in $path" } }
+            let r1 = grow * (if has & 4 != 0 { get_f32(d, wide + j * 4) } else { get_f32(d, 20) })
+            let r2 = grow * (if has & 4 != 0 { get_f32(d, wide + j * 4 + 4) } else { get_f32(d, 20) })
+            let c1 = times(kind.tint, get_v3(d, if has & 16 != 0 { tone + j * 12 } else { 28 }))
+            let c2 = times(kind.tint, get_v3(d, if has & 16 != 0 { tone + j * 12 + 12 } else { 28 }))
+            // the box round a long slanting piece is nearly all air
+            for g in 0..HAIR_CUT {
+                let t = num(g) / num(HAIR_CUT)
+                let u = num(g + 1) / num(HAIR_CUT)
+                h.a.push(mix3(p, q, t))
+                h.ab.push(scale(sub(q, p), 1.0 / num(HAIR_CUT)))
+                h.ra.push(r1 + (r2 - r1) * t)
+                h.rb.push(r1 + (r2 - r1) * u)
+                h.ca.push(mix3(c1, c2, t))
+                h.cb.push(mix3(c1, c2, u))
+                h.kind.push(who)
+            }
+        }
+        at += k + 1
+    }
+}
+
+/// Sorted so that rays find them.
+fn tie_hairs(h: Hairs) -> Hairs needs { std.tasks.Tasks } {
+    if h.a.len() == 0 { return no_hairs() }
+    let lo: Vec<Vec3> = Vec.with_capacity(h.a.len())
+    let hi: Vec<Vec3> = Vec.with_capacity(h.a.len())
+    for i in 0..h.a.len() {
+        let r = most(h.ra[i], h.rb[i])
+        let b = add(h.a[i], h.ab[i])
+        lo.push(sub(v_least(h.a[i], b), v3(r, r, r)))
+        hi.push(add(v_most(h.a[i], b), v3(r, r, r)))
+    }
+    let t = Hairs { tree: build_bvh(lo, hi), kinds: h.kinds.clone(), ..no_hairs() }
+    for q in t.tree.order {
+        let i = q.to_u64()
+        t.a.push(h.a[i]); t.ab.push(h.ab[i]); t.ra.push(h.ra[i]); t.rb.push(h.rb[i]); t.ca.push(h.ca[i]); t.cb.push(h.cb[i]); t.kind.push(h.kind[i])
+    }
+    t
+}
+
+/// The first hair between `from` and `far`, or with `any` the first one found: `id` is its place here, `b` how far along its
+/// piece, `c` how far across, -1..1.
+fn hit_hair(w: Hairs, o: Vec3, d: Vec3, from: f32, far: f32, any: bool) -> RayHit {
+    let best = RayHit { far, id: NO, b: 0.0, c: 0.0 }
+    if w.a.len() == 0 { return RayHit { far: BVH_FAR, ..best } }
+    let inv = one_over(d)
+    let stack: [u32; 64] = [0; 64]
+    let up: u64 = 0
+    let at: u64 = 0
+    while true {
+        let n = w.tree.nodes[at]
+        if n.count > 0 {
+            for i in n.first.to_u64()..(n.first + n.count).to_u64() {
+                // where ray and hair come nearest to each other
+                let e = w.ab[i]
+                let r = sub(w.a[i], o)
+                let ed = dot(e, d)
+                let ee = dot(e, e)
+                let den = ee - ed * ed
+                if den < 1e-12 * ee { continue }
+                let s = sat((ed * dot(r, d) - dot(r, e)) / den)
+                let p = add(r, scale(e, s))
+                let t = dot(p, d)
+                if t < from || t >= best.far { continue }
+                let off = sub(p, scale(d, t))
+                let wide = w.ra[i] + (w.rb[i] - w.ra[i]) * s
+                if dot(off, off) > wide * wide { continue }
+                let side = cross(e, d)
+                best = RayHit { far: t, id: i.to_u32(), b: s, c: -dot(off, side) / most(1e-20, length(side) * wide) }
+                if any { return best }
+            }
+        } else {
+            let near = n.first
+            let away = n.first + 1
+            let d1 = box_at(w.tree.nodes[near.to_u64()], o, inv, best.far)
+            let d2 = box_at(w.tree.nodes[away.to_u64()], o, inv, best.far)
+            if d1 > d2 { let x = d1; d1 = d2; d2 = x; let y = near; near = away; away = y }
+            if d1 < BVH_FAR {
+                if d2 < BVH_FAR && up < 64 { stack[up] = away; up += 1 }
+                at = near.to_u64()
+                continue
+            }
+        }
+        if up == 0 { break }
+        up -= 1
+        at = stack[up].to_u64()
+    }
+    if best.id == NO { RayHit { far: BVH_FAR, ..best } } else { best }
+}
+
+/// One hair as seen from one side: all that does not change with the light.
+@derive(Copy)
+pub struct HairView {
+    x: Vec3             // along it, and the two ways across; `y` faces neither eye nor hair
+    y: Vec3
+    z: Vec3
+    so: f32             // how the eye lies along it
+    co: f32
+    turn: f32           // and round it
+    go: f32             // the ray's angle to the round of the hair, outside and inside
+    gt: f32
+    s: f32
+    part: [Vec3; 4]     // off the front, through, off the back, and the rest
+    odds: [f32; 4]
+    spread: [f32; 4]
+}
+
+@inline
+priv fn hair_exp(a: Vec3, k: f32) -> Vec3 { v3((a.x * k).exp(), (a.y * k).exp(), (a.z * k).exp()) }
+/// Light lost over one radius, for hair that looks `c` where there is much of it, as a power of e.
+priv fn hair_dark(c: f32, round: f32) -> f32 {
+    let b = round
+    let b2 = b * b
+    let l = clamp(c, 1e-5, 0.9999).ln() / (5.969 - 0.215 * b + 2.532 * b2 - 10.73 * b2 * b + 5.574 * b2 * b2 + 0.245 * b2 * b2 * b)
+    -l * l
+}
+
+/// A hair along `along` looked at from `v`, met `h` (-1..1) off its middle.
+pub fn hair_view(along: Vec3, v: Vec3, h: f32, color: Vec3, k: HairKind) -> HairView {
+    let x = norm(along)
+    let y = norm(cross(x, v))
+    let z = norm(cross(x, y))
+    let r = clamp(k.rough, 0.02, 1.0)
+    let b = clamp(k.round, 0.02, 1.0)
+    let wide = 0.726 * r + 0.812 * r * r + 3.7 * powf(r, 20.0)
+    wide = wide * wide
+    let so = clamp(dot(v, x), -1.0, 1.0)
+    let co = most(0.0, 1.0 - so * so).sqrt()
+    let st = so / HAIR_IOR
+    let ct = most(1e-6, 1.0 - st * st).sqrt()
+    let q = clamp(h, -0.9995, 0.9995)
+    let go = q.asin()
+    let gt = clamp(q * co / most(1e-6, HAIR_IOR * HAIR_IOR - so * so).sqrt(), -1.0, 1.0).asin()
+    let pass = hair_exp(v3(hair_dark(color.x, b), hair_dark(color.y, b), hair_dark(color.z, b)), 2.0 * gt.cos() / ct)
+    let f = glass_mirror(co * go.cos(), HAIR_IOR)
+    let a1 = scale(pass, (1.0 - f) * (1.0 - f))
+    let a2 = scale(times(a1, pass), f)
+    let a3 = v3(a2.x * pass.x * f / (1.0 - pass.x * f), a2.y * pass.y * f / (1.0 - pass.y * f), a2.z * pass.z * f / (1.0 - pass.z * f))
+    let part: [Vec3; 4] = [v3(f, f, f), a1, a2, a3]
+    let all = f + lum(a1) + lum(a2) + lum(a3)
+    HairView {
+        x, y, z, so, co, turn: atan2f(dot(v, z), dot(v, y)), go, gt, s: (0.265 * b + 1.194 * b * b + 5.372 * powf(b, 22.0)) * 0.62665707,
+        part, odds: [f / all, lum(a1) / all, lum(a2) / all, lum(a3) / all], spread: [wide, 0.25 * wide, 4.0 * wide, 4.0 * wide],
+    }
+}
+
+@inline
+priv fn hair_logistic(x: f32, s: f32) -> f32 { 1.0 / (1.0 + least(-x / s, 80.0).exp()) }
+/// Logistic curve cut off at half a turn.
+priv fn hair_lobe(x: f32, s: f32) -> f32 {
+    let a = x - TAU * ((x + PI) / TAU).floor()
+    let v = (-a.abs() / s).exp()
+    v / (s * (1.0 + v) * (1.0 + v)) / (1.0 - 2.0 * hair_logistic(-PI, s))
+}
+priv fn hair_bessel(x: f32) -> f32 {
+    let q = x * x * 0.25
+    let sum: f32 = 1.0
+    let one: f32 = 1.0
+    for i in 1..10 { one = one * q / num(i * i); sum += one }
+    sum
+}
+/// Spread along the hair.
+priv fn hair_long(si: f32, ci: f32, so: f32, co: f32, v: f32) -> f32 {
+    let c = ci * co / v
+    let s = si * so / v
+    if v <= 0.1 {
+        let b = if c > 12.0 { c + 0.5 * (1.0 / (8.0 * c) - 1.8378771 - c.ln()) } else { hair_bessel(c).ln() }
+        return (b - s - 1.0 / v + 0.6931 + (0.5 / v).ln()).exp()
+    }
+    (-s).exp() * hair_bessel(c) / (((1.0 / v).exp() - (-1.0 / v).exp()) * v)
+}
+/// The scales are tilted: each way is turned a little along the hair.
+@inline
+priv fn hair_tilt(p: u64) -> f32 { if p == 0 { 2.0 * HAIR_TILT } else if p == 1 { -HAIR_TILT } else if p == 2 { -4.0 * HAIR_TILT } else { 0.0 } }
+
+/// Light from `l` on to the eye (times the cosine), and how likely `hair_way` picks `l`.
+pub fn hair_lit(q: HairView, l: Vec3) -> (Vec3, f32) {
+    let si = clamp(dot(l, q.x), -1.0, 1.0)
+    let ci = most(0.0, 1.0 - si * si).sqrt()
+    let phi = atan2f(dot(l, q.z), dot(l, q.y)) - q.turn
+    let up = q.so.asin()
+    let sum = v3(0.0, 0.0, 0.0)
+    let pdf: f32 = 0.0
+    for p in 0..4 {
+        let to = up + hair_tilt(p)
+        let m = hair_long(si, ci, to.sin(), to.cos().abs(), q.spread[p]) * (if p < 3 { hair_lobe(phi - (2.0 * num(p) * q.gt - 2.0 * q.go + num(p) * PI), q.s) } else { 0.15915494 })
+        sum = add(sum, scale(q.part[p], m))
+        pdf += q.odds[p] * m
+    }
+    (sum, pdf)
+}
+/// Where light comes from that the hair sends to the eye: by chance, the likelier the more.
+pub fn hair_way(q: HairView, pick: f32, r1: f32, turn: f32) -> Vec3 {
+    let u = pick
+    let p: u64 = 0
+    while p < 3 && u >= q.odds[p] { u -= q.odds[p]; p += 1 }
+    let w = clamp(u / most(1e-9, q.odds[p]), 1e-5, 1.0)
+    let to = q.so.asin() + hair_tilt(p)
+    let k = 1.0 + q.spread[p] * (w + (1.0 - w) * (-2.0 / q.spread[p]).exp()).ln()
+    let si = clamp(-k * to.sin() + most(0.0, 1.0 - k * k).sqrt() * (TAU * r1).cos() * to.cos().abs(), -1.0, 1.0)
+    let ci = (1.0 - si * si).sqrt()
+    let phi = TAU * turn
+    if p < 3 {
+        let c = hair_logistic(-PI, q.s)
+        let y = clamp(turn * (1.0 - 2.0 * c) + c, 1e-6, 0.999999)
+        phi = 2.0 * num(p) * q.gt - 2.0 * q.go + num(p) * PI + clamp(-q.s * (1.0 / y - 1.0).ln(), -PI, PI)
+    }
+    phi += q.turn
+    norm(add(scale(q.x, si), add(scale(q.y, ci * phi.cos()), scale(q.z, ci * phi.sin()))))
+}
+
+// By the third hair light no longer comes from anywhere in particular, yet in pale hair it goes on for thirty more. So what
+// hairs shine with is measured first, for small boxes of hair, and a path that is deep in hair ends with that.
+const GLOW_SIDE: f32 = 40.0         // boxes along the longest side
+const GLOW_LOOKS: u64 = 16          // for each box, in every round
+const GLOW_ROUNDS: u64 = 6          // each goes on with the light of the one before, so that it gets deeper than one path may
+const GLOW_FROM: u64 = 4            // hairs a path goes through by itself
+
+/// Light that hairs send on, the mean over all ways, box by box.
+struct Glow { lo: Vec3, per: f32, nx: u64, ny: u64, nz: u64, box: Vec<u32>, light: Vec<Vec3> }
+fn no_glow() -> Glow { Glow { lo: v3(0.0, 0.0, 0.0), per: 0.0, nx: 0, ny: 0, nz: 0, box: [], light: [] } }
+
+@inline
+priv fn Glow.at(g: Glow, p: Vec3) -> u64 {
+    let q = scale(sub(p, g.lo), g.per)
+    if q.x < 0.0 || q.y < 0.0 || q.z < 0.0 { return g.box.len() }
+    let x = q.x.to_u64()
+    let y = q.y.to_u64()
+    let z = q.z.to_u64()
+    if x >= g.nx || y >= g.ny || z >= g.nz { g.box.len() } else { (z * g.ny + y) * g.nx + x }
+}
+/// At `p`, from one of the boxes round it: the nearer the likelier, so that no edges show.
+fn Glow.near(g: Glow, p: Vec3, a: f32, b: f32, c: f32) -> Vec3 {
+    let k = 1.0 / g.per
+    let i = g.at(add(p, v3((a - 0.5) * k, (b - 0.5) * k, (c - 0.5) * k)))
+    if i >= g.box.len() || g.box[i] == NO { i = g.at(p) }
+    if i >= g.box.len() || g.box[i] == NO { v3(0.0, 0.0, 0.0) } else { g.light[g.box[i].to_u64()] }
+}
+
+fn hair_glow(w: World, bounces: u64, most_one: f32) -> Glow needs { std.tasks.Tasks } {
+    let h = w.hairs
+    if h.a.len() == 0 { return no_glow() }
+    let lo = h.tree.nodes[0].lo
+    let e = sub(h.tree.nodes[0].hi, lo)
+    let per = GLOW_SIDE / most(1e-6, most(e.x, most(e.y, e.z)))
+    let g = Glow { lo, per, nx: (e.x * per).to_u64() + 1, ny: (e.y * per).to_u64() + 1, nz: (e.z * per).to_u64() + 1, box: [], light: [] }
+    g.box = Vec.filled(g.nx * g.ny * g.nz, NO)
+    // which pieces run through a box, and where along them
+    let of: Vec<Vec<(u32, f32)>> = []
+    for i in 0..h.a.len() {
+        let n = (length(h.ab[i]) * per * 2.0).to_u64() + 1
+        for k in 0..n {
+            let t = (num(k) + 0.5) / num(n)
+            let at = g.at(add(h.a[i], scale(h.ab[i], t)))
+            if at >= g.box.len() { continue }
+            if g.box[at] == NO { g.box[at] = of.len().to_u32(); of.push([]) }
+            of[g.box[at].to_u64()].push((i.to_u32(), t))
+        }
+    }
+    let ids: Vec<u32> = []
+    for i in 0..of.len() { ids.push(i.to_u32()) }
+    let more: f32 = 0.0
+    for round in 0..GLOW_ROUNDS {
+        let found = std.tasks.par_map_dynamic(ids, 4, { b =>
+            let own = hash_u(b.to_i32(), 5, 11, 78)     // the same ways in every round, or their chance would pass for light
+            let dice = Dice { at: own, look: 0, seed: own }
+            let sum = v3(0.0, 0.0, 0.0)
+            let list = of[b.to_u64()].view_of()
+            for k in 0..GLOW_LOOKS {
+                dice.look = k.to_u32()
+                let one = list[std.num.min((roll(mut dice) * num(list.len())).to_u64(), list.len() - 1)]
+                let i = one.0.to_u64()
+                let z = 1.0 - 2.0 * roll(mut dice)
+                let t = TAU * roll(mut dice)
+                let s = most(0.0, 1.0 - z * z).sqrt()
+                let d = v3(s * t.cos(), s * t.sin(), z)
+                // from just beside the hair, on to it
+                let p = add(h.a[i], scale(h.ab[i], one.1))
+                sum = add(sum, path(w, sub(p, scale(d, 1.5 * most(h.ra[i], h.rb[i]))), d, 0.0, mut dice, bounces, most_one, NO, false, g).light)
+            }
+            scale(sum, 1.0 / num(GLOW_LOOKS))
+        })
+        // so few looks leave every box a shade of its own: it takes the mean with those round it
+        let calm: Vec<Vec3> = Vec.filled(found.len(), v3(0.0, 0.0, 0.0))
+        for z in 0..g.nz { for y in 0..g.ny { for x in 0..g.nx {
+            let b = g.box[(z * g.ny + y) * g.nx + x]
+            if b == NO { continue }
+            let sum = v3(0.0, 0.0, 0.0)
+            let all: f32 = 0.0
+            for k in 0..27 {
+                let q = (x + k % 3, y + k / 3 % 3, z + k / 9)
+                if q.0 == 0 || q.1 == 0 || q.2 == 0 || q.0 > g.nx || q.1 > g.ny || q.2 > g.nz { continue }
+                let c = g.box[((q.2 - 1) * g.ny + q.1 - 1) * g.nx + q.0 - 1]
+                if c == NO { continue }
+                sum = add(sum, found[c.to_u64()])
+                all += 1.0
+            }
+            calm[b.to_u64()] = scale(sum, 1.0 / all)
+        } } }
+        // what each round adds shrinks by the same share: the rounds that are left out follow from that
+        let added: f32 = 0.0
+        for i in 0..calm.len() { added += lum(calm[i]) - (if round > 0 { lum(g.light[i]) } else { 0.0 }) }
+        let share = if round > 0 { clamp(added / most(more, 1e-9), 0.0, 0.97) } else { 0.0 }
+        more = added
+        if round + 1 == GLOW_ROUNDS { for i in 0..calm.len() { calm[i] = v_most(calm[i], add(calm[i], scale(sub(calm[i], g.light[i]), share / (1.0 - share)))) } }
+        g.light = calm
+    }
+    g
+}

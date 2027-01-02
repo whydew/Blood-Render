@@ -476,6 +476,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     }
     w.sky = v.sky
     w.back = v.back
+    w.paper = v.paper
     if jobs.len() == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }
 
     let cache_dir = sc.cache_dir.clone()
@@ -653,6 +654,12 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
         }
     }
     pieces.clear()
+    for h in sc.hairs {
+        if !in_view(h.views, v.name) || !wanted(h.file, only) { continue }
+        let d = std.sys.Fs.read(h.file)?
+        add_hairs(mut w.hairs, d.view_of(), h.file, h.put, h.kind)?
+    }
+    w.hairs = tie_hairs(w.hairs)
     w.walls = build_grafted_walls(w.pos.view_of(), w.tri.view_of(), move bvhs, tri_bases.view_of(), total_tri)
     if w.opens.len() > 0 { w.gives = open_table(); w.hues = hues_for(w.opens) }
     w

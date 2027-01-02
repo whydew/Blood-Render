@@ -1,0 +1,235 @@
+namespace blood_render
+
+// A figure of ours handed to Place (skills/place), which lights it with real surroundings and lets it stand in a room:
+// <name>.pm with its surface and what it is made of, <name>.hair with every single hair, and its pictures.
+// Metres, Z up, facing +Y. Place finds the pictures beside the .pm.
+
+const SUNK: f32 = 1.5               // centimetres from cloth to the skin it covers
+const THROUGH: f32 = 0.6            // and how far such skin may stand out of it
+const NOT_COVERED: f32 = 1e9
+const PLACE_SKIN: str = "1;0.003673,0.001367,0.000683"     // all its light goes under the skin; how far red, green and blue get
+
+/// What a part is made of, as Place has it (its shape.blood and openpbr.blood).
+pub struct OutStuff {
+    pub name: str
+    pub color: Vec3 = v3(1.0, 1.0, 1.0)     // light, times the picture
+    pub rough: f32 = 0.5
+    pub metal: f32 = 0.0
+    pub spec: f32 = 0.5
+    pub coat: f32 = 0.0
+    pub fuzz: f32 = 0.0
+    pub skin: bool = false
+    pub grain: f32 = 1.0                    // how much of the normal picture
+    pub picture: str = ""
+    pub normal: str = ""
+}
+pub struct OutPoint { pub p: Vec3, pub n: Vec3, pub u: f32, pub v: f32, pub tint: Vec3 }
+
+/// A .pm file. Triangles are three points and the number of their stuff.
+pub fn place_bytes(name: str, stuffs: [OutStuff], pts: [OutPoint], tris: [Tri]) -> Vec<u8> {
+    let triple: fn(Vec3) -> str = { c => "${c.x},${c.y},${c.z}" }
+    let head = name.clone()
+    for s in stuffs {
+        let pic = if s.picture == "" { "" } else { "./${s.picture}" }
+        let nor = if s.normal == "" { "" } else { "./${s.normal}" }
+        let open = "1,1,1;1,1,1;1.6;1,1,1;0.5;0;1.5;1,1,1;0;0${if s.skin { ";0;$PLACE_SKIN" } else { "" }}"
+        head.push("\n${s.name}|${triple(s.color)}|${s.rough}|${s.metal}|${s.spec}|${s.coat}|0.05|${s.fuzz}|0|0|0,0,0|${s.grain}|1,1|$pic|$nor||$open")
+    }
+    let b = std.bytes.Bytes.with_capacity(16 + head.len() + pts.len() * 44 + tris.len() * 16)
+    b.push_str("PM01")
+    for n in [head.len(), pts.len(), tris.len()] { b.push_u32_le(n.to_u32()) }
+    b.push_str(head)
+    for q in pts { push_f32_le(mut b, q.p.x); push_f32_le(mut b, q.p.y); push_f32_le(mut b, q.p.z) }
+    for q in pts { push_f32_le(mut b, q.n.x); push_f32_le(mut b, q.n.y); push_f32_le(mut b, q.n.z) }
+    // our pictures count v from the top, Place from the foot
+    for q in pts { push_f32_le(mut b, q.u); push_f32_le(mut b, 1.0 - q.v) }
+    for q in pts { push_f32_le(mut b, q.tint.x); push_f32_le(mut b, q.tint.y); push_f32_le(mut b, q.tint.z) }
+    for t in tris { b.push_u32_le(t.a); b.push_u32_le(t.b); b.push_u32_le(t.c) }
+    for t in tris { b.push_u32_le(t.mat) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Green points up in Place's normal pictures and down in ours.
+priv fn green_up(img: Image) -> Image {
+    let o = img.clone()
+    for i in 0..(o.w * o.h) { o.data[i * 3 + 1] = 255 - o.data[i * 3 + 1] }
+    o
+}
+priv fn no_grain(img: Image) -> bool {
+    for i in 0..(img.w * img.h) { if img.data[i * 3].to_i32() - 128 > 1 || img.data[i * 3].to_i32() - 128 < -2 || img.data[i * 3 + 1].to_i32() - 128 > 1 || img.data[i * 3 + 1].to_i32() - 128 < -2 { return false } }
+    true
+}
+
+/// Where skin stands a little out of the cloth over it, it goes back under: the studio draws such cloth in front.
+priv fn under_cloth(s: Studio) -> Vec<Vec3> needs { std.tasks.Tasks } {
+    let cloth: Vec<Tri> = []
+    let skin: Vec<bool> = Vec.filled(s.surf.verts.len(), false)
+    for t in s.surf.tris {
+        if t.kind == SURF_CLOTH || t.kind == SURF_LEATHER { cloth.push(Tri { a: t.a, b: t.b, c: t.c, mat: 0 }) }
+        if t.kind == SURF_SKIN { skin[t.a.to_u64()] = true; skin[t.b.to_u64()] = true; skin[t.c.to_u64()] = true }
+    }
+    let out: Vec<Vec3> = Vec.with_capacity(skin.len())
+    for q in s.surf.verts { out.push(q.p) }
+    if cloth.len() == 0 { return out }
+    // one skin that changes into cloth has nothing under it
+    for t in cloth { if skin[t.a.to_u64()] || skin[t.b.to_u64()] || skin[t.c.to_u64()] { return out } }
+    let near = nearby(out, cloth, SUNK)
+    let ids: Vec<u64> = []
+    for i in 0..skin.len() { if skin[i] { ids.push(i) } }
+    // how far over the cloth (under it: below zero) each place stands, NOT_COVERED where there is none
+    let over = std.tasks.par_map(ids, { i =>
+        let q = s.surf.verts[i]
+        if nearest_spot(near, q.p, SUNK) is .Some(h) {
+            let off = v_sub(q.p, bary(s.surf.verts[h.tri.a.to_u64()].p, s.surf.verts[h.tri.b.to_u64()].p, s.surf.verts[h.tri.c.to_u64()].p, h.w.x, h.w.y, h.w.z))
+            let up = v_dot(off, q.n)
+            let face = bary(s.surf.verts[h.tri.a.to_u64()].n, s.surf.verts[h.tri.b.to_u64()].n, s.surf.verts[h.tri.c.to_u64()].n, h.w.x, h.w.y, h.w.z)
+            // a hand on a hip is no skin under cloth: its palm looks the other way, and its back is further off than skin comes through
+            if v_dot(face, q.n) < 0.3 * v_len(face) || up > THROUGH { NOT_COVERED }
+            // straight over the cloth, not beside its hem
+            else if up.abs() > 0.7 * v_len(off) { up } else { NOT_COVERED }
+        } else { NOT_COVERED }
+    })
+    let all: Vec<f32> = Vec.filled(skin.len(), NOT_COVERED)
+    for j in 0..ids.len() { all[ids[j]] = over[j] }
+    // well inside, skin goes deeper: its triangles may be larger than the folds over them
+    let inside = skin.clone()
+    for t in s.surf.tris {
+        if t.kind != SURF_SKIN { continue }
+        let hem = all[t.a.to_u64()] == NOT_COVERED || all[t.b.to_u64()] == NOT_COVERED || all[t.c.to_u64()] == NOT_COVERED
+        if hem { inside[t.a.to_u64()] = false; inside[t.b.to_u64()] = false; inside[t.c.to_u64()] = false }
+    }
+    for i in ids {
+        let deep: f32 = if inside[i] { 1.0 } else { 0.25 }
+        if all[i] != NOT_COVERED && all[i] > -deep { out[i] = v_sub(out[i], v_scale(s.surf.verts[i].n, all[i] + deep)) }
+    }
+    out
+}
+
+/// All hairs of the studio's figure, in metres.
+priv fn studio_hairs(s: Studio) -> StrandFile {
+    let h = StrandFile { first: [0], pts: [], wide: [], tone: [] }
+    for g in [s.hair.clone(), s.lashes.clone()] { for i in 0..g.tone.len() {
+        for j in 0..g.k {
+            let t = j.to_f32() / (g.k - 1).to_f32()
+            h.pts.push(v_scale(g.pts[i * g.k + j], 0.01))
+            h.wide.push(width_along(g, i, t) * 0.01)
+            h.tone.push(tone_along(g, i, t))
+        }
+        h.first.push(h.pts.len().to_u32())
+    } }
+    h
+}
+
+/// Write a figure of the studio. Gives what to put into a scene.
+pub fn studio_to_place(s: Studio, dir: str, name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let one = v3(1.0, 1.0, 1.0)
+    let pts: Vec<OutPoint> = Vec.with_capacity(s.surf.verts.len())
+    let places = under_cloth(s)
+    for i in 0..places.len() { let q = s.surf.verts[i]; pts.push(OutPoint { p: v_scale(places[i], 0.01), n: v_norm(q.n), u: q.u, v: q.v, tint: one }) }
+    let stuffs: Vec<OutStuff> = []
+    let tris: Vec<Tri> = []
+    let known: Map<u32, u32> = Map.new()
+    for t in s.surf.tris {
+        // eyes with an iris of their own are made anew below
+        if t.kind == SURF_EYE && s.iris.len() > 0 { continue }
+        let key = t.kind * 1000 + (if t.kind == SURF_EYE || t.kind == SURF_CARUNCLE || t.kind == SURF_MOUTH { 0 } else { t.tex })
+        let mat = known.lookup(key) ?? NONE
+        if mat == NONE {
+            mat = stuffs.len().to_u32()
+            known.insert(key, mat)
+            stuffs.push(place_stuff(s, t, dir, name)?)
+        }
+        tris.push(Tri { a: t.a, b: t.b, c: t.c, mat })
+    }
+    if s.iris.len() > 0 {
+        // the painted eyes, on points close enough to hold the iris, seen from straight ahead
+        for e in 0..s.eyes.len() {
+            let m = empty_mesh()
+            add_ellipsoid(mut m, s.eyes[e].c, s.eyes[e].r, s.eyes[e].r, s.eyes[e].r, 300, 600, 0, false, 1.0)
+            let base = pts.len().to_u32()
+            for p in m.pos { pts.push(OutPoint { p: v_scale(p, 0.01), n: v_norm(v_sub(p, s.eyes[e].c)), u: 0.5, v: 0.5, tint: eye_color(s, e, p, s.eyes[e].gaze, 0.5, 0.5).0 }) }
+            for t in m.tris { tris.push(Tri { a: t.a + base, b: t.b + base, c: t.c + base, mat: stuffs.len().to_u32() }) }
+        }
+        stuffs.push(OutStuff { name: "eye", rough: 0.3, spec: 0.0, coat: 1.0 })
+    }
+    std.sys.Fs.write("$dir/$name.pm", place_bytes(name, stuffs, pts, tris))?
+    let lines = "piece $dir/$name.pm turn=0,0,180\n"
+    let h = studio_hairs(s)
+    if h.pts.len() > 0 {
+        std.sys.Fs.write("$dir/$name.hair", hair_bytes(h)?)?
+        lines.push("hair $dir/$name.hair turn=0,0,180\n")
+    }
+    lines
+}
+
+priv fn place_stuff(s: Studio, t: SurfTri, dir: str, name: str) -> OutStuff needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    if t.kind == SURF_CARUNCLE { return OutStuff { name: "wet", color: v3(0.46, 0.17, 0.13), rough: 0.25, skin: true } }
+    if t.kind == SURF_MOUTH { return OutStuff { name: "mouth", color: v3(0.09, 0.018, 0.014), rough: 0.4 } }
+    if t.kind == SURF_EYE {
+        write_png("$dir/${name}_eye.png", s.sclera)?
+        return OutStuff { name: "eye", rough: 0.3, spec: 0.0, coat: 1.0, picture: "${name}_eye.png" }
+    }
+    let m = s.maps[t.tex.to_u64()]
+    if t.kind == SURF_METAL || t.kind == SURF_RUBBER {
+        let c = color_at(m.color, s.lin, 0.5, 0.5)
+        return if t.kind == SURF_METAL { OutStuff { name: "metal${t.tex}", color: c, rough: 0.34, metal: 1.0 } } else { OutStuff { name: "rubber${t.tex}", color: c, rough: 0.62 } }
+    }
+    let color = "${name}_${t.tex}_color.png"
+    // what the studio paints over a fitted skin is painted for good
+    let baked = if t.kind == SURF_SKIN && !s.finished { skin_picture(s, t.tex) } else { m.color.clone() }
+    write_png("$dir/$color", baked)?
+    let normal = ""
+    if !no_grain(m.normal) {
+        normal = "${name}_${t.tex}_normal.png"
+        write_png("$dir/$normal", green_up(m.normal))?
+    }
+    let made = OutStuff { name: "cloth${t.tex}", color: m.gain, rough: 0.82, fuzz: 0.25, picture: color, normal }
+    if t.kind == SURF_SKIN { OutStuff { name: "skin${t.tex}", color: v3(1.0, 1.0, 1.0), rough: 0.46, spec: 0.35, fuzz: 0.0, skin: true, grain: 0.9, ..made } }
+    else if t.kind == SURF_LEATHER { OutStuff { name: "leather${t.tex}", rough: 0.42, fuzz: 0.0, ..made } }
+    else { made }
+}
+priv fn skin_picture(s: Studio, tex: u32) -> Image needs { std.tasks.Tasks } {
+    let w = s.maps[tex.to_u64()].color.w
+    let h = s.maps[tex.to_u64()].color.h
+    let rows: Vec<u64> = []
+    for y in 0..h { rows.push(y) }
+    let done = std.tasks.par_map(rows, { y =>
+        let row: Vec<u8> = Vec.with_capacity(w * 3)
+        for x in 0..w {
+            let c = skin_color(s, tex, (x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / h.to_f32())
+            row.push(srgb_byte(c.x)); row.push(srgb_byte(c.y)); row.push(srgb_byte(c.z))
+        }
+        row
+    })
+    let img = Image { w, h, data: Vec.with_capacity(w * h * 3) }
+    for r in done { img.data.append_copy(r) }
+    img
+}
+
+/// An animal's skin without its strips of fur, and the fur as single hairs.
+pub fn animal_to_place(m: Mesh, mats: [GltfMaterial], h: StrandFile, dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    let pts: Vec<OutPoint> = Vec.with_capacity(m.pos.len())
+    for i in 0..m.pos.len() { pts.push(OutPoint { p: m.pos[i], n: m.nrm[i], u: 0.0, v: 0.0, tint: v3(1.0, 1.0, 1.0) }) }
+    let stuffs: Vec<OutStuff> = []
+    for q in mats { stuffs.push(OutStuff { name: q.name.clone(), color: v3(q.r, q.g, q.b), rough: q.rough }) }
+    std.sys.Fs.write("$dir/$name.pm", place_bytes(name, stuffs, pts, m.tris))?
+    let lines = "piece $dir/$name.pm\n"
+    if h.pts.len() > 0 {
+        std.sys.Fs.write("$dir/$name.hair", hair_bytes(h)?)?
+        lines.push("hair $dir/$name.hair\n")
+    }
+    lines
+}
+
+test "a figure for Place has as many numbers as it says, and its pictures beside it" {
+    let pts: Vec<OutPoint> = []
+    for i in 0..3 { pts.push(OutPoint { p: v3(i.to_f32(), 0.0, 0.0), n: v3(0.0, 0.0, 1.0), u: 0.25, v: 0.25, tint: v3(1.0, 1.0, 1.0) }) }
+    let b = place_bytes("a", [OutStuff { name: "s", skin: true, picture: "a.png" }], pts, [Tri { a: 0, b: 1, c: 2, mat: 0 }])
+    let h = read_u32_le(b, 4).to_u64()
+    assert b.len() == 16 + h + 3 * 44 + 16 && read_u32_le(b, 8) == 3 && read_u32_le(b, 12) == 1
+    let head = std.text.from_utf8_slice(b[16..(16 + h)])?
+    let q = head.split("\n")[1].split("|")
+    assert q.len() == 17 && q[13] == "./a.png" && q[16].split(";").len() == 13
+    // v counts from the foot
+    assert read_f32_le(b, 16 + h + 3 * 24 + 4) == 0.75
+}
