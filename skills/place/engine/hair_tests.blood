@@ -1,0 +1,127 @@
+namespace place
+
+priv fn ball_dir(a: f32, b: f32) -> Vec3 { let z = 1.0 - 2.0 * a; let s = (1.0 - z * z).sqrt(); v3(s * (TAU * b).cos(), s * (TAU * b).sin(), z) }
+
+test "a hair sends on no more light than it gets, and picks its ways as often as it says" {
+    let n: u64 = 40000
+    for k in [HairKind {}, HairKind { rough: 0.15, round: 0.5 }] {
+        for h in [-0.8f32, 0.1, 0.6] {
+            let q = hair_view(v3(1.0, 0.0, 0.0), norm(v3(0.4, 0.3, 1.0)), h, v3(1.0, 0.4, 0.05), k)
+            let all = v3(0.0, 0.0, 0.0)
+            let odds: f32 = 0.0
+            let met = v3(0.0, 0.0, 0.0)
+            for i in 0..n {
+                let e = even_group(i.to_u32(), 3, 9)
+                // all round alike: the light, and the odds add up to one
+                let f = hair_lit(q, ball_dir(even_read(e, 0), even_read(e, 1)))
+                all = add(all, scale(f.0, 2.0 * TAU / num(n)))
+                odds += f.1 * 2.0 * TAU / num(n)
+                // the hair's own way
+                let l = hair_way(q, even_read(e, 2), even_read(e, 3), even_read(e, 0))
+                assert (length(l) - 1.0).abs() < 1e-3
+                let g = hair_lit(q, l)
+                if g.1 > 1e-6 { met = add(met, scale(g.0, 1.0 / (g.1 * num(n)))) }
+            }
+            assert (odds - 1.0).abs() < 0.03
+            assert length(sub(all, met)) < 0.03
+            // no colour to lose: it gives all back. The cosine across the hair is part of the formula
+            assert met.x > 0.93 && met.x < 1.02 && met.y < met.x && met.z < met.y
+        }
+    }
+}
+
+priv fn one_hair_file(wide: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(200)
+    b.push_str("HAIR")
+    for x in [1u32, 3, 2 + 4 + 16, 2] { b.push_u32_le(x) }
+    while b.len() < 128 { b.push_byte(0) }
+    for p in [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 1.0)] { put_v3(mut b, p) }
+    for _ in 0..3 { put_f32(mut b, wide) }
+    for c in [v3(0.1, 0.1, 0.1), v3(0.5, 0.5, 0.5), v3(0.9, 0.9, 0.9)] { put_v3(mut b, c) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "hairs from a file stand where they are put, with their width and colour" {
+    provide { std.tasks.PoolTasks } {
+        let h = no_hairs()
+        let d = one_hair_file(0.1)
+        add_hairs(mut h, d.view_of(), "a", Put { at: v3(5.0, 0.0, 0.0), size: v3(2.0, 2.0, 2.0) }, HairKind {})?
+        let t = tie_hairs(h)
+        assert t.a.len() == 2 * HAIR_CUT
+        // across the first piece, 0.06 off its middle: the hair is 0.1 to each side at twice the size
+        let a = hit_hair(t, v3(5.06, -3.0, 1.0), v3(0.0, 1.0, 0.0), 0.0, 100.0, false)
+        assert (a.far - 3.0).abs() < 1e-4 && (a.c.abs() - 0.6).abs() < 1e-3 && (a.b - 0.5).abs() < 1e-3
+        assert hit_hair(t, v3(5.11, -3.0, 1.0), v3(0.0, 1.0, 0.0), 0.0, 100.0, false).far == BVH_FAR
+        // the start of a ray does not count, nor what is too far
+        assert hit_hair(t, v3(5.0, -3.0, 1.0), v3(0.0, 1.0, 0.0), 3.5, 100.0, true).far == BVH_FAR
+        assert hit_hair(t, v3(5.0, -3.0, 1.0), v3(0.0, 1.0, 0.0), 0.0, 2.5, true).far == BVH_FAR
+        let bad = false
+        try { add_hairs(mut h, d[..150], "a", Put {}, HairKind {})? } catch { Err { .. } => { bad = true } }
+        assert bad
+    }
+}
+
+/// How bright the middle of a wide floor is under an even white sky.
+priv fn under_sky(s: Stuff) -> Vec3 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let w = new_world()
+    let p = new_piece("slab")
+    let m = p.stuff(s.clone())
+    p.solid.join(block(v3(-1.0, -1.0, -0.5), v3(1.0, 1.0, 0.0), 0.0, 0, m), Put {})
+    let known: Map<str, u32> = Map.new()
+    let none: Map<str, Vec3> = Map.new()
+    w.place(p, Put {}, none, mut known)?
+    w.sky = v3(1.0, 1.0, 1.0)
+    w.ready()
+    let c = Lens { at: v3(0.0, 0.0, 3.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), ahead: v3(0.0, 0.0, -1.0), f: 1000.0, cx: 4.0, cy: 4.0, w: 8.0, h: 8.0, open: 0.0, focus: 1.0 }
+    let f = shoot(w, c, 8, [0.0, 0.0, 1.0, 1.0], 512, 4, 100.0, 0.0)
+    let sum = v3(0.0, 0.0, 0.0)
+    for l in f.light { sum = add(sum, scale(l, 1.0 / num(f.light.len()))) }
+    sum
+}
+test "skin is as bright and as red as its colour asks, whether light wanders in it or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bare = Stuff { name: "a", color: v3(0.6, 0.35, 0.2), spec: 0.0 }
+        let plain = under_sky(Stuff { open: .Some(Open {}), ..bare.clone() })?
+        let all = under_sky(Stuff { open: .Some(Open { under: 1.0 }), ..bare.clone() })?
+        let half = under_sky(Stuff { open: .Some(Open { under: 0.5 }), ..bare.clone() })?
+        for c in [all, half] { assert (c.x - plain.x).abs() < 0.03 && (c.y - plain.y).abs() < 0.03 && (c.z - plain.z).abs() < 0.03 }
+        // with a shine on it, no light comes from nothing
+        let white = under_sky(Stuff { name: "a", color: v3(1.0, 1.0, 1.0), rough: 0.4, coat: 0.5, open: .Some(Open { under: 1.0 }) })?
+        assert white.x > 0.85 && white.x < 1.02
+    }
+}
+test "a stuff with light under its surface survives its file, and old lines still read" {
+    let o = Open { under: 0.8, under_far: v3(0.01, 0.005, 0.002) }
+    assert open_of(open_line(o)) is .Some(q) && q.under == 0.8 && q.under_far.y == 0.005 && q.abbe == 0.0
+    assert open_of(open_line(Open { abbe: 30.0 })) is .Some(r) && r.under == 0.0 && r.abbe == 30.0
+}
+test "white hair under an even white sky is nearly as white as the sky, and its paper shows as it was asked" {
+    provide { std.tasks.PoolTasks } {
+        let w = new_world()
+        // a thick pelt of 1600 upright hairs
+        let b = std.bytes.Bytes.with_capacity(60000)
+        b.push_str("HAIR")
+        for x in [1600u32, 3200, 2 + 4, 1] { b.push_u32_le(x) }
+        while b.len() < 128 { b.push_byte(0) }
+        for i in 0..1600 { let p = v3(num(i % 40) * 0.025 + chance(i, 1) * 0.02, num(i / 40) * 0.025 + chance(i, 2) * 0.02, 0.0); put_v3(mut b, p); put_v3(mut b, v3(p.x + 0.05, p.y, 1.0)) }
+        for _ in 0..3200 { put_f32(mut b, 0.02) }
+        let d = std.bytes.Bytes.into_vec(move b)
+        // no colours in the file: the one in its head, made white
+        for i in 0..3 { let one = [0u8, 0, 128, 63]; for j in 0..4 { d[28 + i * 4 + j] = one[j] } }
+        add_hairs(mut w.hairs, d.view_of(), "a", Put {}, HairKind {})?
+        w.sky = v3(1.0, 1.0, 1.0)
+        w.paper = .Some(v3(0.5, 0.25, 0.1))
+        w.ready()
+        let c = Lens { at: v3(0.5, -5.0, 0.5), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), ahead: v3(0.0, 1.0, 0.0), f: 50.0, cx: 10.0, cy: 10.0, w: 20.0, h: 20.0, open: 0.0, focus: 1.0 }
+        let f = shoot(w, c, 20, [0.0, 0.0, 1.0, 1.0], 128, 4, 100.0, 0.0)
+        let m = v3(0.0, 0.0, 0.0)
+        for y in 8..12 { for x in 8..12 { m = add(m, scale(f.light[y * 20 + x], 1.0 / 16.0)) } }
+        assert m.x > 0.75 && m.x < 1.03 && (m.x - m.z).abs() < 0.02
+        clean(mut f, 1.0)
+        let n = v3(0.0, 0.0, 0.0)
+        for y in 8..12 { for x in 8..12 { n = add(n, scale(f.light[y * 20 + x], 1.0 / 16.0)) } }
+        assert (n.x - m.x).abs() < 0.05
+        let i = develop(f, Tone { neutral: true })
+        assert i.data[0] == byte_of(to_srgb(0.5)) && i.data[1] == byte_of(to_srgb(0.25)) && i.data[2] == byte_of(to_srgb(0.1))
+    }
+}

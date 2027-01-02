@@ -5,8 +5,10 @@ namespace place
 //        [sun=x,y,z turbidity=3 sunlight=4 skylight=0.45]  direction toward sun, positive Z
 //        [air=1 sun= sunlight=]  the physical atmosphere instead: 1 a clear day, more is hazier. Ground is z=0, far things fade
 //        [open= focus=] [sky=r,g,b back=r,g,b] [exposure= wb=r,g,b contrast= sat= lift= soft= grain= curve=film|neutral bounces= cap=]
+//        [paper=r,g,b]  cut out and laid on paper of this colour, 0..1 as light; back= is then not seen
 //        [edge=0.002]  hard edges catch light as if rounded by this many metres, less on small pieces; 0 leaves them sharp
 //   piece <file.pm> at=x,y,z turn=x,y,z size=x,y,z views=front,side     nothing after the file: at the origin, in every view
+//   hair <file.hair> at= turn= size= views= [tint=1,1,1 wide=1 rough=0.3 round=0.3]     single hairs, as blood_render writes them. rough: along a hair, round: across it
 //   lamp <view or all> at= u= v= power=r,g,b [seen=1] [shine=0]         u, v: half its sides; shines towards u x v
 //   around <view or all> file=<map.hdr> [turn=0 power=1 seen=1]         degrees about +Z, seen=0 keeps back for the lens
 //   tone <view or all> [exposure= wb= contrast= sat= lift= soft= grain= curve= sky= back=]     over what the view line says: for whoever does the light
@@ -27,6 +29,7 @@ pub struct View {
     pub bounces: u64
     pub cap: f32
     pub edge: f32 = EDGE
+    pub paper: Option<Vec3> = .None
 }
 pub struct Tone {
     pub exposure: f32 = 1.0
@@ -39,11 +42,13 @@ pub struct Tone {
     pub neutral: bool = false   // colours as they are, only the brightest bent: `contrast` is the film's and does not count
 }
 pub struct Item { pub file: str, pub put: Put, pub views: str }
+pub struct HairItem { pub file: str, pub put: Put, pub views: str, pub kind: HairKind }
 pub struct SceneLamp { pub view: str, pub lamp: Lamp }
 pub struct Gain { pub view: str, pub stuff: str, pub by: Vec3 }
 pub struct Scene {
     pub views: Vec<View>
     pub items: Vec<Item>
+    pub hairs: Vec<HairItem> = []
     pub lamps: Vec<SceneLamp>
     pub gains: Vec<Gain>
     pub cache_dir: str = ""
@@ -94,9 +99,13 @@ pub fn read_scene(path: str) -> Scene needs { std.sys.Fs } fails { std.sys.IoErr
                 } else if has(words, "sun") != "" {
                     make_daylight(has_v(words,"sun",zero),has_f(words,"turbidity",3.0),has_f(words,"sunlight",4.0),has_f(words,"skylight",0.45))?
                 } else { Daylight {} }
-                sc.views.push(View { day, name: words[1].clone(), photo: has(words, "photo"), w: has_f(words, "w", 1000.0).to_u64(), lens, sky, back: has_v(words, "back", sky), tone, bounces: has_f(words, "bounces", 6.0).to_u64(), cap: has_f(words, "cap", 8.0), edge: sure(words, "edge", EDGE)? })
+                sc.views.push(View { day, name: words[1].clone(), photo: has(words, "photo"), w: has_f(words, "w", 1000.0).to_u64(), lens, sky, back: has_v(words, "back", sky), tone, bounces: has_f(words, "bounces", 6.0).to_u64(), cap: has_f(words, "cap", 8.0), edge: sure(words, "edge", EDGE)?, paper: if has(words, "paper") == "" { .None } else { .Some(v3_of(has(words, "paper"))) } })
             }
             "piece" => sc.items.push(Item { file: words[1].clone(), put: Put { at: has_v(words, "at", zero), turn: has_v(words, "turn", zero), size: has_v(words, "size", one) }, views: has(words, "views") })
+            "hair" => {
+                let kind = HairKind { rough: sure(words, "rough", 0.3)?, round: sure(words, "round", 0.3)?, tint: has_v(words, "tint", one), wide: sure(words, "wide", 1.0)? }
+                sc.hairs.push(HairItem { file: words[1].clone(), put: Put { at: has_v(words, "at", zero), turn: has_v(words, "turn", zero), size: has_v(words, "size", one) }, views: has(words, "views"), kind })
+            }
             "lamp" => sc.lamps.push(SceneLamp { view: words[1].clone(), lamp: Lamp { at: has_v(words, "at", zero), u: has_v(words, "u", v3(0.5, 0.0, 0.0)), v: has_v(words, "v", v3(0.0, 0.5, 0.0)), power: has_v(words, "power", one), seen: has_f(words, "seen", 0.0) > 0.0, shine: has_f(words, "shine", 1.0) > 0.0 } })
             "around" => tones.push(line.clone())
             "tone" => tones.push(line.clone())
@@ -184,6 +193,11 @@ pub fn develop(f: Film, t: Tone) -> Image {
         q = add(v3(l, l, l), scale(sub(q, v3(l, l, l)), t.sat))
         let g = if t.grain > 0.0 { (chance(i, 5) + chance(i, 6) - 1.0) * t.grain } else { 0.0 }
         let e = v3(to_srgb(sat(q.x)), to_srgb(sat(q.y)), to_srgb(sat(q.z)))
+        if f.paper is .Some(p) {
+            // edges are mixed as the eye sees them, not as light: white paper would outshine a hair that shares its pixel
+            e = mix3(e, v3(to_srgb(sat(p.x)), to_srgb(sat(p.y)), to_srgb(sat(p.z))), f.bare[i])
+            if f.bare[i] == 1.0 { g = 0.0 }
+        }
         img.data[i * 3] = byte_of(t.lift + (1.0 - t.lift) * e.x + g)
         img.data[i * 3 + 1] = byte_of(t.lift + (1.0 - t.lift) * e.y + g)
         img.data[i * 3 + 2] = byte_of(t.lift + (1.0 - t.lift) * e.z + g)
@@ -214,7 +228,7 @@ priv fn un_neutral(from: Vec3) -> Vec3 {
 }
 priv fn uncurve1(y: f32, g: f32) -> f32 { let q = clamp(y, 1e-5, 0.999); 0.18 * powf(q * 0.82 / (0.18 * (1.0 - q)), 1.0 / g) }
 @inline
-priv fn byte_of(x: f32) -> u8 { (sat(x) * 255.0 + 0.5).to_u8() }
+fn byte_of(x: f32) -> u8 { (sat(x) * 255.0 + 0.5).to_u8() }
 priv fn soften(f: Film, r: f32) -> Vec<Vec3> {
     let k: [f32; 5] = [0.0; 5]
     let sum: f32 = 0.0

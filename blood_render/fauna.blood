@@ -303,7 +303,7 @@ priv fn animal_size(n: u64) -> AnimalSize {
 }
 
 pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Err } {
-    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
+    if args.len() < 3 || args.len() % 2 == 0 { fail Err { msg: "usage: fauna <fox|deer|bird|fish|lizard|beetle> <directory> [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--place 0|1] [--tail N] [--legs N] [--spine N] [--muzzle N]" } }
     let kind = args[1]
     if kind != "fox" && kind != "deer" && kind != "bird" && kind != "fish" && kind != "lizard" && kind != "beetle" { fail Err { msg: "unknown animal $kind" } }
     let size = animal_size(if kind == "fox" || kind == "deer" { 1200 } else { 0 })
@@ -314,6 +314,7 @@ pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     let counted = false
     let hair_in = ""
     let hair_out = false
+    let handed = false
     let motion = ""
     let grade: f32 = 0.0
     let i: u64 = 3
@@ -333,6 +334,7 @@ pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
             hair_out = value == "1"
             continue
         }
+        if key == "--place" { handed = value == "1"; continue }
         if key == "--coat-map" { mask = read_png(value)?; continue }
         if key == "--walk-frame" || key == "--walk-fit" {
             let pair = value.split("=")
@@ -371,6 +373,7 @@ pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
         else { fail Err { msg: "unknown fauna option $key" } }
     }
     let fused = size.surface > 0
+    if handed && (!fused || shells) { fail Err { msg: "--place needs --surface, and takes no shells" } }
     if !fused && (shells || hair_out || hair_in != "") { fail Err { msg: "--coat-style shells, --coat-hair and --hair-out need --surface" } }
     if shells && (hair_out || hair_in != "" || mask.w != 0 || observations.len() > 0) { fail Err { msg: "shells take no hairs, coat map or walk fitting" } }
     // a whole animal needs more hairs than a torso
@@ -408,6 +411,8 @@ pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
             for c in clips {
                 if c.name == parts[0] && frame < c.turns.len() {
                     let posed = walk_frame(a,c,frame)
+                    let skin = if handed { walk_frame(whole.a,c,frame) } else { empty_mesh() }
+                    let fur = StrandFile { first: [0], pts: [], wide: [], tone: [] }
                     if fused && whole.coat.wide.len() > 0 {
                         // hairs that swing, on the posed skin
                         let moved = Coat { pts: coat_moved(whole,c,frame), ..whole.coat.clone() }
@@ -417,7 +422,9 @@ pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
                         coat_onto(mut b,moved,size.cards)
                         posed = b.mesh
                         if hair_out { std.sys.Fs.write("$path-${c.name}-$frame.hair", hair_bytes(coat_hair(moved,mats))?)? }
+                        if handed { fur = coat_hair(moved,mats) }
                     }
+                    if handed { std.sys.Stdio.write_out("for a scene of Place:\n${animal_to_place(skin,mats,fur,args[2],"$kind-${c.name}-$frame")?}")? }
                     fauna_obj("$path-${c.name}-$frame.obj",posed,mats)?
                     found = true
                 }
@@ -425,6 +432,7 @@ pub fn fauna_cli(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
         }
         if !found { fail Err { msg: "unknown clip or frame, expected --motion-frame ClipName=N (zero-based)" } }
     }
+    if handed && motion == "" { std.sys.Stdio.write_out("for a scene of Place:\n${animal_to_place(whole.a.mesh, mats, coat_hair(whole.coat, mats), args[2], kind)?}")? }
     if preview < 32 {
         let posed = walk_frame(a,clips[1],preview)
         fauna_obj("$path-walk-$preview.obj",posed,mats)?

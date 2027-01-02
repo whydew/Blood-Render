@@ -1,11 +1,11 @@
 ---
 name: place
-description: Build a room, a place or a prop in Blood and hold it against a photograph, without Blender or Unreal. Path-traced pictures, shapes from code, hung cloth, cut gemstones, outlines and colour numbers over the photograph, pixels to metres, clash check between pieces, export to glb and Unreal. Use when asked to model, light, render or check a room, furniture, jewellery or a scene made of several pieces. For people, use blood_render.
+description: Blood Renderer. Build a room, a place or a prop in Blood, put our people and animals in it, and hold it against a photograph, without Blender or Unreal. Path-traced pictures, shapes from code, hung cloth, cut gemstones, outlines and colour numbers over the photograph, pixels to metres, clash check between pieces, export to glb and Unreal. Use when asked to model, light, render or check a room, furniture, jewellery or a scene made of several pieces. For people, use blood_render.
 ---
 
-# Place
+# Blood Renderer (`place`)
 
-A place is a scene file plus pieces. Each piece is a small Blood program that writes a `.pm` file. `place.exe` renders them, compares them with the photograph and finds where they run into each other.
+The one renderer for finished pictures here: rooms, props, people and animals. A place is a scene file plus pieces. Each piece is a small Blood program that writes a `.pm` file. `place.exe` renders them, compares them with the photograph and finds where they run into each other.
 
 ## Build and try it
 
@@ -41,6 +41,14 @@ mkdir -p example/out && bash build.sh example/corner.blood example/out   # the e
 The numbers find faults, they do not judge. A contrast change once cut a chair's error from 14.9 to 3.7 and made the picture hazier. Look before you keep it.
 
 With several builders: one owner for each piece and one for the light. Hand in with `share`, which refuses broken parts and another owner's piece, and checks the new piece for clashes.
+
+## People, animals, hair and skin
+
+`blood_render.exe studio|gnome|fauna ... --place` writes a figure and prints its `piece` and `hair` lines: [a figure in a room](../../blood_render/README.md#a-figure-in-a-room).
+
+- **Hair:** `hair beard.hair at= turn= size= [tint=1,1,1 wide=1 rough=0.3 round=0.3]`. Any `.hair` file of single hairs. Pale hair costs the most.
+- **Skin, wax, marble, fruit:** `place surface in.pm skin out.pm under=1 under_far=.0037,.0014,.0007`. The mesh has to be closed where light should not leak.
+- **Cut out:** `paper=r,g,b` on a `view` lays everything on paper of that colour. Use it instead of a very bright `back=`, which eats single hairs.
 
 ## Cut stones
 

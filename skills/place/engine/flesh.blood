@@ -1,0 +1,117 @@
+namespace place
+
+// Light that goes in and out again somewhere else: skin, wax, marble, milk, fruit. It wanders under the surface until it finds
+// a way out, redder the further it went.
+//
+// Ported from Cycles at 7c48cb7 (Apache-2.0 licence, Copyright 2011-2022 Blender Foundation), integrator/subsurface_random_walk.h and
+// closure/bssrdf.h, by way of blood_render/trace.blood here. Changes as there: it scatters alike in all directions,
+// half of the steps are steered back to the surface, and thin parts are not steered to their far side.
+
+const FLESH_STEPS: u64 = 256
+/// How far red, green and blue get in skin, metres.
+pub const SKIN_FAR: Vec3 = Vec3 { x: 0.003673, y: 0.001367, z: 0.000683 }
+
+/// How often light is scattered on rather than swallowed, for a stuff that sends back `color`, and how far it goes in between.
+priv fn flesh_numbers(color: f32, path: f32) -> (f32, f32) {
+    let s = 4.20863 * color - (9.59217 + 41.6808 * color + 17.7126 * color * color).sqrt() + 4.09712
+    let on = clamp(1.0 - s * s, 0.0, 0.999999)
+    // Jensen's dipole, turned round: the way between two bounces from the way it gets
+    let inv: f32 = 1.0 / 1.4
+    let f = inv * (-1.44 * inv + 0.71) + 0.668 + 0.0636 * 1.4
+    let a43 = 4.0 / 3.0 * (1.0 + f) / (1.0 - f)
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..14 {
+        let m = 0.5 * (lo + hi)
+        let q = (3.0 * (1.0 - m)).sqrt()
+        if 0.5 * m * (1.0 + (-a43 * q).exp()) * (-q).exp() < color { lo = m } else { hi = m }
+    }
+    (on, path * most(1e-3, 3.0 * (1.0 - lo)).sqrt())
+}
+priv fn flesh_toward(n: Vec3, c: f32, turn: f32) -> Vec3 {
+    let s = most(0.0, 1.0 - c * c).sqrt()
+    let e = axes(n)
+    add(scale(n, c), add(scale(e.0, s * (TAU * turn).cos()), scale(e.1, s * (TAU * turn).sin())))
+}
+
+/// The next side of this flesh: what has sunk into it, like a shirt, is not there.
+priv fn flesh_wall(w: World, piece: u32, from: Vec3, d: Vec3, far: f32, start: u32) -> RayHit {
+    let o = from
+    let went: f32 = 0.0
+    let skip = start
+    for _ in 0..8 {
+        let h = hit_wall(w.walls, o, d, far - went, skip)
+        if h.far >= BVH_FAR { return h }
+        let s = w.surf[w.mat[h.id.to_u64()].to_u64()]
+        if s.piece == piece && s.open != NO && w.opens[s.open.to_u64()].under > 0.0 { return RayHit { far: went + h.far, ..h } }
+        o = add(o, scale(d, h.far))
+        went += h.far
+        skip = h.id
+        if went >= far { break }
+    }
+    RayHit { far: BVH_FAR, id: NO, b: 0.0, c: 0.0 }
+}
+
+/// Light goes in at `p` against `n` and wanders: where it comes out (`far` is 0 there), which way it went, and what is left
+/// of each colour. `.None` if it does not.
+fn flesh_walk(w: World, piece: u32, p: Vec3, n: Vec3, start: u32, color: Vec3, reach_m: Vec3, tip: f32, turn: f32, mut dice: Dice) -> Option<(RayHit, Vec3, Vec3, Vec3)> {
+    let col: [f32; 3] = [most(0.004, color.x), most(0.004, color.y), most(0.004, color.z)]
+    let path: [f32; 3] = [reach_m.x, reach_m.y, reach_m.z]
+    let on: [f32; 3] = [0.0; 3]
+    let dense: [f32; 3] = [0.0; 3]
+    let left: [f32; 3] = [1.0; 3]
+    let top: f32 = 0.0
+    for c in 0..3 {
+        let q = flesh_numbers(col[c], path[c])
+        on[c] = q.0
+        dense[c] = 1.0 / most(1e-6, q.1)
+        if on[c] < 0.2 { left[c] = on[c] / 0.2; on[c] = 0.2 }
+        top = most(top, on[c])
+    }
+    let reach = 1.0 / most(1e-9, 1.0 - powf(top, 2.44294 - 0.0215813 * top + 0.578637 / top)).sqrt()
+    if reach <= 1.0001 { return .None }
+    let log = ((reach + 1.0) / (reach - 1.0)).ln()
+    let at = p
+    let d = flesh_toward(scale(n, -1.0), tip.sqrt(), turn)
+    for step in 0..FLESH_STEPS {
+        // one colour says how far; the others weigh in
+        let share: [f32; 3] = [left[0] * on[0], left[1] * on[1], left[2] * on[2]]
+        let sum = share[0] + share[1] + share[2]
+        if sum <= 1e-6 { return .None }
+        for c in 0..3 { share[c] = share[c] / sum }
+        let u = roll(mut dice)
+        let c: u64 = if u < share[0] { 0 } else if u < share[0] + share[1] { 1 } else { 2 }
+        let pull = dense[c]
+        let odds: f32 = 0.0
+        let stretch: f32 = 1.0
+        if step > 0 {
+            let led = roll(mut dice) < 0.5
+            let cos = if led { reach - (reach + 1.0) * (-roll(mut dice) * log).exp() } else { 2.0 * roll(mut dice) - 1.0 }
+            d = flesh_toward(n, cos, roll(mut dice))
+            odds = 2.0 / ((reach - cos) * log)      // against scattering alike all round
+            stretch = 1.0 - cos / reach
+            if led { pull *= stretch }
+        }
+        let far = -most(1e-9, 1.0 - roll(mut dice)).ln() / pull
+        let hit = flesh_wall(w, piece, at, d, far, if step == 0 { start } else { NO })
+        let out = hit.far < BVH_FAR
+        let go = if out { hit.far } else { far }
+        let pdf: f32 = 0.0
+        let pass: [f32; 3] = [0.0; 3]
+        for k in 0..3 {
+            pass[k] = (-dense[k] * go).exp()
+            let one = if out { pass[k] } else { dense[k] * pass[k] }
+            if step > 0 {
+                let q = dense[k] * stretch
+                let steered = (-q * go).exp() * (if out { 1.0 } else { q }) * odds
+                one = 0.5 * (one + steered)
+            }
+            pdf += share[k] * one
+        }
+        if !(pdf > 0.0) { return .None }
+        for k in 0..3 { left[k] = left[k] * pass[k] * (if out { 1.0 } else { dense[k] * on[k] }) / pdf }
+        at = add(at, scale(d, go))
+        if out { return .Some((RayHit { far: 0.0, ..hit }, at, d, v3(left[0], left[1], left[2]))) }
+    }
+    .None
+}

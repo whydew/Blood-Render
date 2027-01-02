@@ -38,8 +38,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  mcp                (MCP server on standard input and output, for AI clients)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json] | validate file.gltf | validate --samples Models\n")?
-    std.sys.Stdio.write_out("  gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1]\n")?
-    std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
+    std.sys.Stdio.write_out("  gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--looks 64] [--quick 0|1] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1] [--place 0|1]\n")?
+    std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--place 0|1] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
     std.sys.Stdio.write_out("  motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\n  flip reference.png test.png heatmap.png\n")?
     std.sys.Stdio.write_out("  ${blood_render.MESH_USE}\n")?
     std.sys.Stdio.write_out("  act in.gltf out.gltf [--over Clip] [--seconds N] [--name Act] [--speech line.wav|cues.json] [--alive SEED] [--look X,Y,Z] [--track points.json] [--hold BONE=X,Y,Z[,FROM,TO]]... [--bend TIP=X,Y,Z[,FROM,TO]]... [--keys MM]\n  clip-sheet file.gltf Clip out.png [--count 1..24 | --times S,S,...] [--yaw DEGREES] [--on body|head] [--ground flat|ramp:GRADE|steps:RISE,RUN[,COUNT]] [--size PX]\n  lips line.wav cues.json\n")?
@@ -1172,7 +1172,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "studio" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--ss 3] [--lights 80] [--only 0,2] [--bald] [--trace PATHS]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--looks 64] [--only 0,2] [--bald] [--place DIR] [--quick] [--ss 3] [--lights 80] [--trace PATHS]" } }
                 let who = ""
                 let given = ""
                 let sheet = "bust"
@@ -1183,9 +1183,15 @@ pub fn main() -> u8 {
                 let lights: u64 = 80
                 let hair = true
                 let paths: u64 = 0
+                let place = ""
+                let quick = false
+                let looks = blood_render.SHOT_LOOKS
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--bald" { hair = false; i += 1; continue }
+                    if args[i] == "--quick" { quick = true; i += 1; continue }
+                    // only the studio's own light has these
+                    if args[i] == "--ss" || args[i] == "--lights" || args[i] == "--trace" { quick = true }
                     if i + 1 >= args.len() { fail blood_render.Err { msg: "studio: ${args[i]} needs a value" } }
                     let val = args[i + 1]
                     if args[i] == "--who" { who = val.clone() }
@@ -1197,12 +1203,34 @@ pub fn main() -> u8 {
                     else if args[i] == "--ss" { ss = blood_render.parse_u64_or(val, 3) }
                     else if args[i] == "--lights" { lights = blood_render.parse_u64_or(val, 80) }
                     else if args[i] == "--trace" { paths = blood_render.parse_u64_or(val, 8) }
+                    else if args[i] == "--looks" { looks = blood_render.parse_u64_or(val, 0) }
+                    else if args[i] == "--place" { place = val.clone() }
                     else { fail blood_render.Err { msg: "studio: unknown option ${args[i]}" } }
                     i += 2
                 }
                 if who == "" { fail blood_render.Err { msg: "studio: --who is needed, the name the fitted parts start with" } }
                 if sheet != "bust" && sheet != "body" { fail blood_render.Err { msg: "studio: --sheet is bust or body" } }
-                if ss == 0 || lights == 0 || scale <= 0.0 { fail blood_render.Err { msg: "studio: --scale, --ss and --lights must be above zero" } }
+                if ss == 0 || lights == 0 || looks == 0 || scale <= 0.0 { fail blood_render.Err { msg: "studio: --scale, --looks, --ss and --lights must be above zero" } }
+                let tool: Option<str> = if quick { .None } else { blood_render.place_tool() }
+                if place != "" || tool is .Some(_) {
+                    let done = blood_render.is_person(args[1], who)?
+                    if done && given != "" { fail blood_render.Err { msg: "studio: --look is for fitted parts, and $who is a finished person" } }
+                    provide { std.tasks.PoolTasks } {
+                        let body = sheet == "body"
+                        let got = if done { let s = blood_render.studio_person(args[1], who, hair)?; (s, blood_render.v3(0.0, 0.0, 0.0)) } else { let g = blood_render.load_studio(args[1], who, blood_render.load_look(blood_render.find_look(args[1], who, given)?, body)?, body, hair)?; (g.0, g.1.o) }
+                        if place != "" {
+                            std.sys.Stdio.write_out("for a scene of Blood Renderer:\n${blood_render.studio_to_place(got.0, place, who)?}")?
+                            return 0
+                        }
+                        let .Some(t) = tool else { return 1 }
+                        let pic = blood_render.sheet_in_place(got.0, if done { blood_render.person_shots(got.0, body) } else if body { blood_render.body_shots(got.1) } else { blood_render.bust_shots(got.1) }, only, scale, if body { 1024.0 } else if done { 700.0 } else { 887.0 }, looks, t, "${out_path}_scene")?
+                        blood_render.write_png(out_path, pic)?
+                        open_review(out_path)
+                        std.sys.Stdio.write_out("photographed $who ($sheet) with Blood Renderer -> $out_path (${pic.w}x${pic.h})\n")?
+                    }
+                    return 0
+                }
+                if !quick { std.sys.Stdio.write_out("${blood_render.NO_PLACE}\n")? }
                 if blood_render.is_person(args[1], who)? {
                     if given != "" || only != "" { fail blood_render.Err { msg: "studio: --look and --only are for fitted parts, and $who is a finished person" } }
                     let pic = provide { std.tasks.PoolTasks } { blood_render.photograph_person(args[1], who, sheet == "body", scale, ss, lights, hair, paths)? }

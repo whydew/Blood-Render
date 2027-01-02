@@ -34,6 +34,7 @@ const HELP: str = """
     place surface in.pm material out.pm key=value ...    color=r,g,b rough= metal= spec= coat= coat_rough= fuzz= as light 0..1, and the OpenPBR surface:
           edge=r,g,b (metal's tint at its edge) coat_color=r,g,b coat_ior= fuzz_color=r,g,b fuzz_rough= dull= (clay)
           clear=1 ior=1.5 clear_color=r,g,b clear_depth=<metres> (solid glass or water, closed meshes only)
+          under=1 under_far=.0037,.0014,.0007 (light wanders under the surface: skin, wax, marble, fruit; how far red, green and blue get, metres)
           abbe=30 (glass spreads colours: crown 60, flint 30, 0 not at all)
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>

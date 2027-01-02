@@ -83,7 +83,7 @@ pub struct Shot {
 }
 
 @derive(Copy)
-priv struct View {
+struct View {
     r: Vec3
     u: Vec3
     d: Vec3              // towards the camera
@@ -175,7 +175,7 @@ pub fn srgb_table() -> Vec<f32> {
 }
 
 /// Light arriving from a direction given in camera terms (x right, y up, z towards the camera).
-priv fn studio_light(x: f32, y: f32, z: f32) -> Vec3 {
+fn studio_light(x: f32, y: f32, z: f32) -> Vec3 {
     let key = soft_box(x, y, z, v3(-0.50, 0.52, 0.69), 7.0) * 2.7
     let fill = soft_box(x, y, z, v3(0.62, 0.22, 0.75), 4.0) * 0.80
     let top = soft_box(x, y, z, v3(0.05, 0.95, -0.10), 4.0) * 0.75
@@ -306,7 +306,7 @@ priv fn mid3(a: f32, b: f32, c: f32) -> f32 {
     std.f32.max(std.f32.min(a, b), std.f32.min(std.f32.max(a, b), c))
 }
 
-priv fn make_view(sh: Shot, k: f32, x0: f32) -> View {
+fn make_view(sh: Shot, k: f32, x0: f32) -> View {
     let a = sh.yaw / 57.29578
     let p = sh.pitch / 57.29578
     let d = v3(a.sin() * p.cos(), a.cos() * p.cos(), p.sin())
@@ -1266,7 +1266,7 @@ priv fn draw_surface(mut band: [Hit], w: u64, y0: u64, s: Surf, film: [Vec3], sh
 }
 
 /// The paper behind her, with the soft shadow she stands on.
-priv fn paper(c: Vec3, sh: Shot, x: f32, y: f32) -> Vec3 {
+fn paper(c: Vec3, sh: Shot, x: f32, y: f32) -> Vec3 {
     if sh.floor_y <= 0.0 { return c }
     let dx = (x - sh.at_x) / (sh.px_cm * 26.0)
     let dy = (y - sh.floor_y) / (sh.px_cm * 2.6)

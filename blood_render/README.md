@@ -295,7 +295,17 @@ $mpfb = 'anny\src\anny\data\mpfb2'       # from a clone of naver/anny; MakeHuman
 .\blood_render.exe gnome DIR --look 0 --height 0.5    # the model alone, 50 cm high
 ```
 
-One description in chains of balls, as for the fused animals, gives his skin, clothes, boots and hat on the 17 bones of a person, so `trials`, `act` and `import` take him too. `DIR` has to exist. `--surface` sets how fine he is, `--pose wave|rest|walk` how he stands in the pictures. Start from `gnome_body` in `gnome.blood` for another clothed figure. [The same gnome in Blender and Bloodclay](examples/gnome/README.md).
+One description in chains of balls, as for the fused animals, gives his skin, clothes, boots and hat on the 17 bones of a person, so `trials`, `act` and `import` take him too. `DIR` has to exist. `--surface` sets how fine he is, `--pose wave|rest|walk` how he stands in the pictures. Those take about a minute, or 3 s with `--quick 1`. Start from `gnome_body` in `gnome.blood` for another clothed figure. [The same gnome in Blender and Bloodclay](examples/gnome/README.md).
+
+## A figure in a room
+
+```powershell
+.\blood_render.exe studio fit --who <who> --sheet body --place DIR     # a fitted or finished person
+.\blood_render.exe gnome DIR --look 0 --place 1
+.\blood_render.exe fauna fox DIR --surface 96 --motion-frame Trot=4 --place 1
+```
+
+Each writes the figure (`.pm`, its pictures and `.hair`) and prints two lines for a [scene](../skills/place/SKILL.md): `piece` for the body, `hair` for its hair or fur. Give both the same `at=`, `turn=` and `size=` and it stands in any room.
 
 ## MetaHumans from other people
 
@@ -366,8 +376,8 @@ Her skeleton has the names and rest pose of Epic's, so animations made for the M
 ## Finished people from other tools
 
 ```powershell
-.\blood_render.exe studio people --who <who> --sheet bust --ss 3 --lights 60 --out face.png     # front, three-quarter and profile
-.\blood_render.exe studio people --who <who> --sheet body --ss 2 --lights 40 --out figure.png   # four standing figures
+.\blood_render.exe studio people --who <who> --sheet bust --out face.png     # front, three-quarter and profile
+.\blood_render.exe studio people --who <who> --sheet body --out figure.png   # four standing figures
 ```
 
 `studio` also photographs a whole person as they are, without a look file: skin, eyes, clothes, accessories and single hairs. It does so when the folder has `<who>_all_v.bin`. [ue5-human-kit](https://github.com/Steve524/ue5-human-kit) writes such a folder with its `look` command; the top of [`people.blood`](people.blood) says what is in it, so any other tool can too. Clear glass is not drawn.
@@ -377,12 +387,12 @@ Her skeleton has the names and rest pose of Epic's, so animations made for the M
 Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their painted maps. The folder can be anywhere and is not in this repository.
 
 ```powershell
-.\blood_render.exe studio fit --who <who> --sheet body --out body.png --scale 2 --ss 3 --lights 80   # four full-length views
-.\blood_render.exe studio fit --who <who> --sheet bust --out bust.png --scale 2 --ss 3 --lights 80   # three heads
+.\blood_render.exe studio fit --who <who> --sheet body --out body.png --scale 2   # four full-length views
+.\blood_render.exe studio fit --who <who> --sheet bust --out bust.png --scale 2   # three heads
 .\blood_render.exe carry fit --who <who> --out export --size 2048                                    # rigged glTF, maps and checks
 ```
 
-For a quick look use `--scale 0.5 --ss 2 --lights 24`. For the most natural light add `--trace 128`: it follows single paths of light through skin and hair, and takes minutes instead of seconds. Fewer paths are quicker and grainier. `studio`, `carry` and `metahuman` print which look file they used.
+The pictures come from Blood Renderer (`skills/place`, build it with `bash build.sh` there): light goes through skin and from hair to hair. A bust sheet takes about 100 s, `--looks 24` is quicker and softer. For a quick look use `--quick --scale 0.5`, the studio's own light in a few seconds. `--ss`, `--lights` and `--trace` belong to that one and turn it on. Without `place.exe` you get it too, and are told so. `studio`, `carry` and `metahuman` print which look file they used.
 
 ### The look file: what is particular to one person
 
@@ -547,6 +557,8 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `fiber.blood` | How hair scatters light |
 | `studio.blood` | Renderer for `studio`: area lights, shadows, skin, eyes, hair, cloth, nails |
 | `studio_view.blood` | Opens any fitted `studio` character in Blood Review |
+| `place_shot.blood` | `studio` and `gnome` pictures by Blood Renderer: the studio's cameras and its light as a map |
+| `place_out.blood` | `--place`: a figure with its hair, skin and pictures for a scene of Blood Renderer |
 | `people.blood` | `studio` for a finished person from another tool, given as one part with its pictures and hairs |
 | `sheet.blood` | The body and portrait sheets: parts, the look applied to them, cameras |
 | `drawn_hair.blood` | Single hairs grown over outlines read from head drawings |
