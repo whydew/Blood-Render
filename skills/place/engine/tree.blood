@@ -620,6 +620,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     for i in 0..n {
         let p = pieces[i]
         let from = w.surf.len().to_u32()
+        let edge = edge_for(p.solid.pos, v.edge)
         for s in p.stuffs {
             let g = v3(1.0, 1.0, 1.0)
             if gain.get_view(s.name) is .Some(x) { g = v3(x.x, x.y, x.z) }
@@ -631,7 +632,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
             let mpic = if s.metal_picture == "" { NO } else { known.lookup(s.metal_picture) ?? NO }
             w.names.push("${who[i]}/${s.name}")
             let open = w.open_in(s)
-            w.surf.push(Surface { color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, flake: sat(s.flake), put: jobs[i].put, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
+            w.surf.push(Surface { edge: if s.seen_through() { 0.0 } else { edge }, piece: from, color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, flake: sat(s.flake), put: jobs[i].put, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
         }
         let pos_base = w.pos.len().to_u32()
         let tri_base = w.tri.len().to_u32()

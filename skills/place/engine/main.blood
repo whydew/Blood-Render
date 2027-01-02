@@ -37,7 +37,7 @@ const HELP: str = """
           abbe=30 (glass spreads colours: crown 60, flint 30, 0 not at all)
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
-    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q] [curve=film|neutral]     one piece in studio light, no scene
+    place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q] [curve=film|neutral] [edge=0.002]     one piece in studio light, no scene
     place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1] [film=<out.film>]
           part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
           lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
@@ -225,6 +225,7 @@ fn look(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { p
     let mid = place.scale(place.add(lo, hi), 0.5)
     let r = place.length(place.sub(hi, lo)) * 0.5
     let world = place.new_world()
+    world.edge = opt_f(a, "edge", place.EDGE)
     let known: Map<str, u32> = Map.new()
     let none: Map<str, place.Vec3> = Map.new()
     world.place(p, place.Put {}, none, mut known)?
