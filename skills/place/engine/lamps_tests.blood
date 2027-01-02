@@ -1,0 +1,84 @@
+namespace place
+
+/// Many lamps anywhere in a hall, turned any way, large and small, dim and bright.
+priv fn hall_lamps(n: u64) -> Vec<Lamp> {
+    let out: Vec<Lamp> = []
+    for i in 0..n {
+        let way = norm(v3(chance(i, 1) - 0.5, chance(i, 2) - 0.5, chance(i, 3) - 0.5))
+        let e = axes(way)
+        let big = 0.02 + chance(i, 4) * 0.3
+        let q = 0.2 + 20.0 * chance(i, 5) * chance(i, 6)
+        out.push(Lamp { at: v3(chance(i, 7) * 20.0, chance(i, 8) * 12.0, chance(i, 9) * 4.0), u: scale(e.0, big), v: scale(e.1, big * 0.6), power: v3(q, q, q), seen: false, shine: true })
+    }
+    out
+}
+
+test "lamps are picked as often as said, and every lamp that reaches a place has its chance" {
+    let lamps = hall_lamps(70)
+    let t = lamp_tree(lamps)
+    for k in 0..40 {
+        let p = v3(chance(k, 21) * 20.0, chance(k, 22) * 12.0, chance(k, 23) * 4.0)
+        let n = if k % 5 == 0 { v3(0.0, 0.0, 0.0) } else { norm(v3(chance(k, 24) - 0.5, chance(k, 25) - 0.5, chance(k, 26) - 0.5)) }
+        let odds: Vec<f32> = []
+        let sum: f32 = 0.0
+        for i in 0..lamps.len() {
+            let o = lamp_picked(t, i, p, n)
+            odds.push(o)
+            sum += o
+            let l = lamps[i]
+            for c in 0..4 {
+                let to = sub(add(l.at, add(scale(l.u, if c % 2 == 0 { -0.99 } else { 0.99 }), scale(l.v, if c < 2 { -0.99 } else { 0.99 }))), p)
+                let d = norm(to)
+                if dot(cross(l.u, l.v), d) < 0.0 && (dot(n, n) == 0.0 || dot(n, d) > 0.0) { assert o > 0.0 }
+            }
+        }
+        assert sum < 1.001
+        // what is left went to a group of which no lamp reaches the place
+        let none: f32 = 0.0
+        let met: Vec<f32> = Vec.filled(lamps.len(), 0.0)
+        for j in 0..4000 {
+            let .Some(one) = pick_lamp(t, p, n, (num(j) + 0.5) / 4000.0) else { none += 1.0 / 4000.0; continue }
+            met[one.0] += 1.0 / 4000.0
+            assert (one.1 - odds[one.0]).abs() < 1e-4 * most(1.0, one.1)
+        }
+        assert (none - (1.0 - sum)).abs() < 2e-3
+        for i in 0..lamps.len() { assert (met[i] - odds[i]).abs() < 2e-3 }
+    }
+}
+
+test "a ray meets the same lamp through the tree as by asking them all" {
+    let w = new_world()
+    w.lamps = hall_lamps(70)
+    let t = lamp_tree(w.lamps)
+    let hits: u64 = 0
+    for k in 0..3000 {
+        let o = v3(chance(k, 31) * 20.0, chance(k, 32) * 12.0, chance(k, 33) * 4.0)
+        let d = norm(sub(add(w.lamps[k % 70].at, v3(chance(k, 34) * 0.3, chance(k, 35) * 0.3, chance(k, 36) * 0.3)), o))
+        let best: f32 = 30.0
+        let who = NO_LAMP
+        for i in 0..70 {
+            let l = w.lamps[i]
+            let n = cross(l.u, l.v)
+            let c = dot(n, d)
+            if c >= 0.0 { continue }
+            let s = dot(n, sub(l.at, o)) / c
+            if s <= 1e-4 || s >= best { continue }
+            let q = sub(add(o, scale(d, s)), l.at)
+            if dot(q, l.u).abs() > dot(l.u, l.u) || dot(q, l.v).abs() > dot(l.v, l.v) { continue }
+            best = s
+            who = i
+        }
+        let g = lamp_hit(w, t, o, d, 30.0)
+        assert g.0 == who && g.1 == best
+        if who != NO_LAMP { hits += 1 }
+    }
+    assert hits > 200
+}
+
+test "one lamp, no lamp and a lamp without a size" {
+    let none = lamp_tree([])
+    assert pick_lamp(none, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0.5) is .None
+    let l = Lamp { at: v3(0.0, 0.0, 2.0), u: v3(0.5, 0.0, 0.0), v: v3(0.0, -0.5, 0.0), power: v3(1.0, 1.0, 1.0), seen: false, shine: true }
+    let t = lamp_tree([Lamp { u: v3(0.0, 0.0, 0.0), ..l }, l])
+    assert pick_lamp(t, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 0.5) is .Some(one) && one.0 == 1 && one.1 == 1.0
+}

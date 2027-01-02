@@ -1,0 +1,207 @@
+namespace place
+
+// Which lamp to ask, where there are many: the near, bright ones that shine this way, by a tree of lamps.
+//
+// Ported from Cycles in Bloodclay (Apache-2.0 licence, Copyright 2011-2022 Blender Foundation), light/tree.h
+// and scene/light_tree.cpp, after Conty Estevez and Kulla 2018. Changes: lamps are rectangles only; a group counts for the most it
+// could give, not for the mean of most and least; the tree also finds the lamp a ray meets.
+
+const NO_LAMP: u64 = 99999
+const LAMP_CUTS: u64 = 12       // places tried along each axis to part a group
+
+/// A group of lamps, or one.
+@derive(Copy)
+priv struct LampNode {
+    lo: Vec3
+    hi: Vec3
+    way: Vec3           // they shine within `wide` of this way, each to half a turn round it
+    wide: f32
+    cone: (f32, f32)    // the cosine and sine of `wide`
+    power: f32
+    kid: u32            // the first of its two halves; of one lamp NO
+    lamp: u32
+}
+pub struct LampTree {
+    nodes: Vec<LampNode>
+    trail: Vec<u64>     // the way down to each lamp: a bit for each parting, the first lowest
+}
+
+/// What light paths share: worked out once for a picture.
+struct Aid { glow: Glow, lamps: LampTree }
+
+priv fn angle(a: Vec3, b: Vec3) -> f32 { clamp(dot(a, b), -1.0, 1.0).acos() }
+/// The narrowest cone round two.
+priv fn both_ways(a: LampNode, b: LampNode) -> (Vec3, f32) {
+    let p = if a.wide >= b.wide { a } else { b }
+    let q = if a.wide >= b.wide { b } else { a }
+    let apart = angle(p.way, q.way)
+    if least(apart + q.wide, PI) <= p.wide { return (p.way, p.wide) }
+    let wide = (p.wide + apart + q.wide) * 0.5
+    let side = sub(q.way, scale(p.way, dot(p.way, q.way)))
+    if wide >= PI || length(side) < 1e-5 { return (p.way, PI) }
+    let turn = wide - p.wide
+    (norm(add(scale(p.way, turn.cos()), scale(norm(side), turn.sin()))), wide)
+}
+priv fn joined(a: LampNode, b: LampNode) -> LampNode {
+    let c = both_ways(a, b)
+    LampNode { lo: v_least(a.lo, b.lo), hi: v_most(a.hi, b.hi), way: c.0, wide: c.1, cone: (c.1.cos(), c.1.sin()), power: a.power + b.power, kid: NO, lamp: NO }
+}
+/// How dear a group is: bright, large and shining all ways is bad.
+priv fn lamp_cost(n: LampNode) -> f32 {
+    let e = add(sub(n.hi, n.lo), v3(1e-4, 1e-4, 1e-4))
+    let w = least(n.wide + 0.5 * PI, PI)
+    let ways = TAU * (1.0 - n.wide.cos()) + 0.5 * PI * (2.0 * w * n.wide.sin() - (n.wide - 2.0 * w).cos() - 2.0 * n.wide * n.wide.sin() + n.wide.cos())
+    n.power * (e.x * e.y + e.y * e.z + e.z * e.x) * ways
+}
+
+/// Twice the middle of a group along an axis.
+priv fn lamp_mid(n: LampNode, axis: u64) -> f32 {
+    let c = add(n.lo, n.hi)
+    if axis == 0 { c.x } else if axis == 1 { c.y } else { c.z }
+}
+
+pub fn lamp_tree(lamps: [Lamp]) -> LampTree {
+    let t = LampTree { nodes: [], trail: Vec.filled(lamps.len(), 0) }
+    let ones: Vec<LampNode> = []
+    for i in 0..lamps.len() {
+        let l = lamps[i]
+        let r = v3(l.u.x.abs() + l.v.x.abs(), l.u.y.abs() + l.v.y.abs(), l.u.z.abs() + l.v.z.abs())
+        let n = cross(l.u, l.v)
+        // one without a size gives nothing
+        if !(length(n) > 0.0) { continue }
+        ones.push(LampNode { lo: sub(l.at, r), hi: add(l.at, r), way: norm(n), wide: 0.0, cone: (1.0, 0.0), power: most(1e-9, lum(l.power)) * 4.0 * length(n), kid: NO, lamp: i.to_u32() })
+    }
+    if ones.len() == 0 { return t }
+    // (which node, its lamps, the way to it, how deep)
+    let todo: Vec<(u64, Vec<LampNode>, u64, u64)> = []
+    t.nodes.push(ones[0])
+    todo.push((0, ones, 0, 0))
+    while todo.len() > 0 {
+        let job = todo.pop() catch { std.NotFound => break }
+        let list = job.1
+        if list.len() == 1 { t.nodes[job.0] = list[0]; t.trail[list[0].lamp.to_u64()] = job.2; continue }
+        let best: f32 = 1e30
+        let parts: (Vec<LampNode>, Vec<LampNode>) = ([], [])
+        for axis in 0..3 {
+            let row = list.clone()
+            row.sort_by({ a, b => let x = lamp_mid(a, axis); let y = lamp_mid(b, axis); if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { a.lamp.cmp(b.lamp) } })
+            for c in 1..std.num.min(LAMP_CUTS, row.len()) {
+                // deep down halves only, so that the way fits its bits
+                let at = if job.3 > 40 { row.len() / 2 } else { row.len() * c / std.num.min(LAMP_CUTS, row.len()) }
+                let a = row[0]
+                for i in 1..at { a = joined(a, row[i]) }
+                let b = row[at]
+                for i in (at + 1)..row.len() { b = joined(b, row[i]) }
+                let cost = lamp_cost(a) + lamp_cost(b)
+                if cost < best { best = cost; parts = (row[0..at].to_vec(), row[at..].to_vec()) }
+            }
+        }
+        let all = list[0]
+        for i in 1..list.len() { all = joined(all, list[i]) }
+        let kid = t.nodes.len()
+        t.nodes[job.0] = LampNode { kid: kid.to_u32(), ..all }
+        t.nodes.push(all)
+        t.nodes.push(all)
+        todo.push((kid, parts.0, job.2, job.3 + 1))
+        todo.push((kid + 1, parts.1, job.2 | (1u64 << job.3), job.3 + 1))
+    }
+    t
+}
+
+/// An angle from 0 to half a turn as its cosine and sine.
+@inline
+priv fn round_of(c: f32) -> (f32, f32) { (c, most(0.0, 1.0 - c * c).sqrt()) }
+/// An angle less another, no less than 0.
+@inline
+priv fn nearer(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    if a.0 >= b.0 { (1.0, 0.0) } else { (a.0 * b.0 + a.1 * b.1, a.1 * b.0 - a.0 * b.1) }
+}
+
+/// The most this group could give a place at `p` that faces `n` (nothing: any way). 0 only where it gives nothing.
+priv fn lamp_weight(g: LampNode, p: Vec3, n: Vec3) -> f32 {
+    let to = sub(scale(add(g.lo, g.hi), 0.5), p)
+    let e = sub(g.hi, g.lo)
+    // round the group as a ball, a touch too large: from inside, any way may be the one
+    let r2 = dot(e, e) * 0.2501 + 1e-10
+    let d2 = dot(to, to)
+    let way = scale(to, 1.0 / most(1e-9, d2.sqrt()))
+    let sin: f32 = least(1.0, r2 / most(1e-18, d2)).sqrt()
+    let ball: (f32, f32) = if d2 <= r2 { (-1.0, 0.0) } else { ((1.0 - sin * sin).sqrt(), sin) }
+    let off = nearer(nearer(round_of(-dot(g.way, way)), g.cone), ball).0
+    let met = if dot(n, n) > 0.0 { nearer(round_of(dot(n, way)), ball).0 } else { 1.0 }
+    if off <= 0.0 || met <= 0.0 { return 0.0 }
+    g.power * met * off / most(d2, most(r2, 1e-8))
+}
+
+/// A lamp for a place, the more it may give the likelier, and how likely it was. Without one that reaches it: `.None`.
+fn pick_lamp(t: LampTree, p: Vec3, n: Vec3, roll: f32) -> Option<(u64, f32)> {
+    if t.nodes.len() == 0 { return .None }
+    let at = t.nodes[0]
+    let u = roll
+    let odds: f32 = 1.0
+    while at.kid != NO {
+        let a = t.nodes[at.kid.to_u64()]
+        let b = t.nodes[at.kid.to_u64() + 1]
+        let wa = lamp_weight(a, p, n)
+        let wb = lamp_weight(b, p, n)
+        if !(wa + wb > 0.0) { return .None }
+        let k = wa / (wa + wb)
+        if u < k { u = u / k; odds *= k; at = a } else { u = (u - k) / most(1e-9, 1.0 - k); odds *= 1.0 - k; at = b }
+        u = clamp(u, 0.0, 0.9999999)
+    }
+    .Some((at.lamp.to_u64(), odds))
+}
+/// How likely `pick_lamp` takes lamp `i` there.
+fn lamp_picked(t: LampTree, i: u64, p: Vec3, n: Vec3) -> f32 {
+    if t.nodes.len() == 0 { return 0.0 }
+    let at = t.nodes[0]
+    let trail = t.trail[i]
+    let odds: f32 = 1.0
+    while at.kid != NO {
+        let a = t.nodes[at.kid.to_u64()]
+        let b = t.nodes[at.kid.to_u64() + 1]
+        let wa = lamp_weight(a, p, n)
+        let wb = lamp_weight(b, p, n)
+        if !(wa + wb > 0.0) { return 0.0 }
+        let right = trail & 1 == 1
+        odds *= (if right { wb } else { wa }) / (wa + wb)
+        at = if right { b } else { a }
+        trail = trail >> 1
+    }
+    odds
+}
+
+/// How far along a ray lamp `l` is met from its front, or BVH_FAR.
+@inline
+priv fn lamp_at(l: Lamp, o: Vec3, d: Vec3) -> f32 {
+    let n = cross(l.u, l.v)
+    let c = dot(n, d)
+    if c >= 0.0 { return BVH_FAR }
+    let s = dot(n, sub(l.at, o)) / c
+    if s <= 1e-4 { return BVH_FAR }
+    let q = sub(add(o, scale(d, s)), l.at)
+    if dot(q, l.u).abs() > dot(l.u, l.u) || dot(q, l.v).abs() > dot(l.v, l.v) { BVH_FAR } else { s }
+}
+/// The first lamp a ray meets from its front before `far`: which, or NO_LAMP, and how far.
+fn lamp_hit(w: World, t: LampTree, o: Vec3, d: Vec3, far: f32) -> (u64, f32) {
+    let best = far
+    let who = NO_LAMP
+    if t.nodes.len() == 0 { return (who, best) }
+    let inv = one_over(d)
+    let stack: [u32; 64] = [0; 64]
+    let up: u64 = 1
+    while up > 0 {
+        up -= 1
+        let g = t.nodes[stack[up].to_u64()]
+        if g.kid == NO {
+            let s = lamp_at(w.lamps[g.lamp.to_u64()], o, d)
+            if s < best { best = s; who = g.lamp.to_u64() }
+            continue
+        }
+        for k in [g.kid, g.kid + 1] {
+            let q = t.nodes[k.to_u64()]
+            if box_at(BvhNode { lo: q.lo, first: 0, hi: q.hi, count: 0 }, o, inv, best) < BVH_FAR { stack[up] = k; up += 1 }
+        }
+    }
+    (who, best)
+}
