@@ -9,7 +9,7 @@ const LIGHT_W: u64 = 128        // the studio's light as a map of all directions
 const LIGHT_H: u64 = 64
 const SHOT_EXPOSURE: f32 = 1.0
 const WINDOW: f32 = 25.0        // a small bright window under the key light: the glint in an eye, on leather and on gold
-pub const SHOT_LOOKS: u64 = 64
+pub const SHOT_LOOKS: u64 = 32     // twice as many take nearly twice as long and hardly show
 pub const NO_PLACE: str = "Blood Renderer is not built, so this is the quick studio light: run `bash build.sh` in skills/place for the better picture"
 
 /// place.exe, or `.None` where it is not built.
@@ -83,12 +83,17 @@ pub fn shoot_in_place(s: Studio, shots: [Shot], k: f32, high: u64, looks: u64, t
     let scene = "${view_lines(shots, k, high, s.paper)}piece figure.pm\n"
     if s.hair.tone.len() + s.lashes.tone.len() > 0 { scene.push("hair figure.hair\n") }
     std.sys.Fs.write("$dir/scene.txt", std.bytes.of_str(scene))?
+    let names = ""
+    for i in 0..shots.len() {
+        std.sys.Fs.write("$dir/light$i.hdr", light_map(make_view(shots[i], 1.0, 0.0)))?
+        names.push("${if i > 0 { "," } else { "" }}v$i")
+    }
+    // all in one go: it is loaded once
+    let r = mcp_child(tool, ["shot", "scene.txt", names, "%.png", "looks=$looks"], dir)?
+    if !r.1 { fail Err { msg: "Blood Renderer: ${r.0.trim()}" } }
     let out: Vec<Image> = []
     for i in 0..shots.len() {
         let sh = shots[i]
-        std.sys.Fs.write("$dir/light$i.hdr", light_map(make_view(sh, 1.0, 0.0)))?
-        let r = mcp_child(tool, ["shot", "scene.txt", "v$i", "v$i.png", "looks=$looks"], dir)?
-        if !r.1 { fail Err { msg: "Blood Renderer: ${r.0.trim()}" } }
         let p = read_png("$dir/v$i.png")?
         // the soft shadow it stands on lies on the paper alone
         let bare: [u8; 3] = [srgb_byte(s.paper.x), srgb_byte(s.paper.y), srgb_byte(s.paper.z)]

@@ -88,7 +88,7 @@ const NO: u32 = 0xFFFFFFFF
 pub fn new_world() -> World {
     let lut: Vec<f32> = []
     for i in 0..256 { lut.push(to_light(num(i) / 255.0)) }
-    World { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [], surf: [], names: [], pics: [], lamps: [], around: empty_around(), sky: v3(0.0, 0.0, 0.0), back: v3(0.0, 0.0, 0.0), walls: empty_walls(), hairs: no_hairs(), lut, opens: [], gives: OpenTable { gloss: [], mean: [], fuzz: [] }, hues: Hues { rgb: [], odds: [], tint: [] } }
+    World { pos: [], nrm: [], uv: [], tint: [], tri: [], mat: [], surf: [], names: [], pics: [], lamps: [], around: empty_around(), sky: v3(0.0, 0.0, 0.0), back: v3(0.0, 0.0, 0.0), walls: empty_walls(), hairs: no_hairs(), lut, opens: [], gives: OpenTable { gloss: [], mean: [], fuzz: [], flesh: [] }, hues: Hues { rgb: [], odds: [], tint: [] } }
 }
 
 fn make_pic(move i: Image) -> Pic {
@@ -427,8 +427,9 @@ priv fn pane_mirror(w: World, s: Surface, c: f32) -> f32 {
     least(0.95, 4.0 * f * s.spec)
 }
 /// What is left of light going from `o` along `d` for `far`: 0 behind a wall or a hair further than `clear`, tinted behind panes.
-priv fn passes(w: World, o: Vec3, d: Vec3, far: f32, from: u32, clear: f32) -> Vec3 {
+priv fn passes(w: World, panes: bool, o: Vec3, d: Vec3, far: f32, from: u32, clear: f32) -> Vec3 {
     if w.hairs.a.len() > 0 && hit_hair(w.hairs, o, d, clear, far, true).far < BVH_FAR { return v3(0.0, 0.0, 0.0) }
+    if !panes { return if wall_between(w.walls, o, d, far, from) { v3(0.0, 0.0, 0.0) } else { v3(1.0, 1.0, 1.0) } }
     let left = v3(1.0, 1.0, 1.0)
     let at = o
     let go = far
@@ -497,12 +498,12 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
     let locks: u64 = 0          // hairs met
     let asked = (o, v3(0.0, 0.0, 0.0))     // the last place that asked a lamp, and its side if it has one
     while true {
-        let h = hit_wall(w.walls, o, d, BVH_FAR, skip)
-        let on_hair = false
-        if w.hairs.a.len() > 0 {
-            let t = hit_hair(w.hairs, o, d, clear_of, h.far, false)
-            if t.far < BVH_FAR { h = t; on_hair = true }
-        }
+        // from a hair the next hair is likely near, and then no wall behind it has to be looked for
+        let strand = if clear_of > 0.0 { hit_hair(w.hairs, o, d, clear_of, BVH_FAR, false) } else { RayHit { far: BVH_FAR, id: NO, b: 0.0, c: 0.0 } }
+        let h = hit_wall(w.walls, o, d, strand.far, skip)
+        if clear_of <= 0.0 && w.hairs.a.len() > 0 { strand = hit_hair(w.hairs, o, d, clear_of, h.far, false) }
+        let on_hair = strand.far < h.far
+        if on_hair { h = strand }
         let lens = deep == 0 && odds == 0.0
         if within != NO && h.far < BVH_FAR {
             let g = w.opens[within.to_u64()]
@@ -645,7 +646,7 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
             let both = add(f.0, f.1)
             if dir.z > 0.0 && both.x + both.y + both.z > 1e-7 {
                 let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
-                let clear = passes(w, start, dir, BVH_FAR, s.id, clear_of)
+                let clear = passes(w, aid.panes, start, dir, BVH_FAR, s.id, clear_of)
                 let share = if last { 1.0 } else { sun_share(f.2) }
                 let got = times(times(left, both), times(clear, scale(w.day.beam, share)))
                 sum = add(sum, if lens { got } else { cap(got, most_one) })
@@ -665,7 +666,7 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
                 let both = if l.shine { add(f.0, f.1) } else { f.0 }
                 if both.x + both.y + both.z > 1e-7 {
                     let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
-                    let clear = passes(w, start, dir, t - 1e-3, s.id, clear_of)
+                    let clear = passes(w, aid.panes, start, dir, t - 1e-3, s.id, clear_of)
                     if clear.x + clear.y + clear.z > 0.0 {
                         let pq = lamp_odds(w, i, dir, t, one.1)
                         let share = if last { 1.0 } else { pq * pq / (pq * pq + f.2 * f.2) }
@@ -681,7 +682,7 @@ fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces
             if f.2 > 0.0 {
                 let sky = outside(w.around, dir)
                 let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
-                let clear = passes(w, start, dir, BVH_FAR, s.id, clear_of)
+                let clear = passes(w, aid.panes, start, dir, BVH_FAR, s.id, clear_of)
                 let weight = if last { 1.0 / most(sky.1, 1e-12) } else { sky.1 / (sky.1 * sky.1 + f.2 * f.2) }
                 let got = times(times(left, add(f.0, f.1)), times(clear, scale(sky.0, weight)))
                 sum = add(sum, if lens { got } else { cap(got, most_one) })
@@ -756,6 +757,7 @@ pub fn shoot(w: World, c: Lens, width: u64, part: [f32; 4], looks: u64, bounces:
     let ph = (part[3] * num(full_h)).round().to_u64() - py0
     let k = c.w / num(width)
     let aid = Aid { glow: no_glow(), lamps: lamp_tree(w.lamps) }
+    for s in w.surf { if s.glass > 0.0 { aid.panes = true } }
     hair_glow(w, mut aid, bounces, most_one)
     let rows: Vec<u64> = []
     for y in 0..ph { rows.push(y) }

@@ -19,6 +19,8 @@ mkdir -p example/out && bash build.sh example/corner.blood example/out   # the e
 ./place.exe clash example/scene.txt example/out/clash
 ```
 
+Several views of a scene in one go: `shot scene.txt front,side out/%.png`. What they show is loaded once, and % is the view's name.
+
 `example/photo.png` is itself a render of a slightly different room, made with `corner.blood`'s second word. Two faults are planted in ours: a stool 5 cm too narrow with too dark a seat. `shot` shows both, and `clash` finds the stool's legs in the floor.
 
 `./place.exe help` lists all commands. `BLOOD_THREADS=6` leaves cores free.

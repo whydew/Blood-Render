@@ -10,7 +10,9 @@ namespace place
 
 const HAIR_IOR: f32 = 1.55
 const HAIR_TILT: f32 = 0.0349065        // of its scales: 2 degrees
-const HAIR_CUT: u64 = 3
+const HAIR_CUT: u64 = 3                 // a piece becomes so many at most
+const HAIR_SHORT: f32 = 0.02            // of the whole head of hair: a piece so long stays whole
+const HAIR_LEAF: u64 = 8
 const HAIR_MOST: u64 = 32               // hairs a path may pass through, beside its bounces
 
 /// How a head of hair is made: one for each `hair` line of a scene.
@@ -25,6 +27,7 @@ pub struct HairKind {
 /// The pieces of all hairs, in the order of the leaves.
 pub struct Hairs {
     tree: Bvh
+    wide: WideTree
     a: Vec<Vec3>
     ab: Vec<Vec3>
     ra: Vec<f32>                // half its width at both ends
@@ -34,7 +37,7 @@ pub struct Hairs {
     kind: Vec<u32>
     pub kinds: Vec<HairKind>
 }
-fn no_hairs() -> Hairs { Hairs { tree: Bvh { nodes: [], order: [] }, a: [], ab: [], ra: [], rb: [], ca: [], cb: [], kind: [], kinds: [] } }
+fn no_hairs() -> Hairs { Hairs { tree: Bvh { nodes: [], order: [] }, wide: no_wide(), a: [], ab: [], ra: [], rb: [], ca: [], cb: [], kind: [], kinds: [] } }
 
 /// Hairs as they come in: loose pieces, until `tie_hairs` sorts them.
 fn add_hairs(mut h: Hairs, d: [u8], path: str, put: Put, kind: HairKind) fails { Err } {
@@ -50,6 +53,11 @@ fn add_hairs(mut h: Hairs, d: [u8], path: str, put: Put, kind: HairKind) fails {
     let who = h.kinds.len().to_u32()
     h.kinds.push(kind)
     let grow = kind.wide * 0.5 * most(put.size.x.abs(), most(put.size.y.abs(), put.size.z.abs()))
+    let lo = v3(BVH_FAR, BVH_FAR, BVH_FAR)
+    let hi = scale(lo, -1.0)
+    for j in 0..all { let p = put.of(get_v3(d, pts + j * 12)); lo = v_least(lo, p); hi = v_most(hi, p) }
+    let e = sub(hi, lo)
+    let short = HAIR_SHORT * most(e.x, most(e.y, e.z))
     let at: u64 = 0
     for i in 0..n {
         let k = (if has & 1 != 0 { std.bytes.load_u16_le(d, 128 + i * 2).to_u32() } else { get_u32(d, 16) }).to_u64()
@@ -63,11 +71,12 @@ fn add_hairs(mut h: Hairs, d: [u8], path: str, put: Put, kind: HairKind) fails {
             let c1 = times(kind.tint, get_v3(d, if has & 16 != 0 { tone + j * 12 } else { 28 }))
             let c2 = times(kind.tint, get_v3(d, if has & 16 != 0 { tone + j * 12 + 12 } else { 28 }))
             // the box round a long slanting piece is nearly all air
-            for g in 0..HAIR_CUT {
-                let t = num(g) / num(HAIR_CUT)
-                let u = num(g + 1) / num(HAIR_CUT)
+            let cut = std.num.min((length(sub(q, p)) / most(short, 1e-12)).to_u64() + 1, HAIR_CUT)
+            for g in 0..cut {
+                let t = num(g) / num(cut)
+                let u = num(g + 1) / num(cut)
                 h.a.push(mix3(p, q, t))
-                h.ab.push(scale(sub(q, p), 1.0 / num(HAIR_CUT)))
+                h.ab.push(scale(sub(q, p), 1.0 / num(cut)))
                 h.ra.push(r1 + (r2 - r1) * t)
                 h.rb.push(r1 + (r2 - r1) * u)
                 h.ca.push(mix3(c1, c2, t))
@@ -90,11 +99,15 @@ fn tie_hairs(h: Hairs) -> Hairs needs { std.tasks.Tasks } {
         lo.push(sub(v_least(h.a[i], b), v3(r, r, r)))
         hi.push(add(v_most(h.a[i], b), v3(r, r, r)))
     }
-    let t = Hairs { tree: build_bvh(lo, hi), kinds: h.kinds.clone(), ..no_hairs() }
+    let tree = build_bvh(lo, hi)
+    let t = Hairs { tree, kinds: h.kinds.clone(), ..no_hairs() }
     for q in t.tree.order {
         let i = q.to_u64()
         t.a.push(h.a[i]); t.ab.push(h.ab[i]); t.ra.push(h.ra[i]); t.rb.push(h.rb[i]); t.ca.push(h.ca[i]); t.cb.push(h.cb[i]); t.kind.push(h.kind[i])
     }
+    let wide = wide_tree(t.tree.nodes, HAIR_LEAF, 8)
+    fill_wide(mut wide, 8, { i => [t.a[i].x, t.a[i].y, t.a[i].z, t.ab[i].x, t.ab[i].y, t.ab[i].z, t.ra[i], t.rb[i] - t.ra[i], 0.0] })
+    t.wide = wide
     t
 }
 
@@ -103,47 +116,53 @@ fn tie_hairs(h: Hairs) -> Hairs needs { std.tasks.Tasks } {
 fn hit_hair(w: Hairs, o: Vec3, d: Vec3, from: f32, far: f32, any: bool) -> RayHit {
     let best = RayHit { far, id: NO, b: 0.0, c: 0.0 }
     if w.a.len() == 0 { return RayHit { far: BVH_FAR, ..best } }
-    let inv = one_over(d)
-    let stack: [u32; 64] = [0; 64]
+    let ray = wide_ray(o, d)
+    let stack: [u64; 128] = [0; 128]
     let up: u64 = 0
-    let at: u64 = 0
-    while true {
-        let n = w.tree.nodes[at]
-        if n.count > 0 {
-            for i in n.first.to_u64()..(n.first + n.count).to_u64() {
-                // where ray and hair come nearest to each other
-                let e = w.ab[i]
-                let r = sub(w.a[i], o)
-                let ed = dot(e, d)
-                let ee = dot(e, e)
-                let den = ee - ed * ed
-                if den < 1e-12 * ee { continue }
-                let s = sat((ed * dot(r, d) - dot(r, e)) / den)
-                let p = add(r, scale(e, s))
-                let t = dot(p, d)
-                if t < from || t >= best.far { continue }
-                let off = sub(p, scale(d, t))
-                let wide = w.ra[i] + (w.rb[i] - w.ra[i]) * s
-                if dot(off, off) > wide * wide { continue }
-                let side = cross(e, d)
-                best = RayHit { far: t, id: i.to_u32(), b: s, c: -dot(off, side) / most(1e-20, length(side) * wide) }
-                if any { return best }
-            }
-        } else {
-            let near = n.first
-            let away = n.first + 1
-            let d1 = box_at(w.tree.nodes[near.to_u64()], o, inv, best.far)
-            let d2 = box_at(w.tree.nodes[away.to_u64()], o, inv, best.far)
-            if d1 > d2 { let x = d1; d1 = d2; d2 = x; let y = near; near = away; away = y }
-            if d1 < BVH_FAR {
-                if d2 < BVH_FAR && up < 64 { stack[up] = away; up += 1 }
-                at = near.to_u64()
-                continue
-            }
-        }
-        if up == 0 { break }
+    wide_open(w.wide, 0, ray, best.far, mut stack, mut up)
+    while up > 0 {
         up -= 1
-        at = stack[up].to_u64()
+        let one = stack[up]
+        if std.f32.from_bits((one >> 32).to_u32()) >= best.far { continue }
+        let kid = one & 0xFFFFFFFF
+        if kid < WIDE_LEAF { wide_open(w.wide, kid, ray, best.far, mut stack, mut up); continue }
+        // where ray and hair come nearest to each other, for up to eight
+        let n = ((kid >> 28) & 7) + 1
+        let first = kid & 0xFFFFFFF
+        let m = w.wide.packs.view_of()
+        let b = first * 8
+        let ax = std.simd.f32x8.load_slice(m, b) - ray.ox
+        let ay = std.simd.f32x8.load_slice(m, b + n) - ray.oy
+        let az = std.simd.f32x8.load_slice(m, b + 2 * n) - ray.oz
+        let ex = std.simd.f32x8.load_slice(m, b + 3 * n)
+        let ey = std.simd.f32x8.load_slice(m, b + 4 * n)
+        let ez = std.simd.f32x8.load_slice(m, b + 5 * n)
+        let ed = ex * ray.dx + ey * ray.dy + ez * ray.dz
+        let ee = ex * ex + ey * ey + ez * ez
+        let den = ee - ed * ed
+        let none = std.simd.f32x8.splat(0.0)
+        let part = (ed * (ax * ray.dx + ay * ray.dy + az * ray.dz) - (ax * ex + ay * ey + az * ez)) / den
+        let s = std.simd.f32x8.max(none, std.simd.f32x8.min(std.simd.f32x8.splat(1.0), part))
+        let px = ax + ex * s
+        let py = ay + ey * s
+        let pz = az + ez * s
+        let t = px * ray.dx + py * ray.dy + pz * ray.dz
+        let qx = px - ray.dx * t
+        let qy = py - ray.dy * t
+        let qz = pz - ray.dz * t
+        let wide = std.simd.f32x8.load_slice(m, b + 6 * n) + std.simd.f32x8.load_slice(m, b + 7 * n) * s
+        let on = std.simd.boolx8.bitmask(qx * qx + qy * qy + qz * qz <= wide * wide) & std.simd.boolx8.bitmask(den >= ee * std.simd.f32x8.splat(1e-12))
+        let met = wide_some(on & std.simd.boolx8.bitmask(t >= std.simd.f32x8.splat(from)) & std.simd.boolx8.bitmask(t < std.simd.f32x8.splat(best.far)), n)
+        while met != 0 {
+            let k = met.trailing_zeros().to_u64()
+            met = met & (met - 1)
+            let at = std.simd.f32x8.lane(t, k)
+            if at >= best.far { continue }
+            let side = cross(w.ab[first + k], d)
+            let off = v3(std.simd.f32x8.lane(qx, k), std.simd.f32x8.lane(qy, k), std.simd.f32x8.lane(qz, k))
+            best = RayHit { far: at, id: (first + k).to_u32(), b: std.simd.f32x8.lane(s, k), c: -dot(off, side) / most(1e-20, length(side) * std.simd.f32x8.lane(wide, k)) }
+            if any { return best }
+        }
     }
     if best.id == NO { RayHit { far: BVH_FAR, ..best } } else { best }
 }
@@ -163,6 +182,9 @@ pub struct HairView {
     part: [Vec3; 4]     // off the front, through, off the back, and the rest
     odds: [f32; 4]
     spread: [f32; 4]
+    tip: [V2; 4]        // sine and cosine of how each part leaves along the hair
+    level: [f32; 4]     // what its spread along the hair is times, or plus as a power of e where it is narrow
+    cut: f32            // the same for the spread round the hair
 }
 
 @inline
@@ -198,19 +220,30 @@ pub fn hair_view(along: Vec3, v: Vec3, h: f32, color: Vec3, k: HairKind) -> Hair
     let a3 = v3(a2.x * pass.x * f / (1.0 - pass.x * f), a2.y * pass.y * f / (1.0 - pass.y * f), a2.z * pass.z * f / (1.0 - pass.z * f))
     let part: [Vec3; 4] = [v3(f, f, f), a1, a2, a3]
     let all = f + lum(a1) + lum(a2) + lum(a3)
+    let s = (0.265 * b + 1.194 * b * b + 5.372 * powf(b, 22.0)) * 0.62665707
+    let spread: [f32; 4] = [wide, 0.25 * wide, 4.0 * wide, 4.0 * wide]
+    let up = so.asin()
+    let tip: [V2; 4] = [v2(0.0, 1.0); 4]
+    let level: [f32; 4] = [0.0; 4]
+    for p in 0..4 {
+        let to = up + hair_tilt(p)
+        tip[p] = v2(to.sin(), to.cos().abs())
+        let w = spread[p]
+        level[p] = if w <= 0.1 { 0.6931 - 1.0 / w + (0.5 / w).ln() } else { 1.0 / (((1.0 / w).exp() - (-1.0 / w).exp()) * w) }
+    }
     HairView {
-        x, y, z, so, co, turn: atan2f(dot(v, z), dot(v, y)), go, gt, s: (0.265 * b + 1.194 * b * b + 5.372 * powf(b, 22.0)) * 0.62665707,
-        part, odds: [f / all, lum(a1) / all, lum(a2) / all, lum(a3) / all], spread: [wide, 0.25 * wide, 4.0 * wide, 4.0 * wide],
+        x, y, z, so, co, turn: atan2f(dot(v, z), dot(v, y)), go, gt, s,
+        part, odds: [f / all, lum(a1) / all, lum(a2) / all, lum(a3) / all], spread, tip, level, cut: 1.0 / (s * (1.0 - 2.0 * hair_logistic(-PI, s))),
     }
 }
 
 @inline
 priv fn hair_logistic(x: f32, s: f32) -> f32 { 1.0 / (1.0 + least(-x / s, 80.0).exp()) }
 /// Logistic curve cut off at half a turn.
-priv fn hair_lobe(x: f32, s: f32) -> f32 {
+priv fn hair_lobe(x: f32, s: f32, cut: f32) -> f32 {
     let a = x - TAU * ((x + PI) / TAU).floor()
     let v = (-a.abs() / s).exp()
-    v / (s * (1.0 + v) * (1.0 + v)) / (1.0 - 2.0 * hair_logistic(-PI, s))
+    v / ((1.0 + v) * (1.0 + v)) * cut
 }
 priv fn hair_bessel(x: f32) -> f32 {
     let q = x * x * 0.25
@@ -219,15 +252,12 @@ priv fn hair_bessel(x: f32) -> f32 {
     for i in 1..10 { one = one * q / num(i * i); sum += one }
     sum
 }
-/// Spread along the hair.
-priv fn hair_long(si: f32, ci: f32, so: f32, co: f32, v: f32) -> f32 {
-    let c = ci * co / v
-    let s = si * so / v
-    if v <= 0.1 {
-        let b = if c > 12.0 { c + 0.5 * (1.0 / (8.0 * c) - 1.8378771 - c.ln()) } else { hair_bessel(c).ln() }
-        return (b - s - 1.0 / v + 0.6931 + (0.5 / v).ln()).exp()
-    }
-    (-s).exp() * hair_bessel(c) / (((1.0 / v).exp() - (-1.0 / v).exp()) * v)
+/// Spread along the hair, `v` wide; `level` as in HairView.
+priv fn hair_long(si: f32, ci: f32, to: V2, v: f32, level: f32) -> f32 {
+    let c = ci * to.y / v
+    let s = si * to.x / v
+    if v > 0.1 { return (-s).exp() * hair_bessel(c) * level }
+    if c > 12.0 { (c + 0.0625 / c - s + level).exp() * 0.3989423 / c.sqrt() } else { hair_bessel(c) * (level - s).exp() }
 }
 /// The scales are tilted: each way is turned a little along the hair.
 @inline
@@ -238,12 +268,10 @@ pub fn hair_lit(q: HairView, l: Vec3) -> (Vec3, f32) {
     let si = clamp(dot(l, q.x), -1.0, 1.0)
     let ci = most(0.0, 1.0 - si * si).sqrt()
     let phi = atan2f(dot(l, q.z), dot(l, q.y)) - q.turn
-    let up = q.so.asin()
     let sum = v3(0.0, 0.0, 0.0)
     let pdf: f32 = 0.0
     for p in 0..4 {
-        let to = up + hair_tilt(p)
-        let m = hair_long(si, ci, to.sin(), to.cos().abs(), q.spread[p]) * (if p < 3 { hair_lobe(phi - (2.0 * num(p) * q.gt - 2.0 * q.go + num(p) * PI), q.s) } else { 0.15915494 })
+        let m = hair_long(si, ci, q.tip[p], q.spread[p], q.level[p]) * (if p < 3 { hair_lobe(phi - (2.0 * num(p) * q.gt - 2.0 * q.go + num(p) * PI), q.s, q.cut) } else { 0.15915494 })
         sum = add(sum, scale(q.part[p], m))
         pdf += q.odds[p] * m
     }
@@ -255,9 +283,8 @@ pub fn hair_way(q: HairView, pick: f32, r1: f32, turn: f32) -> Vec3 {
     let p: u64 = 0
     while p < 3 && u >= q.odds[p] { u -= q.odds[p]; p += 1 }
     let w = clamp(u / most(1e-9, q.odds[p]), 1e-5, 1.0)
-    let to = q.so.asin() + hair_tilt(p)
     let k = 1.0 + q.spread[p] * (w + (1.0 - w) * (-2.0 / q.spread[p]).exp()).ln()
-    let si = clamp(-k * to.sin() + most(0.0, 1.0 - k * k).sqrt() * (TAU * r1).cos() * to.cos().abs(), -1.0, 1.0)
+    let si = clamp(-k * q.tip[p].x + most(0.0, 1.0 - k * k).sqrt() * (TAU * r1).cos() * q.tip[p].y, -1.0, 1.0)
     let ci = (1.0 - si * si).sqrt()
     let phi = TAU * turn
     if p < 3 {

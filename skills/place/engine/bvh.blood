@@ -2,6 +2,7 @@ namespace place
 
 // What does a ray hit first? From blood_render/bvh.blood here in Blood-Render, itself ported from tinybvh 58439ef (MIT licence).
 
+const WALL_LEAF: u64 = 8
 const BVH_BINS: u64 = 8
 const BVH_FAR: f32 = 1e30
 
@@ -249,23 +250,17 @@ fn build_bvh_serial(lo: [Vec3], hi: [Vec3]) -> Bvh {
     Bvh { nodes, order: ids }
 }
 
-/// Sort things with the boxes `lo`..`hi`.
-pub fn build_bvh(lo: Vec<Vec3>, hi: Vec<Vec3>) -> Bvh needs { std.tasks.Tasks } {
-    if lo.len() == 0 { return Bvh { nodes: [], order: [] } }
-    let ids: Vec<u32> = Vec.with_capacity(lo.len())
-    let a = v3(BVH_FAR, BVH_FAR, BVH_FAR)
-    let b = v3(-BVH_FAR, -BVH_FAR, -BVH_FAR)
-    for i in 0..lo.len() { ids.push(i.to_u32()); a = v_least(a, lo[i]); b = v_most(b, hi[i]) }
-    let nodes: Vec<BvhNode> = [BvhNode { lo: a, first: 0, hi: b, count: lo.len().to_u32() }]
-    let parts = bvh_grow(lo, hi, mut ids, mut nodes, 0, std.num.max(4096, lo.len() / 64))
+/// Grow several nodes at the same time until none has more than `stop` things: those that are left to grow.
+priv fn grow_parts(lo: Vec<Vec3>, hi: Vec<Vec3>, mut ids: Vec<u32>, mut nodes: Vec<BvhNode>, parts: Vec<u64>, stop: u64) -> Vec<u64> needs { std.tasks.Tasks } {
     let grown = std.tasks.par_map_dynamic(parts, 1, { at =>
         let top = nodes[at]
         let from = top.first.to_u64()
         let mine = ids[from..(from + top.count.to_u64())].to_vec()
         let own: Vec<BvhNode> = [BvhNode { first: 0, ..top }]
-        bvh_grow(lo, hi, mut mine, mut own, 0, 0)
-        (mine, own)
+        let later = bvh_grow(lo, hi, mut mine, mut own, 0, stop)
+        (mine, own, later)
     })
+    let later: Vec<u64> = []
     for q in 0..parts.len() {
         let from = nodes[parts[q]].first
         for i in 0..grown[q].0.len() { ids[from.to_u64() + i] = grown[q].0[i] }
@@ -276,7 +271,24 @@ pub fn build_bvh(lo: Vec<Vec3>, hi: Vec<Vec3>) -> Bvh needs { std.tasks.Tasks } 
             let moved = BvhNode { first: if n.count == 0 { n.first + base } else { n.first + from }, ..n }
             if i == 0 { nodes[parts[q]] = moved } else { nodes.push(moved) }
         }
+        for i in grown[q].2 { later.push(if i == 0 { parts[q] } else { base.to_u64() + i }) }
     }
+    later
+}
+
+/// Sort things with the boxes `lo`..`hi`.
+pub fn build_bvh(lo: Vec<Vec3>, hi: Vec<Vec3>) -> Bvh needs { std.tasks.Tasks } {
+    if lo.len() == 0 { return Bvh { nodes: [], order: [] } }
+    let ids: Vec<u32> = Vec.with_capacity(lo.len())
+    let a = v3(BVH_FAR, BVH_FAR, BVH_FAR)
+    let b = v3(-BVH_FAR, -BVH_FAR, -BVH_FAR)
+    for i in 0..lo.len() { ids.push(i.to_u32()); a = v_least(a, lo[i]); b = v_most(b, hi[i]) }
+    let nodes: Vec<BvhNode> = [BvhNode { lo: a, first: 0, hi: b, count: lo.len().to_u32() }]
+    // all of it divided once, then both halves at the same time, and so on until there is work for everyone
+    let parts: Vec<u64> = [0]
+    let size = lo.len()
+    while size > std.num.max(4096, lo.len() / 64) { size = size / 2; parts = grow_parts(lo, hi, mut ids, mut nodes, parts, size) }
+    let _ = grow_parts(lo, hi, mut ids, mut nodes, parts, 0)
     Bvh { nodes, order: ids }
 }
 
@@ -312,73 +324,91 @@ pub struct RayHit {
 /// Triangles that rays can hit, in the order of the leaves.
 pub struct Walls {
     tree: Bvh
+    wide: WideTree
     a: Vec<Vec3>
     ab: Vec<Vec3>
     ac: Vec<Vec3>
 }
 
-fn empty_walls() -> Walls { Walls { tree: Bvh { nodes: [], order: [] }, a: [], ab: [], ac: [] } }
+fn empty_walls() -> Walls { Walls { tree: Bvh { nodes: [], order: [] }, wide: no_wide(), a: [], ab: [], ac: [] } }
 
 pub fn build_walls(tris: [[Vec3; 3]]) -> Walls needs { std.tasks.Tasks } {
     if tris.len() == 0 { return empty_walls() }
     let lo: Vec<Vec3> = Vec.with_capacity(tris.len())
     let hi: Vec<Vec3> = Vec.with_capacity(tris.len())
     for t in tris { lo.push(v_least(t[0], v_least(t[1], t[2]))); hi.push(v_most(t[0], v_most(t[1], t[2]))) }
-    let w = Walls { tree: build_bvh(lo, hi), a: Vec.with_capacity(tris.len()), ab: Vec.with_capacity(tris.len()), ac: Vec.with_capacity(tris.len()) }
+    let tree = build_bvh(lo, hi)
+    let w = Walls { tree, wide: no_wide(), a: Vec.with_capacity(tris.len()), ab: Vec.with_capacity(tris.len()), ac: Vec.with_capacity(tris.len()) }
     for q in w.tree.order {
         let t = tris[q.to_u64()]
         w.a.push(t[0])
         w.ab.push(sub(t[1], t[0]))
         w.ac.push(sub(t[2], t[0]))
     }
+    widen_walls(mut w)
     w
+}
+fn widen_walls(mut w: Walls) {
+    let t = wide_tree(w.tree.nodes, WALL_LEAF, 9)
+    fill_wide(mut t, 9, { i => [w.a[i].x, w.a[i].y, w.a[i].z, w.ab[i].x, w.ab[i].y, w.ab[i].z, w.ac[i].x, w.ac[i].y, w.ac[i].z] })
+    w.wide = t
 }
 
 /// The first triangle from `o` along `d` nearer than `most`; `skip` is one that does not count (where the ray starts).
-pub fn hit_wall(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32) -> RayHit {
+pub fn hit_wall(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32) -> RayHit { meet_wall(w, o, d, most, skip, false) }
+/// Whether there is any.
+fn wall_between(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32) -> bool { meet_wall(w, o, d, most, skip, true).far < BVH_FAR }
+priv fn meet_wall(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32, any: bool) -> RayHit {
     let best = RayHit { far: most, id: 0xFFFFFFFF, b: 0.0, c: 0.0 }
-    let inv = one_over(d)
-    let stack: [u32; 64] = [0; 64]
+    let ray = wide_ray(o, d)
+    let stack: [u64; 128] = [0; 128]
     let up: u64 = 0
-    let at: u64 = 0
     if w.a.len() == 0 { return RayHit { far: BVH_FAR, ..best } }
-    while true {
-        let n = w.tree.nodes[at]
-        if n.count > 0 {
-            for i in n.first.to_u64()..(n.first + n.count).to_u64() {
-                let e1 = w.ab[i]
-                let e2 = w.ac[i]
-                let h = cross(d, e2)
-                let det = dot(e1, h)
-                if det.abs() < 1e-14 { continue }
-                let f = 1.0 / det
-                let s = sub(o, w.a[i])
-                let u = f * dot(s, h)
-                if u < 0.0 || u > 1.0 { continue }
-                let q = cross(s, e1)
-                let v = f * dot(d, q)
-                if v < 0.0 || u + v > 1.0 { continue }
-                let t = f * dot(e2, q)
-                if t <= 1e-5 || t >= best.far { continue }
-                let id = w.tree.order[i]
-                if id == skip { continue }
-                best = RayHit { far: t, id, b: u, c: v }
-            }
-        } else {
-            let near = n.first
-            let away = n.first + 1
-            let d1 = box_at(w.tree.nodes[near.to_u64()], o, inv, best.far)
-            let d2 = box_at(w.tree.nodes[away.to_u64()], o, inv, best.far)
-            if d1 > d2 { let x = d1; d1 = d2; d2 = x; let y = near; near = away; away = y }
-            if d1 < BVH_FAR {
-                if d2 < BVH_FAR && up < 64 { stack[up] = away; up += 1 }
-                at = near.to_u64()
-                continue
-            }
-        }
-        if up == 0 { break }
+    wide_open(w.wide, 0, ray, best.far, mut stack, mut up)
+    while up > 0 {
         up -= 1
-        at = stack[up].to_u64()
+        let one = stack[up]
+        if std.f32.from_bits((one >> 32).to_u32()) >= best.far { continue }
+        let kid = one & 0xFFFFFFFF
+        if kid < WIDE_LEAF { wide_open(w.wide, kid, ray, best.far, mut stack, mut up); continue }
+        // up to eight triangles at once (Moeller and Trumbore 1997)
+        let n = ((kid >> 28) & 7) + 1
+        let first = kid & 0xFFFFFFF
+        let e = w.wide.packs.view_of()
+        let b = first * 9
+        let sx = ray.ox - std.simd.f32x8.load_slice(e, b)
+        let sy = ray.oy - std.simd.f32x8.load_slice(e, b + n)
+        let sz = ray.oz - std.simd.f32x8.load_slice(e, b + 2 * n)
+        let ux = std.simd.f32x8.load_slice(e, b + 3 * n)
+        let uy = std.simd.f32x8.load_slice(e, b + 4 * n)
+        let uz = std.simd.f32x8.load_slice(e, b + 5 * n)
+        let vx = std.simd.f32x8.load_slice(e, b + 6 * n)
+        let vy = std.simd.f32x8.load_slice(e, b + 7 * n)
+        let vz = std.simd.f32x8.load_slice(e, b + 8 * n)
+        let hx = ray.dy * vz - ray.dz * vy
+        let hy = ray.dz * vx - ray.dx * vz
+        let hz = ray.dx * vy - ray.dy * vx
+        let det = ux * hx + uy * hy + uz * hz
+        let f = std.simd.f32x8.splat(1.0) / det
+        let u = f * (sx * hx + sy * hy + sz * hz)
+        let qx = sy * uz - sz * uy
+        let qy = sz * ux - sx * uz
+        let qz = sx * uy - sy * ux
+        let v = f * (ray.dx * qx + ray.dy * qy + ray.dz * qz)
+        let t = f * (vx * qx + vy * qy + vz * qz)
+        let none = std.simd.f32x8.splat(0.0)
+        let in_it = std.simd.boolx8.bitmask(u >= none) & std.simd.boolx8.bitmask(v >= none) & std.simd.boolx8.bitmask(u + v <= std.simd.f32x8.splat(1.0))
+        let met = wide_some(in_it & std.simd.boolx8.bitmask(t > std.simd.f32x8.splat(1e-5)) & std.simd.boolx8.bitmask(t < std.simd.f32x8.splat(best.far)) & std.simd.boolx8.bitmask(std.simd.f32x8.abs(det) >= std.simd.f32x8.splat(1e-14)), n)
+        while met != 0 {
+            let k = met.trailing_zeros().to_u64()
+            met = met & (met - 1)
+            let far = std.simd.f32x8.lane(t, k)
+            if far >= best.far { continue }
+            let id = w.tree.order[first + k]
+            if id == skip { continue }
+            best = RayHit { far, id, b: std.simd.f32x8.lane(u, k), c: std.simd.f32x8.lane(v, k) }
+            if any { return best }
+        }
     }
     if best.id == 0xFFFFFFFF { RayHit { far: BVH_FAR, ..best } } else { best }
 }

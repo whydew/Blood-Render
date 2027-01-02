@@ -1,0 +1,156 @@
+namespace place
+
+// The same tree, eight boxes to a node, which a processor asks all at once: what nearly every ray spends its time on.
+// The way down is after the wide trees of tinybvh 58439ef (MIT licence), BVH8_CPU.
+
+const WIDE_LEAF: u64 = 1 << 31
+
+pub struct WideTree {
+    edges: Vec<f32>     // 48 a node: eight low x, eight high x, then y and z. A box that is not there is inside out
+    kids: Vec<u32>      // 8 a node: another node here, or WIDE_LEAF, how many things less one (3 bits) and the first of them (28)
+    packs: Vec<f32>     // the numbers of the things, leaf by leaf: all first numbers of a leaf, then all second ones
+}
+fn no_wide() -> WideTree { WideTree { edges: [], kids: [], packs: [] } }
+
+/// `big` is the most things a leaf gets (1..8), `per` how many numbers a thing has: `fill_wide` puts them in.
+fn wide_tree(t: [BvhNode], big: u64, per: u64) -> WideTree {
+    let w = no_wide()
+    if t.len() == 0 { return w }
+    // what lies below each node, where that is one run of things. Children stand behind their parents
+    let below: Vec<(u32, u32)> = Vec.filled(t.len(), (0, 0))
+    let all: u64 = 0
+    for j in 0..t.len() {
+        let i = t.len() - 1 - j
+        let q = t[i]
+        if q.count > 0 { below[i] = (q.first, q.count); all += q.count.to_u64(); continue }
+        let a = below[q.first.to_u64()]
+        let b = below[q.first.to_u64() + 1]
+        if a.1 > 0 && b.1 > 0 {
+            if a.0 + a.1 == b.0 { below[i] = (a.0, a.1 + b.1) } else if b.0 + b.1 == a.0 { below[i] = (b.0, a.1 + b.1) }
+        }
+    }
+    w.packs = Vec.filled(all * per + 8, 0.0)
+    w.edges.reserve(t.len() * 8)
+    w.kids.reserve(t.len() * 4 / 3)
+    // the boxes to take in (a run of things where the last is not 0), and which kid of a wide one waits for it
+    let todo: Vec<(u32, u32, u32, u64)> = [(0, below[0].0, if t[0].count > 0 { t[0].count } else { 0 }, 0)]
+    while todo.len() > 0 {
+        let job = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let me = w.kids.len() / 8
+        if me > 0 { w.kids[job.3] = me.to_u32() }
+        // open the largest box again and again until there are eight
+        let of: [(u32, u32, u32); 8] = [(job.0, job.1, job.2); 8]
+        let n: u64 = 1
+        while n < 8 {
+            let best: f32 = -1.0
+            let who: u64 = 8
+            for i in 0..n {
+                if of[i].2 > 0 && of[i].2.to_u64() <= big { continue }
+                let q = t[of[i].0.to_u64()]
+                let a = half_area(q.lo, q.hi)
+                if a > best { best = a; who = i }
+            }
+            if who == 8 { break }
+            let q = of[who]
+            if q.2 > 0 {
+                // things no box could part
+                let half = q.2 / 2
+                of[who] = (q.0, q.1, half)
+                of[n] = (q.0, q.1 + half, q.2 - half)
+            } else {
+                let first = t[q.0.to_u64()].first
+                for k in 0..2u32 {
+                    let c = first + k
+                    let b = below[c.to_u64()]
+                    of[if k == 0 { who } else { n }] = (c, b.0, if t[c.to_u64()].count > 0 || b.1.to_u64() <= big { b.1 } else { 0 })
+                }
+            }
+            n += 1
+        }
+        for k in 0..6 { for i in 0..8 {
+            w.edges.push(if i < n {
+                let q = t[of[i].0.to_u64()]
+                axis_of(if k % 2 == 0 { q.lo } else { q.hi }, k / 2)
+            } else if k % 2 == 0 { BVH_FAR } else { -BVH_FAR })
+        } }
+        for i in 0..8 {
+            if i < n && of[i].2 > 0 && of[i].2.to_u64() <= big { w.kids.push(WIDE_LEAF.to_u32() | ((of[i].2 - 1) << 28) | of[i].1); continue }
+            if i < n { todo.push((of[i].0, of[i].1, of[i].2, me * 8 + i)) }
+            w.kids.push(NO)
+        }
+    }
+    w
+}
+/// The numbers of thing `i` are the first `per` of `of(i)`.
+fn fill_wide(mut w: WideTree, per: u64, of: u64 -> [f32; 9]) {
+    for k in 0..w.kids.len() {
+        let kid = w.kids[k]
+        if kid == NO || kid.to_u64() < WIDE_LEAF { continue }
+        let n = ((kid >> 28) & 7).to_u64() + 1
+        let first = (kid & 0xFFFFFFF).to_u64()
+        for i in 0..n {
+            let q = of(first + i)
+            for j in 0..per { w.packs[first * per + j * n + i] = q[j] }
+        }
+    }
+}
+
+/// A ray made ready for eight boxes.
+@derive(Copy)
+struct WideRay {
+    ox: simd<f32, 8>
+    oy: simd<f32, 8>
+    oz: simd<f32, 8>
+    ix: simd<f32, 8>
+    iy: simd<f32, 8>
+    iz: simd<f32, 8>
+    dx: simd<f32, 8>
+    dy: simd<f32, 8>
+    dz: simd<f32, 8>
+    nx: u64             // where in a node the sides are that it meets first
+    ny: u64
+    nz: u64
+}
+@inline
+fn wide_ray(o: Vec3, d: Vec3) -> WideRay {
+    let v = one_over(d)
+    let all: fn(f32) -> simd<f32, 8> = { x => std.simd.f32x8.splat(x) }
+    WideRay {
+        ox: all(o.x), oy: all(o.y), oz: all(o.z), ix: all(v.x), iy: all(v.y), iz: all(v.z), dx: all(d.x), dy: all(d.y), dz: all(d.z),
+        nx: if v.x < 0.0 { 8 } else { 0 }, ny: if v.y < 0.0 { 24 } else { 16 }, nz: if v.z < 0.0 { 40 } else { 32 },
+    }
+}
+
+/// Puts what the ray meets in node `at` nearer than `far` on the stack, the nearest on top: how far in the high half, the kid in the low.
+@inline(always)
+fn wide_open(w: WideTree, at: u64, r: WideRay, far: f32, mut stack: [u64; 128], mut up: u64) {
+    let e = w.edges.view_of()
+    let b = at * 48
+    let x0 = (std.simd.f32x8.load_slice(e, b + r.nx) - r.ox) * r.ix
+    let y0 = (std.simd.f32x8.load_slice(e, b + r.ny) - r.oy) * r.iy
+    let z0 = (std.simd.f32x8.load_slice(e, b + r.nz) - r.oz) * r.iz
+    let x1 = (std.simd.f32x8.load_slice(e, b + (8 - r.nx)) - r.ox) * r.ix
+    let y1 = (std.simd.f32x8.load_slice(e, b + (40 - r.ny)) - r.oy) * r.iy
+    let z1 = (std.simd.f32x8.load_slice(e, b + (72 - r.nz)) - r.oz) * r.iz
+    let near = std.simd.f32x8.max(std.simd.f32x8.max(x0, y0), std.simd.f32x8.max(z0, std.simd.f32x8.splat(0.0)))
+    let away = std.simd.f32x8.min(std.simd.f32x8.min(x1, y1), std.simd.f32x8.min(z1, std.simd.f32x8.splat(far)))
+    let met = std.simd.boolx8.bitmask(near <= away)
+    if met == 0 { return }
+    let t = std.simd.f32x8.to_array(near)
+    let from = up
+    while met != 0 {
+        let k = met.trailing_zeros().to_u64()
+        met = met & (met - 1)
+        let one = (t[k].to_bits().to_u64() << 32) | w.kids[at * 8 + k].to_u64()
+        // near ones are positive, so their bits sort as they do
+        let i = up
+        while i > from && stack[i - 1] < one { stack[i] = stack[i - 1]; i -= 1 }
+        stack[i] = one
+        up += 1
+    }
+}
+
+/// The lanes that count in a leaf of `n`.
+@inline
+fn wide_some(m: u32, n: u64) -> u32 { m & ((1 << n.to_u32()) - 1) }

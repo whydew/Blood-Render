@@ -299,7 +299,9 @@ priv fn build_grafted_walls(w_pos: [Vec3], w_tri: [[u32; 3]], move bvhs: Vec<Opt
                 ac.push(sub(w_pos[t[2].to_u64()], p0))
                 ord.push(g)
             }
-            return Walls { tree: Bvh { nodes: b.nodes.clone(), order: ord }, a, ab, ac }
+            let one = Walls { tree: Bvh { nodes: b.nodes.clone(), order: ord }, wide: no_wide(), a, ab, ac }
+            widen_walls(mut one)
+            return one
         }
     }
 
@@ -404,7 +406,9 @@ priv fn build_grafted_walls(w_pos: [Vec3], w_tri: [[u32; 3]], move bvhs: Vec<Opt
         all_ab.append_copy(pack.3)
         all_ac.append_copy(pack.4)
     }
-    Walls { tree: Bvh { nodes: all_nodes, order: all_order }, a: all_a, ab: all_ab, ac: all_ac }
+    let w = Walls { tree: Bvh { nodes: all_nodes, order: all_order }, wide: no_wide(), a: all_a, ab: all_ab, ac: all_ac }
+    widen_walls(mut w)
+    w
 }
 
 priv struct LoadedPiece {
@@ -437,6 +441,29 @@ priv fn sort_desc_by_len(mut order: Vec<u64>, lens: [u64]) {
     }
 }
 
+/// The light of one view, in place of any other.
+pub fn light_view(mut w: World, sc: Scene, v: View) needs { std.sys.Fs } fails { std.sys.IoError, Err } {
+    w.lamps = []
+    w.around = empty_around()
+    for l in sc.lamps { if l.view == "all" || l.view == v.name { w.lamps.push(l.lamp) } }
+    w.day = v.day
+    w.air = make_air(v.day, v.lens.at.z)
+    if v.around.file != "" {
+        let data = std.sys.Fs.read(v.around.file)?
+        w.around = read_around(data.view_of(), v.around.turn, v.around.power, v.around.seen)?
+    }
+    w.sky = v.sky
+    w.back = v.back
+    w.paper = v.paper
+}
+/// Whether two views show the same things, so that one world does for both.
+pub fn same_things(sc: Scene, a: View, b: View) -> bool {
+    for q in sc.items { if in_view(q.views, a.name) != in_view(q.views, b.name) { return false } }
+    for q in sc.hairs { if in_view(q.views, a.name) != in_view(q.views, b.name) { return false } }
+    for q in sc.gains { if q.view != "all" && (q.view == a.name || q.view == b.name) { return false } }
+    a.edge == b.edge
+}
+
 fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
     let w = new_world()
     let gain: Map<str, Vec3> = Map.new()
@@ -467,16 +494,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
             work_order.push(idx)
         }
     }
-    for l in sc.lamps { if l.view == "all" || l.view == v.name { w.lamps.push(l.lamp) } }
-    w.day = v.day
-    w.air = make_air(v.day, v.lens.at.z)
-    if v.around.file != "" {
-        let data = std.sys.Fs.read(v.around.file)?
-        w.around = read_around(data.view_of(), v.around.turn, v.around.power, v.around.seen)?
-    }
-    w.sky = v.sky
-    w.back = v.back
-    w.paper = v.paper
+    light_view(mut w, sc, v)?
     if jobs.len() == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }
 
     let cache_dir = sc.cache_dir.clone()

@@ -11,8 +11,9 @@ const FLESH_STEPS: u64 = 256
 /// How far red, green and blue get in skin, metres.
 pub const SKIN_FAR: Vec3 = Vec3 { x: 0.003673, y: 0.001367, z: 0.000683 }
 
-/// How often light is scattered on rather than swallowed, for a stuff that sends back `color`, and how far it goes in between.
-priv fn flesh_numbers(color: f32, path: f32) -> (f32, f32) {
+/// How often light is scattered on rather than swallowed, for a stuff that sends back `color`, and how far it goes in between,
+/// times how far it gets.
+fn flesh_numbers(color: f32) -> (f32, f32) {
     let s = 4.20863 * color - (9.59217 + 41.6808 * color + 17.7126 * color * color).sqrt() + 4.09712
     let on = clamp(1.0 - s * s, 0.0, 0.999999)
     // Jensen's dipole, turned round: the way between two bounces from the way it gets
@@ -21,12 +22,25 @@ priv fn flesh_numbers(color: f32, path: f32) -> (f32, f32) {
     let a43 = 4.0 / 3.0 * (1.0 + f) / (1.0 - f)
     let lo: f32 = 0.0
     let hi: f32 = 1.0
-    for _ in 0..14 {
+    for _ in 0..22 {
         let m = 0.5 * (lo + hi)
         let q = (3.0 * (1.0 - m)).sqrt()
         if 0.5 * m * (1.0 + (-a43 * q).exp()) * (-q).exp() < color { lo = m } else { hi = m }
     }
-    (on, path * most(1e-3, 3.0 * (1.0 - lo)).sqrt())
+    (on, most(1e-3, 3.0 * (1.0 - lo)).sqrt())
+}
+const FLESH_COLORS: u64 = 1024
+/// Those numbers for colours from 0 to 1, worked out once.
+fn flesh_table() -> Vec<V2> {
+    let t: Vec<V2> = Vec.with_capacity(FLESH_COLORS + 1)
+    for i in 0..(FLESH_COLORS + 1) { let q = flesh_numbers(num(i) / num(FLESH_COLORS)); t.push(v2(q.0, q.1)) }
+    t
+}
+fn flesh_read(t: [V2], color: f32) -> (f32, f32) {
+    let x = sat(color) * num(FLESH_COLORS)
+    let i = std.num.min(x.to_u64(), FLESH_COLORS - 1)
+    let k = x - num(i)
+    (mix(t[i].x, t[i + 1].x, k), mix(t[i].y, t[i + 1].y, k))
 }
 priv fn flesh_toward(n: Vec3, c: f32, turn: f32) -> Vec3 {
     let s = most(0.0, 1.0 - c * c).sqrt()
@@ -62,9 +76,9 @@ fn flesh_walk(w: World, piece: u32, p: Vec3, n: Vec3, start: u32, color: Vec3, r
     let left: [f32; 3] = [1.0; 3]
     let top: f32 = 0.0
     for c in 0..3 {
-        let q = flesh_numbers(col[c], path[c])
+        let q = flesh_read(w.gives.flesh.view_of(), col[c])
         on[c] = q.0
-        dense[c] = 1.0 / most(1e-6, q.1)
+        dense[c] = 1.0 / most(1e-6, path[c] * q.1)
         if on[c] < 0.2 { left[c] = on[c] / 0.2; on[c] = 0.2 }
         top = most(top, on[c])
     }

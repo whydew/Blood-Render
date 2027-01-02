@@ -50,7 +50,7 @@ const OPEN_N: u64 = 32
 
 /// How much a rough mirror returns by cosine and roughness, times f0 (x), at the edge (y) and times the dip at 82 degrees (z); the same
 /// over all directions; and how much fuzz returns.
-pub struct OpenTable { gloss: Vec<Vec3>, mean: Vec<Vec3>, fuzz: Vec<f32> }
+pub struct OpenTable { gloss: Vec<Vec3>, mean: Vec<Vec3>, fuzz: Vec<f32>, flesh: Vec<V2> }
 
 /// From a table of 32 rows by 32: rows by `r`, along by `c`, both 0..1.
 @inline
@@ -124,7 +124,7 @@ pub fn facet_seen(q: Vec3, a: f32, r1: f32, r2: f32) -> Vec3 {
 }
 
 pub fn open_table() -> OpenTable {
-    let t = OpenTable { gloss: Vec.with_capacity(OPEN_N * OPEN_N), mean: Vec.with_capacity(OPEN_N), fuzz: Vec.with_capacity(OPEN_N * OPEN_N) }
+    let t = OpenTable { gloss: Vec.with_capacity(OPEN_N * OPEN_N), mean: Vec.with_capacity(OPEN_N), fuzz: Vec.with_capacity(OPEN_N * OPEN_N), flesh: flesh_table() }
     for j in 0..OPEN_N {
         let r = num(j) / 31.0
         let a = most(r * r, 0.0009)

@@ -1,0 +1,64 @@
+namespace place
+
+test "what is read for skin is what would be worked out" {
+    let t = flesh_table()
+    for i in 1..400 {
+        let c = num(i) * 0.0025 - 0.001
+        let a = flesh_numbers(c)
+        let b = flesh_read(t.view_of(), c)
+        assert (a.0 - b.0).abs() < 2e-3
+        assert (a.1 / b.1 - 1.0).abs() < 1e-2
+    }
+}
+
+test "a ray asks whether anything is between and gets the same answer" { provide { std.tasks.PoolTasks } {
+    let tris: Vec<[Vec3; 3]> = []
+    for i in 0..900 {
+        let p = v3(chance(i, 1), chance(i, 2), chance(i, 3))
+        tris.push([p, add(p, v3(chance(i, 4) * 0.1, 0.0, chance(i, 5) * 0.1)), add(p, v3(0.0, chance(i, 6) * 0.1, chance(i, 7) * 0.1))])
+    }
+    let w = build_walls(tris)
+    let met: u64 = 0
+    for i in 0..4000 {
+        let o = v3(chance(i, 11), chance(i, 12), chance(i, 13))
+        let d = norm(v3(chance(i, 14) - 0.5, chance(i, 15) - 0.5, if i % 7 == 0 { 0.0 } else { chance(i, 16) - 0.5 }))
+        let far = chance(i, 17)
+        let one = hit_wall(w, o, d, far, NO).far < BVH_FAR
+        assert wall_between(w, o, d, far, NO) == one
+        if one { met += 1 }
+    }
+    assert met > 500 && met < 3500
+} }
+
+test "a hundred walls in one place, which no box parts, are all asked" { provide { std.tasks.PoolTasks } {
+    let tris: Vec<[Vec3; 3]> = []
+    for i in 0..100 { tris.push([v3(-1.0, -1.0, 0.0), v3(1.0, -1.0, 0.0), v3(0.0, 1.0, 0.0)]) }
+    let w = build_walls(tris)
+    let seen: Vec<bool> = Vec.filled(100, false)
+    for k in w.wide.kids { if k != NO && k.to_u64() >= WIDE_LEAF { for i in 0..(((k >> 28) & 7) + 1) { seen[((k & 0xFFFFFFF) + i).to_u64()] = true } } }
+    for s in seen { assert s }
+    assert hit_wall(w, v3(0.0, 0.0, 3.0), v3(0.0, 0.0, -1.0), BVH_FAR, NO).far == 3.0
+} }
+
+test "the next view of the same things only needs its own light" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let td = std.r#test.TempDir.with_prefix("place-views-")?
+    defer { let _ = try { td.close()?; true } catch { std.sys.IoError { .. } => false } }
+    let dir = td.path()
+    let p = new_piece("box")
+    let m = p.stuff(Stuff { name: "a", color: v3(0.5, 0.5, 0.5) })
+    p.solid.join(block(v3(-1.0, 0.0, -1.0), v3(1.0, 1.0, 1.0), 0.0, 0, m), Put {})
+    save_piece("$dir/box.pm", p)?
+    let eye = "w=8 pw=8 ph=8 f=8 at=0,-4,0 right=1,0,0 up=0,0,1 ahead=0,1,0"
+    std.sys.write_text("$dir/scene.txt", "view a $eye sky=1,0.2,0.2\nview b $eye sky=0.1,0.1,1\nview c $eye\npiece $dir/box.pm views=a,b\npiece $dir/box.pm at=0,3,0\nlamp b at=0,-3,2 u=1,0,0 v=0,1,0 power=5,5,5\nlamp a at=0,-3,2 u=1,0,0 v=0,1,0 power=1,0,0\n")?
+    let sc = read_scene("$dir/scene.txt")?
+    let a = sc.views[0].clone()
+    let b = sc.views[1].clone()
+    assert same_things(sc, a, b) && !same_things(sc, a, sc.views[2])
+    let w = build_view(sc, a, "")?
+    light_view(mut w, sc, b)?
+    let all: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    let one = shoot(w, b.lens, 8, all, 16, 3, 100.0, 0.0)
+    let two = shoot(build_view(sc, b, "")?, b.lens, 8, all, 16, 3, 100.0, 0.0)
+    for i in 0..64 { assert one.light[i].x == two.light[i].x && one.light[i].z == two.light[i].z }
+    assert one.light[27].x > 0.0
+} }

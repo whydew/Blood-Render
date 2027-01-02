@@ -38,7 +38,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  schema             (machine-readable JSON contract for agents)\n")?
     std.sys.Stdio.write_out("  mcp                (MCP server on standard input and output, for AI clients)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json] | validate file.gltf | validate --samples Models\n")?
-    std.sys.Stdio.write_out("  gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--looks 64] [--quick 0|1] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1] [--place 0|1]\n")?
+    std.sys.Stdio.write_out("  gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--looks 32] [--quick 0|1] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1] [--place 0|1]\n")?
     std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--place 0|1] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
     std.sys.Stdio.write_out("  motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\n  flip reference.png test.png heatmap.png\n")?
     std.sys.Stdio.write_out("  ${blood_render.MESH_USE}\n")?
@@ -1172,7 +1172,7 @@ pub fn main() -> u8 {
             }
 
             if cmd == "studio" {
-                if args.len() < 2 { fail blood_render.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--looks 64] [--only 0,2] [--bald] [--place DIR] [--quick] [--ss 3] [--lights 80] [--trace PATHS]" } }
+                if args.len() < 2 { fail blood_render.Err { msg: "usage: studio <parts-dir> --who NAME [--look look.json] [--sheet bust|body] [--out sheet.png] [--scale 1] [--looks 32] [--only 0,2] [--bald] [--place DIR] [--quick] [--ss 3] [--lights 80] [--trace PATHS]" } }
                 let who = ""
                 let given = ""
                 let sheet = "bust"

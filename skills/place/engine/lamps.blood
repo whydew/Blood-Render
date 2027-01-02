@@ -27,7 +27,7 @@ pub struct LampTree {
 }
 
 /// What light paths share: worked out once for a picture.
-struct Aid { glow: Glow, lamps: LampTree }
+struct Aid { glow: Glow, lamps: LampTree, panes: bool = false }
 
 priv fn angle(a: Vec3, b: Vec3) -> f32 { clamp(dot(a, b), -1.0, 1.0).acos() }
 /// The narrowest cone round two.

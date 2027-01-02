@@ -1,5 +1,10 @@
 # Status
 
+## 2027-01-01: Blood Renderer 4 to 5 times quicker
+
+- Rays ask eight boxes, triangles or hairs at once (`skills/place/engine/wide.blood`), short hair pieces are no longer cut, and `place shot` takes several views in one go. `studio` and `gnome` take 32 looks in place of 64.
+- Gnome 62 s to 16 s, bust 102 s to 21 s, body 64 s to 14 s. The same looks give the same picture.
+
 ## 2027-01-01: rooms with many lamps in Blood Renderer
 
 - Each place now asks the lamps that matter to it, by a tree of lamps (`skills/place/engine/lamps.blood`), not any lamp at random. No setting needed.
@@ -9,7 +14,7 @@
 
 - Blood Renderer (`skills/place`) draws skin, hair and fur, and is now the default of `studio` and `gnome`; `--quick` is the old studio light. `--place` hands people, the gnome and animals to any scene (`place_out.blood`, `place_shot.blood`).
 - Checked: 155 and 191 tests, a person, the gnome, and both with a fox in a room.
-- Open: pale hair is slow (gnome 61 s against 3 s with `--quick 1`), and light deep in hair is about 4% too dim. Blood Review still previews with the studio.
+- Open: light deep in hair is about 4% too dim. Blood Review still previews with the studio.
 
 ## 2027-01-01: soft edges in Place
 

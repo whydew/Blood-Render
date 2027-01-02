@@ -295,7 +295,7 @@ $mpfb = 'anny\src\anny\data\mpfb2'       # from a clone of naver/anny; MakeHuman
 .\blood_render.exe gnome DIR --look 0 --height 0.5    # the model alone, 50 cm high
 ```
 
-One description in chains of balls, as for the fused animals, gives his skin, clothes, boots and hat on the 17 bones of a person, so `trials`, `act` and `import` take him too. `DIR` has to exist. `--surface` sets how fine he is, `--pose wave|rest|walk` how he stands in the pictures. Those take about a minute, or 3 s with `--quick 1`. Start from `gnome_body` in `gnome.blood` for another clothed figure. [The same gnome in Blender and Bloodclay](examples/gnome/README.md).
+One description in chains of balls, as for the fused animals, gives his skin, clothes, boots and hat on the 17 bones of a person, so `trials`, `act` and `import` take him too. `DIR` has to exist. `--surface` sets how fine he is, `--pose wave|rest|walk` how he stands in the pictures. Those take about 16 s, or 5 s with `--quick 1`. Start from `gnome_body` in `gnome.blood` for another clothed figure. [The same gnome in Blender and Bloodclay](examples/gnome/README.md).
 
 ## A figure in a room
 
@@ -392,7 +392,7 @@ Works from a folder of fitted parts (`<who>_<part>_{v,t,uv,m}.bin`) and their pa
 .\blood_render.exe carry fit --who <who> --out export --size 2048                                    # rigged glTF, maps and checks
 ```
 
-The pictures come from Blood Renderer (`skills/place`, build it with `bash build.sh` there): light goes through skin and from hair to hair. A bust sheet takes about 100 s, `--looks 24` is quicker and softer. For a quick look use `--quick --scale 0.5`, the studio's own light in a few seconds. `--ss`, `--lights` and `--trace` belong to that one and turn it on. Without `place.exe` you get it too, and are told so. `studio`, `carry` and `metahuman` print which look file they used.
+The pictures come from Blood Renderer (`skills/place`, build it with `bash build.sh` there): light goes through skin and from hair to hair. A bust sheet takes about 20 s, `--looks 64` nearly twice that for a little less grain. For a quick look use `--quick --scale 0.5`, the studio's own light in a few seconds. `--ss`, `--lights` and `--trace` belong to that one and turn it on. Without `place.exe` you get it too, and are told so. `studio`, `carry` and `metahuman` print which look file they used.
 
 ### The look file: what is particular to one person
 
