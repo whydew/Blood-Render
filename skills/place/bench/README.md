@@ -4,27 +4,27 @@ Three scenes that Place and Blender's Cycles draw alike, so that time can be com
 
 ## Result
 
-Ryzen 9 7900X, 24 threads, Windows 11, measured 2027-01-01. Bloodclay 0.1.4 against Place at `e3bb558`, 640 x 480, each time as a new program from start to saved picture, middle of five runs.
+Ryzen 9 7900X, 24 threads, Windows 11, measured 2027-01-01. Bloodclay 0.1.4 against Place with rays that ask eight things at once (`engine/wide.blood`), 640 x 480, each time as a new program from start to saved picture, middle of three runs. Both on the processor.
 
 | Time until the picture is as clean as Cycles with 64 samples | Place | Cycles | Quicker |
 |---|---|---|---|
-| `box`: matte room, one lamp, 84 triangles | **1.6 s** | 3.1 s | Place, 2.0 times |
-| `metal`: five metal balls under a sky | **1.6 s** | 2.7 s | Place, 1.7 times |
-| `car`: 6.8 million triangles in plain grey | 3.8 s | **3.4 s** | Cycles, 1.1 times |
+| `box`: matte room, one lamp, 84 triangles | **0.8 s** | 2.8 s | Place, 3.4 times |
+| `metal`: five metal balls under a sky | **0.8 s** | 2.9 s | Place, 3.7 times |
+| `car`: 6.8 million triangles in plain grey | **2.9 s** | 3.7 s | Place, 1.2 times |
 
 Where that comes from:
 
 | | `box` Place / Cycles | `metal` Place / Cycles | `car` Place / Cycles |
 |---|---|---|---|
-| Start and load | 0.1 / 1.0 s | 0.2 / 1.1 s | 2.4 / 2.0 s |
-| One sample for every pixel | 30 / 34 ms | 27 / 26 ms | 29 / 21 ms |
+| Start and load | 0.1 / 0.8 s | 0.1 / 1.4 s | 2.4 / 2.5 s |
+| One sample for every pixel | 15 / 32 ms | 12 / 24 ms | 11 / 18 ms |
 | Samples for the same noise | 52 / 64 | 54 / 64 | 49 / 64 |
-| Drawing alone | 1.5 / 2.2 s | 1.4 / 1.6 s | 1.4 / 1.4 s |
+| Drawing alone | 0.8 / 2.0 s | 0.7 / 1.5 s | 0.5 / 1.1 s |
 | Most memory, 64 samples, at `c0d71fc` | 40 / 412 MB | 73 / 819 MB | 1.0 / 2.3 GB |
 
-- **Place starts at once and needs less than half the memory.**
-- **Place needs a fifth fewer samples than Cycles for the same noise.** What is left to gain is the speed of a ray among many triangles, and loading them.
+- **Place draws a sample about twice as quickly and needs a fifth fewer of them.** With many triangles most of the time goes into loading and sorting them, which is what is left to gain. Place now takes 1.1 GB for `car`.
 - Start and a sample come from a line through the times at 16 and 256 samples. The goal is the noise of Cycles at 64 samples; Place's count for it is read between its own measured counts.
+- Before this (`e3bb558`), against the same Cycles: 1.6, 1.6 and 3.8 s.
 
 Place before its better sampling (`c0d71fc`, same day and PC), against its own clean picture each time:
 
@@ -41,7 +41,7 @@ What did it, and what did not:
 - **A stuff that mirrors nothing (`spec=0`, no metal) no longer sends 1 look in 10 to find a mirror image.** Helps `box` and `car`, not stuffs with shine.
 - Left out because they cost the time they saved: drawing a lamp evenly as seen from the spot (Urena 2013), and weighing 4 or 8 ways to a sky map before one is followed (Talbot 2005). Even draws past the fourth bounce changed nothing.
 
-Three whole runs each with 256 samples, middle one. These have equal samples, not equal noise. The two rows of Place are new, the others were measured earlier the same day:
+Three whole runs each with 256 samples, middle one. These have equal samples, not equal noise. All before Place asked eight things at once. The two rows of Place are new, the others were measured earlier the same day:
 
 | | `box` | `metal` | `car` |
 |---|---|---|---|

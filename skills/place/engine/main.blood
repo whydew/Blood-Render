@@ -39,7 +39,8 @@ const HELP: str = """
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
     place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q] [curve=film|neutral] [edge=0.002]     one piece in studio light, no scene
-    place shot <scene.txt> <view> <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1] [film=<out.film>]
+    place shot <scene.txt> <view>[,<view> ...] <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1] [film=<out.film>]
+          several views: what they show is loaded once. % in out.png is the view's name
           part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
           lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
           grid: colours in numbers, of 6 x 6 fields and of each thing, worst first. Whole pictures are kept in .scores beside the scene: WORSE names what an earlier draft of the same width had better
@@ -368,10 +369,23 @@ fn to_pixels(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { place.Err, st
     }
 }
 
+/// One view, or several split by commas: what they show is loaded once. Then a % in an argument is the view's name.
 fn shot(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
     let sc = place.read_scene(a[1])?
-    let v = view_named(sc, a)?
-    let world = place.build_view(sc, v, opt(a, "only", ""))?
+    let names = a[2].split(",")
+    if names.len() > 1 && !a[3].contains("%") { fail place.Err { msg: "several views want a % in the picture's name, such as out/%.png" } }
+    let worlds: Vec<place.World> = []
+    let shown: Option<place.View> = .None
+    for name in names {
+        let b: Vec<str> = []
+        for i in 0..a.len() { b.push(if i == 2 { "$name" } else if names.len() > 1 { a[i].replace("%", name) } else { a[i].clone() }) }
+        let v = view_named(sc, b)?
+        if shown is .Some(s) && place.same_things(sc, s, v) { place.light_view(mut worlds[0], sc, v)? } else { worlds = [place.build_view(sc, v, opt(b, "only", ""))?] }
+        one_shot(b, v, worlds)?
+        shown = .Some(v)
+    }
+}
+fn one_shot(a: [str], v: place.View, worlds: Vec<place.World>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
     let w = opt_f(a, "w", v.w.to_f32()).to_u64()
     let q = opt(a, "part", "0,0,1,1").split(",")
     if q.len() != 4 { fail place.Err { msg: "part=x0,y0,x1,y1" } }
@@ -381,12 +395,12 @@ fn shot(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Ta
     if !(part[0] >= 0.0 && part[1] >= 0.0 && part[2] > part[0] && part[3] > part[1] && part[2] <= 1.001 && part[3] <= 1.001) { fail place.Err { msg: "part= wants x0,y0,x1,y1 inside the picture: 0..1, or pixels of the photograph (${v.lens.w} x ${v.lens.h})" } }
     let looks = opt_f(a, "looks", 64.0).to_u64()
     let high = (place.num(w) * v.lens.h / v.lens.w * (part[3] - part[1])).to_u64()
-    say("${world.tri.len()} faces, ${world.pics.len()} pictures, ${world.lamps.len()} lamps. ${(place.num(w) * (part[2] - part[0])).to_u64()} x $high pixels > ${a[3]}")?
+    say("${worlds[0].tri.len()} faces, ${worlds[0].pics.len()} pictures, ${worlds[0].lamps.len()} lamps. ${(place.num(w) * (part[2] - part[0])).to_u64()} x $high pixels > ${a[3]}")?
     if w * high > 40000000 { fail place.Err { msg: "a picture of $w x $high is too big: w= is the width of the whole view, part= cuts from it" } }
-    let f = place.shoot(world, v.lens, w, part, looks, v.bounces, v.cap, opt_f(a, "enough", 0.025))
+    let f = place.shoot(worlds[0], v.lens, w, part, looks, v.bounces, v.cap, opt_f(a, "enough", 0.025))
     place.clean(mut f, opt_f(a, "clean", 1.0))
     if opt(a, "film", "") != "" { place.save_film(opt(a, "film", ""), f)? }
-    finish(a, v, f, part, .Some(world))?
+    finish(a, v, f, part, worlds.view_of())?
 }
 /// Films of one view, each with its lamps, added with a colour factor each.
 fn mixed(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
@@ -404,7 +418,7 @@ fn mixed(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.T
         }
     } }
     if sum.w == 0 { fail place.Err { msg: "mix wants at least one .film=" } }
-    finish(a, v, sum, [0.0, 0.0, 1.0, 1.0], .None)?
+    finish(a, v, sum, [0.0, 0.0, 1.0, 1.0], [])?
 }
 fn past_scores(book: str, kind: str) -> str needs { std.sys.Fs } {
     let names: Vec<str> = []
@@ -414,7 +428,7 @@ fn past_scores(book: str, kind: str) -> str needs { std.sys.Fs } {
     for n in names { out.push(std.sys.Fs.read_text("$book/$n") catch { _ => "" }) }
     out
 }
-fn finish(a: [str], v: place.View, f: place.Film, part: [f32; 4], world: Option<place.World>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+fn finish(a: [str], v: place.View, f: place.Film, part: [f32; 4], worlds: [place.World]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
     let exr = opt(a,"exr","")
     if exr != "" {
         if !exr.ends_with(".exr") || exr == a[3] { fail place.Err { msg: "use a separate exr=output.exr" } }
@@ -427,7 +441,8 @@ fn finish(a: [str], v: place.View, f: place.Film, part: [f32; 4], world: Option<
         if v.photo == "" { fail place.Err { msg: "view has no photo=" } }
         let photo = place.part_of(place.read_picture(v.photo)?, part, ours.w, ours.h)
         if grid { say(place.compare_text(photo, ours, 6))? }
-        if (lines || grid) && world is .Some(w) {
+        if (lines || grid) && worlds.len() > 0 {
+            let w = worlds[0]
             let map = place.things_map(w, v.lens, part, ours.w, ours.h)
             if grid {
                 let offs = place.things_off(photo, ours, w, map)

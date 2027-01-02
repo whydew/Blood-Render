@@ -41,6 +41,8 @@ fn near_walls(w: Walls, p: Vec3, r: f32, mut out: [u32; 32]) -> u64 {
             if dot(q, q) > r * r { continue }
             if found < EDGE_NEAR { out[found] = i.to_u32() }
             found += 1
+            // as good as all of them: see where it is asked
+            if found > EDGE_NEAR { return found }
         }
     }
     found

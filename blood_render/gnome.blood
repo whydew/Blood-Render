@@ -451,7 +451,7 @@ priv fn posed_bytes(s: Studio) -> Vec<u8> {
 }
 
 pub fn gnome_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Err } {
-    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--looks 64] [--quick 0|1] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1] [--place 0|1]" } }
+    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--looks 32] [--quick 0|1] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1] [--place 0|1]" } }
     let surface: u64 = 128
     let pose = "wave"
     let look: u64 = 1000
