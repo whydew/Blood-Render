@@ -1,1 +1,9 @@
-Package { name: "place" }
+Package {
+    name: "place",
+    entry: "place.tool.main",
+    // card.blood asks the graphics driver; nothing of it is linked, so place runs where there is none
+    ffi: Ffi {
+        symbols: ["LoadLibraryA", "GetProcAddress", "GetModuleHandleA", "GetModuleFileNameA", "VirtualAlloc", "RtlMoveMemory", "@indirect"],
+        windows: Link { libs: ["kernel32"] },
+    },
+}

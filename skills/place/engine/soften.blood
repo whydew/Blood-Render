@@ -22,8 +22,11 @@ pub fn edge_for(pos: [Vec3], most_round: f32) -> f32 {
     least(most_round, most(e.x, most(e.y, e.z)) * 0.005)
 }
 
-/// The triangles of `walls` that come within `r` of `p`, as places in its own order: how many, and the first `EDGE_NEAR`.
-fn near_walls(w: Walls, p: Vec3, r: f32, mut out: [u32; 32]) -> u64 {
+/// The triangles that come within `r` of `p`, how many and the first `EDGE_NEAR`. Those of other pieces than `piece` need not be
+/// among them: a graphics card has `card_near` for this, which leaves them out.
+@inline(never)
+fn near_walls(all: World, _piece: u32, p: Vec3, r: f32, mut out: [u32; 32]) -> u64 {
+    let w = all.walls
     if w.a.len() == 0 { return 0 }
     let stack: [u32; 64] = [0; 64]
     let up: u64 = 1
@@ -39,7 +42,7 @@ fn near_walls(w: Walls, p: Vec3, r: f32, mut out: [u32; 32]) -> u64 {
         for i in n.first.to_u64()..(n.first + n.count).to_u64() {
             let q = sub(nearest_on(sub(p, w.a[i]), w.ab[i], w.ac[i]), sub(p, w.a[i]))
             if dot(q, q) > r * r { continue }
-            if found < EDGE_NEAR { out[found] = i.to_u32() }
+            if found < EDGE_NEAR { out[found] = w.tree.order[i] }
             found += 1
             // as good as all of them: see where it is asked
             if found > EDGE_NEAR { return found }
@@ -92,10 +95,10 @@ fn cubic_at(xi: f32) -> f32 {
 /// triangle's own, both towards the eye. `picks` are two chances, 0..1.
 fn soft_normal(w: World, p: Vec3, id: u32, n: Vec3, flat: Vec3, r: f32, picks: [f32; 2]) -> Vec3 {
     let near: [u32; 32] = [0; 32]
-    let many = near_walls(w.walls, p, r, mut near)
+    let piece = w.surf[w.mat[id.to_u64()].to_u64()].piece
+    let many = near_walls(w, piece, p, r, mut near)
     // more than that and the piece has round edges of its own
     if many < 2 || many > EDGE_NEAR { return n }
-    let piece = w.surf[w.mat[id.to_u64()].to_u64()].piece
     let own = w.tri[id.to_u64()]
     let side: f32 = if dot(add(w.nrm[own[0].to_u64()], add(w.nrm[own[1].to_u64()], w.nrm[own[2].to_u64()])), flat) < 0.0 { -1.0 } else { 1.0 }
     // keep this piece's, but not the back of a thin board
@@ -103,17 +106,19 @@ fn soft_normal(w: World, p: Vec3, id: u32, n: Vec3, flat: Vec3, r: f32, picks: [
     let kept: u64 = 0
     let bent = false
     for i in 0..many {
-        let k = near[i].to_u64()
-        let j = w.walls.tree.order[k].to_u64()
+        let j = near[i].to_u64()
         if w.surf[w.mat[j].to_u64()].piece != piece { continue }
         let t = w.tri[j]
         let out = scale(add(w.nrm[t[0].to_u64()], add(w.nrm[t[1].to_u64()], w.nrm[t[2].to_u64()])), side)
-        let m = norm(cross(w.walls.ab[k], w.walls.ac[k]))
+        let a = w.pos[t[0].to_u64()]
+        let ab = sub(w.pos[t[1].to_u64()], a)
+        let ac = sub(w.pos[t[2].to_u64()], a)
+        let m = norm(cross(ab, ac))
         if dot(m, out) < 0.0 { m = scale(m, -1.0) }
         let c = dot(m, flat)
         if c < -0.7 { continue }
         // a side that stands up from this one is an inner corner: those gather shadow, not light
-        let to = sub(add(w.walls.a[k], scale(add(w.walls.ab[k], w.walls.ac[k]), 0.33333333)), p)
+        let to = sub(add(a, scale(add(ab, ac), 0.33333333)), p)
         if c < 0.94 && dot(to, flat) > 0.02 * length(to) { continue }
         if c < 0.94 { bent = true }
         near[kept] = near[i]
@@ -136,14 +141,15 @@ fn soft_normal(w: World, p: Vec3, id: u32, n: Vec3, flat: Vec3, r: f32, picks: [
         let o = add(add(p, scale(z, high)), add(scale(x, far * r * turn.cos()), scale(y, far * r * turn.sin())))
         let d = scale(z, -1.0)
         for i in 0..kept {
-            let k = near[i].to_u64()
-            let e1 = w.walls.ab[k]
-            let e2 = w.walls.ac[k]
+            let c = w.tri[near[i].to_u64()]
+            let corner = w.pos[c[0].to_u64()]
+            let e1 = sub(w.pos[c[1].to_u64()], corner)
+            let e2 = sub(w.pos[c[2].to_u64()], corner)
             let h = cross(d, e2)
             let det = dot(e1, h)
             if det.abs() < 1e-16 { continue }
             let f = 1.0 / det
-            let a = sub(o, w.walls.a[k])
+            let a = sub(o, corner)
             let u = f * dot(a, h)
             if u < 0.0 || u > 1.0 { continue }
             let q = cross(a, e1)
@@ -160,7 +166,6 @@ fn soft_normal(w: World, p: Vec3, id: u32, n: Vec3, flat: Vec3, r: f32, picks: [
             let weight = own_axis / most(pn * pn + pt * pt + pb * pb, 1e-12)
             let away = length(sub(add(o, scale(d, t)), p)) / r
             weight *= cubic(away) / most(cubic(far), 1e-6)
-            let c = w.tri[w.walls.tree.order[k].to_u64()]
             let smooth = scale(add(add(scale(w.nrm[c[0].to_u64()], 1.0 - u - v), scale(w.nrm[c[1].to_u64()], u)), scale(w.nrm[c[2].to_u64()], v)), side)
             sum = add(sum, scale(norm(smooth), weight))
         }

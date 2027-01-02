@@ -12,7 +12,7 @@ The one renderer for finished pictures here: rooms, props, people and animals. A
 Needs Blood 0.0.28 and clang on PATH; checked on Windows only. Run everything from this folder.
 
 ```bash
-bash build.sh                                         # the tool: place.exe
+bash build.sh                                         # the tool: place.exe, and place.ptx for a graphics card
 mkdir -p example/out && bash build.sh example/corner.blood example/out   # the example's pieces
 ./place.exe shot example/scene.txt room example/out/r1.png looks=48 clean=1 lines=1 grid=1
 ./place.exe metres example/scene.txt room 300,400 360,400 z=0
@@ -22,6 +22,8 @@ mkdir -p example/out && bash build.sh example/corner.blood example/out   # the e
 Several views of a scene in one go: `shot scene.txt front,side out/%.png`. What they show is loaded once, and % is the view's name.
 
 `example/photo.png` is itself a render of a slightly different room, made with `corner.blood`'s second word. Two faults are planted in ours: a stool 5 cm too narrow with too dark a seat. `shot` shows both, and `clash` finds the stool's legs in the floor.
+
+**Graphics card.** `shot` draws on an Nvidia RTX card by itself and says so at the end of its first line. Needs a driver with OptiX 8.1 or later and `place.ptx` beside `place.exe`; without them the processor draws the same picture. `card=0` asks for the processor. The first picture with a new mix of hair, skin, glass, sun or soft edges takes 2 to 10 s longer, while the driver makes its program; it keeps it. `look` still uses the processor.
 
 `./place.exe help` lists all commands. `BLOOD_THREADS=6` leaves cores free.
 

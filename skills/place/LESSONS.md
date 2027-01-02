@@ -68,6 +68,18 @@ Met a new fault while building a place? Add a row: what you see, the cause, what
 | 55 and 63 ms a frame, but 29.7 later | Another project used the same graphics card | Keep the card free before you measure speed |
 | Faults the builders had stopped seeing | They had looked at the hall for hours | A fresh reviewer after the second round, not the fifth |
 
+## On a graphics card
+
+| What you see | Cause | What to do |
+|---|---|---|
+| Each look takes three times as long as it should | One program for every feature: what only hair or glass needs is carried through each ray | The features a scene has are fixed before the program is made (`has` in `card.blood`). The driver keeps one program for each mix |
+| A ray costs more the more is alive around it | A card puts all of that aside for each ray | Ask lamps at the top of the loop, after the bounce is done with (`waits`). One ray call for walls and hairs. `store poison` for each empty slot (`card_link.blood`) |
+| Making the program takes minutes | Unrolled loops, many ray calls | `-unroll-threshold=0` in `build.sh` |
+| Sorting rays before they are shaded, one loop for all looks, skin's steps as bounces | Each sounded quicker | All three were slower in plain scenes, by 7 to 25% and more. Skin gained 5% at best |
+| Light from pictures on walls is off, or the card stops with 700 | Driver 610.88 gets `max(n, 1) - 1` wrong in unsigned 64 bits | `build.sh` writes the signed kind. Found by printing what one bounce knows on both sides, not by reading code |
+| 700 in hair only | The last row of a launch was not full, and its rest read past a list | Return where there is nothing to do |
+| Hair is up to 10% brighter in one spot, darker in the next | Light deep in hair is gathered from few looks. Another seed on the processor does the same | Nothing. Both come within 0.02% of each other with more looks |
+
 ## Still missing in the engine
 
 - **One lamp alone.** `shot` has no option for it, so films for `mix` need a scene and a light file for each lamp.

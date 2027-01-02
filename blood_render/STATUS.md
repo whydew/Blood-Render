@@ -1,5 +1,11 @@
 # Status
 
+## 2027-01-01: Blood Renderer on the graphics card
+
+- `place shot`, and with it `studio` and `gnome`, draws on an Nvidia RTX card where there is one (`skills/place/engine/card*.blood`, made by `build.sh`); `card=0` keeps to the processor. Same light code, same picture.
+- Checked: 165 and 191 tests, card against processor with hair, skin, glass, pictures, sun, air and 40 lamps, and timed against Bloodclay on the card (`skills/place/bench/README.md`).
+- Open: skin is only about twice as quick as on the processor, `look` still uses the processor, and the car scene spends most of its time loading.
+
 ## 2027-01-01: Blood Renderer 4 to 5 times quicker
 
 - Rays ask eight boxes, triangles or hairs at once (`skills/place/engine/wide.blood`), short hair pieces are no longer cut, and `place shot` takes several views in one go. `studio` and `gnome` take 32 looks in place of 64.

@@ -14,6 +14,7 @@ namespace place
 // brushed directions, and varnish or fuzz on glass.
 
 /// What OpenPBR adds to a stuff. The stuff's own `spec`, `coat`, `coat_rough` and `sheen` (how much fuzz) still count.
+@repr(C)
 @derive(Copy)
 pub struct Open {
     pub edge: Vec3 = v3(1.0, 1.0, 1.0)          // metal: its colour at the edge, times the ordinary one; other stuff: tint of the shine

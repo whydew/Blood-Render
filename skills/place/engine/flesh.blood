@@ -54,7 +54,7 @@ priv fn flesh_wall(w: World, piece: u32, from: Vec3, d: Vec3, far: f32, start: u
     let went: f32 = 0.0
     let skip = start
     for _ in 0..8 {
-        let h = hit_wall(w.walls, o, d, far - went, skip)
+        let h = meeting(w, o, d, BVH_FAR, far - went, skip, false).at
         if h.far >= BVH_FAR { return h }
         let s = w.surf[w.mat[h.id.to_u64()].to_u64()]
         if s.piece == piece && s.open != NO && w.opens[s.open.to_u64()].under > 0.0 { return RayHit { far: went + h.far, ..h } }

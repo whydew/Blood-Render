@@ -1,0 +1,8 @@
+namespace place.card
+
+// Only for build.sh, which makes place.ptx from what this calls.
+pub fn main() -> u8 {
+    let w = place.new_world()
+    let a = place.card_aid()
+    if place.card_all(mut w, mut a) > 0.0 { 0 } else { 1 }
+}

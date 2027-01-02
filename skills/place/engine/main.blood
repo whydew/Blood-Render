@@ -39,8 +39,9 @@ const HELP: str = """
     place stage input.obj output.pm m|cm|mm ground|keep [material=r,g,b ...]
     place info <piece.pm>
     place look <piece.pm> <out.png> [w=420] [looks=24] [sides=front,right,back,3q] [curve=film|neutral] [edge=0.002]     one piece in studio light, no scene
-    place shot <scene.txt> <view>[,<view> ...] <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1] [film=<out.film>]
+    place shot <scene.txt> <view>[,<view> ...] <out.png> [w=] [looks=64] [clean=1] [only=<text,text>] [part=x0,y0,x1,y1] [pair=1] [lines=1] [grid=1] [film=<out.film>] [card=0|1]
           several views: what they show is loaded once. % in out.png is the view's name
+          card: an Nvidia graphics card draws where there is one and place.ptx lies beside place.exe, else the processor. 0: always the processor, 1: fail rather than that
           part: a piece of the picture, from the top left, 0..1 or in pixels of the photograph, at full size w. pair: the photograph on the left
           lines: the same with our outlines on the photograph, green round a piece, yellow between its stuffs: shows what is in the wrong place
           grid: colours in numbers, of 6 x 6 fields and of each thing, worst first. Whole pictures are kept in .scores beside the scene: WORSE names what an earlier draft of the same width had better
@@ -69,7 +70,7 @@ priv fn opt(args: [str], key: str, or_else: str) -> str {
 priv fn opt_f(args: [str], key: str, or_else: f32) -> f32 { let s = opt(args, key, ""); if s == "" { or_else } else { place.f_of(s) } }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, place.Windows, place.Driver } {
         let a = std.os.args()
         try { run(a)?; 0 } catch {
             place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 }
@@ -86,7 +87,7 @@ priv fn seed_of(word: str) -> u32 fails { place.Err } {
     n.to_u32()
 }
 
-fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+fn run(a: [str]) needs { std.sys.Process, place.Windows, place.Driver, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
     if a.len() < 2 { say(HELP)?; return }
     let t0 = std.perf.now_ns()
     match a[0] {
@@ -369,23 +370,54 @@ fn to_pixels(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { place.Err, st
     }
 }
 
+/// The graphics card, unless there is none or `want` is 0. 1: nothing else will do.
+fn card_for(want: str) -> Vec<place.Card> needs { std.sys.Fs, std.sys.Process, place.Windows, place.Driver } fails { place.Err } {
+    if want == "0" { return [] }
+    try {
+        let own = std.sys.Process.self_path()?.replace("\\", "/")
+        let code = std.sys.Fs.read("${std.path.parent(own) ?? "."}/place.ptx")?
+        [place.wake_card(code)?]
+    } catch {
+        std.sys.IoError { .. } => { if want == "1" { fail place.Err { msg: "place.ptx does not lie beside place.exe: run bash build.sh" } }; [] }
+        place.Err { msg } => { if want == "1" { fail place.Err { msg } }; [] }
+    }
+}
 /// One view, or several split by commas: what they show is loaded once. Then a % in an argument is the view's name.
-fn shot(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+fn shot(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, place.Windows, place.Driver, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
     let sc = place.read_scene(a[1])?
     let names = a[2].split(",")
     if names.len() > 1 && !a[3].contains("%") { fail place.Err { msg: "several views want a % in the picture's name, such as out/%.png" } }
     let worlds: Vec<place.World> = []
     let shown: Option<place.View> = .None
+    let card = card_for(opt(a, "card", ""))?
     for name in names {
         let b: Vec<str> = []
         for i in 0..a.len() { b.push(if i == 2 { "$name" } else if names.len() > 1 { a[i].replace("%", name) } else { a[i].clone() }) }
         let v = view_named(sc, b)?
-        if shown is .Some(s) && place.same_things(sc, s, v) { place.light_view(mut worlds[0], sc, v)? } else { worlds = [place.build_view(sc, v, opt(b, "only", ""))?] }
-        one_shot(b, v, worlds)?
+        let fresh = !(shown is .Some(s) && place.same_things(sc, s, v))
+        if fresh {
+            // a card sorts for itself. Finding what lies under a pixel still takes the sorting of the processor
+            sc.bare = card.len() > 0 && opt_f(b, "lines", 0.0) <= 0.0 && opt_f(b, "grid", 0.0) <= 0.0
+            worlds = [place.build_view(sc, v, opt(b, "only", ""))?]
+        } else { place.light_view(mut worlds[0], sc, v)? }
+        let drawn: Option<place.Film> = .None
+        if card.len() > 0 {
+            let q = asked_of(b, v)?
+            try { drawn = .Some(card[0].shoot(worlds[0], fresh, v.lens, q.0, q.1, q.2, v.bounces, v.cap, q.3)?) } catch {
+                place.Err { msg } => {
+                    if opt(a, "card", "") == "1" { fail place.Err { msg } }
+                    say("the processor draws: $msg")?
+                    card = []
+                    if sc.bare { sc.bare = false; worlds = [place.build_view(sc, v, opt(b, "only", ""))?] }
+                }
+            }
+        }
+        one_shot(b, v, worlds, move drawn)?
         shown = .Some(v)
     }
 }
-fn one_shot(a: [str], v: place.View, worlds: Vec<place.World>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+/// How wide, which part, how many looks and how sure.
+fn asked_of(a: [str], v: place.View) -> (u64, [f32; 4], u64, f32) fails { place.Err } {
     let w = opt_f(a, "w", v.w.to_f32()).to_u64()
     let q = opt(a, "part", "0,0,1,1").split(",")
     if q.len() != 4 { fail place.Err { msg: "part=x0,y0,x1,y1" } }
@@ -393,11 +425,18 @@ fn one_shot(a: [str], v: place.View, worlds: Vec<place.World>) needs { std.sys.F
     // pixels of the photograph are understood too
     if part[2] > 1.0 || part[3] > 1.0 { part = [part[0] / v.lens.w, part[1] / v.lens.h, part[2] / v.lens.w, part[3] / v.lens.h] }
     if !(part[0] >= 0.0 && part[1] >= 0.0 && part[2] > part[0] && part[3] > part[1] && part[2] <= 1.001 && part[3] <= 1.001) { fail place.Err { msg: "part= wants x0,y0,x1,y1 inside the picture: 0..1, or pixels of the photograph (${v.lens.w} x ${v.lens.h})" } }
-    let looks = opt_f(a, "looks", 64.0).to_u64()
     let high = (place.num(w) * v.lens.h / v.lens.w * (part[3] - part[1])).to_u64()
-    say("${worlds[0].tri.len()} faces, ${worlds[0].pics.len()} pictures, ${worlds[0].lamps.len()} lamps. ${(place.num(w) * (part[2] - part[0])).to_u64()} x $high pixels > ${a[3]}")?
     if w * high > 40000000 { fail place.Err { msg: "a picture of $w x $high is too big: w= is the width of the whole view, part= cuts from it" } }
-    let f = place.shoot(worlds[0], v.lens, w, part, looks, v.bounces, v.cap, opt_f(a, "enough", 0.025))
+    (w, part, opt_f(a, "looks", 64.0).to_u64(), opt_f(a, "enough", 0.025))
+}
+/// `drawn`: what a graphics card made of it.
+fn one_shot(a: [str], v: place.View, worlds: Vec<place.World>, move drawn: Option<place.Film>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { place.Err, std.sys.IoError } {
+    let q = asked_of(a, v)?
+    let w = q.0
+    let part = q.1
+    let high = (place.num(w) * v.lens.h / v.lens.w * (part[3] - part[1])).to_u64()
+    say("${worlds[0].tri.len()} faces, ${worlds[0].pics.len()} pictures, ${worlds[0].lamps.len()} lamps. ${(place.num(w) * (part[2] - part[0])).to_u64()} x $high pixels > ${a[3]}${if drawn.is_some() { ", by the graphics card" } else { "" }}")?
+    let f = if move drawn is .Some(f) { f } else { place.shoot(worlds[0], v.lens, w, part, q.2, v.bounces, v.cap, q.3) }
     place.clean(mut f, opt_f(a, "clean", 1.0))
     if opt(a, "film", "") != "" { place.save_film(opt(a, "film", ""), f)? }
     finish(a, v, f, part, worlds.view_of())?

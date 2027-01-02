@@ -24,7 +24,7 @@ test "a ray asks whether anything is between and gets the same answer" { provide
         let d = norm(v3(chance(i, 14) - 0.5, chance(i, 15) - 0.5, if i % 7 == 0 { 0.0 } else { chance(i, 16) - 0.5 }))
         let far = chance(i, 17)
         let one = hit_wall(w, o, d, far, NO).far < BVH_FAR
-        assert wall_between(w, o, d, far, NO) == one
+        assert (meet_wall(w, o, d, far, NO, true).far < BVH_FAR) == one
         if one { met += 1 }
     }
     assert met > 500 && met < 3500

@@ -10,13 +10,14 @@ const NO_LAMP: u64 = 99999
 const LAMP_CUTS: u64 = 12       // places tried along each axis to part a group
 
 /// A group of lamps, or one.
+@repr(C)
 @derive(Copy)
 priv struct LampNode {
     lo: Vec3
     hi: Vec3
     way: Vec3           // they shine within `wide` of this way, each to half a turn round it
     wide: f32
-    cone: (f32, f32)    // the cosine and sine of `wide`
+    cone: V2            // the cosine and sine of `wide`
     power: f32
     kid: u32            // the first of its two halves; of one lamp NO
     lamp: u32
@@ -27,7 +28,18 @@ pub struct LampTree {
 }
 
 /// What light paths share: worked out once for a picture.
-struct Aid { glow: Glow, lamps: LampTree, panes: bool = false }
+struct Aid { glow: Glow, lamps: LampTree, has: u32 = 0 }
+// What a world has: a graphics card leaves out the code for the rest, and is three times as quick where there is little.
+const HAS_HAIR: u32 = 1
+const HAS_OPEN: u32 = 2         // stuffs of OpenPBR
+const HAS_FLESH: u32 = 4        // light that wanders under a surface
+const HAS_PANES: u32 = 8
+const HAS_DAY: u32 = 16         // a sun or air
+const HAS_EDGES: u32 = 32       // softened ones
+const HAS_LAMPS: u32 = 64       // so many that they need their tree
+/// A graphics card has this fixed in its program.
+@inline(never)
+fn has_it(aid: Aid, what: u32) -> bool { aid.has & what != 0 }
 
 priv fn angle(a: Vec3, b: Vec3) -> f32 { clamp(dot(a, b), -1.0, 1.0).acos() }
 /// The narrowest cone round two.
@@ -44,7 +56,7 @@ priv fn both_ways(a: LampNode, b: LampNode) -> (Vec3, f32) {
 }
 priv fn joined(a: LampNode, b: LampNode) -> LampNode {
     let c = both_ways(a, b)
-    LampNode { lo: v_least(a.lo, b.lo), hi: v_most(a.hi, b.hi), way: c.0, wide: c.1, cone: (c.1.cos(), c.1.sin()), power: a.power + b.power, kid: NO, lamp: NO }
+    LampNode { lo: v_least(a.lo, b.lo), hi: v_most(a.hi, b.hi), way: c.0, wide: c.1, cone: v2(c.1.cos(), c.1.sin()), power: a.power + b.power, kid: NO, lamp: NO }
 }
 /// How dear a group is: bright, large and shining all ways is bad.
 priv fn lamp_cost(n: LampNode) -> f32 {
@@ -69,7 +81,7 @@ pub fn lamp_tree(lamps: [Lamp]) -> LampTree {
         let n = cross(l.u, l.v)
         // one without a size gives nothing
         if !(length(n) > 0.0) { continue }
-        ones.push(LampNode { lo: sub(l.at, r), hi: add(l.at, r), way: norm(n), wide: 0.0, cone: (1.0, 0.0), power: most(1e-9, lum(l.power)) * 4.0 * length(n), kid: NO, lamp: i.to_u32() })
+        ones.push(LampNode { lo: sub(l.at, r), hi: add(l.at, r), way: norm(n), wide: 0.0, cone: v2(1.0, 0.0), power: most(1e-9, lum(l.power)) * 4.0 * length(n), kid: NO, lamp: i.to_u32() })
     }
     if ones.len() == 0 { return t }
     // (which node, its lamps, the way to it, how deep)
@@ -127,7 +139,7 @@ priv fn lamp_weight(g: LampNode, p: Vec3, n: Vec3) -> f32 {
     let way = scale(to, 1.0 / most(1e-9, d2.sqrt()))
     let sin: f32 = least(1.0, r2 / most(1e-18, d2)).sqrt()
     let ball: (f32, f32) = if d2 <= r2 { (-1.0, 0.0) } else { ((1.0 - sin * sin).sqrt(), sin) }
-    let off = nearer(nearer(round_of(-dot(g.way, way)), g.cone), ball).0
+    let off = nearer(nearer(round_of(-dot(g.way, way)), (g.cone.x, g.cone.y)), ball).0
     let met = if dot(n, n) > 0.0 { nearer(round_of(dot(n, way)), ball).0 } else { 1.0 }
     if off <= 0.0 || met <= 0.0 { return 0.0 }
     g.power * met * off / most(d2, most(r2, 1e-8))
@@ -183,10 +195,14 @@ priv fn lamp_at(l: Lamp, o: Vec3, d: Vec3) -> f32 {
     if dot(q, l.u).abs() > dot(l.u, l.u) || dot(q, l.v).abs() > dot(l.v, l.v) { BVH_FAR } else { s }
 }
 /// The first lamp a ray meets from its front before `far`: which, or NO_LAMP, and how far.
-fn lamp_hit(w: World, t: LampTree, o: Vec3, d: Vec3, far: f32) -> (u64, f32) {
+fn lamp_hit(w: World, t: LampTree, many: bool, o: Vec3, d: Vec3, far: f32) -> (u64, f32) {
     let best = far
     let who = NO_LAMP
     if t.nodes.len() == 0 { return (who, best) }
+    if !many {
+        for i in 0..w.lamps.len() { let s = lamp_at(w.lamps[i], o, d); if s < best { best = s; who = i } }
+        return (who, best)
+    }
     let inv = one_over(d)
     let stack: [u32; 64] = [0; 64]
     let up: u64 = 1

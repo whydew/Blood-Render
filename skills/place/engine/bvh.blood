@@ -6,6 +6,7 @@ const WALL_LEAF: u64 = 8
 const BVH_BINS: u64 = 8
 const BVH_FAR: f32 = 1e30
 
+@repr(C)
 @derive(Copy)
 pub struct BvhNode {
     lo: Vec3
@@ -328,6 +329,8 @@ pub struct Walls {
     a: Vec<Vec3>
     ab: Vec<Vec3>
     ac: Vec<Vec3>
+    card: u64 = 0       // what the graphics card knows them by
+    card_edges: u64 = 0 // and the space round each, where edges are soft
 }
 
 fn empty_walls() -> Walls { Walls { tree: Bvh { nodes: [], order: [] }, wide: no_wide(), a: [], ab: [], ac: [] } }
@@ -356,9 +359,8 @@ fn widen_walls(mut w: Walls) {
 
 /// The first triangle from `o` along `d` nearer than `most`; `skip` is one that does not count (where the ray starts).
 pub fn hit_wall(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32) -> RayHit { meet_wall(w, o, d, most, skip, false) }
-/// Whether there is any.
-fn wall_between(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32) -> bool { meet_wall(w, o, d, most, skip, true).far < BVH_FAR }
-priv fn meet_wall(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32, any: bool) -> RayHit {
+/// With `any` the first one found.
+fn meet_wall(w: Walls, o: Vec3, d: Vec3, most: f32, skip: u32, any: bool) -> RayHit {
     let best = RayHit { far: most, id: 0xFFFFFFFF, b: 0.0, c: 0.0 }
     let ray = wide_ray(o, d)
     let stack: [u64; 128] = [0; 128]

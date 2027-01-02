@@ -16,6 +16,7 @@ const HAIR_LEAF: u64 = 8
 const HAIR_MOST: u64 = 32               // hairs a path may pass through, beside its bounces
 
 /// How a head of hair is made: one for each `hair` line of a scene.
+@repr(C)
 @derive(Copy)
 pub struct HairKind {
     pub rough: f32 = 0.3        // along the hair
@@ -304,8 +305,9 @@ const GLOW_ROUNDS: u64 = 6          // each goes on with the light of the one be
 const GLOW_FROM: u64 = 4            // hairs a path goes through by itself
 
 /// Light that hairs send on, the mean over all ways, box by box.
-struct Glow { lo: Vec3, per: f32, nx: u64, ny: u64, nz: u64, box: Vec<u32>, light: Vec<Vec3> }
-fn no_glow() -> Glow { Glow { lo: v3(0.0, 0.0, 0.0), per: 0.0, nx: 0, ny: 0, nz: 0, box: [], light: [] } }
+/// `piece` and `along` are the hairs in box `b` from `from[b]` on, and where along them.
+struct Glow { lo: Vec3, per: f32, nx: u64, ny: u64, nz: u64, box: Vec<u32>, light: Vec<Vec3>, from: Vec<u32>, piece: Vec<u32>, along: Vec<f32> }
+fn no_glow() -> Glow { Glow { lo: v3(0.0, 0.0, 0.0), per: 0.0, nx: 0, ny: 0, nz: 0, box: [], light: [], from: [], piece: [], along: [] } }
 
 @inline
 priv fn Glow.at(g: Glow, p: Vec3) -> u64 {
@@ -324,14 +326,20 @@ fn Glow.near(g: Glow, p: Vec3, a: f32, b: f32, c: f32) -> Vec3 {
     if i >= g.box.len() || g.box[i] == NO { v3(0.0, 0.0, 0.0) } else { g.light[g.box[i].to_u64()] }
 }
 
-/// Measures it into `aid`, with the lamps that are there.
-fn hair_glow(w: World, mut aid: Aid, bounces: u64, most_one: f32) needs { std.tasks.Tasks } {
-    let h = w.hairs
-    if h.a.len() == 0 { return }
-    let lo = h.tree.nodes[0].lo
-    let e = sub(h.tree.nodes[0].hi, lo)
+/// Lays out its boxes, and which hairs run through each.
+fn glow_boxes(h: Hairs) -> Glow {
+    if h.a.len() == 0 { return no_glow() }
+    let lo = h.a[0]
+    let hi = lo
+    for i in 0..h.a.len() {
+        let r = most(h.ra[i], h.rb[i])
+        let b = add(h.a[i], h.ab[i])
+        lo = v_least(lo, sub(v_least(h.a[i], b), v3(r, r, r)))
+        hi = v_most(hi, add(v_most(h.a[i], b), v3(r, r, r)))
+    }
+    let e = sub(hi, lo)
     let per = GLOW_SIDE / most(1e-6, most(e.x, most(e.y, e.z)))
-    let g = Glow { lo, per, nx: (e.x * per).to_u64() + 1, ny: (e.y * per).to_u64() + 1, nz: (e.z * per).to_u64() + 1, box: [], light: [] }
+    let g = Glow { lo, per, nx: (e.x * per).to_u64() + 1, ny: (e.y * per).to_u64() + 1, nz: (e.z * per).to_u64() + 1, ..no_glow() }
     g.box = Vec.filled(g.nx * g.ny * g.nz, NO)
     // which pieces run through a box, and where along them
     let of: Vec<Vec<(u32, f32)>> = []
@@ -345,53 +353,68 @@ fn hair_glow(w: World, mut aid: Aid, bounces: u64, most_one: f32) needs { std.ta
             of[g.box[at].to_u64()].push((i.to_u32(), t))
         }
     }
-    let ids: Vec<u32> = []
-    for i in 0..of.len() { ids.push(i.to_u32()) }
-    aid.glow = g
+    for l in of {
+        g.from.push(g.piece.len().to_u32())
+        for q in l { g.piece.push(q.0); g.along.push(q.1) }
+    }
+    g.from.push(g.piece.len().to_u32())
+    g
+}
+/// One look at box `b`: from just beside one of its hairs, on to it.
+fn glow_look(w: World, g: Glow, b: u64, mut dice: Dice) -> (Vec3, Vec3) {
+    let h = w.hairs
+    let first = g.from[b].to_u64()
+    let many = g.from[b + 1].to_u64() - first
+    let k = first + std.num.min((roll(mut dice) * num(many)).to_u64(), many - 1)
+    let i = g.piece[k].to_u64()
+    let z = 1.0 - 2.0 * roll(mut dice)
+    let t = TAU * roll(mut dice)
+    let s = most(0.0, 1.0 - z * z).sqrt()
+    let d = v3(s * t.cos(), s * t.sin(), z)
+    (sub(add(h.a[i], scale(h.ab[i], g.along[k])), scale(d, 1.5 * most(h.ra[i], h.rb[i]))), d)
+}
+/// What a graphics card or the processor is asked to measure a round of it: `look_on` for each box.
+fn glow_ask(g: Glow, bounces: u64, most_one: f32, row: u64) -> Ask {
+    let z = v3(0.0, 0.0, 0.0)
+    Ask { lens: Lens { at: z, right: z, up: z, ahead: z, f: 1.0, cx: 0.0, cy: 0.0, w: 1.0, h: 1.0, open: 0.0, focus: 1.0 }, k: 0.0, x: 0, y: 0, looks: GLOW_LOOKS, bounces, most_one, enough: 0.0, glow: true, row }
+}
+/// Takes in what round `round` found; `more` is what it added.
+fn Glow.learn(mut g: Glow, found: [Vec3], round: u64, mut more: f32) {
+    // so few looks leave every box a shade of its own: it takes the mean with those round it
+    let calm: Vec<Vec3> = Vec.filled(found.len(), v3(0.0, 0.0, 0.0))
+    for z in 0..g.nz { for y in 0..g.ny { for x in 0..g.nx {
+        let b = g.box[(z * g.ny + y) * g.nx + x]
+        if b == NO { continue }
+        let sum = v3(0.0, 0.0, 0.0)
+        let all: f32 = 0.0
+        for k in 0..27 {
+            let q = (x + k % 3, y + k / 3 % 3, z + k / 9)
+            if q.0 == 0 || q.1 == 0 || q.2 == 0 || q.0 > g.nx || q.1 > g.ny || q.2 > g.nz { continue }
+            let c = g.box[((q.2 - 1) * g.ny + q.1 - 1) * g.nx + q.0 - 1]
+            if c == NO { continue }
+            sum = add(sum, found[c.to_u64()])
+            all += 1.0
+        }
+        calm[b.to_u64()] = scale(sum, 1.0 / all)
+    } } }
+    // what each round adds shrinks by the same share: the rounds that are left out follow from that
+    let added: f32 = 0.0
+    for i in 0..calm.len() { added += lum(calm[i]) - (if round > 0 { lum(g.light[i]) } else { 0.0 }) }
+    let share = if round > 0 { clamp(added / most(more, 1e-9), 0.0, 0.97) } else { 0.0 }
+    more = added
+    if round + 1 == GLOW_ROUNDS { for i in 0..calm.len() { calm[i] = v_most(calm[i], add(calm[i], scale(sub(calm[i], g.light[i]), share / (1.0 - share)))) } }
+    g.light = calm
+}
+/// Measures it into `aid`, with the lamps that are there.
+fn hair_glow(w: World, mut aid: Aid, bounces: u64, most_one: f32) needs { std.tasks.Tasks } {
+    if w.hairs.a.len() == 0 { return }
+    aid.glow = glow_boxes(w.hairs)
+    let ids: Vec<u64> = []
+    for i in 1..aid.glow.from.len() { ids.push(i - 1) }
+    let q = glow_ask(aid.glow, bounces, most_one, ids.len())
     let more: f32 = 0.0
     for round in 0..GLOW_ROUNDS {
-        let found = std.tasks.par_map_dynamic(ids, 4, { b =>
-            let own = hash_u(b.to_i32(), 5, 11, 78)     // the same ways in every round, or their chance would pass for light
-            let dice = Dice { at: own, look: 0, seed: own }
-            let sum = v3(0.0, 0.0, 0.0)
-            let list = of[b.to_u64()].view_of()
-            for k in 0..GLOW_LOOKS {
-                dice.look = k.to_u32()
-                let one = list[std.num.min((roll(mut dice) * num(list.len())).to_u64(), list.len() - 1)]
-                let i = one.0.to_u64()
-                let z = 1.0 - 2.0 * roll(mut dice)
-                let t = TAU * roll(mut dice)
-                let s = most(0.0, 1.0 - z * z).sqrt()
-                let d = v3(s * t.cos(), s * t.sin(), z)
-                // from just beside the hair, on to it
-                let p = add(h.a[i], scale(h.ab[i], one.1))
-                sum = add(sum, path(w, sub(p, scale(d, 1.5 * most(h.ra[i], h.rb[i]))), d, 0.0, mut dice, bounces, most_one, NO, false, aid).light)
-            }
-            scale(sum, 1.0 / num(GLOW_LOOKS))
-        })
-        // so few looks leave every box a shade of its own: it takes the mean with those round it
-        let calm: Vec<Vec3> = Vec.filled(found.len(), v3(0.0, 0.0, 0.0))
-        for z in 0..aid.glow.nz { for y in 0..aid.glow.ny { for x in 0..aid.glow.nx {
-            let b = aid.glow.box[(z * aid.glow.ny + y) * aid.glow.nx + x]
-            if b == NO { continue }
-            let sum = v3(0.0, 0.0, 0.0)
-            let all: f32 = 0.0
-            for k in 0..27 {
-                let q = (x + k % 3, y + k / 3 % 3, z + k / 9)
-                if q.0 == 0 || q.1 == 0 || q.2 == 0 || q.0 > aid.glow.nx || q.1 > aid.glow.ny || q.2 > aid.glow.nz { continue }
-                let c = aid.glow.box[((q.2 - 1) * aid.glow.ny + q.1 - 1) * aid.glow.nx + q.0 - 1]
-                if c == NO { continue }
-                sum = add(sum, found[c.to_u64()])
-                all += 1.0
-            }
-            calm[b.to_u64()] = scale(sum, 1.0 / all)
-        } } }
-        // what each round adds shrinks by the same share: the rounds that are left out follow from that
-        let added: f32 = 0.0
-        for i in 0..calm.len() { added += lum(calm[i]) - (if round > 0 { lum(aid.glow.light[i]) } else { 0.0 }) }
-        let share = if round > 0 { clamp(added / most(more, 1e-9), 0.0, 0.97) } else { 0.0 }
-        more = added
-        if round + 1 == GLOW_ROUNDS { for i in 0..calm.len() { calm[i] = v_most(calm[i], add(calm[i], scale(sub(calm[i], aid.glow.light[i]), share / (1.0 - share)))) } }
-        aid.glow.light = calm
+        let found = std.tasks.par_map_dynamic(ids, 4, { b => let t = Tally {}; look_on(w, aid, q, b, 0, GLOW_LOOKS, mut t); scale(t.light, 1.0 / num(GLOW_LOOKS)) })
+        aid.glow.learn(found, round, mut more)
     }
 }

@@ -2,6 +2,7 @@ namespace place
 
 // Preetham xyY fit and Perez sky as in andrewwillmott/sun-sky SunSky.cpp
 // (Unlicense). Explicit zenith luminance and disk irradiance in scene units.
+@repr(C)
 @derive(Copy)
 pub struct Daylight {
     pub sun: Vec3 = v3(0.0, 0.0, 0.0)
