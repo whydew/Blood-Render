@@ -1,0 +1,440 @@
+namespace blood_render
+
+// Cloth and clay dolls in knitted clothes: a human and a lizard, each one surface from chains of balls like the gnome, whose
+// measures and bones they share (centimetres of a figure about 31 high: x to the left, y behind, z up). The dents of the
+// fingers, the scales and the stitches are in the surface itself. Their faces change by moving the points of the finished
+// mesh, never by fusing anew, so that a game can slide them: `HeadB` is the second head, `Nose` goes from -1 to 1.
+
+const CL_SKIN: u32 = 0
+const CL_HAIR: u32 = 1
+const CL_KNIT: u32 = 2
+const CL_TRIM: u32 = 3
+const CL_TROUSERS: u32 = 4
+const CL_BOOTS: u32 = 5
+const CL_BELLY: u32 = 6
+const CL_SOLE: u32 = 7              // GN_LEATHER: `gnome_drop` stands a figure on it
+const CL_MOUTH: u32 = 8
+const CL_WHITE: u32 = 9
+const CL_PUPIL: u32 = 10
+const CL_BELT: u32 = 11
+const CL_BRASS: u32 = 12
+const CL_IRIS: u32 = 13
+
+/// sRGB colours, and how dull each is.
+priv fn clay_colours(lizard: bool) -> Vec<(str, f32, f32, f32, f32)> {
+    let q: fn(str, f32, f32, f32, f32) -> (str, f32, f32, f32, f32) = { n, r, g, b, dull => (n.clone(), r, g, b, dull) }
+    [if lizard { q("clay_skin", 118.0, 138.0, 78.0, 0.85) } else { q("clay_skin", 226.0, 190.0, 166.0, 0.85) }, if lizard { q("clay_hair", 176.0, 88.0, 48.0, 0.9) } else { q("clay_hair", 128.0, 98.0, 62.0, 0.9) },
+        if lizard { q("clay_knit", 142.0, 52.0, 44.0, 0.95) } else { q("clay_knit", 34.0, 96.0, 108.0, 0.95) }, q("clay_trim", 186.0, 142.0, 60.0, 0.95), q("clay_trousers", 62.0, 50.0, 44.0, 0.95),
+        q("clay_boots", 104.0, 60.0, 42.0, 0.5), q("clay_belly", 204.0, 186.0, 136.0, 0.85), q("clay_sole", 60.0, 42.0, 32.0, 0.8), q("clay_mouth", 84.0, 34.0, 32.0, 0.5), q("clay_eye", 226.0, 218.0, 200.0, 0.12), q("clay_pupil", 14.0, 12.0, 11.0, 0.08),
+        q("clay_belt", 84.0, 46.0, 34.0, 0.5), q("clay_brass", 150.0, 118.0, 66.0, 0.4), if lizard { q("clay_iris", 206.0, 140.0, 30.0, 0.1) } else { q("clay_iris", 92.0, 92.0, 58.0, 0.1) }]
+}
+
+priv fn clay_cut(mut b: Body, on: str, blend: f32, least: f32, balls: [Ball]) {
+    body_part(mut b, on, v3(1.0, 0.0, 0.0), blend, NO_MAT, 0.0, least, balls)
+    b.parts[b.parts.len() - 1].cut = true
+}
+
+/// Where an eye sits, and how large it is.
+priv fn clay_eye(lizard: bool) -> (f32, f32, f32, f32) { if lizard { (2.3, -3.0, 28.45, 1.05) } else { (0.84, -1.46, 28.12, 0.47) } }
+
+/// The bones of rig.blood in their order; `_0` is the right side, as body_pair names them.
+priv fn clay_bones(lizard: bool) -> Body {
+    let b = Body { names: [], bones: [], parts: [] }
+    let n: [str; 17] = ["pelvis", "spine_01", "spine_03", "neck_01", "head", "upperarm_1", "lowerarm_1", "hand_1", "upperarm_0", "lowerarm_0", "hand_0", "thigh_1", "calf_1", "foot_1", "thigh_0", "calf_0", "foot_0"]
+    let up: [i32; 17] = [-1, 0, 1, 2, 3, 2, 5, 6, 2, 8, 9, 0, 11, 12, 0, 14, 15]
+    let at: [(f32, f32, f32); 11] = if lizard { [(0.0, 0.0, 12.0), (0.0, 0.0, 14.6), (0.0, 0.0, 17.6), (0.0, 0.2, 21.6), (0.0, 0.1, 23.2), (4.9, 0.2, 20.2), (7.5, 0.3, 16.4), (9.6, 0.0, 12.8), (2.7, 0.1, 11.6), (2.95, 0.0, 6.6), (3.1, 0.4, 1.9)] }
+        else { [(0.0, 0.0, 12.5), (0.0, 0.0, 15.2), (0.0, 0.0, 18.6), (0.0, 0.3, 23.6), (0.0, 0.3, 25.4), (3.0, 0.2, 22.2), (4.95, 0.2, 18.0), (5.65, 0.0, 13.8), (1.7, 0.1, 12.0), (1.78, 0.0, 7.2), (1.85, 0.3, 1.9)] }
+    for i in 0..17 {
+        let q = at[if i < 8 { i } else if i < 11 { i - 3 } else if i < 14 { i - 3 } else { i - 6 }]
+        let right = i >= 8 && i < 11 || i >= 14
+        b.names.push(n[i].clone())
+        b.bones.push(Bone { parent: up[i], rest: gn(if right { -q.0 } else { q.0 }, q.1, q.2, 1.0, 1.0, 0, "").p })
+    }
+    b
+}
+
+/// A slim doll in a knitted tunic with a belt, tights and boots.
+priv fn clay_human_body(mut b: Body, least: f32) {
+    let y = v3(0.0, 1.0, 0.0)
+    let up = v3(0.0, 0.0, 1.0)
+    let fore = v3(1.0, 0.0, 0.0)
+    body_part(mut b, "pelvis", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.0, 11.6, 2.75, 1.42, CL_KNIT, "pelvis"), gn(0.0, 0.0, 14.4, 2.45, 1.4, CL_KNIT, ""), gn(0.0, 0.0, 16.3, 2.1, 1.36, CL_KNIT, "spine_01"), gn(0.0, 0.0, 18.6, 2.3, 1.36, CL_KNIT, "spine_03"), gn(0.0, 0.1, 21.3, 2.0, 1.45, CL_KNIT, ""), gn(0.0, 0.2, 22.9, 1.15, 1.6, CL_KNIT, "")])
+    clay_cut(mut b, "pelvis", 0.1 * GN_U, least, [gn(0.0, 0.0, -8.9, 20.0, 1.0, CL_KNIT, "")])
+    b.parts[b.parts.len() - 1].trims = true
+    // the hem with its blanket stitches, the collar, the belt
+    gn_ring(mut b, "pelvis", v3(0.0, 0.0, 11.15), 3.85, 2.7, 0.19, 1.0, 0.0, 60, CL_TRIM, 0.04 * GN_U, least)
+    for i in 0..34 {
+        let a = i.to_f32() / 34.0 * 6.2831853
+        body_part(mut b, "pelvis", y, 0.03 * GN_U, NO_MAT, 0.0, least, [gn(3.98 * a.cos(), 2.83 * a.sin(), 11.2, 0.1, 1.0, CL_TRIM, ""), gn(3.95 * a.cos(), 2.8 * a.sin(), 11.95, 0.1, 1.0, CL_TRIM, "")])
+    }
+    gn_ring(mut b, "spine_03", v3(0.0, 0.25, 23.85), 1.28, 1.2, 0.3, 1.2, 0.0, 28, CL_KNIT, 0.15 * GN_U, least)
+    gn_ring(mut b, "spine_01", v3(0.0, 0.0, 16.4), 2.95, 2.2, 0.16, 2.9, 0.0, 40, CL_BELT, 0.03 * GN_U, least)
+    body_part(mut b, "spine_01", fore, 0.03 * GN_U, NO_MAT, 0.0, least, [gn(0.9, -2.3, 16.4, 0.15, 1.0, CL_BELT, ""), gn(1.05, -2.62, 15.6, 0.15, 1.0, CL_BELT, "")])
+    for x in [0.75f32, 1.0, 1.25] { body_part(mut b, "pelvis", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(x, -2.42, 16.3, 0.15, 1.0, CL_BELT, ""), gn(x + 0.1, -2.62, 14.6, 0.15, 1.0, CL_BELT, ""), gn(x + 0.15, -2.78, 13.2, 0.13, 1.0, CL_BELT, "")]) }
+    for q in [(-0.6f32, 15.85f32, 0.6f32, 15.85f32), (0.6, 15.85, 0.6, 16.95), (0.6, 16.95, -0.6, 16.95), (-0.6, 16.95, -0.6, 15.85), (0.0, 16.4, 0.6, 16.4)] { body_part(mut b, "spine_01", up, 0.02 * GN_U, NO_MAT, 0.0, least, [gn(q.0, -2.45, q.1, 0.1, 1.0, CL_BRASS, ""), gn(q.2, -2.45, q.3, 0.1, 1.0, CL_BRASS, "")]) }
+    // legs and boots
+    body_pair(mut b, "pelvis", y, 0.2 * GN_U, NO_MAT, 0.0, least, [gn(1.7, 0.1, 11.2, 1.4, 1.0, CL_TROUSERS, "thigh"), gn(1.72, 0.0, 8.8, 1.2, 1.0, CL_TROUSERS, ""), gn(1.78, 0.0, 7.2, 1.08, 1.0, CL_TROUSERS, "calf"), gn(1.8, 0.15, 5.6, 1.08, 1.0, CL_TROUSERS, ""), gn(1.82, 0.1, 3.6, 0.85, 1.0, CL_TROUSERS, "")])
+    body_pair(mut b, "calf", y, 0.06 * GN_U, NO_MAT, 0.0, least, [gn(1.82, 0.1, 3.5, 1.1, 1.0, CL_BOOTS, "calf"), gn(1.85, 0.25, 1.9, 1.0, 1.0, CL_BOOTS, "foot"), gn(1.85, 0.35, 1.15, 1.0, 1.0, CL_BOOTS, "")])
+    body_pair(mut b, "foot", y, 0.5 * GN_U, NO_MAT, 0.0, least, [gn(1.88, 0.3, 0.95, 0.95, 1.0, CL_BOOTS, ""), gn(2.05, -1.2, 0.9, 0.92, 1.05, CL_BOOTS, ""), gn(2.2, -2.5, 0.72, 0.75, 1.25, CL_BOOTS, "")])
+    for s in [1.0f32, -1.0] { gn_ring(mut b, if s > 0.0 { "calf_1" } else { "calf_0" }, v3(1.82 * s, 0.1, 4.25), 1.02, 1.02, 0.15, 1.4, 0.0, 20, CL_BOOTS, 0.05 * GN_U, least) }
+    for i in 0..4 { for s in [1.0f32, -1.0] {
+        let z = 2.1 + 0.55 * i.to_f32()
+        body_pair(mut b, "calf", y, 0.02 * GN_U, NO_MAT, 0.0, least, [gn(1.84 - 0.32 * s, -0.9 - 0.07 * (3.0 - i.to_f32()), z, 0.08, 1.0, CL_BELT, ""), gn(1.84 + 0.32 * s, -0.9 - 0.07 * (3.0 - i.to_f32()), z + 0.45, 0.08, 1.0, CL_BELT, "")])
+    } }
+    body_pair(mut b, "foot", y, 0.03 * GN_U, NO_MAT, 0.0, least, [gn(1.88, 0.45, 0.16, 0.17, 5.6, CL_SOLE, ""), gn(2.1, -2.35, 0.16, 0.17, 5.4, CL_SOLE, "")])
+    // arms, cuffs, hands
+    body_pair(mut b, "spine_03", y, 0.35 * GN_U, NO_MAT, 0.0, least, [gn(2.75, 0.2, 21.9, 1.05, 1.0, CL_KNIT, "upperarm"), gn(4.1, 0.25, 20.1, 1.05, 1.0, CL_KNIT, ""), gn(4.95, 0.2, 18.0, 0.95, 1.0, CL_KNIT, "lowerarm"), gn(5.35, 0.1, 16.0, 0.92, 1.0, CL_KNIT, ""), gn(5.6, 0.0, 14.5, 0.9, 1.0, CL_KNIT, "")])
+    for s in [1.0f32, -1.0] { gn_ring(mut b, if s > 0.0 { "lowerarm_1" } else { "lowerarm_0" }, v3(5.66 * s, 0.0, 13.95), 0.72, 0.72, 0.2, 1.1, 0.0, 20, CL_TRIM, 0.04 * GN_U, least) }
+    body_pair(mut b, "hand", fore, 0.25 * GN_U, NO_MAT, 0.0, least, [gn(5.65, 0.0, 14.0, 0.48, 1.0, CL_SKIN, "hand"), gn(5.75, -0.05, 13.0, 0.46, 1.5, CL_SKIN, ""), gn(5.85, -0.1, 12.1, 0.42, 1.9, CL_SKIN, "")])
+    for i in 0..4 {
+        let k = i.to_f32() - 1.5
+        let long: f32 = if i == 3 { 0.72 } else if i == 1 { 1.0 } else { 0.9 }
+        body_pair(mut b, "hand", fore, 0.12 * GN_U, NO_MAT, 0.0, least, [gn(5.85, -0.1 + 0.42 * k, 11.95, 0.25, 1.0, CL_SKIN, ""), gn(5.9, -0.15 + 0.5 * k, 11.95 - 1.05 * long, 0.24, 1.0, CL_SKIN, ""), gn(5.75, -0.2 + 0.52 * k, 11.95 - 1.95 * long, 0.2, 1.0, CL_SKIN, "")])
+    }
+    body_pair(mut b, "hand", fore, 0.15 * GN_U, NO_MAT, 0.0, least, [gn(5.7, -0.5, 13.0, 0.28, 1.0, CL_SKIN, ""), gn(5.6, -1.05, 12.3, 0.26, 1.0, CL_SKIN, ""), gn(5.5, -1.3, 11.6, 0.2, 1.0, CL_SKIN, "")])
+}
+
+/// A bald, tired face: long nose, bags under the eyes, a mouth whose corners hang.
+priv fn clay_human_head(mut b: Body, least: f32) {
+    let y = v3(0.0, 1.0, 0.0)
+    body_part(mut b, "neck_01", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.35, 23.3, 1.0, 1.0, CL_SKIN, "neck_01"), gn(0.0, 0.35, 26.2, 1.0, 1.0, CL_SKIN, "head")])
+    body_part(mut b, "head", y, 0.35 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.3, 28.9, 2.1, 0.99, CL_SKIN, ""), gn(0.0, -0.15, 27.7, 1.85, 1.0, CL_SKIN, ""), gn(0.0, -0.62, 26.35, 1.3, 1.05, CL_SKIN, ""), gn(0.0, -0.95, 25.75, 0.85, 1.2, CL_SKIN, "")])
+    body_part(mut b, "head", y, 0.3 * GN_U, NO_MAT, 0.0, least, [gn(0.0, -1.42, 25.5, 0.42, 1.5, CL_SKIN, "")])
+    body_pair(mut b, "head", y, 0.4 * GN_U, NO_MAT, 0.0, least, [gn(1.1, -1.12, 27.3, 0.55, 1.0, CL_SKIN, "")])
+    body_pair(mut b, "head", y, 0.3 * GN_U, NO_MAT, 0.0, least, [gn(0.3, -1.78, 28.85, 0.26, 1.0, CL_SKIN, ""), gn(1.25, -1.4, 28.7, 0.26, 1.0, CL_SKIN, "")])
+    for s in [1.0f32, -1.0] {
+        let e = clay_eye(false)
+        let (x, f, z) = (e.0, e.1 - e.3, e.2)               // the front of the eyeball
+        clay_cut(mut b, "head", 0.25 * GN_U, least, [gn(x * s, f - 0.25, z, 0.5, 1.0, CL_SKIN, "")])
+        // lids rolled over the eye, the upper one heavy, and the bags below
+        body_part(mut b, "head", y, 0.07 * GN_U, NO_MAT, 0.0, least, [gn((x - 0.5) * s, f + 0.14, z - 0.02, 0.12, 1.0, CL_SKIN, ""), gn((x - 0.2) * s, f - 0.02, z + 0.25, 0.17, 1.0, CL_SKIN, ""), gn((x + 0.18) * s, f + 0.02, z + 0.25, 0.17, 1.0, CL_SKIN, ""), gn((x + 0.52) * s, f + 0.3, z - 0.06, 0.13, 1.0, CL_SKIN, "")])
+        body_part(mut b, "head", y, 0.07 * GN_U, NO_MAT, 0.0, least, [gn((x - 0.46) * s, f + 0.14, z - 0.1, 0.1, 1.0, CL_SKIN, ""), gn(x * s, f + 0.03, z - 0.36, 0.12, 1.0, CL_SKIN, ""), gn((x + 0.5) * s, f + 0.3, z - 0.12, 0.1, 1.0, CL_SKIN, "")])
+        body_part(mut b, "head", y, 0.12 * GN_U, NO_MAT, 0.0, least, [gn((x - 0.38) * s, f + 0.16, z - 0.5, 0.13, 1.0, CL_SKIN, ""), gn((x + 0.02) * s, f + 0.14, z - 0.68, 0.16, 1.0, CL_SKIN, ""), gn((x + 0.45) * s, f + 0.36, z - 0.5, 0.12, 1.0, CL_SKIN, "")])
+        body_part(mut b, "head", y, 0.04 * GN_U, NO_MAT, 0.0, least, [gn(0.3 * s, -2.02, 29.12, 0.1, 1.0, CL_HAIR, ""), gn(0.85 * s, -1.88, 29.08, 0.13, 1.0, CL_HAIR, ""), gn(1.45 * s, -1.38, 28.78, 0.09, 1.0, CL_HAIR, "")])
+        // ears
+        let thin = v3(0.8, 0.6 * s, 0.0)
+        body_part(mut b, "head", thin, 0.15 * GN_U, NO_MAT, 0.0, least, [gn(2.0 * s, 0.25, 27.35, 0.26, 0.8, CL_SKIN, ""), gn(2.2 * s, 0.4, 27.85, 0.42, 0.45, CL_SKIN, ""), gn(2.3 * s, 0.5, 28.35, 0.46, 0.42, CL_SKIN, "")])
+        clay_cut(mut b, "head", 0.1 * GN_U, least, [gn(2.3 * s, 0.1, 27.85, 0.18, 1.0, CL_SKIN, ""), gn(2.45 * s, 0.25, 28.35, 0.2, 1.0, CL_SKIN, "")])
+    }
+    body_part(mut b, "head", y, 0.25 * GN_U, NO_MAT, 0.0, least, [gn(0.0, -1.85, 28.5, 0.28, 1.0, CL_SKIN, ""), gn(0.0, -2.25, 27.75, 0.31, 1.0, CL_SKIN, ""), gn(0.0, -2.62, 27.08, 0.4, 1.05, CL_SKIN, "")])
+    body_pair(mut b, "head", y, 0.12 * GN_U, NO_MAT, 0.0, least, [gn(0.34, -2.2, 26.98, 0.24, 1.0, CL_SKIN, "")])
+    for s in [1.0f32, -1.0] {
+        clay_cut(mut b, "head", 0.05 * GN_U, least, [gn(0.19 * s, -2.5, 26.68, 0.11, 1.0, CL_SKIN, "")])
+        clay_cut(mut b, "head", 0.14 * GN_U, least, [gn(0.55 * s, -2.12, 27.05, 0.07, 1.0, CL_SKIN, ""), gn(0.88 * s, -1.9, 26.6, 0.08, 1.0, CL_SKIN, ""), gn(1.02 * s, -1.62, 26.05, 0.06, 1.0, CL_SKIN, "")])
+    }
+    // lips, and the line between them
+    body_part(mut b, "head", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(-0.68, -1.6, 26.08, 0.1, 1.0, CL_SKIN, ""), gn(-0.2, -1.88, 26.27, 0.13, 1.0, CL_SKIN, ""), gn(0.2, -1.88, 26.27, 0.13, 1.0, CL_SKIN, ""), gn(0.68, -1.6, 26.08, 0.1, 1.0, CL_SKIN, "")])
+    body_part(mut b, "head", y, 0.12 * GN_U, NO_MAT, 0.0, least, [gn(-0.55, -1.6, 25.98, 0.1, 1.0, CL_SKIN, ""), gn(0.0, -1.82, 26.02, 0.17, 1.0, CL_SKIN, ""), gn(0.55, -1.6, 25.98, 0.1, 1.0, CL_SKIN, "")])
+    clay_cut(mut b, "head", 0.04 * GN_U, least, [gn(-0.8, -1.66, 25.98, 0.06, 1.0, CL_SKIN, ""), gn(-0.3, -2.02, 26.14, 0.06, 1.0, CL_SKIN, ""), gn(0.3, -2.02, 26.14, 0.06, 1.0, CL_SKIN, ""), gn(0.8, -1.66, 25.98, 0.06, 1.0, CL_SKIN, "")])
+}
+
+priv fn clay_lizard_body(mut b: Body, least: f32) {
+    let y = v3(0.0, 1.0, 0.0)
+    let fore = v3(1.0, 0.0, 0.0)
+    let sh: f32 = 4.9        // shoulder
+    let hip: f32 = 2.7
+    let w: f32 = 1.2
+    // the jumper, its hem and its collar
+    body_part(mut b, "pelvis", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.1, 11.4, 3.45 * w, 1.12, CL_KNIT, "pelvis"), gn(0.0, -0.5, 14.6, 3.7 * w, 1.1, CL_KNIT, "spine_01"), gn(0.0, 0.0, 17.8, 3.4 * w, 1.22, CL_KNIT, "spine_03"), gn(0.0, 0.1, 20.2, 2.5 * w, 1.35, CL_KNIT, "")])
+    clay_cut(mut b, "pelvis", 0.1 * GN_U, least, [gn(0.0, 0.0, -10.4, 20.0, 1.0, CL_KNIT, "")])
+    b.parts[b.parts.len() - 1].trims = true
+    gn_ring(mut b, "pelvis", v3(0.0, 0.1, 9.75), 3.75 * w, 3.35 * w, 0.55, 1.2, 0.02, 44, CL_TRIM, 0.08 * GN_U, least)
+    // legs
+    let leg = CL_SKIN
+    let fat: f32 = 1.3
+    body_pair(mut b, "pelvis", y, 0.3 * GN_U, NO_MAT, 0.0, least, [gn(hip, 0.1, 10.6, 1.95 * fat, 1.0, leg, "thigh"), gn(hip + 0.15, 0.0, 8.4, 1.75 * fat, 1.0, leg, ""), gn(hip + 0.25, 0.0, 6.6, 1.5 * fat, 1.0, leg, "calf"), gn(hip + 0.35, 0.2, 3.2, 1.3 * fat, 1.0, leg, "")])
+    // three broad toes with claws
+    body_pair(mut b, "foot", y, 0.5 * GN_U, NO_MAT, 0.0, least, [gn(hip + 0.35, 0.3, 2.0, 1.65, 1.0, CL_SKIN, "foot"), gn(hip + 0.5, -1.6, 1.3, 1.5, 1.3, CL_SKIN, "")])
+    for i in 0..3 {
+        let k = i.to_f32() - 1.0
+        body_pair(mut b, "foot", y, 0.4 * GN_U, NO_MAT, 0.0, least, [gn(hip + 0.5 + 0.9 * k, -2.2, 1.0, 0.85, 1.0, CL_SKIN, ""), gn(hip + 0.5 + 1.45 * k, -4.0 + 0.4 * k.abs(), 0.8, 0.75, 1.0, CL_SKIN, "")])
+        body_pair(mut b, "foot", y, 0.05 * GN_U, NO_MAT, 0.0, least, [gn(hip + 0.5 + 1.5 * k, -4.4 + 0.4 * k.abs(), 0.85, 0.45, 1.0, CL_TRIM, ""), gn(hip + 0.5 + 1.7 * k, -5.6 + 0.4 * k.abs(), 0.35, 0.16, 1.0, CL_TRIM, "")])
+    }
+    body_pair(mut b, "foot", y, 0.05 * GN_U, NO_MAT, 0.0, least, [gn(hip + 0.4, 0.6, 0.3, 0.32, 4.4 * fat, CL_SOLE, ""), gn(hip + 0.6, -2.8, 0.3, 0.32, 4.8 * fat, CL_SOLE, "")])
+    // arms, cuffs and hands
+    let hx = sh + 4.7
+    body_pair(mut b, "spine_03", y, 0.5 * GN_U, NO_MAT, 0.0, least, [gn(sh, 0.2, 20.0, 1.55 * fat, 1.0, CL_KNIT, "upperarm"), gn(sh + 1.3, 0.3, 18.2, 1.45 * fat, 1.0, CL_KNIT, ""), gn(sh + 2.6, 0.3, 16.4, 1.35 * fat, 1.0, CL_KNIT, "lowerarm"), gn(sh + 4.1, 0.1, 13.8, 1.3 * fat, 1.0, CL_KNIT, "")])
+    body_pair(mut b, "lowerarm", y, 0.05 * GN_U, NO_MAT, 0.0, least, [gn(sh + 4.0, 0.1, 14.0, 1.5 * fat, 1.0, CL_TRIM, ""), gn(sh + 4.3, 0.05, 13.5, 1.5 * fat, 1.0, CL_TRIM, "")])
+    body_pair(mut b, "hand", fore, 0.25 * GN_U, NO_MAT, 0.0, least, [gn(hx, 0.0, 12.6, 0.95, 1.1, CL_SKIN, "hand"), gn(hx + 0.6, -0.1, 11.2, 1.05, 1.4, CL_SKIN, "")])
+    for i in 0..3 {
+        let k = i.to_f32() - 1.0
+        body_pair(mut b, "hand", fore, 0.15 * GN_U, NO_MAT, 0.0, least, [gn(hx + 0.65, -0.1 + 0.95 * k, 11.0, 0.62, 1.0, CL_SKIN, ""), gn(hx + 1.1, -0.1 + 1.15 * k, 9.7, 0.6, 1.0, CL_SKIN, ""), gn(hx + 1.2, -0.1 + 1.2 * k, 8.7, 0.52, 1.0, CL_SKIN, "")])
+        body_pair(mut b, "hand", fore, 0.05 * GN_U, NO_MAT, 0.0, least, [gn(hx + 1.2, -0.1 + 1.2 * k, 8.5, 0.36, 1.0, CL_TRIM, ""), gn(hx + 1.15, -0.2 + 1.25 * k, 7.5, 0.15, 1.0, CL_TRIM, "")])
+    }
+    body_pair(mut b, "hand", fore, 0.25 * GN_U, NO_MAT, 0.0, least, [gn(hx + 0.2, -0.8, 12.0, 0.6, 1.0, CL_SKIN, ""), gn(hx + 0.3, -1.8, 11.2, 0.6, 1.0, CL_SKIN, ""), gn(hx + 0.4, -2.3, 10.3, 0.5, 1.0, CL_SKIN, "")])
+    gn_ring(mut b, "spine_03", v3(0.0, 0.15, 21.9), 2.5 * (w * 0.95), 2.3 * (w * 0.95), 0.72, 1.0, 0.03, 28, CL_TRIM, 0.05 * GN_U, least)
+    // the tail and its spikes go with the pelvis
+    let tail: [(f32, f32, f32); 6] = [(1.5, 11.0, 2.9), (4.8, 8.2, 2.5), (8.2, 5.0, 2.0), (12.0, 2.9, 1.5), (16.0, 1.9, 1.05), (19.8, 2.3, 0.4)]
+    let chain: Vec<Ball> = []
+    for q in tail { chain.push(gn(0.0, q.0, q.1, q.2, 1.0, CL_SKIN, "")) }
+    body_part(mut b, "pelvis", y, 0.2 * GN_U, NO_MAT, 0.0, least, chain)
+    for i in 1..5 {
+        let q = tail[i]
+        body_part(mut b, "pelvis", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(0.0, q.0 + 0.35 * q.2, q.1 + 0.85 * q.2, 0.3 * q.2 + 0.2, 0.7, CL_HAIR, ""), gn(0.0, q.0 + 1.0 * q.2, q.1 + 1.55 * q.2, 0.2, 1.0, CL_HAIR, "")])
+    }
+}
+
+priv fn clay_lizard_head(mut b: Body, least: f32) {
+    let y = v3(0.0, 1.0, 0.0)
+    body_part(mut b, "neck_01", y, 0.3 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.2, 20.9, 2.1, 1.0, CL_SKIN, "neck_01"), gn(0.0, 0.0, 23.6, 2.3, 1.0, CL_SKIN, "head")])
+    body_part(mut b, "head", y, 0.5 * GN_U, NO_MAT, 0.0, least, [gn(0.0, 0.2, 25.6, 2.9, 1.1, CL_SKIN, ""), gn(0.0, -0.9, 27.2, 3.0, 1.12, CL_SKIN, "")])
+    // snout above, jaw below, and the line of the mouth between them
+    body_part(mut b, "head", y, 0.8 * GN_U, NO_MAT, 0.0, least, [gn(0.0, -2.2, 26.7, 2.3, 1.15, CL_SKIN, ""), gn(0.0, -5.0, 26.1, 1.65, 1.3, CL_SKIN, ""), gn(0.0, -7.3, 25.8, 1.3, 1.35, CL_SKIN, "")])
+    body_part(mut b, "head", y, 0.3 * GN_U, NO_MAT, 0.0, least, [gn(0.0, -1.4, 24.5, 1.7, 1.45, CL_BELLY, ""), gn(0.0, -4.6, 24.3, 1.15, 1.6, CL_BELLY, ""), gn(0.0, -6.9, 24.5, 0.8, 1.9, CL_BELLY, "")])
+    clay_cut(mut b, "head", 0.1 * GN_U, least, [gn(-3.3, -1.3, 25.7, 0.16, 1.0, CL_SKIN, ""), gn(-2.75, -3.4, 25.0, 0.2, 1.0, CL_SKIN, ""), gn(-2.3, -5.6, 24.95, 0.22, 1.0, CL_SKIN, ""), gn(-1.6, -8.0, 25.05, 0.22, 1.0, CL_SKIN, ""), gn(0.0, -8.8, 25.05, 0.22, 1.0, CL_SKIN, ""), gn(1.6, -8.0, 25.05, 0.22, 1.0, CL_SKIN, ""), gn(2.3, -5.6, 24.95, 0.22, 1.0, CL_SKIN, ""), gn(2.75, -3.4, 25.0, 0.2, 1.0, CL_SKIN, ""), gn(3.3, -1.3, 25.7, 0.16, 1.0, CL_SKIN, "")])
+    for s in [1.0f32, -1.0] {
+        // a turret for the eye, and a heavy brow
+        body_part(mut b, "head", y, 0.5 * GN_U, NO_MAT, 0.0, least, [gn(2.1 * s, -2.1, 28.5, 1.4, 1.0, CL_SKIN, "")])
+        body_part(mut b, "head", y, 0.15 * GN_U, NO_MAT, 0.0, least, [gn(1.35 * s, -3.6, 28.95, 0.42, 1.0, CL_SKIN, ""), gn(2.3 * s, -3.75, 29.15, 0.55, 1.0, CL_SKIN, ""), gn(3.3 * s, -2.8, 28.75, 0.45, 1.0, CL_SKIN, "")])
+        clay_cut(mut b, "head", 0.1 * GN_U, least, [gn(0.75 * s, -8.35, 26.6, 0.34, 1.0, CL_SKIN, "")])
+        // a lid below the eye too
+        body_part(mut b, "head", y, 0.15 * GN_U, NO_MAT, 0.0, least, [gn(1.5 * s, -3.75, 27.75, 0.35, 1.0, CL_SKIN, ""), gn(2.5 * s, -3.7, 27.55, 0.4, 1.0, CL_SKIN, ""), gn(3.3 * s, -2.8, 27.9, 0.35, 1.0, CL_SKIN, "")])
+        // horns
+        body_part(mut b, "head", y, 0.15 * GN_U, NO_MAT, 0.0, least, [gn(1.9 * s, 0.6, 29.2, 0.85, 1.0, CL_TRIM, ""), gn(2.5 * s, 2.0, 30.4, 0.62, 1.0, CL_TRIM, ""), gn(2.8 * s, 3.5, 31.0, 0.25, 1.0, CL_TRIM, "")])
+    }
+    // the crest
+    for i in 0..5 {
+        let t = i.to_f32() / 4.0
+        body_part(mut b, "head", y, 0.1 * GN_U, NO_MAT, 0.0, least, [gn(0.0, -1.4 + 4.3 * t, 29.9 - 3.4 * t * t, 0.75, 0.6, CL_HAIR, ""), gn(0.0, -0.9 + 5.0 * t, 31.5 - 3.6 * t * t, 0.24, 0.8, CL_HAIR, "")])
+    }
+}
+
+/// How high the surface stands at a place `q` of the finished figure (units of `gn`, facing +y), in the same units.
+priv fn clay_bumps(q: Vec3, mat: u32, lizard: bool) -> f32 {
+    if mat == CL_KNIT {
+        // rows of stitches round the trunk, or round the arm the place belongs to
+        let (sh, top, fall, lean, round, high): (f32, f32, f32, f32, f32, f32) = if lizard { (4.9, 20.2, 3.8, 2.6, 30.0, 0.62) } else { (3.0, 22.2, 8.0, 2.6, 46.0, 0.4) }
+        let a = v_norm(v3(lean, 0.0, -fall))
+        let d = v3(q.x.abs() - sh, q.y, q.z - top)
+        let along = v_dot(d, a)
+        let off = v_dot(d, v3(-a.z, 0.0, a.x))
+        let arm = along > 0.4 && off > -1.25 && q.x.abs() > sh - 0.1
+        let u = if arm { q.y.atan2(off) / 6.2831853 * (if lizard { 14.0 } else { 15.0 }) } else { (q.x / 1.4).atan2(q.y) / 6.2831853 * round }
+        let s = (u - u.floor()) * 2.0 - 1.0
+        let leg = 2.0 * s.abs() - 1.0
+        let t = (if arm { along } else { q.z }) / high + 0.8 * s.abs()
+        t = (t - t.floor()) * 2.0 - 1.0
+        return (if lizard { 0.2 } else { 0.13 }) * ((1.0 - leg * leg) * (1.0 - t * t * t * t) - 0.5)
+    }
+    let big = noise3(v_scale(q, 0.8), 11)
+    let small = noise3(v_scale(q, 2.6), 12)
+    let out = (if lizard { 0.09 } else { 0.03 }) * big + (if lizard { 0.03 } else { 0.015 }) * small
+    if !lizard && mat == CL_SKIN && q.z > 24.5 {
+        // two seams from the brow over the skull down to the nape, sewn with single stitches
+        let d = (q.x.abs() - 1.25) / 0.055
+        if q.y < 1.0 && (q.y < -0.4 || q.z > 30.0) { let w = (q.z * 0.8 + q.y * 0.6) * 3.2; out += -0.06 * (-d * d).exp() + (if w - w.floor() < 0.45 { 0.075 * (-d * d * 0.5).exp() } else { 0.0 }) }
+    }
+    if lizard && mat == CL_SKIN {
+        // scales: the nearest of scattered points, higher in the middle
+        let p = v_scale(q, 1.15)
+        let near: f32 = 9.0
+        let next: f32 = 9.0
+        for i in -1i32..2 { for j in -1i32..2 { for k in -1i32..2 {
+            let c = v3(p.x.floor() + i.to_f32(), p.y.floor() + j.to_f32(), p.z.floor() + k.to_f32())
+            let id = ((c.x + 64.0) + 128.0 * (c.y + 64.0) + 16384.0 * (c.z + 64.0)).to_u64()
+            let d = v_len(v_sub(v_add(c, v3(rnd(id, 81), rnd(id, 82), rnd(id, 83))), p))
+            if d < near { next = near; near = d } else if d < next { next = d }
+        } } }
+        out = out + 0.16 * std.f32.min(1.0, (next - near) * 2.6) - 0.1
+    }
+    out
+}
+
+priv fn cl_rise(a: f32, b: f32, x: f32) -> f32 { let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+/// The faces: where a place `q` of the head goes (units of `gn`, facing +y) when a shape is all the way on.
+priv fn clay_shape(name: str, q: Vec3, lizard: bool) -> Vec3 {
+    let on = if lizard { cl_rise(22.6, 24.0, q.z) } else { cl_rise(24.4, 25.6, q.z) }
+    if on == 0.0 { return v3(0.0, 0.0, 0.0) }
+    if name == "HeadB" {
+        if lizard {
+            // broad and flat with a deep jaw, horns and crest high
+            let back = 1.0 - cl_rise(3.0, 8.0, q.y)
+            let low = 1.0 - cl_rise(23.5, 27.0, q.z)
+            return v_scale(v3(q.x * (0.16 + 0.2 * back + 0.22 * low), 0.0, 0.34 * std.f32.max(0.0, q.z - 29.0) * 2.0 - 0.9 * low * cl_rise(1.0, 5.0, q.y) - 0.35 * cl_rise(26.0, 29.0, q.z) * (1.0 - cl_rise(29.0, 30.0, q.z))), on)
+        }
+        // heavy jaw, low narrow crown
+        let low = 1.0 - cl_rise(26.2, 29.0, q.z)
+        return v_scale(v3(q.x * (0.42 * low - 0.06), 0.12 * low * std.f32.max(0.0, q.y), -0.14 * (q.z - 27.6)), on)
+    }
+    if lizard {
+        // the snout, longer and a little lower the farther out
+        let d = std.f32.max(0.0, q.y - 3.2)
+        let k = d * d / (d + 1.2)
+        return v3(0.0, 0.62 * k, -0.07 * k)
+    }
+    // the nose grows from its root between the eyes
+    let d = v_sub(q, v3(0.0, 1.95, 28.3))
+    let w = (1.0 - cl_rise(0.5, 1.0, q.x.abs())) * cl_rise(1.9, 2.35, q.y) * cl_rise(26.38, 26.62, q.z) * (1.0 - cl_rise(28.1, 28.7, q.z))
+    v3(0.5 * d.x * w, 0.85 * d.y * w, 0.35 * d.z * w)
+}
+
+priv struct Clay { a: Animal, morphs: Vec<Morph> }
+
+/// `surface`: grid cells to 0.72 m of a figure 1.24 m high.
+pub fn clay_make(lizard: bool, surface: u64) -> Clay needs { std.tasks.Tasks } {
+    let step = 0.72 / surface.to_f32()
+    let b = clay_bones(lizard)
+    if lizard { clay_lizard_body(mut b, 0.95 * step) } else { clay_human_body(mut b, 0.95 * step) }
+    let a = body_fuse(b, step).a
+    // the head is a piece of its own on a finer grid, its neck stuck in the collar
+    let fine = step * (if lizard { 0.75 } else { 0.5 })
+    let h = clay_bones(lizard)
+    if lizard { clay_lizard_head(mut h, 0.95 * fine) } else { clay_human_head(mut h, 0.95 * fine) }
+    let face = body_fuse(h, fine).a
+    let base = a.mesh.pos.len().to_u32()
+    for i in 0..face.mesh.pos.len() { a.mesh.pos.push(face.mesh.pos[i]); a.mesh.nrm.push(face.mesh.nrm[i]); a.mesh.uv.push((0.0, 0.0)); a.rig.held.push(face.rig.held[i]) }
+    for t in face.mesh.tris { a.mesh.tris.push(Tri { a: t.a + base, b: t.b + base, c: t.c + base, mat: t.mat }) }
+    let mats: Vec<u32> = Vec.filled(a.mesh.pos.len(), 0)
+    for t in a.mesh.tris { for i in [t.a, t.b, t.c] { mats[i.to_u64()] = t.mat } }
+    // face +Y, and say left and right as people's bones do
+    for i in 0..a.mesh.pos.len() {
+        let p = a.mesh.pos[i]
+        let n = a.mesh.nrm[i]
+        let out = v3(-n.y, n.x, n.z)
+        let at = v3(-p.y, p.x, p.z)
+        let q = v_scale(at, 1.0 / GN_U)
+        let h: f32 = if mats[i] == CL_SOLE { 0.0 } else { clay_bumps(q, mats[i], lizard) }
+        a.mesh.pos[i] = v_add(at, v_scale(out, h * GN_U))
+        // `u` is how dirty it is: in the hollows, in blotches, and near the ground
+        let blotch = 0.6 * noise3(v_scale(q, 0.45), 21) + 0.4 * noise3(v_scale(q, 1.5), 22)
+        let near: fn(Vec3, Vec3, f32) -> f32 = { p, c, w => let d = v_len(v_sub(p, c)) / w; (-d * d).exp() }
+        let m = v3(q.x.abs(), q.y, q.z)
+        let face = mats[i] == CL_SKIN && !lizard
+        let tired = if face { 0.34 * near(m, v3(0.85, 1.9, 27.85), 0.6) } else { 0.0 }
+        let red = if face { 0.55 * near(m, v3(1.35, 1.2, 27.1), 0.75) + 0.8 * near(m, v3(0.0, 2.9, 27.0), 0.55) + 0.5 * near(m, v3(0.0, 1.95, 26.1), 0.5) + 0.5 * near(m, v3(2.4, -0.4, 28.2), 0.6) } else { 0.0 }
+        a.mesh.uv[i] = (std.f32.clamp(0.08 + 0.4 * std.f32.max(0.0, blotch) - (if mats[i] == CL_KNIT { 2.2 } else { 2.0 }) * h + tired + 0.3 * (1.0 - cl_rise(0.0, 5.0, q.z)), 0.01, 0.99), std.f32.clamp(red, 0.03, 0.97))
+    }
+    for i in 0..a.rig.bones.len() {
+        let p = a.rig.bones[i].rest
+        a.rig.bones[i].rest = v3(-p.y, p.x, p.z)
+        a.rig.names[i] = a.rig.names[i].replace("_0", "_r").replace("_1", "_l").replace("_r1", "_01").replace("_r3", "_03")
+    }
+    let skin = a.mesh.pos.len()
+    // eyes of their own: a ball, and a smaller one pressed into it
+    let e = clay_eye(lizard)
+    let mids: Vec<Vec3> = []
+    for s in [-1.0f32, 1.0] {
+        let c = v3(e.0 * s, -e.1, e.2)
+        let gaze = v_norm(if lizard { v3(0.55 * s, 1.0, 0.1) } else { v3(0.06 * s, 1.0, -0.03) })
+        let was = a.mesh.pos.len()
+        add_ellipsoid(mut a.mesh, v_scale(c, GN_U), e.3 * GN_U, e.3 * GN_U, e.3 * GN_U, 20, 32, CL_WHITE, false, 1.0)
+        for q in [(0.62f32, 0.44f32, CL_IRIS), (0.88, 0.2, CL_PUPIL)] { add_ellipsoid(mut a.mesh, v_scale(v_add(c, v_scale(gaze, e.3 * q.0)), GN_U), e.3 * q.1 * GN_U, e.3 * q.1 * GN_U, e.3 * q.1 * GN_U, 16, 28, q.2, false, 1.0) }
+        for i in was..a.mesh.pos.len() { a.mesh.uv[i] = (0.05, 0.5); mids.push(c) }
+    }
+    while a.rig.held.len() < a.mesh.pos.len() { a.rig.held.push(held_by(BONE_HEAD, 1.0, 0, 0.0)) }
+    recompute_normals(mut a.mesh)
+    let morphs: Vec<Morph> = []
+    for name in ["HeadB", "Nose"] {
+        let m = Morph { name: name.clone(), at: [], by: [] }
+        for i in 0..a.mesh.pos.len() {
+            // an eye stays round and goes where its middle goes
+            let q = if i < skin { v_scale(a.mesh.pos[i], 1.0 / GN_U) } else { mids[i - skin] }
+            let d = clay_shape(name, q, lizard)
+            if name == "HeadB" && i < skin {
+                // and its lids with it, or the white would show above them
+                let c = v3(if q.x < 0.0 { -e.0 } else { e.0 }, -e.1, e.2)
+                d = v_mix(clay_shape(name, c, lizard), d, cl_rise(1.4 * e.3, 2.5 * e.3, v_len(v_sub(q, c))))
+            }
+            if v_len(d) > 1e-5 { m.at.push(i.to_u32()); m.by.push(v_scale(d, GN_U)) }
+        }
+        morphs.push(m)
+    }
+    Clay { a, morphs }
+}
+
+/// The mesh with its shapes that far on.
+priv fn clay_worn(c: Clay, head: f32, nose: f32) -> Mesh {
+    let m = c.a.mesh.clone()
+    for k in 0..2 { let w = if k == 0 { head } else { nose }; for j in 0..c.morphs[k].at.len() { let i = c.morphs[k].at[j].to_u64(); m.pos[i] = v_add(m.pos[i], v_scale(c.morphs[k].by[j], w)) } }
+    recompute_normals(mut m)
+    m
+}
+
+/// From clean to filthy.
+priv fn clay_dirt(c: (str, f32, f32, f32, f32)) -> Image {
+    let img = make_image(64, 16, 0, 0, 0)
+    let skin = c.0 == "clay_skin"
+    for y in 0..16 { for x in 0..64 {
+        let f = 0.85 * x.to_f32() / 63.0
+        // flushed towards the top, v = 1
+        let r = if skin { 0.6 * (15 - y).to_f32() / 15.0 } else { 0.0 }
+        let q = (y * 64 + x) * 3
+        img.data[q] = ((c.1 * (1.0 - r) + 196.0 * r) * (1.0 - f) + 46.0 * f).to_u8()
+        img.data[q + 1] = ((c.2 * (1.0 - r) + 96.0 * r) * (1.0 - f) + 36.0 * f).to_u8()
+        img.data[q + 2] = ((c.3 * (1.0 - r) + 84.0 * r) * (1.0 - f) + 26.0 * f).to_u8()
+    } }
+    img
+}
+
+priv fn clay_studio(c: Clay, lizard: bool, head: f32, nose: f32) -> Studio needs { std.tasks.Tasks } {
+    let m = clay_worn(c, head, nose)
+    let s = Studio { rim: 0.0, surf: Surf { verts: [], tris: [] }, maps: [], iris: paint_iris(v3(74.0, 46.0, 28.0), 1), sclera: make_image(4, 4, 200, 190, 180), eyes: [], hair: no_hair(),
+        lashes: no_hair(), lin: srgb_table(), paper: v3(0.72, 0.62, 0.5), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
+    for q in clay_colours(lizard) { s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: clay_dirt(q), normal: make_image(64, 16, 128, 128, 255) }) }
+    let flat = v3(0.0, 0.0, 0.0)
+    for i in 0..m.pos.len() { s.surf.verts.push(SurfVert { p: v_scale(m.pos[i], 100.0), n: m.nrm[i], t: flat, b: flat, u: m.uv[i].0, v: 1.0 - m.uv[i].1 }) }
+    for t in m.tris { s.surf.tris.push(SurfTri { a: t.a, b: t.b, c: t.c, kind: if t.mat == CL_PUPIL || t.mat == CL_WHITE || t.mat == CL_IRIS || t.mat == CL_BOOTS || t.mat == CL_BELT { SURF_LEATHER } else if t.mat == CL_BRASS { SURF_METAL } else { SURF_CLOTH }, tex: t.mat }) }
+    s.ways = .Some(light_ways(s))
+    s
+}
+
+pub fn clay_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: clay DIR [--who human|lizard] [--surface 64..240] [--head 0..1] [--nose -1..1] [--look 0|100..4000] [--height 0.3..5]" } }
+    let (who, surface, head, nose, look, tall) = ("human", 160u64, 0.0f32, 0.0f32, 800u64, 0.0f32)
+    let i: u64 = 2
+    while i < args.len() {
+        let v = args[i + 1]
+        let k = args[i]
+        i += 2
+        if k == "--who" { who = v.clone() }
+        else if k == "--surface" { surface = parse_u64_or(v, 0) }
+        else if k == "--head" { head = parse_f32_or(v, -1.0) }
+        else if k == "--nose" { nose = parse_f32_or(v, -9.0) }
+        else if k == "--look" { look = parse_u64_or(v, 1) }
+        else if k == "--height" { tall = parse_f32_or(v, -1.0) }
+        else { fail Err { msg: "unknown clay option $k" } }
+    }
+    let lizard = who == "lizard"
+    if tall == 0.0 { tall = if lizard { 2.6 } else { 1.75 } }
+    if !lizard && who != "human" || surface < 64 || surface > 240 || !(head >= 0.0 && head <= 1.0) || !(nose >= -1.0 && nose <= 1.0) || (look != 0 && look < 100) || look > 4000 || !(tall >= 0.3 && tall <= 5.0) { fail Err { msg: "clay: --who human|lizard, --surface 64..240, --head 0..1, --nose -1..1, --look 100..4000 or 0 for no pictures, --height 0.3..5" } }
+    let c = clay_make(lizard, surface)
+    let dir = args[1]
+    if look > 0 {
+        let st = clay_studio(c, lizard, head, nose)
+        for v in (if lizard { [("front", -25.0f32, 3.0f32, 64.0f32, 150.0f32), ("face", -28.0, 3.0, 106.0, 52.0), ("side", -90.0, 2.0, 106.0, 62.0)] } else { [("front", 0.0f32, 1.0f32, 62.0f32, 138.0f32), ("face", 0.0, 1.0, 111.0, 34.0), ("side", -75.0, 1.0, 111.0, 34.0)] }) {
+            let img = make_image(look, look, 0, 0, 0)
+            let px = look.to_f32() / v.4
+            shoot(mut img, st, Shot { yaw: v.1, pitch: v.2, x0: 0.0, x1: look.to_f32(), at_x: look.to_f32() * 0.5, at_y: look.to_f32() * 0.5, focus: v3(0.0, 0.0, v.3), px_cm: px, cut_y: 0.0, cut_l: 0.0, cut_r: 0.0, drape: false, hair_l: 0.0, hair_r: 0.0, fade_y: 0.0, fill: 0.42, floor_y: look.to_f32() * 0.5 + v.3 * px }, 1.0, 2, 40, 78.0, v3(0.0, 0.0, 62.0), 0)
+            write_png("$dir/clay_${who}_${v.0}.png", img)?
+        }
+    }
+    let clips: Vec<Clip> = [gnome_clip(c.a, "idle", "Idle", 3.0), gnome_clip(c.a, "walk", "Walk", if lizard { 1.3 } else { 1.0 })]
+    let s = tall / mesh_bounds(c.a.mesh).1.z
+    for j in 0..c.a.mesh.pos.len() { c.a.mesh.pos[j] = v_scale(c.a.mesh.pos[j], s) }
+    for j in 0..c.a.rig.bones.len() { c.a.rig.bones[j].rest = v_scale(c.a.rig.bones[j].rest, s) }
+    for k in 0..clips.len() { for j in 0..clips[k].root.len() { clips[k].root[j] = v_scale(clips[k].root[j], s) } }
+    for k in 0..c.morphs.len() { for j in 0..c.morphs[k].by.len() { c.morphs[k].by[j] = v_scale(c.morphs[k].by[j], s) } }
+    let mats: Vec<GltfMaterial> = []
+    for q in clay_colours(lizard) {
+        let file = "${q.0}_$who.png"
+        write_png("$dir/$file", clay_dirt(q))?
+        mats.push(GltfMaterial { name: "${q.0}_$who", r: 1.0, g: 1.0, b: 1.0, rough: q.4, color: file, normal: "", metal: false, cut: false })
+    }
+    write_gltf_with("$dir/clay_$who.gltf", "clay_$who.bin", "$dir/clay_$who.bin", "clay_$who", mats, c.a.mesh, c.a.rig, [], c.morphs, clips)?
+    std.sys.Stdio.write_out("$dir/clay_$who.gltf: ${c.a.mesh.pos.len()} points, ${c.a.mesh.tris.len()} triangles, shapes HeadB (${c.morphs[0].at.len()} points) and Nose (${c.morphs[1].at.len()})\n")?
+}
+
+test "a doll's face shapes move its head and leave everything below the collar alone" {
+    for lizard in [false, true] {
+        let c = provide { std.tasks.PoolTasks } { clay_make(lizard, 64) }
+        assert c.morphs.len() == 2
+        for m in c.morphs {
+            assert m.at.len() > 100
+            for i in 0..m.at.len() {
+                assert c.a.mesh.pos[m.at[i].to_u64()].z > 22.5 * GN_U
+                assert i == 0 || m.at[i] > m.at[i - 1]
+            }
+        }
+    }
+}
