@@ -76,6 +76,8 @@ Found a new fault while working on a character? Add a row: what you see, the cau
 | Pictures show the same moment again and again, and the face seems dead | The editor's clock hardly runs between two screenshots | Judge motion with `-game -UseFixedTimeStep -FPS=30`, a picture a frame | |
 | Creases between cheeks and nose look grey, white hair near skin is too dark | A fixed fill light knows nothing of what stands beside a place | Let points throw light on each other once for the whole figure: `ways: .Some(light_ways(s))` | `bounce.blood` |
 | Gold looks like silver or brass | Its mirror image of the lamps was white | Metal tints what it mirrors | `pure` in `studio.blood` and `trace.blood` |
+| A log line says a material is "missing usage flag MorphTargets"; fine in the editor, grey in a packaged game once a face shape moves | The glTF materials are instances of a material of Unreal's own, which does not allow face shapes | Allow it on each instance: `set_material_usage_override` | `piece` in `ue_bridge/bring.py` |
+| Pale nicks on the nose and brows of a figure with maps of its own | What lies behind the nose had the same place in the picture as the nose | A triangle that would lie over its own patch starts a new one | `unroll.blood` |
 
 ## Tried and dropped
 

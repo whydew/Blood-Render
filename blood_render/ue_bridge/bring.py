@@ -94,6 +94,14 @@ def piece(p, home, folder):
                 pictures = {GLTF[str(t.parameter_info.name)]: t.parameter_value for t in getattr(old, "texture_parameter_values", []) if str(t.parameter_info.name) in GLTF and t.parameter_value}
                 mesh.set_material(i, stuff(home, s, pictures))
         L.LIB.save_loaded_asset(mesh)
+    if isinstance(mesh, unreal.SkeletalMesh) and mesh.get_all_morph_target_names():
+        # a material that does not say so turns grey in a packaged game as soon as a face shape moves
+        M, moves = unreal.MaterialEditingLibrary, unreal.MaterialUsage.MATUSAGE_MORPH_TARGETS
+        for m in {slot.material_interface for slot in mesh.materials if isinstance(slot.material_interface, unreal.MaterialInstanceConstant)}:
+            M.set_material_usage_override(m, moves)
+            L.LIB.save_loaded_asset(m)
+            if not M.has_material_usage(m, moves):
+                raise RuntimeError(f"{m.get_name()} would turn grey when a face shape moves")
     return mesh, None
 
 

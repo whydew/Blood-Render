@@ -499,6 +499,8 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `skills/place/engine/gems.blood` | Cut gemstones and metal settings |
 | `skills/place/engine/even.blood` | Sampling for the Place path tracer |
 | `gnome.blood` | `gnome`: a clothed, bearded figure from chains of balls, rigged, with clips and studio pictures |
+| `clay.blood` | `clay`: a cloth doll or a lizard in knitted clothes, about 60,000 triangles with two sets of ordinary maps (body and clothes: colour, normal, roughness and metal), and the face shapes `HeadB` and `Nose` for a game to slide (`Nose` is clean from -0.6 to 1) |
+| `unroll.blood` | Lays any mesh out flat in a picture, for maps of its own |
 | `fauna.blood` | Six animal presets, articulated legs, coats, cards and clips |
 | `body.blood`, `organic.blood` | Joint-linked shapes and smooth animal surfaces for `fauna --surface` |
 | `heat.blood` | Diffuse skin weights from visible bones and anchor soles |
