@@ -39,7 +39,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  mcp                (MCP server on standard input and output, for AI clients)\n")?
     std.sys.Stdio.write_out("  validate <file.json> [--json] | validate file.gltf | validate --samples Models\n")?
     std.sys.Stdio.write_out("  gnome DIR [--surface 48..200] [--pose wave|rest|walk] [--look 0|100..4000] [--looks 32] [--quick 0|1] [--lights 80] [--trace PATHS] [--height 0.05..3] [--posed 0|1] [--place 0|1]\n")?
-    std.sys.Stdio.write_out("  clay DIR [--who human|lizard] [--surface 64..240] [--head 0..1] [--nose -1..1] [--look 0|100..4000] [--height 0.3..5]\n")?
+    std.sys.Stdio.write_out("  clay DIR [--who human|lizard] [--surface 64..240] [--triangles 0|5000..] [--head 0..1] [--nose -1..1] [--look 0|100..4000] [--height 0.3..5]\n")?
     std.sys.Stdio.write_out("  fauna fox|deer|bird|fish|lizard|beetle DIR [--surface 24..128] [--grade -0.05..0.05] [--motion-frame ClipName=N] [--walk-frame 0..31] [--walk-fit frame=pose.obj ...] [--scale N] [--coat N] [--coat-map RGB.png] [--coat-style strands|cards|shells] [--coat-hair in.hair] [--hair-out 1] [--place 0|1] [--tail N] [--legs N] [--spine N] [--muzzle N]\n")?
     std.sys.Stdio.write_out("  motion file.gltf Clip seconds out.obj [--scale N] | motion --fox-test Fox.gltf DIR\n  flip reference.png test.png heatmap.png\n")?
     std.sys.Stdio.write_out("  ${blood_render.MESH_USE}\n")?

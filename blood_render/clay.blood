@@ -2,7 +2,8 @@ namespace blood_render
 
 // Cloth and clay dolls in knitted clothes: a human and a lizard, each one surface from chains of balls like the gnome, whose
 // measures and bones they share (centimetres of a figure about 31 high: x to the left, y behind, z up). The dents of the
-// fingers, the scales and the stitches are in the surface itself. Their faces change by moving the points of the finished
+// fingers and the scales are in the surface itself; knitting, weave and dirt are in two plain sets of pictures, one for the
+// body and one for the clothes: colour, normal, and roughness with metal. Faces change by moving the points of the finished
 // mesh, never by fusing anew, so that a game can slide them: `HeadB` is the second head, `Nose` goes from -1 to 1.
 
 const CL_SKIN: u32 = 0
@@ -199,23 +200,248 @@ priv fn clay_lizard_head(mut b: Body, least: f32) {
     }
 }
 
+/// A knitted garment is one picture, the upper half of the clothes: the trunk unrolled on its left, one sleeve for both arms on its right. This says how
+/// they are cut and knitted: the shoulder, how the arm falls, stitches round trunk and sleeve, the height of a row, the
+/// lowest and highest place of the trunk, half its width and depth, half the width of a sleeve, and how thick the yarn is.
+@derive(Copy)
+priv struct Knit { sh: f32, top: f32, fall: f32, round: f32, sleeve: f32, row: f32, lo: f32, hi: f32, wide: f32, deep: f32, arm: f32, thick: f32 }
+
+priv fn clay_knit(lizard: bool) -> Knit {
+    if lizard { Knit { sh: 4.9, top: 20.2, fall: 3.8, round: 30.0, sleeve: 14.0, row: 0.62, lo: 9.0, hi: 24.0, wide: 4.7, deep: 4.2, arm: 1.8, thick: 0.24 } }
+    else { Knit { sh: 3.0, top: 22.2, fall: 8.0, round: 46.0, sleeve: 15.0, row: 0.4, lo: 10.5, hi: 24.8, wide: 3.1, deep: 2.2, arm: 1.0, thick: 0.16 } }
+}
+
+const KNIT_LONG: f32 = 11.0         // the picture of a sleeve, from one above the shoulder
+
+/// Along the arm, and away from it in the plane of both arms.
+priv fn knit_arm(k: Knit, q: Vec3) -> (f32, f32) {
+    let a = v_norm(v3(2.6, 0.0, -k.fall))
+    let d = v3(q.x.abs() - k.sh, q.y, q.z - k.top)
+    (v_dot(d, a), v_dot(d, v3(-a.z, 0.0, a.x)))
+}
+
+/// Where a place is on the trunk or the sleeve: once round is 1, and so is from the lowest row to the highest.
+priv fn knit_at(k: Knit, q: Vec3, arm: bool) -> (f32, f32) {
+    if arm { let (along, off) = knit_arm(k, q); return (q.y.atan2(off) / 6.2831853 + 0.5, (along + 1.0) / KNIT_LONG) }
+    ((q.x / 1.4).atan2(q.y) / 6.2831853 + 0.5, (q.z - k.lo) / (k.hi - k.lo))
+}
+
+/// The same in the picture, with room round both.
+priv fn knit_uv(at: (f32, f32), arm: bool) -> (f32, f32) { (if arm { 0.8 + 0.15 * at.0 } else { 0.05 + 0.65 * at.0 }, 0.51 + 0.48 * at.1) }
+
+/// How high the yarn stands `u` stitches round and `v` rows up, 0 to 1: two slanting legs a stitch, twisted from plies.
+priv fn knit_high(u: f32, v: f32) -> f32 {
+    let s = (u - u.floor()) * 2.0 - 1.0
+    let leg = 2.0 * s.abs() - 1.0
+    let w = v + 0.8 * s.abs()
+    let t = (w - w.floor()) * 2.0 - 1.0
+    let ply = (6.2831853 * (1.5 * t + 1.1 * leg)).sin()
+    (1.0 - leg * leg).sqrt() * (1.0 - t * t * t * t) * (0.93 + 0.07 * ply)
+}
+
+/// What a texel shows: how dirty it is, how much it is flushed, how light its yarn is, and its normal in the picture.
+@derive(Copy)
+priv struct Fleck { dirt: f32, red: f32, light: f32, n: Vec3 }
+
+/// The knitting at a place in the picture of the clothes.
+priv fn knit_texel(k: Knit, px: f32, py: f32) -> Fleck {
+    let arm = px > 0.75
+    let u = if arm { (px - 0.8) / 0.15 } else { (px - 0.05) / 0.65 }
+    let v = (py - 0.51) / 0.48
+    let n = if arm { k.sleeve } else { k.round }
+    let long = if arm { KNIT_LONG } else { k.hi - k.lo }
+    let a = (u - 0.5) * 6.2831853
+    let q = if arm { v3(20.0 + k.arm * a.cos(), k.arm * a.sin(), v * long) } else { v3(k.wide * a.sin(), k.deep * a.cos(), k.lo + v * long) }
+    // no two rows lie quite the same
+    let su = u * n + 0.1 * noise3(v_scale(q, 1.1), 31)
+    let sv = v * long / k.row + 0.14 * noise3(v_scale(q, 1.1), 32)
+    let h = knit_high(su, sv)
+    let e: f32 = 0.03
+    let broad = 6.2831853 * (if arm { k.arm } else { ((k.wide * k.wide + k.deep * k.deep) * 0.5).sqrt() }) / n
+    let blotch = 0.6 * noise3(v_scale(q, 0.45), 21) + 0.4 * noise3(v_scale(q, 1.5), 22)
+    Fleck { dirt: std.f32.min(1.0, 0.02 + 0.4 * std.f32.max(0.0, blotch) + 0.38 * (1.0 - h) * (1.0 - h)), red: 0.0, light: 1.0,
+        n: v_norm(v3(-k.thick * (knit_high(su + e, sv) - knit_high(su - e, sv)) / (2.0 * e * broad), -k.thick * (knit_high(su, sv + e) - knit_high(su, sv - e)) / (2.0 * e * k.row), 1.0)) }
+}
+
+/// Threads to a unit in the cloth of a part; 0 for what is not woven.
+priv fn woven(mat: u32, lizard: bool) -> f32 {
+    if mat == CL_SKIN || mat == CL_BELLY { if lizard { 12.0 } else { 22.0 } } else if mat == CL_TRIM || mat == CL_HAIR || mat == CL_TROUSERS { if lizard { 9.0 } else { 15.0 } } else { 0.0 }
+}
+
+/// How high the cloth stands at `p` where it faces `n`: threads over and under each other, woven through space, so that
+/// they go on over the edge of a patch.
+priv fn weave_high(p: Vec3, n: Vec3, threads: f32) -> f32 {
+    let sum: f32 = 0.0
+    let all: f32 = 0.0
+    for c in [(n.x, p.y, p.z), (n.y, p.x, p.z), (n.z, p.x, p.y)] {
+        let w = c.0 * c.0 * c.0 * c.0
+        let (u, v) = (c.1 * threads, c.2 * threads)
+        let (a, b) = ((u * 3.14159265).sin().abs(), (v * 3.14159265).sin().abs())
+        let half = (u.floor() + v.floor()) * 0.5
+        sum += w * (if half - half.floor() < 0.25 { a * (0.6 + 0.4 * b) } else { b * (0.6 + 0.4 * a) })
+        all += w
+    }
+    sum / std.f32.max(1e-6, all)
+}
+
+/// The doll's skin and what grows on it are one material, what it wears is the other.
+priv fn clay_sheet(mat: u32) -> u32 { if mat == CL_KNIT || mat == CL_TRIM || mat == CL_TROUSERS || mat == CL_BOOTS || mat == CL_SOLE || mat == CL_BELT || mat == CL_BRASS { 1 } else { 0 } }
+
+const CLAY_SHEETS: [str; 2] = ["body", "clothes"]
+
+priv fn clay_side(sheet: u32, lizard: bool) -> u64 { if sheet == 0 && lizard { 4096 } else { 2048 } }
+
+/// One sheet as the three pictures of a plain PBR material: colour, normal, and roughness in green with metal in blue.
+/// Every texel near a triangle is worked out on the triangle itself.
+priv fn clay_pictures(c: Clay, lizard: bool, sheet: u32) -> [Image; 3] needs { std.tasks.Tasks } {
+    let side = clay_side(sheet, lizard)
+    let m = c.a.mesh
+    let own: Vec<u32> = Vec.filled(side * side, NOWHERE)
+    let big = side.to_f32()
+    for i in 0..m.tris.len() {
+        let mat = m.tris[i].mat
+        if clay_sheet(mat) != sheet || mat == CL_KNIT { continue }
+        let q = c.laid[i]
+        let (x0, x1) = (std.f32.min(q[0].0, std.f32.min(q[1].0, q[2].0)) * big, std.f32.max(q[0].0, std.f32.max(q[1].0, q[2].0)) * big)
+        let (y0, y1) = (std.f32.min(q[0].1, std.f32.min(q[1].1, q[2].1)) * big, std.f32.max(q[0].1, std.f32.max(q[1].1, q[2].1)) * big)
+        for y in std.f32.max(0.0, y0 - 1.0).to_u64()..std.num.min(side, (y1 + 2.0).to_u64()) { for x in std.f32.max(0.0, x0 - 1.0).to_u64()..std.num.min(side, (x1 + 2.0).to_u64()) {
+            let b = clay_inside(q, (x.to_f32() + 0.5) / big, (y.to_f32() + 0.5) / big)
+            if b[0] >= 0.0 && b[1] >= 0.0 && b[2] >= 0.0 { own[y * side + x] = i.to_u32() }
+        } }
+    }
+    // the colour goes on past the edge of a patch, or the seams would show in small copies of the picture
+    for _ in 0..5 {
+        let old = own.clone()
+        for y in 1..side - 1 { for x in 1..side - 1 {
+            let at = y * side + x
+            if old[at] != NOWHERE { continue }
+            for o in [at - 1, at + 1, at - side, at + side] { if old[o] != NOWHERE { own[at] = old[o]; break } }
+        } }
+    }
+    let knit = clay_knit(lizard)
+    let paint = clay_colours(lizard)
+    let rows: Vec<u64> = []
+    for y in 0..side { rows.push(y) }
+    let done = std.tasks.par_map_dynamic(rows, 16, { y =>
+        let line: Vec<u8> = Vec.with_capacity(side * 9)
+        for x in 0..side {
+            let (px, py) = ((x.to_f32() + 0.5) / big, (y.to_f32() + 0.5) / big)
+            let i = own[y * side + x]
+            let mat = if sheet == 0 { CL_SKIN } else { CL_KNIT }
+            let t = Fleck { dirt: 0.0, red: 0.0, light: 1.0, n: v3(0.0, 0.0, 1.0) }
+            if i != NOWHERE { mat = m.tris[i.to_u64()].mat; t = clay_texel(c, i.to_u64(), px, py, lizard) } else if sheet == 1 && py > 0.5 { t = knit_texel(knit, px, py) }
+            let q = paint[mat.to_u64()]
+            let f = 0.85 * std.f32.clamp(t.dirt, 0.0, 1.0)
+            let g = t.light * (if mat == CL_WHITE || mat == CL_IRIS || mat == CL_PUPIL { 1.0 } else { 0.96 + 0.08 * rnd(x + y * side, 33) })
+            let red: [f32; 3] = [196.0, 96.0, 84.0]
+            let dirt: [f32; 3] = [46.0, 36.0, 26.0]
+            let bare: [f32; 3] = [q.1, q.2, q.3]
+            for k in 0..3 { line.push(std.f32.clamp(((bare[k] * (1.0 - t.red) + red[k] * t.red) * (1.0 - f) + dirt[k] * f) * g + 0.5, 0.0, 255.0).to_u8()) }
+            for v in [t.n.x, t.n.y, t.n.z] { line.push((127.5 * v + 128.0).to_u8()) }
+            for v in [1.0f32, q.4, if mat == CL_BRASS { 1.0 } else { 0.0 }] { line.push((255.0 * v).to_u8()) }
+        }
+        line
+    })
+    let out: [Image; 3] = [make_image(side, side, 0, 0, 0), make_image(side, side, 0, 0, 0), make_image(side, side, 0, 0, 0)]
+    for y in 0..side { for x in 0..side { for k in 0..3 { for j in 0..3 { out[k].data[((side - 1 - y) * side + x) * 3 + j] = done[y][x * 9 + k * 3 + j] } } } }
+    out
+}
+
+/// How much of each corner a place in the picture has; below 0 outside.
+priv fn clay_inside(q: [(f32, f32); 3], x: f32, y: f32) -> [f32; 3] {
+    let all = (q[1].0 - q[0].0) * (q[2].1 - q[0].1) - (q[2].0 - q[0].0) * (q[1].1 - q[0].1)
+    if all.abs() < 1e-14 { return [-1.0, -1.0, -1.0] }
+    let b = ((x - q[0].0) * (q[2].1 - q[0].1) - (q[2].0 - q[0].0) * (y - q[0].1)) / all
+    let c = ((q[1].0 - q[0].0) * (y - q[0].1) - (x - q[0].0) * (q[1].1 - q[0].1)) / all
+    [1.0 - b - c, b, c]
+}
+
+/// The doll at a place in the picture that belongs to triangle `i`.
+priv fn clay_texel(c: Clay, i: u64, px: f32, py: f32, lizard: bool) -> Fleck {
+    let m = c.a.mesh
+    let t = m.tris[i]
+    let b = clay_inside(c.laid[i], px, py)
+    let (w0, w1, w2) = (std.f32.max(0.0, b[0]), std.f32.max(0.0, b[1]), std.f32.max(0.0, b[2]))
+    let all = std.f32.max(1e-6, w0 + w1 + w2)
+    let of = [(t.a.to_u64(), w0 / all), (t.b.to_u64(), w1 / all), (t.c.to_u64(), w2 / all)]
+    let (p, n) = (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
+    let (dirt, red) = (0.0f32, 0.0f32)
+    for o in of { p = v_add(p, v_scale(m.pos[o.0], o.1 / GN_U)); n = v_add(n, v_scale(m.nrm[o.0], o.1)); dirt += m.uv[o.0].0 * o.1; red += m.uv[o.0].1 * o.1 }
+    n = v_norm(n)
+    let threads = woven(t.mat, lizard)
+    let hide = t.mat == CL_BOOTS || t.mat == CL_BELT || t.mat == CL_SOLE
+    if threads == 0.0 && !hide { return Fleck { dirt, red: 0.0, light: 1.0, n: v3(0.0, 0.0, 1.0) } }
+    // right in the picture, along the surface
+    let q = c.laid[i]
+    let (b1, c1) = (q[1].1 - q[0].1, q[2].1 - q[0].1)
+    let du = v_sub(v_scale(v_sub(m.pos[of[1].0], m.pos[of[0].0]), c1), v_scale(v_sub(m.pos[of[2].0], m.pos[of[0].0]), b1))
+    let along = v_norm(v_sub(du, v_scale(n, v_dot(du, n))))
+    let up = v_cross(n, along)
+    let high: fn(Vec3, Vec3, f32) -> f32 = { p, n, threads => if threads > 0.0 { weave_high(p, n, threads) * 0.2 / threads } else { 0.012 * noise3(v_scale(p, 7.0), 41) + 0.006 * noise3(v_scale(p, 17.0), 42) } }
+    let e = if threads > 0.0 { 0.12 / threads } else { 0.02 }
+    let x = (high(v_add(p, v_scale(along, e)), n, threads) - high(v_sub(p, v_scale(along, e)), n, threads)) / (2.0 * e)
+    let y = (high(v_add(p, v_scale(up, e)), n, threads) - high(v_sub(p, v_scale(up, e)), n, threads)) / (2.0 * e)
+    Fleck { dirt, red: if t.mat == CL_SKIN { 0.6 * red } else { 0.0 }, light: if threads > 0.0 { 0.8 + 0.28 * weave_high(p, n, threads) } else { 1.0 }, n: v_norm(v3(-x, -y, 1.0)) }
+}
+
+/// Where the corners of all triangles lie in their sheets.
+priv fn clay_laid(m: Mesh, lizard: bool) -> Vec<[(f32, f32); 3]> {
+    let k = clay_knit(lizard)
+    let out: Vec<[(f32, f32); 3]> = Vec.filled(m.tris.len(), [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
+    for sheet in 0u32..2 {
+        let tris: Vec<(u32, u32, u32)> = []
+        let from: Vec<u64> = []
+        for i in 0..m.tris.len() { let t = m.tris[i]; if clay_sheet(t.mat) == sheet && t.mat != CL_KNIT { tris.push((t.a, t.b, t.c)); from.push(i) } }
+        let put = unrolled(m.pos, tris, 1.0, if sheet == 0 { 1.0 } else { 0.5 }, 8.0 / clay_side(sheet, lizard).to_f32())
+        for i in 0..from.len() { out[from[i]] = put[i] }
+    }
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        if t.mat != CL_KNIT { continue }
+        let c = [v_scale(m.pos[t.a.to_u64()], 1.0 / GN_U), v_scale(m.pos[t.b.to_u64()], 1.0 / GN_U), v_scale(m.pos[t.c.to_u64()], 1.0 / GN_U)]
+        let arms: u64 = 0
+        for q in c { let (along, off) = knit_arm(k, q); if along > 0.4 && off > -1.25 * k.arm && q.x.abs() > k.sh - 0.1 { arms += 1 } }
+        let arm = arms >= 2
+        let at = [knit_at(k, c[0], arm), knit_at(k, c[1], arm), knit_at(k, c[2], arm)]
+        let most = std.f32.max(at[0].0, std.f32.max(at[1].0, at[2].0))
+        for j in 0..3 { if most - at[j].0 > 0.5 { at[j].0 += 1.0 } }
+        // a triangle over the place where the picture starts again hangs over the end that has more of it;
+        // one round the very middle has no place of its own, and is held inside
+        let over = at[0].0 + at[1].0 + at[2].0 > 3.0
+        for j in 0..3 { out[i][j] = knit_uv((std.f32.clamp(if over { at[j].0 - 1.0 } else { at[j].0 }, -0.06, 1.06), at[j].1), arm) }
+    }
+    out
+}
+
+/// The mesh with the places in the picture on its points: a point on a seam becomes one for each side. -> and for each
+/// new point the one it was.
+priv fn clay_split(m: Mesh, laid: [[(f32, f32); 3]]) -> (Mesh, Vec<u32>) {
+    let out = empty_mesh()
+    let from: Vec<u32> = []
+    let seen: Map<(u32, u32, u32), u32> = Map.new<(u32, u32, u32), u32>()
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let c = [t.a, t.b, t.c]
+        for j in 0..3 {
+            let uv = laid[i][j]
+            let key = (c[j], uv.0.to_bits(), uv.1.to_bits())
+            let hit = seen.lookup(key)
+            if hit is .Some(n) { c[j] = n; continue }
+            let n = out.pos.len().to_u32()
+            out.pos.push(m.pos[c[j].to_u64()])
+            out.nrm.push(m.nrm[c[j].to_u64()])
+            out.uv.push(uv)
+            from.push(c[j])
+            seen.insert(key, n)
+            c[j] = n
+        }
+        out.tris.push(Tri { a: c[0], b: c[1], c: c[2], mat: t.mat })
+    }
+    (out, from)
+}
+
 /// How high the surface stands at a place `q` of the finished figure (units of `gn`, facing +y), in the same units.
 priv fn clay_bumps(q: Vec3, mat: u32, lizard: bool) -> f32 {
-    if mat == CL_KNIT {
-        // rows of stitches round the trunk, or round the arm the place belongs to
-        let (sh, top, fall, lean, round, high): (f32, f32, f32, f32, f32, f32) = if lizard { (4.9, 20.2, 3.8, 2.6, 30.0, 0.62) } else { (3.0, 22.2, 8.0, 2.6, 46.0, 0.4) }
-        let a = v_norm(v3(lean, 0.0, -fall))
-        let d = v3(q.x.abs() - sh, q.y, q.z - top)
-        let along = v_dot(d, a)
-        let off = v_dot(d, v3(-a.z, 0.0, a.x))
-        let arm = along > 0.4 && off > -1.25 && q.x.abs() > sh - 0.1
-        let u = if arm { q.y.atan2(off) / 6.2831853 * (if lizard { 14.0 } else { 15.0 }) } else { (q.x / 1.4).atan2(q.y) / 6.2831853 * round }
-        let s = (u - u.floor()) * 2.0 - 1.0
-        let leg = 2.0 * s.abs() - 1.0
-        let t = (if arm { along } else { q.z }) / high + 0.8 * s.abs()
-        t = (t - t.floor()) * 2.0 - 1.0
-        return (if lizard { 0.2 } else { 0.13 }) * ((1.0 - leg * leg) * (1.0 - t * t * t * t) - 0.5)
-    }
     let big = noise3(v_scale(q, 0.8), 11)
     let small = noise3(v_scale(q, 2.6), 12)
     let out = (if lizard { 0.09 } else { 0.03 }) * big + (if lizard { 0.03 } else { 0.015 }) * small
@@ -269,10 +495,14 @@ priv fn clay_shape(name: str, q: Vec3, lizard: bool) -> Vec3 {
     v3(0.5 * d.x * w, 0.85 * d.y * w, 0.35 * d.z * w)
 }
 
-priv struct Clay { a: Animal, morphs: Vec<Morph> }
+priv struct Clay {
+    a: Animal
+    morphs: Vec<Morph>
+    laid: Vec<[(f32, f32); 3]>      // where the corners of each triangle lie in the pictures; `uv` is dirt and blush
+}
 
-/// `surface`: grid cells to 0.72 m of a figure 1.24 m high.
-pub fn clay_make(lizard: bool, surface: u64) -> Clay needs { std.tasks.Tasks } {
+/// `surface`: grid cells to 0.72 m of a figure 1.24 m high. `goal`: triangles to keep, 0 for all.
+pub fn clay_make(lizard: bool, surface: u64, goal: u64) -> Clay needs { std.tasks.Tasks } {
     let step = 0.72 / surface.to_f32()
     let b = clay_bones(lizard)
     if lizard { clay_lizard_body(mut b, 0.95 * step) } else { clay_human_body(mut b, 0.95 * step) }
@@ -294,7 +524,7 @@ pub fn clay_make(lizard: bool, surface: u64) -> Clay needs { std.tasks.Tasks } {
         let out = v3(-n.y, n.x, n.z)
         let at = v3(-p.y, p.x, p.z)
         let q = v_scale(at, 1.0 / GN_U)
-        let h: f32 = if mats[i] == CL_SOLE { 0.0 } else { clay_bumps(q, mats[i], lizard) }
+        let h: f32 = if mats[i] == CL_SOLE || mats[i] == CL_KNIT { 0.0 } else { clay_bumps(q, mats[i], lizard) }
         a.mesh.pos[i] = v_add(at, v_scale(out, h * GN_U))
         // `u` is how dirty it is: in the hollows, in blotches, and near the ground
         let blotch = 0.6 * noise3(v_scale(q, 0.45), 21) + 0.4 * noise3(v_scale(q, 1.5), 22)
@@ -303,7 +533,7 @@ pub fn clay_make(lizard: bool, surface: u64) -> Clay needs { std.tasks.Tasks } {
         let face = mats[i] == CL_SKIN && !lizard
         let tired = if face { 0.34 * near(m, v3(0.85, 1.9, 27.85), 0.6) } else { 0.0 }
         let red = if face { 0.55 * near(m, v3(1.35, 1.2, 27.1), 0.75) + 0.8 * near(m, v3(0.0, 2.9, 27.0), 0.55) + 0.5 * near(m, v3(0.0, 1.95, 26.1), 0.5) + 0.5 * near(m, v3(2.4, -0.4, 28.2), 0.6) } else { 0.0 }
-        a.mesh.uv[i] = (std.f32.clamp(0.08 + 0.4 * std.f32.max(0.0, blotch) - (if mats[i] == CL_KNIT { 2.2 } else { 2.0 }) * h + tired + 0.3 * (1.0 - cl_rise(0.0, 5.0, q.z)), 0.01, 0.99), std.f32.clamp(red, 0.03, 0.97))
+        a.mesh.uv[i] = (std.f32.clamp(0.08 + 0.4 * std.f32.max(0.0, blotch) - 2.0 * h + tired + 0.3 * (1.0 - cl_rise(0.0, 5.0, q.z)), 0.01, 0.99), std.f32.clamp(red, 0.03, 0.97))
     }
     for i in 0..a.rig.bones.len() {
         let p = a.rig.bones[i].rest
@@ -340,48 +570,56 @@ pub fn clay_make(lizard: bool, surface: u64) -> Clay needs { std.tasks.Tasks } {
         }
         morphs.push(m)
     }
-    Clay { a, morphs }
+    if goal > 0 {
+        // no point moves, so the face shapes stay right
+        let eyes = a.mesh.tris.len()
+        let slots: Vec<u32> = []
+        for m in 0u32..14 { if m != CL_WHITE && m != CL_IRIS && m != CL_PUPIL { slots.push(m) } }
+        let round: u64 = 0
+        for i in 0..eyes { if !one_of(slots, a.mesh.tris[i].mat) { round += 1 } }
+        a.mesh.tris = thinned(a.mesh, slots, if goal > round { goal - round } else { 1 })
+    }
+    let laid = clay_laid(a.mesh, lizard)
+    Clay { a, morphs, laid }
 }
 
 /// The mesh with its shapes that far on.
 priv fn clay_worn(c: Clay, head: f32, nose: f32) -> Mesh {
     let m = c.a.mesh.clone()
     for k in 0..2 { let w = if k == 0 { head } else { nose }; for j in 0..c.morphs[k].at.len() { let i = c.morphs[k].at[j].to_u64(); m.pos[i] = v_add(m.pos[i], v_scale(c.morphs[k].by[j], w)) } }
-    recompute_normals(mut m)
+    if head != 0.0 || nose != 0.0 { recompute_normals(mut m) }
     m
 }
 
-/// From clean to filthy.
-priv fn clay_dirt(c: (str, f32, f32, f32, f32)) -> Image {
-    let img = make_image(64, 16, 0, 0, 0)
-    let skin = c.0 == "clay_skin"
-    for y in 0..16 { for x in 0..64 {
-        let f = 0.85 * x.to_f32() / 63.0
-        // flushed towards the top, v = 1
-        let r = if skin { 0.6 * (15 - y).to_f32() / 15.0 } else { 0.0 }
-        let q = (y * 64 + x) * 3
-        img.data[q] = ((c.1 * (1.0 - r) + 196.0 * r) * (1.0 - f) + 46.0 * f).to_u8()
-        img.data[q + 1] = ((c.2 * (1.0 - r) + 96.0 * r) * (1.0 - f) + 36.0 * f).to_u8()
-        img.data[q + 2] = ((c.3 * (1.0 - r) + 84.0 * r) * (1.0 - f) + 26.0 * f).to_u8()
-    } }
-    img
-}
-
 priv fn clay_studio(c: Clay, lizard: bool, head: f32, nose: f32) -> Studio needs { std.tasks.Tasks } {
-    let m = clay_worn(c, head, nose)
+    let (m, _) = clay_split(clay_worn(c, head, nose), c.laid)
     let s = Studio { rim: 0.0, surf: Surf { verts: [], tris: [] }, maps: [], iris: paint_iris(v3(74.0, 46.0, 28.0), 1), sclera: make_image(4, 4, 200, 190, 180), eyes: [], hair: no_hair(),
         lashes: no_hair(), lin: srgb_table(), paper: v3(0.72, 0.62, 0.5), paths: 0, finished: true, paint: HeadPaint { cap: .None, lid: .None, band: .None } }
-    for q in clay_colours(lizard) { s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: clay_dirt(q), normal: make_image(64, 16, 128, 128, 255) }) }
+    for sheet in 0u32..2 { let p = clay_pictures(c, lizard, sheet); s.maps.push(Maps { gain: v3(1.0, 1.0, 1.0), color: p[0].clone(), normal: p[1].clone() }) }
+    // along the picture, and down it
     let flat = v3(0.0, 0.0, 0.0)
-    for i in 0..m.pos.len() { s.surf.verts.push(SurfVert { p: v_scale(m.pos[i], 100.0), n: m.nrm[i], t: flat, b: flat, u: m.uv[i].0, v: 1.0 - m.uv[i].1 }) }
-    for t in m.tris { s.surf.tris.push(SurfTri { a: t.a, b: t.b, c: t.c, kind: if t.mat == CL_PUPIL || t.mat == CL_WHITE || t.mat == CL_IRIS || t.mat == CL_BOOTS || t.mat == CL_BELT { SURF_LEATHER } else if t.mat == CL_BRASS { SURF_METAL } else { SURF_CLOTH }, tex: t.mat }) }
+    let along: Vec<Vec3> = Vec.filled(m.pos.len(), flat)
+    let mirrored: Vec<bool> = Vec.filled(m.pos.len(), false)
+    for t in m.tris {
+        let (a, b, e) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+        let (b1, c1) = (m.uv[b].1 - m.uv[a].1, m.uv[e].1 - m.uv[a].1)
+        let turn = (m.uv[b].0 - m.uv[a].0) * c1 - (m.uv[e].0 - m.uv[a].0) * b1
+        let du = v_scale(v_sub(v_scale(v_sub(m.pos[b], m.pos[a]), c1), v_scale(v_sub(m.pos[e], m.pos[a]), b1)), if turn < 0.0 { -1.0 } else { 1.0 })
+        for i in [a, b, e] { along[i] = v_add(along[i], du); mirrored[i] = turn < 0.0 }
+    }
+    for i in 0..m.pos.len() {
+        // one sleeve for both arms: on one of them it is seen in a mirror
+        let t = if v_len(along[i]) > 0.0 { v_norm(v_sub(along[i], v_scale(m.nrm[i], v_dot(along[i], m.nrm[i])))) } else { flat }
+        s.surf.verts.push(SurfVert { p: v_scale(m.pos[i], 100.0), n: m.nrm[i], t, b: v_scale(v_cross(t, m.nrm[i]), if mirrored[i] { -1.0 } else { 1.0 }), u: m.uv[i].0, v: 1.0 - m.uv[i].1 })
+    }
+    for t in m.tris { s.surf.tris.push(SurfTri { a: t.a, b: t.b, c: t.c, kind: if t.mat == CL_PUPIL || t.mat == CL_WHITE || t.mat == CL_IRIS || t.mat == CL_BOOTS || t.mat == CL_BELT || t.mat == CL_BRASS { SURF_LEATHER } else { SURF_CLOTH }, tex: clay_sheet(t.mat) }) }
     s.ways = .Some(light_ways(s))
     s
 }
 
 pub fn clay_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Err } {
-    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: clay DIR [--who human|lizard] [--surface 64..240] [--head 0..1] [--nose -1..1] [--look 0|100..4000] [--height 0.3..5]" } }
-    let (who, surface, head, nose, look, tall) = ("human", 160u64, 0.0f32, 0.0f32, 800u64, 0.0f32)
+    if args.len() < 2 || args.len() % 2 == 1 { fail Err { msg: "usage: clay DIR [--who human|lizard] [--surface 64..240] [--triangles 0|5000..] [--head 0..1] [--nose -1..1] [--look 0|100..4000] [--height 0.3..5]" } }
+    let (who, surface, goal, head, nose, look, tall) = ("human", 160u64, 60000u64, 0.0f32, 0.0f32, 800u64, 0.0f32)
     let i: u64 = 2
     while i < args.len() {
         let v = args[i + 1]
@@ -389,6 +627,7 @@ pub fn clay_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
         i += 2
         if k == "--who" { who = v.clone() }
         else if k == "--surface" { surface = parse_u64_or(v, 0) }
+        else if k == "--triangles" { goal = parse_u64_or(v, 1) }
         else if k == "--head" { head = parse_f32_or(v, -1.0) }
         else if k == "--nose" { nose = parse_f32_or(v, -9.0) }
         else if k == "--look" { look = parse_u64_or(v, 1) }
@@ -397,8 +636,8 @@ pub fn clay_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
     }
     let lizard = who == "lizard"
     if tall == 0.0 { tall = if lizard { 2.6 } else { 1.75 } }
-    if !lizard && who != "human" || surface < 64 || surface > 240 || !(head >= 0.0 && head <= 1.0) || !(nose >= -1.0 && nose <= 1.0) || (look != 0 && look < 100) || look > 4000 || !(tall >= 0.3 && tall <= 5.0) { fail Err { msg: "clay: --who human|lizard, --surface 64..240, --head 0..1, --nose -1..1, --look 100..4000 or 0 for no pictures, --height 0.3..5" } }
-    let c = clay_make(lizard, surface)
+    if !lizard && who != "human" || surface < 64 || surface > 240 || (goal != 0 && goal < 5000) || !(head >= 0.0 && head <= 1.0) || !(nose >= -1.0 && nose <= 1.0) || (look != 0 && look < 100) || look > 4000 || !(tall >= 0.3 && tall <= 5.0) { fail Err { msg: "clay: --who human|lizard, --surface 64..240, --triangles 5000 or more, or 0 for all, --head 0..1, --nose -1..1, --look 100..4000 or 0 for no pictures, --height 0.3..5" } }
+    let c = clay_make(lizard, surface, goal)
     let dir = args[1]
     if look > 0 {
         let st = clay_studio(c, lizard, head, nose)
@@ -409,26 +648,41 @@ pub fn clay_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
             write_png("$dir/clay_${who}_${v.0}.png", img)?
         }
     }
+    let mats: Vec<GltfMaterial> = []
+    for sheet in 0u32..2 {
+        let name = "clay_${who}_${CLAY_SHEETS[sheet.to_u64()]}"
+        let p = clay_pictures(c, lizard, sheet)
+        for k in 0..3 { write_png("$dir/$name${["", "_n", "_orm"][k]}.png", p[k])? }
+        mats.push(GltfMaterial { name: name.clone(), r: 1.0, g: 1.0, b: 1.0, rough: 1.0, color: "$name.png", normal: "${name}_n.png", metal: true, cut: false, orm: "${name}_orm.png" })
+    }
     let clips: Vec<Clip> = [gnome_clip(c.a, "idle", "Idle", 3.0), gnome_clip(c.a, "walk", "Walk", if lizard { 1.3 } else { 1.0 })]
     let s = tall / mesh_bounds(c.a.mesh).1.z
     for j in 0..c.a.mesh.pos.len() { c.a.mesh.pos[j] = v_scale(c.a.mesh.pos[j], s) }
     for j in 0..c.a.rig.bones.len() { c.a.rig.bones[j].rest = v_scale(c.a.rig.bones[j].rest, s) }
     for k in 0..clips.len() { for j in 0..clips[k].root.len() { clips[k].root[j] = v_scale(clips[k].root[j], s) } }
     for k in 0..c.morphs.len() { for j in 0..c.morphs[k].by.len() { c.morphs[k].by[j] = v_scale(c.morphs[k].by[j], s) } }
-    let mats: Vec<GltfMaterial> = []
-    for q in clay_colours(lizard) {
-        let file = "${q.0}_$who.png"
-        write_png("$dir/$file", clay_dirt(q))?
-        mats.push(GltfMaterial { name: "${q.0}_$who", r: 1.0, g: 1.0, b: 1.0, rough: q.4, color: file, normal: "", metal: false, cut: false })
+    let (mesh, from) = clay_split(c.a.mesh, c.laid)
+    for i in 0..mesh.tris.len() { mesh.tris[i] = Tri { mat: clay_sheet(mesh.tris[i].mat), ..mesh.tris[i] } }
+    let rig = Rig { names: c.a.rig.names.clone(), bones: c.a.rig.bones.clone(), held: [] }
+    for i in from { rig.held.push(c.a.rig.held[i.to_u64()]) }
+    let morphs: Vec<Morph> = []
+    for m in c.morphs {
+        let by: Vec<Vec3> = Vec.filled(c.a.mesh.pos.len(), v3(0.0, 0.0, 0.0))
+        for j in 0..m.at.len() { by[m.at[j].to_u64()] = m.by[j] }
+        let out = Morph { name: m.name.clone(), at: [], by: [] }
+        for i in 0..from.len() { let d = by[from[i].to_u64()]; if v_len(d) > 0.0 { out.at.push(i.to_u32()); out.by.push(d) } }
+        morphs.push(out)
     }
-    write_gltf_with("$dir/clay_$who.gltf", "clay_$who.bin", "$dir/clay_$who.bin", "clay_$who", mats, c.a.mesh, c.a.rig, [], c.morphs, clips)?
-    std.sys.Stdio.write_out("$dir/clay_$who.gltf: ${c.a.mesh.pos.len()} points, ${c.a.mesh.tris.len()} triangles, shapes HeadB (${c.morphs[0].at.len()} points) and Nose (${c.morphs[1].at.len()})\n")?
+    write_gltf_with("$dir/clay_$who.gltf", "clay_$who.bin", "$dir/clay_$who.bin", "clay_$who", mats, mesh, rig, [], morphs, clips)?
+    std.sys.Stdio.write_out("$dir/clay_$who.gltf: ${mesh.pos.len()} points, ${mesh.tris.len()} triangles, shapes HeadB (${morphs[0].at.len()} points) and Nose (${morphs[1].at.len()})\n")?
 }
 
 test "a doll's face shapes move its head and leave everything below the collar alone" {
     for lizard in [false, true] {
-        let c = provide { std.tasks.PoolTasks } { clay_make(lizard, 64) }
-        assert c.morphs.len() == 2
+        let c = provide { std.tasks.PoolTasks } { clay_make(lizard, 64, 9000) }
+        assert c.morphs.len() == 2 && c.a.mesh.tris.len() < 12000
+        // every corner lies in its sheet
+        for t in c.laid { for q in t { assert q.0 > 0.0 && q.0 < 1.0 && q.1 > 0.0 && q.1 < 1.0 } }
         for m in c.morphs {
             assert m.at.len() > 100
             for i in 0..m.at.len() {

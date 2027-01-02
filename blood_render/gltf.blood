@@ -48,6 +48,7 @@ pub struct GltfMaterial {
     pub normal: str
     pub metal: bool
     pub cut: bool       // the colour picture has clear parts; seen from both sides
+    pub orm: str = ""   // a picture with roughness in green and metal in blue, times `rough` and `metal`
 }
 
 /// A person's colours are said as on a screen, a glTF's in light.
@@ -347,6 +348,7 @@ pub fn write_gltf_with(gltf_path: str, bin_name: str, bin_path: str, name: str, 
         let base = ""
         if ms.color.len() > 0 { base = ", \"baseColorTexture\": { \"index\": ${pics.len()} }"; pics.push(ms.color.clone()) }
         if ms.normal.len() > 0 { extra = ", \"normalTexture\": { \"index\": ${pics.len()} }"; pics.push(ms.normal.clone()) }
+        if ms.orm.len() > 0 { base.push(", \"metallicRoughnessTexture\": { \"index\": ${pics.len()} }"); pics.push(ms.orm.clone()) }
         if ms.cut { extra.push(", \"alphaMode\": \"MASK\", \"alphaCutoff\": 0.35, \"doubleSided\": true") }
         sb.push("    { \"name\": \"${ms.name}\", \"pbrMetallicRoughness\": { \"baseColorFactor\": [${ms.r}, ${ms.g}, ${ms.b}, 1.0], \"metallicFactor\": ${if ms.metal { "1.0" } else { "0.0" }}, \"roughnessFactor\": ${ms.rough}$base }$extra }$comma\n")
     }
