@@ -1,3 +1,5 @@
+; What a graphics card runs around the Blood code: where OptiX enters, how a ray is asked for, and the card's own maths.
+; Not Blood: Blood has no words for OptiX' entry points and built-in calls. card_link.blood fills in the names in capitals.
 target datalayout = "e-i64:64-i128:128-v16:16-v32:32-n16:32:64"
 target triple = "nvptx64-nvidia-cuda"
 %Ask = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, i64, i64, i64, ptr, i64 }
