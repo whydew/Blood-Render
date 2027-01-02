@@ -1,0 +1,146 @@
+namespace place.card_link
+
+// Only for build.sh, on the way to place.ptx. It takes what Blood made of card_main.blood for the processor, as LLVM's text, and
+// writes it so that clang can make code for an Nvidia card of it. card_wrap.ll holds what Blood has no words for: how OptiX calls us,
+// and how we call OptiX.
+
+const CARD: str = "nvptx64-nvidia-cuda"
+const SIZES: str = "e-i64:64-i128:128-v16:16-v32:32-n16:32:64"
+/// What is said of the processor and means nothing to a card.
+const OURS: str = "target-cpu target-features tune-cpu probe-stack stack-probe-size warn-stack-size less-precise-fpmad no-infs-fp-math no-nans-fp-math unsafe-fp-math frame-pointer"
+/// Work that is done another way there, and by what of card_code.blood or card_wrap.ll.
+const INSTEAD: str = "place_place.meeting=place_place.card_meet place_place.near_walls=place_place.card_near std.f32.atan2=place_place.card_atan2 std.f32.asin=place_place.card_asin std.f32.acos=place_place.card_acos std.f32.exp=card_exp std.f32.sin=card_sin std.f32.cos=card_cos std.f32.ln=card_ln std.f32.pow=card_pow std.f32.min=card_min std.f32.max=card_max"
+/// What card_wrap.ll has the bodies of.
+const THEIRS: str = "card_ray has_it card_round"
+const WRAPPED: str = "card_tie look_on card_box card_strand card_ray has_it card_round card_edge"
+
+struct Wrong { msg: str }
+/// A function: the name the compiler gave it, and the line it begins with.
+struct Made { name: str, line: str }
+
+fn find(s: str, what: str) -> u64 { s.find(what) catch { _ => s.len() } }
+fn before(s: str, what: str) -> str { s[0..find(s, what)].clone() }
+fn after(s: str, what: str) -> str { s[std.num.min(find(s, what) + what.len(), s.len())..s.len()].clone() }
+fn has(all: [str], one: str) -> bool { for s in all { if s == one { return true } }; false }
+fn words(s: str) -> Vec<str> { s.split(" ") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 3 { let _ = std.sys.Stdio.eprintln("card_link <folder from `blood build --emit ir`> <folder to write> <card_wrap.ll>"); return 1 }
+        link(a[0], a[1], a[2]) catch {
+            Wrong { msg } => { let _ = std.sys.Stdio.eprintln("FAILED: $msg"); return 1 },
+            _ => { let _ = std.sys.Stdio.eprintln("FAILED: cannot read or write ${a[0]}, ${a[1]} or ${a[2]}"); return 1 },
+        }
+        0
+    }
+}
+
+/// The function that begins with `what` and a number of the compiler's own.
+fn named(all: [Made], what: str) -> Made fails { Wrong } {
+    for m in all { if m.name.replace("\"", "").starts_with("blood$$$what$$") { return m.clone() } }
+    fail Wrong { msg: "no function $what in what Blood made" }
+}
+
+fn link(from: str, to: str, wrap: str) needs { std.sys.Fs } fails { Wrong, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(to)?
+    let files: Vec<(str, str)> = []
+    let all: Vec<Made> = []
+    for f in std.sys.Fs.list(from)? {
+        // the rest is for starting a program and for what only the processor does
+        if !f.name.ends_with(".ll") || !f.name.contains("shard_") || f.name.contains("glue_") { continue }
+        let text = std.sys.Fs.read_text("$from/${f.name}")?
+        for l in text.split("\n") { if l.starts_with("define") { all.push(Made { name: before(after(l, "@"), "("), line: l.clone() }) } }
+        files.push((f.name.clone(), text))
+    }
+    let instead: Vec<(str, Made)> = []
+    for w in words(INSTEAD) {
+        let q = w.split("=")
+        let by = if q[1].starts_with("card_") { Made { name: q[1].clone(), line: if q[1] == "card_pow" || q[1] == "card_min" || q[1] == "card_max" { "declare fastcc float @${q[1]}(float, float)" } else { "declare fastcc float @${q[1]}(float)" } } } else { let m = named(all, q[1])?; Made { name: m.name.clone(), line: declared(m.line) } }
+        instead.push((named(all, q[0])?.name.clone(), by))
+    }
+    let theirs: Vec<str> = []
+    for w in words(THEIRS) { theirs.push(named(all, "place_place.$w")?.name.clone()) }
+    let sets: Vec<str> = []
+    for m in all { if m.name.contains("place_place.card_set") { sets.push(m.name.clone()) } }
+    for n in sets { theirs.push(n.clone()) }
+    for f in files { std.sys.write_text("$to/${f.0}", for_card(f.1, instead, theirs))? }
+
+    let w = std.sys.Fs.read_text(wrap)?
+    for n in words(WRAPPED) { w = w.replace("@${std.text.ascii_upper_str(n)}(", "@${named(all, "place_place.$n")?.name}(") }
+    // a list is where it lies, how long it is and how much room it has
+    for n in sets {
+        w.push("define linkonce_odr hidden fastcc i8 @$n(ptr %v, i64 %at, i64 %n) alwaysinline {\n  %p = inttoptr i64 %at to ptr\n  store ptr %p, ptr %v\n  %a = getelementptr i8, ptr %v, i64 8\n  store i64 %n, ptr %a\n  %b = getelementptr i8, ptr %v, i64 16\n  store i64 %n, ptr %b\n  ret i8 0\n}\n")
+    }
+    std.sys.write_text("$to/wrap.ll", w)?
+}
+
+/// The first line of a function, as others have to know it.
+fn declared(l: str) -> str {
+    let s = l.clone()
+    for w in words("available_externally internal hidden linkonce_odr") { s = s.replace(" $w ", " ") }
+    // up to the last bracket, and without the names of what goes in
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) != ')' { end -= 1 }
+    let o = ""
+    s = s[0..end].clone()
+    let q = s.split(" %arg_")
+    for i in 0..q.len() {
+        if i == 0 { o.push(q[0]); continue }
+        let k: u64 = 0
+        while k < q[i].len() && q[i].byte(k) != ',' && q[i].byte(k) != ')' { k += 1 }
+        o.push(q[i][k..q[i].len()])
+    }
+    "declare${o["define".len()..o.len()]}"
+}
+
+fn for_card(text: str, instead: [(str, Made)], theirs: [str]) -> str {
+    let o = std.bytes.Bytes.with_capacity(text.len() + text.len() / 4)
+    let asked: Vec<str> = []
+    let known: Map<str, bool> = Map.new()
+    let gone = false
+    let slots = ""
+    for line in text.split("\n") {
+        let l = line.clone()
+        if gone { if l.starts_with("}") { gone = false }; continue }
+        if l.starts_with("target datalayout") { l = "target datalayout = \"$SIZES\"" }
+        if l.starts_with("target triple") { l = "target triple = \"$CARD\"" }
+        if l.starts_with("attributes") { l = fewer(l) }
+        if l.contains("available_externally hidden") { l = l.replace("available_externally hidden", "linkonce_odr hidden") }
+        if l.starts_with("declare") { known.insert(before(after(l, "@"), "("), true) }
+        if l.starts_with("define") {
+            let name = before(after(l, "@"), "(")
+            known.insert(name.clone(), true)
+            if has(theirs, name) { o.push_str(declared(l)); o.push_byte(10); gone = true; continue }
+            // all of it becomes one function, or every call would save what a card is working on. That two lists never overlap is taken
+            // back: what a ray brings is written where the optimizer does not see it
+            for w in words("noinline cold noalias readonly") { l = l.replace(" $w", "") }
+            let ours = name.contains("blood$$")
+            if ours { for w in words("available_externally internal hidden") { if l.starts_with("define $w ") { l = l.replace("define $w ", "define linkonce_odr hidden "); break } } }
+            l = l.replace("hidden hidden", "hidden")
+            if ours && l.ends_with("{") { l = "${l[0..l.len() - 1]}alwaysinline {" }
+        } else if l.contains("call ") {
+            for s in instead {
+                if l.contains("@${s.0}(") { l = l.replace("@${s.0}(", "@${s.1.name}("); if !has(asked, s.1.line) { asked.push(s.1.line.clone()) } }
+            }
+        }
+        // a slot holds nothing yet: said out loud, or it is kept from one bounce to the next
+        if l.starts_with("  %") && l.contains(" = alloca ") { slots.push("  store ${before(after(l, " = alloca "), ", align")} poison, ptr ${before(l.trim(), " ")}\n") } else if slots != "" { o.push_str(slots); slots = "" }
+        o.push_str(l)
+        o.push_byte(10)
+    }
+    for d in asked { if !known.contains_str(before(after(d, "@"), "(")) { o.push_str(d); o.push_byte(10) } }
+    o.to_str() catch { _ => "" }
+}
+/// A list of attributes without those of the processor.
+fn fewer(l: str) -> str {
+    let o = l.clone()
+    for w in words(OURS) {
+        let at = find(o, "\"$w\"")
+        if at == o.len() { continue }
+        let end = at + w.len() + 2
+        if end < o.len() && o.byte(end) == '=' { end += 2; while end < o.len() && o.byte(end) != '"' { end += 1 }; end += 1 }
+        o = "${o[0..at]}${o[end..o.len()]}"
+    }
+    o
+}

@@ -1,6 +1,7 @@
 # Blood compiler cache & build outputs
 .blood/
 *.exe
+*.ptx
 *.dll
 !blood_render/review/webview2/*.dll
 *.lib

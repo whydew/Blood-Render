@@ -4,7 +4,7 @@ Three scenes that Place and Blender's Cycles draw alike, so that time can be com
 
 ## Result
 
-Ryzen 9 7900X, 24 threads, Windows 11, measured 2027-01-01. Bloodclay 0.1.4 against Place with rays that ask eight things at once (`engine/wide.blood`), 640 x 480, each time as a new program from start to saved picture, middle of three runs. Both on the processor.
+On the processor: Ryzen 9 7900X, 24 threads, Windows 11, measured 2027-01-01. Bloodclay 0.1.4 against Place with rays that ask eight things at once (`engine/wide.blood`), 640 x 480, each time as a new program from start to saved picture, middle of three runs.
 
 | Time until the picture is as clean as Cycles with 64 samples | Place | Cycles | Quicker |
 |---|---|---|---|
@@ -12,7 +12,28 @@ Ryzen 9 7900X, 24 threads, Windows 11, measured 2027-01-01. Bloodclay 0.1.4 agai
 | `metal`: five metal balls under a sky | **0.8 s** | 2.9 s | Place, 3.7 times |
 | `car`: 6.8 million triangles in plain grey | **2.9 s** | 3.7 s | Place, 1.2 times |
 
-Where that comes from:
+Both on the graphics card, an RTX 4070 with driver 610.88, same day, middle of five runs:
+
+| Time until the picture is as clean as Cycles with 64 samples | Place | Bloodclay (OptiX) | Quicker |
+|---|---|---|---|
+| `box` | **0.5 s** | 1.3 s | Place, 2.4 times |
+| `metal` | **0.5 s** | 1.2 s | Place, 2.5 times |
+| `car` | **0.9 s** | 2.0 s | Place, 2.1 times |
+
+| On the card | `box` Place / Bloodclay | `metal` Place / Bloodclay | `car` Place / Bloodclay |
+|---|---|---|---|
+| Start and load | 0.3 / 1.1 s | 0.3 / 1.1 s | 0.7 / 1.9 s |
+| One sample for every pixel | 3.4 / 3.0 ms | 3.0 / 1.8 ms | 4.4 / 1.7 ms |
+| Samples for the same noise | 52 / 64 | 54 / 64 | 51 / 64 |
+| Whole run, 16 samples | 0.40 / 1.13 s | 0.37 / 1.14 s | 0.78 / 1.89 s |
+| Whole run, 64 samples | 0.55 / 1.17 s | 0.53 / 1.20 s | 1.04 / 1.97 s |
+| Whole run, 256 samples | 1.21 / 1.85 s | 1.08 / 1.56 s | 1.83 / 2.30 s |
+
+- **The lead is in starting and loading.** Bloodclay draws a single sample quicker. By these lines it would overtake at about 700 of its samples in `car` and 1100 in `metal`. That is worked out, not measured.
+- The very first picture of a kind takes 2 to 10 s more in Place, once, while the driver makes its program. It is not in these times, and neither is the same step in Bloodclay.
+- Place drew the same light as Cycles on the card too: 0.01% apart over the picture, no field by more than 1.8% at 256 samples.
+
+Where the times on the processor come from:
 
 | | `box` Place / Cycles | `metal` Place / Cycles | `car` Place / Cycles |
 |---|---|---|---|
@@ -51,7 +72,7 @@ Three whole runs each with 256 samples, middle one. These have equal samples, no
 | Blender 5.3.1 | 8.4 s | 7.0 s | 6.6 s |
 | Bloodclay on an RTX 4070 (OptiX) | 2.1 s | 1.7 s | 3.0 s |
 
-Bloodclay was no quicker than Blender here. Place has no way to draw on a graphics card.
+Bloodclay was no quicker than Blender here. Place had no way to draw on a graphics card then; see above.
 
 ## Why it is fair
 
@@ -80,4 +101,4 @@ bench/.build/bench.exe truth $W $B 24 4096              # first: do they show th
 bench/.build/bench.exe run $W $B 24 5                   # then: how long do they take?
 ```
 
-Put a scene's name at the end of `truth` or `run` for that one alone. `24` is for Cycles; Place takes all threads, or `BLOOD_THREADS`.
+`24,gpu` in place of `24` lets both draw on the graphics card. Put a scene's name at the end of `truth` or `run` for that one alone. `24` is for Cycles; Place takes all threads, or `BLOOD_THREADS`.

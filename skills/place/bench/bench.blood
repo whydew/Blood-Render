@@ -184,13 +184,25 @@ priv fn call(program: str, args: [str]) -> f64 needs { std.sys.Process } fails {
 priv fn middle(t: [f64]) -> f64 { let q = t.to_vec(); std.sort.sort_by_key(mut q, { x => x }); q[q.len() / 2] }
 priv fn tidy(x: f64) -> str { let k = (x * 100.0).round().to_u64(); "${k / 100}.${if k % 100 < 10 { "0" } else { "" }}${k % 100}" }
 
+/// `who` is how many threads Cycles takes, with `,gpu` behind it where both draw on the graphics card.
+priv fn place_shot(dir: str, s: str, looks: str, film: str, who: str) -> f64 needs { std.sys.Process } fails { place.Err, std.sys.IoError } {
+    call("./place.exe", ["shot", "$dir/$s.txt", "v", "$dir/p.png", "looks=$looks", "clean=0", "enough=0", "card=${if who.ends_with(",gpu") { "1" } else { "0" }}", "film=$film"])?
+}
+priv fn cycles_shot(blender: str, dir: str, s: str, looks: str, seed: str, out: str, who: str) -> f64 needs { std.sys.Process } fails { place.Err, std.sys.IoError } {
+    let a: Vec<str> = ["-b", "$dir/$s.blend", "-P", "bench/cycles.py", "--", "shot", looks.clone(), seed.clone()]
+    for w in who.split(",") { if w != "gpu" { a.push(w.clone()) } }
+    a.push(out.clone())
+    if who.ends_with(",gpu") { a.push("gpu") }
+    call(blender, a)?
+}
+
 /// The clean pictures: sets Cycles up, draws both with many looks, and says whether they show the same. Nothing is timed.
 priv fn truth(dir: str, blender: str, threads: str, looks: str, only: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { place.Err, std.sys.IoError } {
     for s in NAMES {
         if (only != "" && only != s) || !std.sys.Fs.exists("$dir/$s.txt")? { continue }
         let _ = call(blender, ["-b", "--factory-startup", "-P", "bench/cycles.py", "--", "prepare", "$dir/$s.txt", "$dir/$s.blend"])?
-        let _ = call("./place.exe", ["shot", "$dir/$s.txt", "v", "$dir/p.png", "looks=$looks", "clean=0", "enough=0", "film=$dir/pr_$s.film"])?
-        let _ = call(blender, ["-b", "$dir/$s.blend", "-P", "bench/cycles.py", "--", "shot", looks.clone(), "99", threads.clone(), "$dir/cr_$s.exr"])?
+        let _ = place_shot(dir, s, looks, "$dir/pr_$s.film", threads)?
+        let _ = cycles_shot(blender, dir, s, looks, "99", "$dir/cr_$s.exr", threads)?
         let _ = call(blender, ["-b", "--factory-startup", "-P", "bench/cycles.py", "--", "film", "$dir/cr_$s.exr"])?
         let a = place.load_film("$dir/pr_$s.film")?
         let b = place.load_film("$dir/cr_$s.film")?
@@ -215,8 +227,8 @@ priv fn run(dir: str, blender: str, threads: str, rounds: u64, only: str) needs 
                     if who == 0 {
                         // Place keeps its sorted triangles on disk; Cycles sorts them every time
                         if std.sys.Fs.exists("$dir/.trees")? { std.sys.Fs.remove_tree("$dir/.trees")? }
-                        times[0].push(call("./place.exe", ["shot", "$dir/$s.txt", "v", "$dir/p.png", "looks=$n", "clean=0", "enough=0", "film=$dir/p_${s}_$n.film"])?)
-                    } else { times[1].push(call(blender, ["-b", "$dir/$s.blend", "-P", "bench/cycles.py", "--", "shot", "$n", "0", threads.clone(), "$dir/c_${s}_$n.exr"])?) }
+                        times[0].push(place_shot(dir, s, "$n", "$dir/p_${s}_$n.film", threads)?)
+                    } else { times[1].push(cycles_shot(blender, dir, s, "$n", "0", "$dir/c_${s}_$n.exr", threads)?) }
                 }
             }
             let _ = call(blender, ["-b", "--factory-startup", "-P", "bench/cycles.py", "--", "film", "$dir/c_${s}_$n.exr"])?
@@ -252,7 +264,7 @@ pub fn main() -> u8 {
             else if a.len() == 3 && a[0] == "noise" { let n = noise(place.load_film(a[1])?, place.load_film(a[2])?)?; std.sys.Stdio.write_out("${n.0} ${n.1}\n")? }
             else if a.len() >= 5 && a[0] == "truth" { truth(a[1], a[2], a[3], a[4], if a.len() > 5 { a[5] } else { "" })? }
             else if a.len() >= 5 && a[0] == "run" { run(a[1], a[2], a[3], std.num.parse_u64(a[4]) ?? 5, if a.len() > 5 { a[5] } else { "" })? }
-            else { fail place.Err { msg: "make <folder> [car.pm] | truth <folder> <blender> <threads> <looks> [scene] | run <folder> <blender> <threads> <rounds> [scene] | alike a.film b.film | noise a.film truth.film | sheet a.film b.film out.png" } }
+            else { fail place.Err { msg: "make <folder> [car.pm] | truth <folder> <blender> <threads>[,gpu] <looks> [scene] | run <folder> <blender> <threads>[,gpu] <rounds> [scene] | alike a.film b.film | noise a.film truth.film | sheet a.film b.film out.png" } }
             0
         } catch {
             place.Err { msg } => { std.sys.Stdio.eprintln("FAILED: $msg"); 1 }

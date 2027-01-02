@@ -1,0 +1,224 @@
+namespace place
+
+// What a graphics card runs. It is the same light as on the processor: build.sh turns `look_on` and all it calls into code for
+// the card (place.ptx), with the functions here in place of `meeting`, whose work its ray cores do, and of some
+// of the maths. Nothing here is called on the processor.
+
+/// A world without what lies in lists, as it goes over to the card.
+@repr(C)
+@derive(Copy)
+struct CardPlain {
+    day: Daylight
+    sky: Vec3
+    back: Vec3
+    paper: Vec3
+    on_paper: bool
+    air_on: bool
+    air_dust: f32
+    air_sun: Vec3
+    air_power: f32
+    air_eye: f64
+    around_w: u64
+    around_h: u64
+    around_turn: f32
+    around_seen: bool
+    tree: u64
+    edges: u64
+    glow_lo: Vec3
+    glow_per: f32
+    glow_n: [u64; 3]
+}
+
+// build.sh writes what these do on the card
+/// Makes `v` the `n` things at `at`.
+@inline(never)
+fn card_set<T>(mut _v: Vec<T>, _at: u64, _n: u64) {}
+/// The first thing of `tree` from `o` along `d` between `near` and `far`, hairs from `clear`, or any, and whether it is a hair.
+@inline(never)
+fn card_ray(_tree: u64, _o: Vec3, _d: Vec3, _near: f32, _far: f32, _clear: f32, _any: bool, mut _out: RayHit) -> bool { false }
+
+fn card_vec<T>(mut v: Vec<T>, list: [u64], mut k: u64) { card_set(mut v, list[k], list[k + 1]); k += 2 }
+/// Puts a world together from `list`: where each list is and how long, as `card_lists` (card.blood) wrote them.
+fn card_tie(mut w: World, mut a: Aid, p: CardPlain, list: [u64], mut pics: [Pic]) {
+    w.day = p.day
+    w.sky = p.sky
+    w.back = p.back
+    w.paper = if p.on_paper { .Some(p.paper) } else { .None }
+    w.air.on = p.air_on
+    w.air.dust = p.air_dust
+    w.air.sun = p.air_sun
+    w.air.power = p.air_power
+    w.air.eye = p.air_eye
+    w.around.w = p.around_w
+    w.around.h = p.around_h
+    w.around.turn = p.around_turn
+    w.around.seen = p.around_seen
+    w.walls.card = p.tree
+    w.walls.card_edges = p.edges
+    a.glow.lo = p.glow_lo
+    a.glow.per = p.glow_per
+    a.glow.nx = p.glow_n[0]
+    a.glow.ny = p.glow_n[1]
+    a.glow.nz = p.glow_n[2]
+    let k: u64 = 0
+    card_vec(mut w.pos, list, mut k)
+    card_vec(mut w.nrm, list, mut k)
+    card_vec(mut w.uv, list, mut k)
+    card_vec(mut w.tint, list, mut k)
+    card_vec(mut w.tri, list, mut k)
+    card_vec(mut w.mat, list, mut k)
+    card_vec(mut w.surf, list, mut k)
+    card_vec(mut w.opens, list, mut k)
+    card_vec(mut w.lut, list, mut k)
+    card_vec(mut w.walls.tree.nodes, list, mut k)
+    card_vec(mut w.walls.tree.order, list, mut k)
+    card_vec(mut w.walls.a, list, mut k)
+    card_vec(mut w.walls.ab, list, mut k)
+    card_vec(mut w.walls.ac, list, mut k)
+    card_vec(mut w.hairs.a, list, mut k)
+    card_vec(mut w.hairs.ab, list, mut k)
+    card_vec(mut w.hairs.ra, list, mut k)
+    card_vec(mut w.hairs.rb, list, mut k)
+    card_vec(mut w.hairs.ca, list, mut k)
+    card_vec(mut w.hairs.cb, list, mut k)
+    card_vec(mut w.hairs.kind, list, mut k)
+    card_vec(mut w.hairs.kinds, list, mut k)
+    card_vec(mut w.gives.gloss, list, mut k)
+    card_vec(mut w.gives.mean, list, mut k)
+    card_vec(mut w.gives.fuzz, list, mut k)
+    card_vec(mut w.gives.flesh, list, mut k)
+    card_vec(mut w.hues.rgb, list, mut k)
+    card_vec(mut w.hues.odds, list, mut k)
+    card_vec(mut w.hues.tint, list, mut k)
+    card_vec(mut w.pics, list, mut k)
+    for i in 0..pics.len() {
+        pics[i].w = list[k]
+        pics[i].h = list[k + 1]
+        k += 2
+        card_vec(mut pics[i].data, list, mut k)
+        card_vec(mut pics[i].small, list, mut k)
+    }
+    card_vec(mut w.lamps, list, mut k)
+    card_vec(mut w.around.pixels, list, mut k)
+    card_vec(mut w.around.weight, list, mut k)
+    card_vec(mut w.around.rows, list, mut k)
+    card_vec(mut w.around.cols, list, mut k)
+    card_vec(mut w.air.clear, list, mut k)
+    card_vec(mut w.air.many, list, mut k)
+    card_vec(mut w.air.sky, list, mut k)
+    card_vec(mut w.air.haze, list, mut k)
+    card_vec(mut a.lamps.nodes, list, mut k)
+    card_vec(mut a.lamps.trail, list, mut k)
+    card_vec(mut a.glow.box, list, mut k)
+    card_vec(mut a.glow.light, list, mut k)
+    card_vec(mut a.glow.from, list, mut k)
+    card_vec(mut a.glow.piece, list, mut k)
+    card_vec(mut a.glow.along, list, mut k)
+}
+
+fn card_meet(w: World, o: Vec3, d: Vec3, clear: f32, far: f32, skip: u32, any: bool) -> Met {
+    let out = RayHit { far: BVH_FAR, id: NO, b: 0.0, c: 0.0 }
+    // rays start off the face they leave; where one has to start on it, as behind a pane, this much is not looked at
+    let near: f32 = if skip == NO { 1e-5 } else { 1e-5 + 1e-6 * (o.x.abs() + o.y.abs() + o.z.abs()) }
+    let hair = card_ray(w.walls.card, o, d, near, least(far, 1e16), clear, any, mut out)
+    Met { at: out, hair }
+}
+/// Asks `tree` which triangles lie round `o`: `card_edge` writes them into `near`.
+@inline(never)
+fn card_round(_tree: u64, _o: Vec3, mut _near: CardNear) {}
+struct CardNear { r: f32, piece: u32, found: u32, id: [u32; 32] }
+fn card_near(w: World, piece: u32, p: Vec3, r: f32, mut out: [u32; 32]) -> u64 {
+    let near = CardNear { r, piece, found: 0, id: [0; 32] }
+    card_round(w.walls.card_edges, p, mut near)
+    for i in 0..32u64 { if i < near.found.to_u64() { out[i] = near.id[i] } }
+    near.found.to_u64()
+}
+/// Triangle `i` may lie round `o`. Whether there are more than enough.
+fn card_edge(w: World, i: u32, o: Vec3, mut near: CardNear) -> bool {
+    let k = i.to_u64()
+    if w.surf[w.mat[k].to_u64()].piece != near.piece { return false }
+    let t = w.tri[k]
+    let a = w.pos[t[0].to_u64()]
+    let p = sub(o, a)
+    let q = sub(nearest_on(p, sub(w.pos[t[1].to_u64()], a), sub(w.pos[t[2].to_u64()], a)), p)
+    if dot(q, q) > near.r * near.r { return false }
+    if near.found.to_u64() < EDGE_NEAR { near.id[near.found.to_u64()] = i }
+    near.found += 1
+    near.found.to_u64() > EDGE_NEAR
+}
+/// Whether a ray meets hair `i`: what `hit_hair` does for eight.
+fn card_strand(w: World, i: u32, o: Vec3, d: Vec3, near: f32, far: f32, mut out: RayHit) -> bool {
+    let k = i.to_u64()
+    let a = sub(w.hairs.a[k], o)
+    let e = w.hairs.ab[k]
+    let ed = dot(e, d)
+    let ee = dot(e, e)
+    let den = ee - ed * ed
+    if !(den >= ee * 1e-12) { return false }
+    let s = sat((ed * dot(a, d) - dot(a, e)) / den)
+    let p = add(a, scale(e, s))
+    let t = dot(p, d)
+    let q = sub(p, scale(d, t))
+    let wide = mix(w.hairs.ra[k], w.hairs.rb[k], s)
+    if dot(q, q) > wide * wide || t < near || t >= far { return false }
+    let side = cross(e, d)
+    out = RayHit { far: t, id: i, b: s, c: -dot(q, side) / most(1e-20, length(side) * wide) }
+    true
+}
+/// The box round hair `i`, or with `edges` round triangle `i` and as far as it is softened: its low and its high corner.
+fn card_box(w: World, edges: bool, i: u64, mut out: [Vec3; 2]) {
+    if edges {
+        let t = w.tri[i]
+        let a = w.pos[t[0].to_u64()]
+        let b = w.pos[t[1].to_u64()]
+        let c = w.pos[t[2].to_u64()]
+        let s = w.surf[w.mat[i].to_u64()]
+        let r = s.edge
+        // glass is not softened itself, but what stands beside it in its piece is
+        if r == 0.0 { for q in w.surf { if q.piece == s.piece { r = most(r, q.edge) } } }
+        r *= 1.001
+        out[0] = sub(v_least(a, v_least(b, c)), v3(r, r, r))
+        out[1] = add(v_most(a, v_most(b, c)), v3(r, r, r))
+        return
+    }
+    let r = most(w.hairs.ra[i], w.hairs.rb[i])
+    let b = add(w.hairs.a[i], w.hairs.ab[i])
+    out[0] = sub(v_least(w.hairs.a[i], b), v3(r, r, r))
+    out[1] = add(v_most(w.hairs.a[i], b), v3(r, r, r))
+}
+
+// The card has quick sines, powers and logarithms of its own; these it has not. Abramowitz and Stegun 4.4.45 and 4.4.49.
+fn card_atan(x: f32) -> f32 {
+    let a = x.abs()
+    let z = if a > 1.0 { 1.0 / a } else { a }
+    let q = z * z
+    let r = z * (1.0 + q * (-0.3333314528 + q * (0.1999355085 + q * (-0.1420889944 + q * (0.1065626393 + q * (-0.0752896400 + q * (0.0429096138 + q * (-0.0161657367 + q * 0.0028662257))))))))
+    let s = if a > 1.0 { PI * 0.5 - r } else { r }
+    if x < 0.0 { -s } else { s }
+}
+fn card_atan2(y: f32, x: f32) -> f32 {
+    if x == 0.0 { return if y > 0.0 { PI * 0.5 } else if y < 0.0 { -PI * 0.5 } else { 0.0 } }
+    let r = card_atan(y / x)
+    if x > 0.0 { r } else if y < 0.0 { r - PI } else { r + PI }
+}
+fn card_asin(x: f32) -> f32 { card_atan2(x, most(0.0, (1.0 - x) * (1.0 + x)).sqrt()) }
+fn card_acos(x: f32) -> f32 { card_atan2(most(0.0, (1.0 - x) * (1.0 + x)).sqrt(), x) }
+
+/// Calls all of it once, so that the compiler writes all of it. Nobody runs this.
+pub fn card_all(mut w: World, mut a: Aid) -> f32 {
+    let p = CardPlain { day: w.day, sky: w.sky, back: w.back, paper: w.sky, on_paper: false, air_on: false, air_dust: 0.0, air_sun: w.sky, air_power: 0.0, air_eye: 0.0, around_w: 0, around_h: 0, around_turn: 0.0, around_seen: false, tree: 0, edges: 0, glow_lo: w.sky, glow_per: 0.0, glow_n: [0; 3] }
+    let pics: Vec<Pic> = []
+    card_tie(mut w, mut a, p, [], mut pics)
+    let z = v3(0.0, 0.0, 0.0)
+    let t = Tally {}
+    look_on(w, a, Ask { lens: Lens { at: z, right: z, up: z, ahead: z, f: 1.0, cx: 0.0, cy: 0.0, w: 1.0, h: 1.0, open: 0.0, focus: 1.0 }, k: 1.0, x: 0, y: 0, looks: 1, bounces: 1, most_one: 1.0, enough: 0.0 }, 0, 0, 1, mut t)
+    let h = card_meet(w, z, z, 0.0, 1.0, 0, false).at
+    let b: [Vec3; 2] = [z; 2]
+    card_box(w, false, 0, mut b)
+    let near = CardNear { r: 1.0, piece: 0, found: 0, id: [0; 32] }
+    let _ = card_edge(w, 0, z, mut near)
+    let _ = card_near(w, 0, z, 1.0, mut near.id)
+    let _ = card_strand(w, 0, z, z, 0.0, 1.0, mut h)
+    h.far + b[0].x + t.sq + card_atan2(1.0, 2.0) + card_asin(0.5) + card_acos(0.5)
+}
+pub fn card_aid() -> Aid { Aid { glow: no_glow(), lamps: lamp_tree([]) } }

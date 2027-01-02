@@ -68,7 +68,7 @@ test "a ray meets the same lamp through the tree as by asking them all" {
             best = s
             who = i
         }
-        let g = lamp_hit(w, t, o, d, 30.0)
+        let g = lamp_hit(w, t, true, o, d, 30.0)
         assert g.0 == who && g.1 == best
         if who != NO_LAMP { hits += 1 }
     }

@@ -4,6 +4,7 @@ namespace place
 // Lamps are found directly and by chance, weighed against each other (Veach); shine is GGX with visible normals (Heitz 2018).
 
 /// A flat lamp, `u` and `v` half its sides, shining towards u x v. `power` is its brightness as seen (radiance).
+@repr(C)
 @derive(Copy)
 pub struct Lamp {
     pub at: Vec3
@@ -14,6 +15,8 @@ pub struct Lamp {
     pub shine: bool         // mirrored in polish
 }
 
+@repr(C)
+@derive(Copy)
 pub struct Lens {
     pub at: Vec3
     pub right: Vec3
@@ -28,6 +31,7 @@ pub struct Lens {
     pub focus: f32
 }
 
+@repr(C)
 @derive(Copy)
 pub struct Surface {
     color: Vec3
@@ -426,17 +430,41 @@ priv fn pane_mirror(w: World, s: Surface, c: f32) -> f32 {
     let f = if s.open == NO { 0.04 + 0.96 * fifth(c) } else { let q = glass_mirror(c, w.opens[s.open.to_u64()].ior); q / (1.0 + q) }
     least(0.95, 4.0 * f * s.spec)
 }
+@derive(Copy)
+struct Met { at: RayHit, hair: bool }
+/// The first wall or hair from `o` along `d` nearer than `far`, or with `any` the first one found. Hairs nearer than `clear` do not
+/// count, nor does triangle `skip`. A graphics card has `card_meet` for it.
+@inline(never)
+fn meeting(w: World, o: Vec3, d: Vec3, clear: f32, far: f32, skip: u32, any: bool) -> Met {
+    let none = RayHit { far: BVH_FAR, id: NO, b: 0.0, c: 0.0 }
+    let hairy = w.hairs.a.len() > 0 && clear < BVH_FAR
+    // from a hair the next hair is likely near, and then no wall behind it has to be looked for
+    let first = hairy && (any || clear > 0.0)
+    let strand = if first { hit_hair(w.hairs, o, d, clear, far, any) } else { none }
+    if any && strand.far < BVH_FAR { return Met { at: strand, hair: true } }
+    let wall = meet_wall(w.walls, o, d, least(far, strand.far), skip, any)
+    if !first && hairy { strand = hit_hair(w.hairs, o, d, clear, least(far, wall.far), false) }
+    if strand.far < wall.far { Met { at: strand, hair: true } } else { Met { at: wall, hair: false } }
+}
+/// Where a ray along `d` starts from a place that is `way` from the eye: a little off its face.
+@inline
+priv fn leaving(s: Spot, way: f32, d: Vec3) -> Vec3 {
+    let k = 2e-5 + way * 2e-6
+    add(s.p, scale(s.flat, if dot(s.flat, d) > 0.0 { k } else { -k }))
+}
 /// What is left of light going from `o` along `d` for `far`: 0 behind a wall or a hair further than `clear`, tinted behind panes.
 priv fn passes(w: World, panes: bool, o: Vec3, d: Vec3, far: f32, from: u32, clear: f32) -> Vec3 {
-    if w.hairs.a.len() > 0 && hit_hair(w.hairs, o, d, clear, far, true).far < BVH_FAR { return v3(0.0, 0.0, 0.0) }
-    if !panes { return if wall_between(w.walls, o, d, far, from) { v3(0.0, 0.0, 0.0) } else { v3(1.0, 1.0, 1.0) } }
     let left = v3(1.0, 1.0, 1.0)
     let at = o
     let go = far
     let skip = from
+    let near = clear
     for _ in 0..12 {
-        let h = hit_wall(w.walls, at, d, go, skip)
+        let q = meeting(w, at, d, near, go, skip, !panes)
+        let h = q.at
         if h.far >= BVH_FAR { return left }
+        if !panes || q.hair { return v3(0.0, 0.0, 0.0) }
+        near = 0.0
         let s = w.surf[w.mat[h.id.to_u64()].to_u64()]
         if s.glass <= 0.0 { return v3(0.0, 0.0, 0.0) }
         let t = w.tri[h.id.to_u64()]
@@ -459,270 +487,301 @@ priv fn lamp_odds(w: World, i: u64, d: Vec3, t: f32, picked: f32) -> f32 {
 }
 
 // One ideal reflection per pixel keeps the cleaner from crossing a reflected edge.
-priv fn reflected(w: World, t: LampTree, s: Spot, d: Vec3) -> Vec3 {
+priv fn reflected(w: World, aid: Aid, s: Spot, d: Vec3, way: f32) -> Vec3 {
     let dir = sub(d, scale(s.n, 2.0 * dot(d, s.n)))
-    let h = hit_wall(w.walls, s.p, dir, BVH_FAR, s.id)
-    let lamp = lamp_hit(w, t, s.p, dir, h.far)
+    let q = meeting(w, leaving(s, way, dir), dir, 0.0, BVH_FAR, s.id, false)
+    let h = q.at
+    let lamp = lamp_hit(w, aid.lamps, has_it(aid, HAS_LAMPS), s.p, dir, h.far)
     if lamp.0 != NO_LAMP && w.lamps[lamp.0].shine { return cap(w.lamps[lamp.0].power, 1.0) }
     if h.far >= BVH_FAR {
         if w.around.w == 0 { return w.sky }
         let c = outside(w.around, dir).0
         return scale(c, 1.0 / (1.0 + lum(c)))
     }
-    let hit = spot_of(w, h, s.p, dir, 0.0)
+    let hit = if has_it(aid, HAS_HAIR) && q.hair { hair_spot(w, h, s.p, dir) } else { spot_of(w, h, s.p, dir, 0.0) }
     add(scale(hit.base, 0.65), scale(hit.n, 0.35))
 }
 
+@derive(Copy)
 pub struct Look { reflection: Vec3 = v3(0.0, 0.0, 0.0), light: Vec3, base: Vec3, n: Vec3, far: f32, hair: Vec3 = v3(0.0, 0.0, 0.0), bare: bool = false }
 
+/// Light that reaches a place if nothing stands between: asked once the place is done with, as a graphics card then has little to keep.
+@derive(Copy)
+priv struct Wait { light: Vec3, from: Vec3, dir: Vec3, far: f32 = 0.0, skip: u32 = NO, clear: f32 = 0.0, top: f32 = 0.0 }
+/// What a pane mirrors on the straight way: followed after it.
+@derive(Copy)
+priv struct Later { from: Vec3, dir: Vec3, left: Vec3, skip: u32 }
+
+/// A path on its way. What a bounce works out for itself is not in here: a graphics card keeps all of this through every ray.
+@derive(Copy)
+priv struct Way {
+    o: Vec3
+    d: Vec3
+    left: Vec3              // what of the light from here on counts
+    sum: Vec3               // the light so far
+    skip: u32 = NO
+    odds: f32 = 0.0         // how likely the last bounce was; 0 straight from the lens
+    disk: f32 = 1.0
+    mirrored: bool = true
+    seen: bool = false
+    over: bool = false
+    deep: u64 = 0
+    panes: u64 = 0
+    way: f32 = 0.0
+    wide: f32
+    within: u32 = NO        // the solid glass the path is inside of
+    hue: f32 = 0.0          // its wavelength, once it met glass that spreads colours
+    clear_of: f32 = 0.0     // nearer than this is the hair the path starts on
+    locks: u64 = 0          // hairs met
+    asked: (Vec3, Vec3)     // the last place that asked a lamp, and its side if it has one
+    first: Look
+    waits: [Wait; 2]        // for a lamp, for the sky
+    later: [Later; 2]
+    laters: u64 = 0
+}
+
 /// One path. `most_one` cuts off the rare bright ones after the first bounce.
-fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces: u64, most_one: f32, pane: u32, guide: bool, aid: Aid) -> Look {
-    let sum = v3(0.0, 0.0, 0.0)
-    let left = v3(1.0, 1.0, 1.0)
-    let o = from
-    let d = toward
-    let skip = pane
-    let odds: f32 = 0.0         // how likely the last bounce was; 0 straight from the lens
-    let disk: f32 = 1.0
-    let mirrored = true
-    let first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: v3(0.0, 0.0, 0.0), far: 1e6 }
-    let reflection = sum
-    let seen = false
-    let deep: u64 = if pane == NO { 0 } else { 1 }
-    let panes: u64 = 0
-    let way: f32 = 0.0
-    let wide = spread
-    let within = NO             // the solid glass the path is inside of
-    let hue: f32 = 0.0          // its wavelength, once it met glass that spreads colours
-    let clear_of: f32 = 0.0     // nearer than this is the hair the path starts on
-    let locks: u64 = 0          // hairs met
-    let asked = (o, v3(0.0, 0.0, 0.0))     // the last place that asked a lamp, and its side if it has one
+fn path(w: World, from: Vec3, toward: Vec3, spread: f32, mut dice: Dice, bounces: u64, most_one: f32, guide: bool, aid: Aid) -> Look {
+    let dark = v3(0.0, 0.0, 0.0)
+    let white = v3(1.0, 1.0, 1.0)
+    let none = Wait { light: dark, from: dark, dir: dark }
+    let fresh = Way { o: from, d: toward, left: white, sum: dark, wide: spread, asked: (from, dark), first: Look { light: dark, base: white, n: dark, far: 1e6 }, waits: [none; 2], later: [Later { from: dark, dir: dark, left: dark, skip: NO }; 2] }
+    let p = fresh
+    let gain = white            // what of the light of this way counts
+    let all = dark
     while true {
-        // from a hair the next hair is likely near, and then no wall behind it has to be looked for
-        let strand = if clear_of > 0.0 { hit_hair(w.hairs, o, d, clear_of, BVH_FAR, false) } else { RayHit { far: BVH_FAR, id: NO, b: 0.0, c: 0.0 } }
-        let h = hit_wall(w.walls, o, d, strand.far, skip)
-        if clear_of <= 0.0 && w.hairs.a.len() > 0 { strand = hit_hair(w.hairs, o, d, clear_of, h.far, false) }
-        let on_hair = strand.far < h.far
-        if on_hair { h = strand }
-        let lens = deep == 0 && odds == 0.0
-        if within != NO && h.far < BVH_FAR {
-            let g = w.opens[within.to_u64()]
-            let k = h.far / g.clear_depth
-            left = if hue > 0.0 && g.abbe > 0.0 { scale(left, powf(hue_at(w.hues.tint[within.to_u64()], hue), k)) } else { times(left, v3(powf(g.clear_color.x, k), powf(g.clear_color.y, k), powf(g.clear_color.z, k))) }
+        for i in 0..2u64 {
+            let q = p.waits[i]
+            if q.far <= 0.0 { continue }
+            p.waits[i].far = 0.0
+            p.sum = add(p.sum, cap(times(q.light, passes(w, has_it(aid, HAS_PANES), q.from, q.dir, q.far, q.skip, q.clear)), q.top))
         }
-        // lamps in the way
-        let lh = lamp_hit(w, aid.lamps, o, d, h.far)
-        if lh.0 != NO_LAMP {
-            let l = w.lamps[lh.0]
-            if lens { if l.seen { sum = add(sum, times(left, l.power)); break } } else if l.shine || !mirrored {
-                // as likely as the place before would have asked it
-                let q = if odds == 0.0 { 0.0 } else { lamp_odds(w, lh.0, d, lh.1, lamp_picked(aid.lamps, lh.0, asked.0, asked.1)) }
-                let share = if odds == 0.0 { 1.0 } else { odds * odds / (odds * odds + q * q) }
-                sum = add(sum, cap(times(left, scale(l.power, share)), most_one))
-            }
+        if p.over {
+            all = add(all, times(gain, p.sum))
+            if p.laters == 0 { break }
+            // what a pane mirrored
+            let n = p.laters - 1
+            let q = p.later[n]
+            gain = q.left
+            p = Way { o: q.from, d: q.dir, skip: q.skip, seen: true, deep: 1, first: p.first, later: p.later, laters: n, ..fresh }
         }
-        if h.far >= BVH_FAR {
-            if lens && !seen { first.bare = true }
-            if w.around.w > 0 && (!lens || w.around.seen) {
-                let sky = outside(w.around, d)
-                if guide && lens && panes == 0 { reflection = scale(sky.0, 1.0 / (1.0 + lum(sky.0))) }
-                let share = if odds == 0.0 { 1.0 } else { odds * odds / (odds * odds + sky.1 * sky.1) }
-                let got = times(left, scale(sky.0, share))
-                sum = add(sum, if odds == 0.0 { got } else { cap(got, most_one) })
-            } else {
-                let sky = if w.air.on { air_light(w.air, w.day, d, disk) } else if w.day.sun.z > 0.0 { sky_light(w.day, d, disk) } else if lens { w.back } else { w.sky }
-                sum = add(sum, times(left, sky))
-            }
-            break
-        }
-        if lens && w.air.on { let q = air_between(w.air, o, d, h.far); sum = add(sum, times(left, q.0)); left = times(left, q.1) }
-        way += h.far
-        let s = if on_hair { hair_spot(w, h, o, d) } else { spot_of(w, h, o, d, way * wide) }
-        if guide && lens && panes == 0 && (s.s.glass > 0.0 || s.s.coat > 0.0 || s.rough < 0.25) {
-            reflection = reflected(w, aid.lamps, s, d)
-        }
-        // only where it can be seen: straight, or in a mirror, and not from so far that an edge is lost in a pixel
-        if s.s.edge > 0.0 && wide < 0.02 && way * wide < s.s.edge * 8.0 {
-            let e = even_group(dice.look, EDGE_GROUP + deep.to_u32(), dice.seed)
-            let by = sub(soft_normal(w, s.p, s.id, s.smooth, s.flat, s.s.edge, [even_read(e, 0), even_read(e, 1)]), s.smooth)
-            if dot(by, by) > 1e-10 { s.n = to_eye(norm(add(s.n, by)), d); s.polish = to_eye(norm(add(s.polish, by)), d) }
-        }
-        if s.s.glass > 0.0 {
-            // Split the first two panes on the straight path. Reflected paths never split.
-            let c = dot(s.n, d).abs()
-            let r = pane_mirror(w, s.s, c)
-            panes += 1
-            if panes > 24 { break }
-            if lens && panes <= 2 {
-                let dir = sub(d, scale(s.n, 2.0 * dot(d, s.n)))
-                let branch = path(w, s.p, dir, spread, mut dice, bounces, most_one, s.id, false, aid)
-                sum = add(sum, scale(times(left, branch.light), r))
-                left = scale(times(left, s.s.color), 1.0 - r)
-            } else if roll(mut dice) < r && deep < 3 {
-                d = sub(d, scale(s.n, 2.0 * dot(d, s.n)))
-                deep += 1
-                disk = 1.0
-                odds = 0.0
-                mirrored = true
-            } else { left = times(left, s.s.color) }
-            o = s.p
-            skip = s.id
-            if !seen && r > 0.5 { seen = true; first = Look { light: sum, base: v3(1.0, 1.0, 1.0), n: s.n, far: way } }
-            continue
-        }
-        let v = scale(d, -1.0)
-        let nv = most(1e-3, dot(s.n, v))
-        let kind = Ways.plain
-        clear_of = 0.0
-        if on_hair && locks >= GLOW_FROM && aid.glow.light.len() > 0 {
-            sum = add(sum, cap(times(left, aid.glow.near(s.p, roll(mut dice), roll(mut dice), roll(mut dice))), most_one))
-            break
-        }
-        if on_hair {
-            let i = h.id.to_u64()
-            kind = .hair(hair_view(w.hairs.ab[i], v, h.c, s.base, w.hairs.kinds[w.hairs.kind[i].to_u64()]))
-            clear_of = 2.5 * most(w.hairs.ra[i], w.hairs.rb[i])
-        }
-        if s.s.open != NO {
-            let g = w.opens[s.s.open.to_u64()]
-            if g.clear > 0.0 && roll(mut dice) < g.clear * (1.0 - s.s.metal) {
-                let ior = g.ior
-                let tint = v3(1.0, 1.0, 1.0)
-                if g.clear_depth <= 0.0 { tint = v3(g.clear_color.x.sqrt(), g.clear_color.y.sqrt(), g.clear_color.z.sqrt()) }
-                if g.abbe > 0.0 {
-                    if hue == 0.0 { let q = hue_pick(w.hues, hue_dice(dice)); hue = q.0; left = times(left, q.1) }
-                    ior = hue_bend(g.ior, g.abbe, hue)
-                    if g.clear_depth <= 0.0 { let k = hue_at(w.hues.tint[s.s.open.to_u64()], hue).sqrt(); tint = v3(k, k, k) }
-                }
-                kind = .clear(if s.front { ior } else { 1.0 / ior }, tint)
-                s.base = v3(0.98, 0.98, 0.98)
-            } else {
-                let q = open_view(w.gives, OpenSpot { base: s.base, rough: s.rough, metal: s.s.metal, spec: s.s.spec, coat: s.s.coat, coat_rough: s.s.coat_rough, sheen: s.s.sheen, through: s.s.through, o: g }, nv)
-                s.rough = q.s.rough
-                kind = .open(q)
-            }
-        }
-        if !seen { seen = true; first = Look { light: sum, base: if panes > 0 { mix3(s.base, v3(1.0, 1.0, 1.0), 0.35) } else { add(s.base, v3(0.02, 0.02, 0.02)) }, n: s.n, far: way, hair: if on_hair { w.hairs.ab[h.id.to_u64()] } else { v3(0.0, 0.0, 0.0) } } }
-        sum = add(sum, if lens { times(left, s.emit) } else { cap(times(left, s.emit), most_one) })
-        let sh = if kind is .open(q) { open_shares(q) } else { shares(s, nv) }
-        // in here, out over there. Later on a path nobody sees where it came out
-        if kind is .open(q) && deep < 2 {
-            let g = w.opens[s.s.open.to_u64()]
-            if g.under > 0.0 {
-                let e = even_group(dice.look, FLESH_GROUP + deep.to_u32(), dice.seed)
-                let often = clamp(sh.diff, 0.1, 0.9)
-                if even_read(e, 0) < often {
-                    let .Some(out) = flesh_walk(w, s.s.piece, s.p, s.flat, s.id, s.base, g.under_far, even_read(e, 1), even_read(e, 2), mut dice) else { break }
-                    left = scale(times(times(left, open_enters(q)), out.3), g.under / often)
-                    let back = scale(out.2, -1.0)
-                    s = spot_of(w, out.0, out.1, back, way * wide)
-                    s.base = v3(1.0, 1.0, 1.0)
-                    s.emit = v3(0.0, 0.0, 0.0)
-                    s.rough = 1.0
-                    s.s = Surface { spec: 0.0, metal: 0.0, coat: 0.0, sheen: 0.0, through: 0.0, open: NO, ..s.s }
-                    v = s.n
-                    nv = 1.0
-                    kind = .plain
-                    sh = Shares { coat: 0.0, spec: 0.0, diff: 1.0, back: 0.0 }
-                } else {
-                    left = scale(left, 1.0 / (1.0 - often))
-                    let stays = open_keeps(q, 1.0 - g.under)
-                    kind = .open(stays)
-                    sh = open_shares(stays)
-                }
-            }
-        }
-        // glass takes plain chance: light may come through several times before it counts as another place
-        let even = if kind is .clear(_, _) || (on_hair && locks > 0) { EVEN_DEEP } else { deep }
-        // hair is bright by light that goes from one to the next many times: only the first counts as a bounce
-        let last = deep >= bounces && !(on_hair && locks > 0 && locks < HAIR_MOST)
-        let off = add(s.p, scale(s.flat, 2e-5 + way * 2e-6))
-        // the way to a lamp (0, 1) and the next way (2, 3); the sun or the sky's map, never both (0, 1), which lamp (2) and which shine (3)
-        let ways = even_group(dice.look, 1 + deep.to_u32() * 2, dice.seed)
-        let picks = even_group(dice.look, 2 + deep.to_u32() * 2, dice.seed)
-        if w.day.sun.z > 0.0 && w.day.beam.x > 0.0 {
-            let dir = sun_ray(w.day.sun, spread_roll(mut dice, picks, even, 0), spread_roll(mut dice, picks, even, 1))
-            let f = lit_as(w, kind, s, sh, v, dir)
-            let both = add(f.0, f.1)
-            if dir.z > 0.0 && both.x + both.y + both.z > 1e-7 {
-                let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
-                let clear = passes(w, aid.panes, start, dir, BVH_FAR, s.id, clear_of)
-                let share = if last { 1.0 } else { sun_share(f.2) }
-                let got = times(times(left, both), times(clear, scale(w.day.beam, share)))
-                sum = add(sum, if lens { got } else { cap(got, most_one) })
-            }
-        }
-        // one lamp, straight
-        asked = (s.p, if on_hair || s.s.through > 0.0 || kind is .clear(_, _) { v3(0.0, 0.0, 0.0) } else { s.n })
-        if w.lamps.len() > 0 && pick_lamp(aid.lamps, asked.0, asked.1, spread_roll(mut dice, picks, even, 2)) is .Some(one) {
-            let i = one.0
-            let l = w.lamps[i]
-            let q = add(l.at, add(scale(l.u, spread_roll(mut dice, ways, even, 0) * 2.0 - 1.0), scale(l.v, spread_roll(mut dice, ways, even, 1) * 2.0 - 1.0)))
-            let to = sub(q, s.p)
-            let t = length(to)
-            let dir = scale(to, 1.0 / most(t, 1e-9))
-            if dot(cross(l.u, l.v), dir) < 0.0 && t > 1e-3 {
-                let f = lit_as(w, kind, s, sh, v, dir)
-                let both = if l.shine { add(f.0, f.1) } else { f.0 }
-                if both.x + both.y + both.z > 1e-7 {
-                    let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
-                    let clear = passes(w, aid.panes, start, dir, t - 1e-3, s.id, clear_of)
-                    if clear.x + clear.y + clear.z > 0.0 {
-                        let pq = lamp_odds(w, i, dir, t, one.1)
-                        let share = if last { 1.0 } else { pq * pq / (pq * pq + f.2 * f.2) }
-                        let got = times(times(left, both), times(clear, scale(l.power, share / pq)))
-                        sum = add(sum, if lens { got } else { cap(got, most_one) })
-                    }
-                }
-            }
-        }
-        if w.around.w > 0 && w.around.rows[w.around.h] > 0.0 {
-            let dir = around_dir(w.around, spread_roll(mut dice, picks, even, 0), spread_roll(mut dice, picks, even, 1))
-            let f = lit_as(w, kind, s, sh, v, dir)
-            if f.2 > 0.0 {
-                let sky = outside(w.around, dir)
-                let start = if dot(s.flat, dir) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
-                let clear = passes(w, aid.panes, start, dir, BVH_FAR, s.id, clear_of)
-                let weight = if last { 1.0 / most(sky.1, 1e-12) } else { sky.1 / (sky.1 * sky.1 + f.2 * f.2) }
-                let got = times(times(left, add(f.0, f.1)), times(clear, scale(sky.0, weight)))
-                sum = add(sum, if lens { got } else { cap(got, most_one) })
-            }
-        }
-        if last { break }
-        let pick = spread_roll(mut dice, picks, even, 3)
-        let r1 = spread_roll(mut dice, ways, even, 2)
-        let turn = spread_roll(mut dice, ways, even, 3)
-        let next = if kind is .clear(eta, _) { glass_way(s.n, v, s.rough, eta, pick, r1, turn) } else if kind is .hair(q) { hair_way(q, pick, r1, turn) } else { bounce(s, sh, v, pick, r1, turn) }
-        let through = dot(s.flat, next) < 0.0
-        // a facet of an open stuff that sends the look below the surface gives nothing
-        if kind is .open(_) && pick < sh.coat + sh.spec && through { break }
-        let f = lit_as(w, kind, s, sh, v, next)
-        if f.2 <= 1e-9 { break }
-        left = times(left, scale(add(f.0, f.1), 1.0 / f.2))
-        mirrored = f.1.x + f.1.y + f.1.z > f.0.x + f.0.y + f.0.z
-        odds = f.2
-        if w.day.sun.z > 0.0 { disk = 1.0 - sun_share(odds) }
-        o = if dot(s.flat, next) > 0.0 { off } else { sub(s.p, scale(s.flat, 2e-5)) }
-        d = next
-        skip = s.id
-        if kind is .clear(_, _) && (through || !s.front) {
-            panes += 1
-            if panes > 24 { break }
-            if through { within = if s.front && w.opens[s.s.open.to_u64()].clear_depth > 0.0 { s.s.open } else { NO } }
-        } else if on_hair { if locks == 0 { deep += 1 }; locks += 1 } else { deep += 1 }
-        wide = most(wide, if mirrored { s.rough * s.rough * 0.3 } else { 0.05 })
-        // the root of what is left: by all of it the few that go on weigh so much that they are the grain
-        if deep > 3 || locks > 3 {
-            let all = most(left.x, most(left.y, left.z))
-            // hair after hair: by all of it, or pale hair takes most of a picture's time
-            let k = least(0.95, if on_hair { all } else { all.sqrt() })
-            if roll(mut dice) >= k { break }
-            left = scale(left, 1.0 / k)
+        bounce_on(w, aid, mut p, mut dice, meeting(w, p.o, p.d, p.clear_of, BVH_FAR, p.skip, false), bounces, most_one, guide)
+    }
+    p.first.light = all
+    p.first
+}
+/// What happens where a path meets something: what it sees there, which lamp it asks, and where it goes on.
+/// Never part of `path` for the compiler: what it holds would look alive until the next bounce, and a graphics card would carry it.
+@inline(never)
+priv fn bounce_on(w: World, aid: Aid, mut p: Way, mut dice: Dice, met: Met, bounces: u64, most_one: f32, guide: bool) {
+    let h = met.at
+    let on_hair = has_it(aid, HAS_HAIR) && met.hair
+    let lens = p.deep == 0 && p.odds == 0.0
+    if has_it(aid, HAS_OPEN) && p.within != NO && h.far < BVH_FAR {
+        let g = w.opens[p.within.to_u64()]
+        let k = h.far / g.clear_depth
+        p.left = if p.hue > 0.0 && g.abbe > 0.0 { scale(p.left, powf(hue_at(w.hues.tint[p.within.to_u64()], p.hue), k)) } else { times(p.left, v3(powf(g.clear_color.x, k), powf(g.clear_color.y, k), powf(g.clear_color.z, k))) }
+    }
+    // lamps in the way
+    let lh = lamp_hit(w, aid.lamps, has_it(aid, HAS_LAMPS), p.o, p.d, h.far)
+    if lh.0 != NO_LAMP {
+        let l = w.lamps[lh.0]
+        if lens { if l.seen { p.sum = add(p.sum, times(p.left, l.power)); p.over = true; return } } else if l.shine || !p.mirrored {
+            // as likely as the place before would have asked it
+            let q = if p.odds == 0.0 { 0.0 } else { lamp_odds(w, lh.0, p.d, lh.1, lamp_picked(aid.lamps, lh.0, p.asked.0, p.asked.1)) }
+            let share = if p.odds == 0.0 { 1.0 } else { p.odds * p.odds / (p.odds * p.odds + q * q) }
+            p.sum = add(p.sum, cap(times(p.left, scale(l.power, share)), most_one))
         }
     }
-    first.reflection = reflection
-    first.light = sum
-    first
+    if h.far >= BVH_FAR {
+        if lens && !p.seen { p.first.bare = true }
+        if w.around.w > 0 && (!lens || w.around.seen) {
+            let sky = outside(w.around, p.d)
+            if guide && lens && p.panes == 0 { p.first.reflection = scale(sky.0, 1.0 / (1.0 + lum(sky.0))) }
+            let share = if p.odds == 0.0 { 1.0 } else { p.odds * p.odds / (p.odds * p.odds + sky.1 * sky.1) }
+            let got = times(p.left, scale(sky.0, share))
+            p.sum = add(p.sum, if p.odds == 0.0 { got } else { cap(got, most_one) })
+        } else {
+            let sky = if !has_it(aid, HAS_DAY) { if lens { w.back } else { w.sky } } else if w.air.on { air_light(w.air, w.day, p.d, p.disk) } else if w.day.sun.z > 0.0 { sky_light(w.day, p.d, p.disk) } else if lens { w.back } else { w.sky }
+            p.sum = add(p.sum, times(p.left, sky))
+        }
+        p.over = true
+        return
+    }
+    if lens && has_it(aid, HAS_DAY) && w.air.on { let q = air_between(w.air, p.o, p.d, h.far); p.sum = add(p.sum, times(p.left, q.0)); p.left = times(p.left, q.1) }
+    p.way += h.far
+    let s = if on_hair { hair_spot(w, h, p.o, p.d) } else { spot_of(w, h, p.o, p.d, p.way * p.wide) }
+    if guide && lens && p.panes == 0 && (s.s.glass > 0.0 || s.s.coat > 0.0 || s.rough < 0.25) {
+        p.first.reflection = reflected(w, aid, s, p.d, p.way)
+    }
+    // only where it can be seen: straight, or in a mirror, and not from so far that an edge is lost in a pixel
+    if has_it(aid, HAS_EDGES) && s.s.edge > 0.0 && p.wide < 0.02 && p.way * p.wide < s.s.edge * 8.0 {
+        let e = even_group(dice.look, EDGE_GROUP + p.deep.to_u32(), dice.seed)
+        let by = sub(soft_normal(w, s.p, s.id, s.smooth, s.flat, s.s.edge, [even_read(e, 0), even_read(e, 1)]), s.smooth)
+        if dot(by, by) > 1e-10 { s.n = to_eye(norm(add(s.n, by)), p.d); s.polish = to_eye(norm(add(s.polish, by)), p.d) }
+    }
+    if has_it(aid, HAS_PANES) && s.s.glass > 0.0 {
+        // Split the first two panes on the straight path. Reflected paths never split.
+        let c = dot(s.n, p.d).abs()
+        let r = pane_mirror(w, s.s, c)
+        p.panes += 1
+        if p.panes > 24 { p.over = true; return }
+        if lens && p.panes <= 2 {
+            let dir = sub(p.d, scale(s.n, 2.0 * dot(p.d, s.n)))
+            p.later[p.laters] = Later { from: leaving(s, p.way, dir), dir, left: scale(p.left, r), skip: s.id }
+            p.laters += 1
+            p.left = scale(times(p.left, s.s.color), 1.0 - r)
+        } else if roll(mut dice) < r && p.deep < 3 {
+            p.d = sub(p.d, scale(s.n, 2.0 * dot(p.d, s.n)))
+            p.deep += 1
+            p.disk = 1.0
+            p.odds = 0.0
+            p.mirrored = true
+        } else { p.left = times(p.left, s.s.color) }
+        p.o = leaving(s, p.way, p.d)
+        p.skip = s.id
+        if !p.seen && r > 0.5 { p.seen = true; p.first = Look { reflection: p.first.reflection, light: p.sum, base: v3(1.0, 1.0, 1.0), n: s.n, far: p.way } }
+        return
+    }
+    let v = scale(p.d, -1.0)
+    let nv = most(1e-3, dot(s.n, v))
+    let kind = Ways.plain
+    p.clear_of = 0.0
+    if on_hair && p.locks >= GLOW_FROM && aid.glow.light.len() > 0 {
+        p.sum = add(p.sum, cap(times(p.left, aid.glow.near(s.p, roll(mut dice), roll(mut dice), roll(mut dice))), most_one))
+        p.over = true
+        return
+    }
+    if on_hair {
+        let i = h.id.to_u64()
+        kind = .hair(hair_view(w.hairs.ab[i], v, h.c, s.base, w.hairs.kinds[w.hairs.kind[i].to_u64()]))
+        p.clear_of = 2.5 * most(w.hairs.ra[i], w.hairs.rb[i])
+    }
+    if has_it(aid, HAS_OPEN) && s.s.open != NO {
+        let g = w.opens[s.s.open.to_u64()]
+        if g.clear > 0.0 && roll(mut dice) < g.clear * (1.0 - s.s.metal) {
+            let ior = g.ior
+            let tint = v3(1.0, 1.0, 1.0)
+            if g.clear_depth <= 0.0 { tint = v3(g.clear_color.x.sqrt(), g.clear_color.y.sqrt(), g.clear_color.z.sqrt()) }
+            if g.abbe > 0.0 {
+                if p.hue == 0.0 { let q = hue_pick(w.hues, hue_dice(dice)); p.hue = q.0; p.left = times(p.left, q.1) }
+                ior = hue_bend(g.ior, g.abbe, p.hue)
+                if g.clear_depth <= 0.0 { let k = hue_at(w.hues.tint[s.s.open.to_u64()], p.hue).sqrt(); tint = v3(k, k, k) }
+            }
+            kind = .clear(if s.front { ior } else { 1.0 / ior }, tint)
+            s.base = v3(0.98, 0.98, 0.98)
+        } else {
+            let q = open_view(w.gives, OpenSpot { base: s.base, rough: s.rough, metal: s.s.metal, spec: s.s.spec, coat: s.s.coat, coat_rough: s.s.coat_rough, sheen: s.s.sheen, through: s.s.through, o: g }, nv)
+            s.rough = q.s.rough
+            kind = .open(q)
+        }
+    }
+    if !p.seen { p.seen = true; p.first = Look { reflection: p.first.reflection, light: p.sum, base: if p.panes > 0 { mix3(s.base, v3(1.0, 1.0, 1.0), 0.35) } else { add(s.base, v3(0.02, 0.02, 0.02)) }, n: s.n, far: p.way, hair: if on_hair { w.hairs.ab[h.id.to_u64()] } else { v3(0.0, 0.0, 0.0) } } }
+    p.sum = add(p.sum, if lens { times(p.left, s.emit) } else { cap(times(p.left, s.emit), most_one) })
+    let sh = if kind is .open(q) { open_shares(q) } else { shares(s, nv) }
+    // in here, out over there. Later on a path nobody sees where it came out
+    if has_it(aid, HAS_FLESH) && kind is .open(q) && p.deep < 2 {
+        let g = w.opens[s.s.open.to_u64()]
+        if g.under > 0.0 {
+            let e = even_group(dice.look, FLESH_GROUP + p.deep.to_u32(), dice.seed)
+            let often = clamp(sh.diff, 0.1, 0.9)
+            if even_read(e, 0) < often {
+                let .Some(out) = flesh_walk(w, s.s.piece, leaving(s, p.way, scale(s.flat, -1.0)), s.flat, s.id, s.base, g.under_far, even_read(e, 1), even_read(e, 2), mut dice) else { p.over = true; return }
+                p.left = scale(times(times(p.left, open_enters(q)), out.3), g.under / often)
+                let back = scale(out.2, -1.0)
+                s = spot_of(w, out.0, out.1, back, p.way * p.wide)
+                s.base = v3(1.0, 1.0, 1.0)
+                s.emit = v3(0.0, 0.0, 0.0)
+                s.rough = 1.0
+                s.s = Surface { spec: 0.0, metal: 0.0, coat: 0.0, sheen: 0.0, through: 0.0, open: NO, ..s.s }
+                v = s.n
+                nv = 1.0
+                kind = .plain
+                sh = Shares { coat: 0.0, spec: 0.0, diff: 1.0, back: 0.0 }
+            } else {
+                p.left = scale(p.left, 1.0 / (1.0 - often))
+                let stays = open_keeps(q, 1.0 - g.under)
+                kind = .open(stays)
+                sh = open_shares(stays)
+            }
+        }
+    }
+    // glass takes plain chance: light may come through several times before it counts as another place
+    let even = if kind is .clear(_, _) || (on_hair && p.locks > 0) { EVEN_DEEP } else { p.deep }
+    // hair is bright by light that goes from one to the next many times: only the first counts as a bounce
+    let last = p.deep >= bounces && !(on_hair && p.locks > 0 && p.locks < HAIR_MOST)
+    // the way to a lamp (0, 1) and the next way (2, 3); the sun or the sky's map, never both (0, 1), which lamp (2) and which shine (3)
+    let ways = even_group(dice.look, 1 + p.deep.to_u32() * 2, dice.seed)
+    let picks = even_group(dice.look, 2 + p.deep.to_u32() * 2, dice.seed)
+    let top = if lens { BVH_FAR } else { most_one }
+    if has_it(aid, HAS_DAY) && w.day.sun.z > 0.0 && w.day.beam.x > 0.0 {
+        let dir = sun_ray(w.day.sun, spread_roll(mut dice, picks, even, 0), spread_roll(mut dice, picks, even, 1))
+        let f = lit_as(w, kind, s, sh, v, dir)
+        let both = add(f.0, f.1)
+        if dir.z > 0.0 && both.x + both.y + both.z > 1e-7 {
+            let share = if last { 1.0 } else { sun_share(f.2) }
+            p.waits[1] = Wait { light: times(times(p.left, both), scale(w.day.beam, share)), from: leaving(s, p.way, dir), dir, far: BVH_FAR, skip: s.id, clear: p.clear_of, top }
+        }
+    }
+    // one lamp, straight
+    p.asked = (s.p, if on_hair || s.s.through > 0.0 || kind is .clear(_, _) { v3(0.0, 0.0, 0.0) } else { s.n })
+    if w.lamps.len() > 0 && pick_lamp(aid.lamps, p.asked.0, p.asked.1, spread_roll(mut dice, picks, even, 2)) is .Some(one) {
+        let i = one.0
+        let l = w.lamps[i]
+        let q = add(l.at, add(scale(l.u, spread_roll(mut dice, ways, even, 0) * 2.0 - 1.0), scale(l.v, spread_roll(mut dice, ways, even, 1) * 2.0 - 1.0)))
+        let to = sub(q, s.p)
+        let t = length(to)
+        let dir = scale(to, 1.0 / most(t, 1e-9))
+        if dot(cross(l.u, l.v), dir) < 0.0 && t > 1e-3 {
+            let f = lit_as(w, kind, s, sh, v, dir)
+            let both = if l.shine { add(f.0, f.1) } else { f.0 }
+            if both.x + both.y + both.z > 1e-7 {
+                let pq = lamp_odds(w, i, dir, t, one.1)
+                let share = if last { 1.0 } else { pq * pq / (pq * pq + f.2 * f.2) }
+                p.waits[0] = Wait { light: times(times(p.left, both), scale(l.power, share / pq)), from: leaving(s, p.way, dir), dir, far: t - 1e-3, skip: s.id, clear: p.clear_of, top }
+            }
+        }
+    }
+    if w.around.w > 0 && w.around.rows[w.around.h] > 0.0 {
+        let dir = around_dir(w.around, spread_roll(mut dice, picks, even, 0), spread_roll(mut dice, picks, even, 1))
+        let f = lit_as(w, kind, s, sh, v, dir)
+        if f.2 > 0.0 {
+            let sky = outside(w.around, dir)
+            let weight = if last { 1.0 / most(sky.1, 1e-12) } else { sky.1 / (sky.1 * sky.1 + f.2 * f.2) }
+            p.waits[1] = Wait { light: times(times(p.left, add(f.0, f.1)), scale(sky.0, weight)), from: leaving(s, p.way, dir), dir, far: BVH_FAR, skip: s.id, clear: p.clear_of, top }
+        }
+    }
+    if last { p.over = true; return }
+    let pick = spread_roll(mut dice, picks, even, 3)
+    let r1 = spread_roll(mut dice, ways, even, 2)
+    let turn = spread_roll(mut dice, ways, even, 3)
+    let next = if kind is .clear(eta, _) { glass_way(s.n, v, s.rough, eta, pick, r1, turn) } else if kind is .hair(q) { hair_way(q, pick, r1, turn) } else { bounce(s, sh, v, pick, r1, turn) }
+    let through = dot(s.flat, next) < 0.0
+    // a facet of an open stuff that sends the look below the surface gives nothing
+    if kind is .open(_) && pick < sh.coat + sh.spec && through { p.over = true; return }
+    let f = lit_as(w, kind, s, sh, v, next)
+    if f.2 <= 1e-9 { p.over = true; return }
+    p.left = times(p.left, scale(add(f.0, f.1), 1.0 / f.2))
+    p.mirrored = f.1.x + f.1.y + f.1.z > f.0.x + f.0.y + f.0.z
+    p.odds = f.2
+    if has_it(aid, HAS_DAY) && w.day.sun.z > 0.0 { p.disk = 1.0 - sun_share(p.odds) }
+    p.o = leaving(s, p.way, next)
+    p.d = next
+    p.skip = s.id
+    if kind is .clear(_, _) && (through || !s.front) {
+        p.panes += 1
+        if p.panes > 24 { p.over = true; return }
+        if through { p.within = if s.front && w.opens[s.s.open.to_u64()].clear_depth > 0.0 { s.s.open } else { NO } }
+    } else if on_hair { if p.locks == 0 { p.deep += 1 }; p.locks += 1 } else { p.deep += 1 }
+    p.wide = most(p.wide, if p.mirrored { s.rough * s.rough * 0.3 } else { 0.05 })
+    // the root of what is left: by all of it the few that go on weigh so much that they are the grain
+    if p.deep > 3 || p.locks > 3 {
+        let much = most(p.left.x, most(p.left.y, p.left.z))
+        // hair after hair: by all of it, or pale hair takes most of a picture's time
+        let k = least(0.95, if on_hair { much } else { much.sqrt() })
+        if roll(mut dice) >= k { p.over = true; return }
+        p.left = scale(p.left, 1.0 / k)
+    }
 }
 @inline
 priv fn cap(c: Vec3, top: f32) -> Vec3 {
@@ -747,85 +806,134 @@ pub struct Film {
     bare: Vec<f32> = []         // how much of it is paper: `light` and the rest are of what stands before it
 }
 
+/// What every pixel of a picture is asked.
+@repr(C)
+@derive(Copy)
+struct Ask { lens: Lens, k: f32, x: u64, y: u64, looks: u64, bounces: u64, most_one: f32, enough: f32, glow: bool = false, row: u64 = 0 }
+/// What a pixel has gathered: sums over its looks.
+@repr(C)
+@derive(Copy)
+struct Tally {
+    light: Vec3 = v3(0.0, 0.0, 0.0)
+    base: Vec3 = v3(0.0, 0.0, 0.0)
+    n: Vec3 = v3(0.0, 0.0, 0.0)
+    reflection: Vec3 = v3(0.0, 0.0, 0.0)
+    hair: V2 = v2(0.0, 0.0)
+    far: f32 = 0.0
+    sq: f32 = 0.0
+    dice: u32 = 0
+    took: u32 = 0
+    bare: u32 = 0           // looks that met nothing before the paper
+    done: bool = false
+}
+
+/// Goes on with pixel `x`, `y` until it has `until` looks or knows its light. The processor and a graphics card both run this.
+fn look_on(w: World, aid: Aid, q: Ask, x: u64, y: u64, until: u64, mut t: Tally) {
+    // a box of hairs, `row` of them in a row, instead of a pixel; the same ways in every round, or their chance would pass for light
+    let glow = has_it(aid, HAS_HAIR) && q.glow
+    if glow && y * q.row + x + 1 >= aid.glow.from.len() { return }     // the last row is not full
+    let own = if glow { hash_u((y * q.row + x).to_i32(), 5, 11, 78) } else { hash_u((x + q.x).to_i32(), (y + q.y).to_i32(), 3, 77) }
+    let dice = Dice { at: if t.took == 0 { own } else { t.dice }, look: 0, seed: own }
+    while !t.done && t.took.to_u64() < until {
+        let i = t.took
+        // enough where one more look would change nothing the eye sees (3% of the light, a little more in the dark)
+        if i >= 24 && i % 8 == 0 {
+            let many = i.to_f32()
+            let g = lum(t.light) / many
+            let v = most(0.0, t.sq / many - g * g) / many
+            // hairs are cleaned along their whole length: fewer looks at each place do
+            let strands = least(1.0, (t.hair.x * t.hair.x + t.hair.y * t.hair.y).sqrt() / many)
+            if v.sqrt() < q.enough * (1.0 + 5.0 * strands) * (g + 0.02) || g > 6.0 { t.done = true; break }
+        }
+        t.took += 1
+        // spread evenly over the pixel however many looks it gets, a little wider than it: a soft round filter
+        dice.look = i
+        let first = even_group(dice.look, 0, own)
+        let jx = even_read(first, 0)
+        let jy = even_read(first, 1)
+        let u = (num(x + q.x) + 0.5 + tent(jx) * 0.75) * q.k
+        let v = (num(y + q.y) + 0.5 + tent(jy) * 0.75) * q.k
+        let d = add(add(scale(q.lens.right, (u - q.lens.cx) / q.lens.f), scale(q.lens.up, -(v - q.lens.cy) / q.lens.f)), q.lens.ahead)
+        let o = q.lens.at
+        if q.lens.open > 0.0 {
+            let r = even_read(first, 2).sqrt() * q.lens.open
+            let a = even_read(first, 3) * TAU
+            let shift = add(scale(q.lens.right, r * a.cos()), scale(q.lens.up, r * a.sin()))
+            o = add(o, shift)
+            d = sub(scale(d, q.lens.focus), shift)
+        }
+        d = norm(d)
+        if glow { let g = glow_look(w, aid.glow, y * q.row + x, mut dice); o = g.0; d = g.1 }
+        let l = path(w, o, d, q.k / q.lens.f, mut dice, q.bounces, q.most_one, i == 0 && !glow, aid)
+        if glow { t.light = add(t.light, l.light); continue }
+        if i == 0 { t.reflection = l.reflection }
+        if l.bare && w.paper.is_some() { t.bare += 1; continue }
+        t.light = add(t.light, l.light)
+        let g = lum(l.light)
+        t.sq += g * g
+        t.base = add(t.base, l.base)
+        t.n = add(t.n, l.n)
+        t.far += least(l.far, 1000.0)
+        let hx = dot(l.hair, q.lens.right)
+        let hy = -dot(l.hair, q.lens.up)
+        let hh = hx * hx + hy * hy
+        if hh > 1e-20 { t.hair = v2(t.hair.x + (hx * hx - hy * hy) / hh, t.hair.y + 2.0 * hx * hy / hh) }
+    }
+    t.dice = dice.at
+}
+/// What to ask for the part `x0..x1, y0..y1` (0..1 of the picture) at a full width of `width` pixels, and how wide and high that is.
+fn ask_for(c: Lens, width: u64, part: [f32; 4], looks: u64, bounces: u64, most_one: f32, enough: f32) -> (Ask, u64, u64) {
+    let full_h = (num(width) * c.h / c.w).round().to_u64()
+    let x = (part[0] * num(width)).round().to_u64()
+    let y = (part[1] * num(full_h)).round().to_u64()
+    (Ask { lens: c, k: c.w / num(width), x, y, looks, bounces, most_one, enough }, (part[2] * num(width)).round().to_u64() - x, (part[3] * num(full_h)).round().to_u64() - y)
+}
+/// What helps every path of a picture, still without the light in its hairs.
+fn aid_for(w: World) -> Aid {
+    let aid = Aid { glow: no_glow(), lamps: lamp_tree(w.lamps) }
+    if w.hairs.a.len() > 0 { aid.has |= HAS_HAIR }
+    if w.day.sun.z > 0.0 || w.air.on { aid.has |= HAS_DAY }
+    if w.lamps.len() > 8 { aid.has |= HAS_LAMPS }
+    for s in w.surf {
+        if s.glass > 0.0 { aid.has |= HAS_PANES }
+        if s.edge > 0.0 { aid.has |= HAS_EDGES }
+        if s.open != NO { aid.has |= if w.opens[s.open.to_u64()].under > 0.0 { HAS_OPEN | HAS_FLESH } else { HAS_OPEN } }
+    }
+    aid
+}
+fn film_of(w: World, wide: u64, high: u64, rows: [Vec<Tally>]) -> Film {
+    let f = Film { w: wide, h: high, light: [], base: [], n: [], far: [], unsure: [], paper: w.paper }
+    for r in rows { for t in r {
+        f.reflection.push(t.reflection)
+        f.bare.push(t.bare.to_f32() / most(1.0, t.took.to_f32()))
+        if t.bare == t.took { f.light.push(t.light); f.base.push(v3(1.0, 1.0, 1.0)); f.n.push(t.n); f.far.push(1000.0); f.unsure.push(0.0); f.hair.push(t.hair); continue }
+        let q = 1.0 / (t.took - t.bare).to_f32()
+        let m = scale(t.light, q)
+        let g = lum(m)
+        f.light.push(m)
+        f.base.push(scale(t.base, q))
+        f.n.push(scale(t.n, q))
+        f.far.push(t.far * q)
+        f.unsure.push(most(0.0, t.sq * q - g * g) * q)
+        f.hair.push(v2(t.hair.x * q, t.hair.y * q))
+    } }
+    f
+}
+
 /// `enough`: a pixel is done when its light is known this well (0.03 = 3%; 0: every look is taken).
 /// Render the part `x0..x1, y0..y1` (0..1 of the picture) at a full width of `width` pixels, `looks` paths a pixel.
 pub fn shoot(w: World, c: Lens, width: u64, part: [f32; 4], looks: u64, bounces: u64, most_one: f32, enough: f32) -> Film needs { std.tasks.Tasks } {
-    let full_h = (num(width) * c.h / c.w).round().to_u64()
-    let px0 = (part[0] * num(width)).round().to_u64()
-    let py0 = (part[1] * num(full_h)).round().to_u64()
-    let pw = (part[2] * num(width)).round().to_u64() - px0
-    let ph = (part[3] * num(full_h)).round().to_u64() - py0
-    let k = c.w / num(width)
-    let aid = Aid { glow: no_glow(), lamps: lamp_tree(w.lamps) }
-    for s in w.surf { if s.glass > 0.0 { aid.panes = true } }
+    let q = ask_for(c, width, part, looks, bounces, most_one, enough)
+    let aid = aid_for(w)
     hair_glow(w, mut aid, bounces, most_one)
     let rows: Vec<u64> = []
-    for y in 0..ph { rows.push(y) }
+    for y in 0..q.2 { rows.push(y) }
     let done = std.tasks.par_map_dynamic(rows, 1, { y =>
-        let row: Vec<(Vec3, Vec3, Vec3, f32, f32, Vec3, V2, f32)> = Vec.with_capacity(pw)
-        for x in 0..pw {
-            let own = hash_u((x + px0).to_i32(), (y + py0).to_i32(), 3, 77)
-            let dice = Dice { at: own, look: 0, seed: own }
-            let sum = v3(0.0, 0.0, 0.0)
-            let base = v3(0.0, 0.0, 0.0)
-            let n = v3(0.0, 0.0, 0.0)
-            let far: f32 = 0.0
-            let hair = v2(0.0, 0.0)
-            let sq: f32 = 0.0
-            let reflection = sum
-            let took: u64 = 0
-            let bare: u64 = 0
-            for i in 0..looks {
-                // enough where one more look would change nothing the eye sees (3% of the light, a little more in the dark)
-                if i >= 24 && i % 8 == 0 {
-                    let g = lum(sum) / num(i)
-                    let v = most(0.0, sq / num(i) - g * g) / num(i)
-                    // hairs are cleaned along their whole length: fewer looks at each place do
-                    let strands = least(1.0, (hair.x * hair.x + hair.y * hair.y).sqrt() / num(i))
-                    if v.sqrt() < enough * (1.0 + 5.0 * strands) * (g + 0.02) || g > 6.0 { break }
-                }
-                took += 1
-                // spread evenly over the pixel however many looks it gets, a little wider than it: a soft round filter
-                dice.look = i.to_u32()
-                let first = even_group(dice.look, 0, own)
-                let jx = even_read(first, 0)
-                let jy = even_read(first, 1)
-                let u = (num(x + px0) + 0.5 + tent(jx) * 0.75) * k
-                let v = (num(y + py0) + 0.5 + tent(jy) * 0.75) * k
-                let d = add(add(scale(c.right, (u - c.cx) / c.f), scale(c.up, -(v - c.cy) / c.f)), c.ahead)
-                let o = c.at
-                if c.open > 0.0 {
-                    let r = even_read(first, 2).sqrt() * c.open
-                    let a = even_read(first, 3) * TAU
-                    let shift = add(scale(c.right, r * a.cos()), scale(c.up, r * a.sin()))
-                    o = add(o, shift)
-                    d = sub(scale(d, c.focus), shift)
-                }
-                let l = path(w, o, norm(d), k / c.f, mut dice, bounces, most_one, NO, i == 0, aid)
-                if i == 0 { reflection = l.reflection }
-                if l.bare && w.paper.is_some() { bare += 1; continue }
-                sum = add(sum, l.light)
-                let g = lum(l.light)
-                sq += g * g
-                base = add(base, l.base)
-                n = add(n, l.n)
-                far += least(l.far, 1000.0)
-                let hx = dot(l.hair, c.right)
-                let hy = -dot(l.hair, c.up)
-                let hh = hx * hx + hy * hy
-                if hh > 1e-20 { hair = v2(hair.x + (hx * hx - hy * hy) / hh, hair.y + 2.0 * hx * hy / hh) }
-            }
-            if bare == took { row.push((sum, v3(1.0, 1.0, 1.0), n, 1000.0, 0.0, reflection, hair, 1.0)); continue }
-            let q = 1.0 / num(took - bare)
-            let m = scale(sum, q)
-            let g = lum(m)
-            row.push((m, scale(base, q), scale(n, q), far * q, most(0.0, sq * q - g * g) * q, reflection, v2(hair.x * q, hair.y * q), num(bare) / num(took)))
-        }
+        let row: Vec<Tally> = Vec.with_capacity(q.1)
+        for x in 0..q.1 { let t = Tally {}; look_on(w, aid, q.0, x, y, looks, mut t); row.push(t) }
         row
     })
-    let f = Film { w: pw, h: ph, light: [], base: [], n: [], far: [], unsure: [], paper: w.paper }
-    for r in done { for q in r { f.light.push(q.0); f.base.push(q.1); f.n.push(q.2); f.far.push(q.3); f.unsure.push(q.4); f.reflection.push(q.5); f.hair.push(q.6); f.bare.push(q.7) } }
-    f
+    film_of(w, q.1, q.2, done)
 }
 @inline
 priv fn tent(u: f32) -> f32 { if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * u).sqrt() } }

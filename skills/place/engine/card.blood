@@ -1,0 +1,485 @@
+namespace place
+
+// Pictures drawn by an Nvidia graphics card. Its driver brings all that is needed: CUDA for memory and OptiX for rays. The light is
+// that of light.blood, made into place.ptx by build.sh (card_code.blood). Where any of this is missing the processor draws.
+//
+// How OptiX wants its numbers laid out is after NVIDIA's public headers, optix-dev v8.1.0 (functions of version 93).
+
+const OPTIX: u64 = 93
+// places in OptiX' list of functions
+const OX_ERROR: u64 = 1
+const OX_CONTEXT: u64 = 2
+const OX_MODULE: u64 = 12
+const OX_GROUP: u64 = 18
+const OX_PIPELINE: u64 = 21
+const OX_SIZES: u64 = 24
+const OX_BUILD: u64 = 25
+const OX_RECORD: u64 = 38
+const OX_LAUNCH: u64 = 39
+const OX_ALL: u64 = 50
+
+pub extern service Windows {
+    fn library(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
+    fn library_at(@ptr name: [u8]) -> u64 = "LoadLibraryA"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn loaded(name: std.ffi.CStr) -> u64 = "GetModuleHandleA"
+    fn file_of(lib: u64, @ptr mut out: [u8], n: u32) -> u32 = "GetModuleFileNameA"
+    fn room(at: u64, n: u64, kind: u32, rights: u32) -> u64 = "VirtualAlloc"
+    fn write(to: u64, @ptr from: [u8], n: u64) = "RtlMoveMemory"
+    fn read(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
+}
+pub extern service Driver {
+    @indirect fn f1(f: u64, a: u64) -> i32
+    @indirect fn f2(f: u64, a: u64, b: u64) -> i32
+    @indirect fn f3(f: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn f5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32
+    @indirect fn f7(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64) -> i32
+    @indirect fn f8(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64) -> i32
+    @indirect fn f12(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64, m: u64) -> i32
+    @indirect fn text(f: u64, code: i32) -> std.ffi.CStr
+    // the same function for each kind of thing that goes over
+    @indirect fn up_u8(f: u64, to: u64, @ptr from: [u8], n: u64) -> i32
+    @indirect fn up_u32(f: u64, to: u64, @ptr from: [u32], n: u64) -> i32
+    @indirect fn up_u64(f: u64, to: u64, @ptr from: [u64], n: u64) -> i32
+    @indirect fn up_f32(f: u64, to: u64, @ptr from: [f32], n: u64) -> i32
+    @indirect fn up_f64(f: u64, to: u64, @ptr from: [f64], n: u64) -> i32
+    @indirect fn up_v2(f: u64, to: u64, @ptr from: [V2], n: u64) -> i32
+    @indirect fn up_v3(f: u64, to: u64, @ptr from: [Vec3], n: u64) -> i32
+    @indirect fn up_tri(f: u64, to: u64, @ptr from: [[u32; 3]], n: u64) -> i32
+    @indirect fn up_surf(f: u64, to: u64, @ptr from: [Surface], n: u64) -> i32
+    @indirect fn up_open(f: u64, to: u64, @ptr from: [Open], n: u64) -> i32
+    @indirect fn up_node(f: u64, to: u64, @ptr from: [BvhNode], n: u64) -> i32
+    @indirect fn up_lamp(f: u64, to: u64, @ptr from: [Lamp], n: u64) -> i32
+    @indirect fn up_group(f: u64, to: u64, @ptr from: [LampNode], n: u64) -> i32
+    @indirect fn up_kind(f: u64, to: u64, @ptr from: [HairKind], n: u64) -> i32
+    @indirect fn up_plain(f: u64, to: u64, @ptr from: [CardPlain], n: u64) -> i32
+    @indirect fn up_ask(f: u64, to: u64, @ptr from: [Ask], n: u64) -> i32
+    @indirect fn down(f: u64, @ptr mut to: [Tally], from: u64, n: u64) -> i32
+}
+
+/// A graphics card, ready to draw.
+pub struct Card {
+    ox: Vec<u64>            // OptiX' functions
+    cu_room: u64            // CUDA's
+    cu_free: u64
+    cu_up: u64
+    cu_down: u64
+    cu_zero: u64
+    cu_wait: u64
+    context: u64
+    code: u64               // place.ptx, and how long it is
+    code_n: u64
+    log: u64
+    log_n: u64
+    knows: u32              // what the program it has now was made for
+    pipeline: u64
+    sbt: u64
+    heap: u64               // plain memory with an address, for what the driver reads
+    heap_up: u64
+    params: u64
+    held: Vec<u64>          // on the card, of the picture before
+    kept: Vec<u64>          // and of its things
+    sent: Vec<u64>          // where their lists lie and how long they are, in the order of `card_tie`
+    pics: u64
+    pos: u64
+    tri: u64
+    tree: u64
+    edges: u64
+}
+
+const HEAP: u64 = 4 << 20
+const PARAMS: u64 = 12
+
+// ---------- small pieces of memory
+
+/// Numbers one after another, as C lays them out.
+struct Laid { b: Vec<u8> }
+fn laid() -> Laid { Laid { b: [] } }
+fn Laid.i(mut l: Laid, x: u64) { for k in 0..4u64 { l.b.push((x >> (k * 8) & 255).to_u8()) } }
+fn Laid.l(mut l: Laid, x: u64) { l.gap(8); for k in 0..8u64 { l.b.push((x >> (k * 8) & 255).to_u8()) } }
+fn Laid.gap(mut l: Laid, to: u64) { while l.b.len() % to != 0 { l.b.push(0) } }
+fn Laid.full(mut l: Laid, n: u64) { while l.b.len() < n { l.b.push(0) } }
+
+fn Card.keep(mut c: Card, b: [u8]) -> u64 needs { Windows } fails { Err } {
+    c.heap_up = (c.heap_up + 15) / 16 * 16
+    if c.heap_up + b.len() > HEAP { fail Err { msg: "no room to ask the card" } }
+    let at = c.heap + c.heap_up
+    Windows.write(at, b, b.len())
+    c.heap_up += b.len()
+    at
+}
+fn Card.blank(mut c: Card, n: u64) -> u64 needs { Windows } fails { Err } { let none: Vec<u8> = Vec.filled(n, 0); c.keep(none)? }
+fn read_long(at: u64) -> u64 needs { Windows } {
+    let b: [u8; 8] = [0; 8]
+    Windows.read(mut b, at, 8)
+    std.bytes.load_u64_le(b, 0)
+}
+/// What went wrong goes into words, with what the driver has to say.
+fn Card.sure(c: Card, r: i32, what: str, log: u64) needs { Windows, Driver } fails { Err } {
+    if r == 0 { return }
+    let b: Vec<u8> = Vec.filled(if log == 0 { 1 } else { 2000 }, 0)
+    if log != 0 { Windows.read(mut b, log, 2000) }
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    fail Err { msg: "$what: ${r} ${std.text.from_utf8_lossy(b[0..n])}" }
+}
+
+// ---------- waking it
+
+fn need(lib: u64, name: std.ffi.CStr) -> u64 needs { Windows } fails { Err } {
+    let f = Windows.symbol(lib, name)
+    if f == 0 { fail Err { msg: "the graphics driver is too old" } }
+    f
+}
+
+/// `ptx` is what build.sh made of card_code.blood.
+pub fn wake_card(ptx: [u8]) -> Card needs { Windows, Driver } fails { Err } {
+    let cu = Windows.library(c"nvcuda.dll")
+    if cu == 0 { fail Err { msg: "no Nvidia card" } }
+    if Driver.f1(need(cu, c"cuInit")?, 0) != 0 { fail Err { msg: "no card answers" } }
+    // OptiX lies beside the part of CUDA that this has brought in
+    let path: Vec<u8> = Vec.filled(1024, 0)
+    let n = Windows.file_of(Windows.loaded(c"nvcuda64.dll"), mut path, 1000).to_u64()
+    while n > 0 && path[n - 1] != '\\' { n -= 1 }
+    path.truncate(n)
+    path.append_copy(std.bytes.of_str("nvoptix.dll"))
+    path.push(0)
+    let lib = Windows.library_at(path)
+    if lib == 0 { lib = Windows.library(c"nvoptix.dll") }
+    if lib == 0 { fail Err { msg: "the graphics driver has no OptiX" } }
+    let heap = Windows.room(0, HEAP, 0x3000, 4)
+    if heap == 0 { fail Err { msg: "no memory" } }
+    let c = Card { ox: [], cu_room: need(cu, c"cuMemAlloc_v2")?, cu_free: need(cu, c"cuMemFree_v2")?, cu_up: need(cu, c"cuMemcpyHtoD_v2")?, cu_down: need(cu, c"cuMemcpyDtoH_v2")?, cu_zero: need(cu, c"cuMemsetD8_v2")?, cu_wait: need(cu, c"cuCtxSynchronize")?, context: 0, code: 0, code_n: ptx.len(), log: 0, log_n: 0, knows: 0, pipeline: 0, sbt: 0, heap, heap_up: 0, params: 0, held: [], kept: [], sent: [], pics: 0, pos: 0, tri: 0, tree: 0, edges: 0 }
+    let out = c.blank(64)?
+    c.sure(Driver.f2(need(cu, c"cuDeviceGet")?, out, 0), "no card answers", 0)?
+    // 4: the processor sleeps while the card works
+    c.sure(Driver.f3(need(cu, c"cuCtxCreate_v2")?, out + 8, 4, read_long(out) & 0xFFFFFFFF), "the card has no room", 0)?
+    let table = c.blank(OX_ALL * 8)?
+    c.sure(Driver.f7(need(lib, c"optixQueryFunctionTable")?, OPTIX, 0, 0, 0, table, OX_ALL * 8, 0), "the graphics driver is too old for OptiX 8.1", 0)?
+    for i in 0..OX_ALL { c.ox.push(read_long(table + i * 8)) }
+
+    c.log = c.blank(4096)?
+    c.log_n = c.blank(8)?
+    c.sure(Driver.f3(c.ox[OX_CONTEXT], read_long(out + 8), c.blank(24)?, out + 16), "OptiX does not start", 0)?
+    c.context = read_long(out + 16)
+    let code = ptx.to_vec()
+    code.push(0)
+    c.code = Windows.room(0, code.len(), 0x3000, 4)
+    if c.code == 0 { fail Err { msg: "no memory" } }
+    Windows.write(c.code, code, code.len())
+    c
+}
+
+/// Makes the program for worlds that have `has`. The driver keeps it: only the first time takes seconds.
+fn Card.learn(mut c: Card, has: u32) needs { Windows, Driver } fails { Err } {
+    if c.pipeline != 0 && c.knows == has { return }
+    // how long the log may get; each call puts there how long it got
+    let long: [u8; 8] = [0, 8, 0, 0, 0, 0, 0, 0]
+    let log = c.log
+    let log_n = c.log_n
+    // `has` is the last number of a launch: known beforehand, it takes out what is not needed
+    let known = laid()
+    known.i(has.to_u64())
+    let bound = laid()
+    bound.l((PARAMS - 1) * 8); bound.l(4); bound.l(c.keep(known.b)?); bound.l(0)
+    let m = laid()
+    m.i(0); m.i(0x2343); m.i(0x2350); m.l(c.keep(bound.b)?); m.i(1); m.i(0); m.l(0)
+    let p = laid()
+    // a tree, or a tree of two; a ray brings two numbers, a hit as many; triangles and things with a shape of their own
+    p.i(0); p.i(3); p.i(2); p.i(2); p.i(0); p.l(c"card".as_ptr()); p.i(0x80000001); p.i(0)
+    let pipe = c.keep(p.b)?
+    let module = c.blank(8)?
+    Windows.write(log_n, long, 8)
+    c.sure(Driver.f8(c.ox[OX_MODULE], c.context, c.keep(m.b)?, pipe, c.code, c.code_n, log, log_n, module), "the card cannot read place.ptx", log)?
+    let it = read_long(module)
+
+    // who starts a ray, what is done where it meets nothing, a wall, a hair, the space round an edge
+    let g = laid()
+    g.i(0x2421); g.i(0); g.l(it); g.l(c"__raygen__all".as_ptr()); g.full(56)
+    g.i(0x2422); g.i(0); g.l(0); g.l(0); g.full(112)
+    g.i(0x2424); g.i(0); g.full(168)
+    g.i(0x2424); g.i(0); g.full(208); g.l(it); g.l(c"__intersection__hair".as_ptr()); g.full(224)
+    g.i(0x2424); g.i(0); g.full(264); g.l(it); g.l(c"__intersection__edge".as_ptr()); g.full(280)
+    let groups = c.blank(40)?
+    Windows.write(log_n, long, 8)
+    c.sure(Driver.f7(c.ox[OX_GROUP], c.context, c.keep(g.b)?, 5, c.blank(8)?, log, log_n, groups), "OptiX refuses the programs", log)?
+    let link = laid()
+    link.i(1)
+    let pipeline = c.blank(8)?
+    Windows.write(log_n, long, 8)
+    c.sure(Driver.f8(c.ox[OX_PIPELINE], c.context, pipe, c.keep(link.b)?, groups, 5, log, log_n, pipeline), "OptiX refuses the pipeline", log)?
+    c.pipeline = read_long(pipeline)
+    let records = c.blank(160)?
+    for i in 0..5 { c.sure(Driver.f2(c.ox[OX_RECORD], read_long(groups + i * 8), records + i * 32), "OptiX refuses a program", 0)? }
+    let bytes: Vec<u8> = Vec.filled(160, 0)
+    Windows.read(mut bytes, records, 160)
+    let there = c.room(160)?
+    c.sure(Driver.up_u8(c.cu_up, there, bytes, 160), "the card takes nothing", 0)?
+    let s = laid()
+    s.l(there); s.l(0); s.l(there + 32); s.i(32); s.i(1); s.l(there + 64); s.i(32); s.i(3); s.full(64)
+    c.sbt = c.keep(s.b)?
+    c.params = c.room(PARAMS * 8)?
+    c.held = []             // these stay
+    c.knows = has
+}
+
+fn Card.room(mut c: Card, n: u64) -> u64 needs { Windows, Driver } fails { Err } {
+    let out = c.blank(8)?
+    c.sure(Driver.f2(c.cu_room, out, std.num.max(n, 16)), "the card has no room for this", 0)?
+    let at = read_long(out)
+    c.held.push(at)
+    at
+}
+fn Card.drop(mut c: Card) needs { Driver } {
+    for a in c.held { let _ = Driver.f1(c.cu_free, a) }
+    c.held = []
+}
+
+// ---------- a world on the card
+
+/// Where each list lies and how long it is, in the order of `card_tie`.
+struct Sent { at: Vec<u64> }
+/// Sends one list with the function for its kind.
+fn Card.send<T: std.Copy>(mut c: Card, mut s: Sent, v: [T], up: (u64, u64, [T], u64) -> i32) -> u64 needs { Windows, Driver } fails { Err } {
+    let n = v.len() * std.mem.size_of<T>()
+    let at = if n == 0 { 64 } else { c.room(n)? }
+    if n > 0 { c.sure(up(c.cu_up, at, v, n), "the card takes no more", 0)? }
+    s.at.push(at)
+    s.at.push(v.len())
+    at
+}
+fn Card.launch(c: Card, p: [u64; 12], w: u64, h: u64) needs { Windows, Driver } fails { Err } {
+    c.sure(Driver.up_u64(c.cu_up, c.params, p, PARAMS * 8), "the card takes nothing", 0)?
+    c.sure(Driver.f8(c.ox[OX_LAUNCH], c.pipeline, 0, c.params, PARAMS * 8, c.sbt, w, h, 1), "the card cannot draw this", 0)?
+    c.sure(Driver.f1(c.cu_wait, 0), "the card stopped", 0)?
+}
+/// Sorts what `input` names, so that rays find it: what the card knows it by.
+fn Card.sort_things(mut c: Card, input: [u8]) -> u64 needs { Windows, Driver } fails { Err } {
+    let o = laid()
+    o.i(4); o.i(0x2161); o.full(20)
+    let how = c.keep(o.b)?
+    let what = c.keep(input)?
+    let sizes = c.blank(24)?
+    c.sure(Driver.f5(c.ox[OX_SIZES], c.context, how, what, 1, sizes), "OptiX refuses these things", 0)?
+    let big = read_long(sizes)
+    let extra = read_long(sizes + 8)
+    let to = c.room(big)?
+    let help = c.room(extra)?
+    let handle = c.blank(8)?
+    c.sure(Driver.f12(c.ox[OX_BUILD], c.context, 0, how, what, 1, help, extra, to, big, handle, 0, 0), "OptiX cannot sort these things", 0)?
+    c.sure(Driver.f1(c.cu_wait, 0), "the card stopped", 0)?
+    let _ = Driver.f1(c.cu_free, help)
+    c.held.retain({ a => a != help })
+    read_long(handle)
+}
+
+/// What does not change from view to view: all but the light. And how rays find it.
+fn Card.things(mut c: Card, w: World) needs { Windows, Driver } fails { Err } {
+    for a in c.kept { let _ = Driver.f1(c.cu_free, a) }
+    c.kept = []
+    c.tree = 0
+    let s = Sent { at: [] }
+    let pos = c.send(mut s, w.pos, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.nrm, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.uv, { f, to, v, n => Driver.up_v2(f, to, v, n) })?
+    let _ = c.send(mut s, w.tint, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let tri = c.send(mut s, w.tri, { f, to, v, n => Driver.up_tri(f, to, v, n) })?
+    let _ = c.send(mut s, w.mat, { f, to, v, n => Driver.up_u32(f, to, v, n) })?
+    let _ = c.send(mut s, w.surf, { f, to, v, n => Driver.up_surf(f, to, v, n) })?
+    let _ = c.send(mut s, w.opens, { f, to, v, n => Driver.up_open(f, to, v, n) })?
+    let _ = c.send(mut s, w.lut, { f, to, v, n => Driver.up_f32(f, to, v, n) })?
+    let _ = c.send(mut s, w.walls.tree.nodes, { f, to, v, n => Driver.up_node(f, to, v, n) })?
+    let _ = c.send(mut s, w.walls.tree.order, { f, to, v, n => Driver.up_u32(f, to, v, n) })?
+    let _ = c.send(mut s, w.walls.a, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.walls.ab, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.walls.ac, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.a, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.ab, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.ra, { f, to, v, n => Driver.up_f32(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.rb, { f, to, v, n => Driver.up_f32(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.ca, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.cb, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.kind, { f, to, v, n => Driver.up_u32(f, to, v, n) })?
+    let _ = c.send(mut s, w.hairs.kinds, { f, to, v, n => Driver.up_kind(f, to, v, n) })?
+    let _ = c.send(mut s, w.gives.gloss, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.gives.mean, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.gives.fuzz, { f, to, v, n => Driver.up_f32(f, to, v, n) })?
+    let _ = c.send(mut s, w.gives.flesh, { f, to, v, n => Driver.up_v2(f, to, v, n) })?
+    let _ = c.send(mut s, w.hues.rgb, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.hues.odds, { f, to, v, n => Driver.up_f32(f, to, v, n) })?
+    let _ = c.send(mut s, w.hues.tint, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let pics = c.room(w.pics.len() * std.mem.size_of<Pic>())?
+    s.at.push(pics)
+    s.at.push(w.pics.len())
+    for p in w.pics {
+        s.at.push(p.w)
+        s.at.push(p.h)
+        let _ = c.send(mut s, p.data, { f, to, v, n => Driver.up_u8(f, to, v, n) })?
+        let _ = c.send(mut s, p.small, { f, to, v, n => Driver.up_u64(f, to, v, n) })?
+    }
+    c.sent = move s.at
+    c.pics = pics
+    c.pos = pos
+    c.tri = tri
+    c.kept = move c.held
+    c.held = []
+}
+/// Sorts `n` things by the boxes round them, which the card works out itself: `kind` 2 hairs, 3 the space round triangles.
+fn Card.boxes(mut c: Card, tie: [u64; 12], kind: u64, n: u64) -> u64 needs { Windows, Driver } fails { Err } {
+    let boxes = c.room(n * 24)?
+    let wide = std.num.min(n, 1 << 20)
+    let p = tie
+    p[3] = boxes
+    p[7] = kind
+    p[8] = n
+    p[9] = wide
+    c.launch(p, wide, (n + wide - 1) / wide)?
+    let at = laid()
+    at.l(boxes)
+    let t = laid()
+    t.i(0x2142); t.l(c.keep(at.b)?); t.i(n); t.i(24); t.l(c.blank(8)?); t.i(1); t.full(1032)
+    c.sort_things(t.b)?
+}
+/// How rays find the walls and hairs of the world that is tied together.
+fn Card.trees(mut c: Card, w: World, p: [u64; 12]) -> u64 needs { Windows, Driver } fails { Err } {
+    let zero = c.blank(8)?
+    let trees: Vec<(u64, u64)> = []
+    if w.tri.len() > 0 {
+        let at = laid()
+        at.l(c.pos)
+        let t = laid()
+        t.i(0x2141); t.l(c.keep(at.b)?); t.i(w.pos.len()); t.i(0x2121); t.i(12); t.l(c.tri); t.i(w.tri.len()); t.i(0x2103); t.i(12); t.l(0); t.l(zero); t.i(1); t.full(1032)
+        trees.push((c.sort_things(t.b)?, 1))
+    }
+    let hairs = w.hairs.a.len()
+    if hairs > 0 {
+        trees.push((c.boxes(p, 2, hairs)?, 2))
+    }
+    if hairs == 0 { return if trees.len() > 0 { trees[0].0 } else { 0 } }
+    let both = laid()
+    for k in trees {
+        for i in 0..12u64 { both.i(if i % 5 == 0 { 0x3F800000 } else { 0 }) }
+        // its number, what is done where a ray meets it, who sees it
+        both.i(0); both.i(k.1 - 1); both.i(k.1); both.i(0); both.l(k.0); both.l(0)
+    }
+    let at = c.room(both.b.len())?
+    c.sure(Driver.up_u8(c.cu_up, at, both.b, both.b.len()), "the card takes nothing", 0)?
+    let t = laid()
+    t.i(0x2143); t.l(at); t.i(trees.len()); t.i(0); t.full(1032)
+    c.sort_things(t.b)?
+}
+
+/// The picture `shoot` makes, drawn by the card. Not `fresh`: the things are those of the picture before.
+pub fn Card.shoot(mut c: Card, w: World, fresh: bool, lens: Lens, width: u64, part: [f32; 4], looks: u64, bounces: u64, most_one: f32, enough: f32) -> Film needs { Windows, Driver } fails { Err } {
+    let aid = aid_for(w)
+    c.drop()
+    c.learn(aid.has)?
+    let mark = c.heap_up
+    defer { c.heap_up = mark }
+    if fresh || c.kept.len() == 0 { c.things(w)? }
+    let q = ask_for(lens, width, part, looks, bounces, most_one, enough)
+    let hairy = w.hairs.a.len() > 0
+    if hairy { aid.glow = glow_boxes(w.hairs) }
+    let s = Sent { at: c.sent.clone() }
+    let _ = c.send(mut s, w.lamps, { f, to, v, n => Driver.up_lamp(f, to, v, n) })?
+    let _ = c.send(mut s, w.around.pixels, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.around.weight, { f, to, v, n => Driver.up_f32(f, to, v, n) })?
+    let _ = c.send(mut s, w.around.rows, { f, to, v, n => Driver.up_f64(f, to, v, n) })?
+    let _ = c.send(mut s, w.around.cols, { f, to, v, n => Driver.up_f64(f, to, v, n) })?
+    let _ = c.send(mut s, w.air.clear, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.air.many, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.air.sky, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, w.air.haze, { f, to, v, n => Driver.up_v3(f, to, v, n) })?
+    let _ = c.send(mut s, aid.lamps.nodes, { f, to, v, n => Driver.up_group(f, to, v, n) })?
+    let _ = c.send(mut s, aid.lamps.trail, { f, to, v, n => Driver.up_u64(f, to, v, n) })?
+    let _ = c.send(mut s, aid.glow.box, { f, to, v, n => Driver.up_u32(f, to, v, n) })?
+    // its light comes round by round
+    let glows = aid.glow.from.len()
+    let light = c.room(glows * 12)?
+    s.at.push(light)
+    s.at.push(0)
+    let _ = c.send(mut s, aid.glow.from, { f, to, v, n => Driver.up_u32(f, to, v, n) })?
+    let _ = c.send(mut s, aid.glow.piece, { f, to, v, n => Driver.up_u32(f, to, v, n) })?
+    let _ = c.send(mut s, aid.glow.along, { f, to, v, n => Driver.up_f32(f, to, v, n) })?
+
+    let size = std.mem.size_of<Tally>()
+    let n = q.1 * q.2
+    let gathered = c.room(std.num.max(n, glows + 1024) * size)?      // whole rows of each
+    let there = c.room(std.mem.size_of<World>())?
+    let help = c.room(std.mem.size_of<Aid>())?
+    let list = c.room(s.at.len() * 8)?
+    let ask = c.room(std.mem.size_of<Ask>())?
+    let plain_at = c.room(std.mem.size_of<CardPlain>())?
+    let plain = CardPlain {
+        day: w.day, sky: w.sky, back: w.back, paper: w.paper ?? w.sky, on_paper: w.paper.is_some(), air_on: w.air.on, air_dust: w.air.dust, air_sun: w.air.sun, air_power: w.air.power, air_eye: w.air.eye,
+        around_w: w.around.w, around_h: w.around.h, around_turn: w.around.turn, around_seen: w.around.seen, tree: c.tree, edges: c.edges, glow_lo: aid.glow.lo, glow_per: aid.glow.per, glow_n: [aid.glow.nx, aid.glow.ny, aid.glow.nz],
+    }
+    let tie: [u64; 12] = [there, help, ask, c.pics, list, s.at.len(), plain_at, 0, w.pics.len(), q.1, 0, aid.has.to_u64()]
+    c.tie(tie, plain, s.at)?
+    if c.tree == 0 {
+        // what is made here stays with the things
+        let before = move c.held
+        c.held = []
+        plain.tree = c.trees(w, tie)?
+        c.tree = plain.tree
+        if aid.has & HAS_EDGES != 0 { plain.edges = c.boxes(tie, 3, w.tri.len())? }
+        c.edges = plain.edges
+        for a in c.held { c.kept.push(a) }
+        c.held = move before
+        c.tie(tie, plain, s.at)?
+    }
+    let look = tie
+    look[3] = gathered
+    look[7] = 1
+    if hairy {
+        let boxes = glows - 1
+        let wide = std.num.min(boxes, 1024)
+        let g = glow_ask(aid.glow, bounces, most_one, wide)
+        c.sure(Driver.up_ask(c.cu_up, ask, [g], std.mem.size_of<Ask>()), "the card takes nothing", 0)?
+        let more: f32 = 0.0
+        for round in 0..GLOW_ROUNDS {
+            let all = c.gather(look, GLOW_LOOKS, wide, boxes)?
+            let found: Vec<Vec3> = Vec.with_capacity(boxes)
+            for i in 0..boxes { found.push(scale(all[i].light, 1.0 / num(GLOW_LOOKS))) }
+            aid.glow.learn(found, round, mut more)
+            c.sure(Driver.up_v3(c.cu_up, light, aid.glow.light, boxes * 12), "the card takes nothing", 0)?
+            if round == 0 {
+                s.at[c.sent.len() + 2 * 12 + 1] = boxes
+                c.tie(tie, plain, s.at)?
+            }
+        }
+    }
+    c.sure(Driver.up_ask(c.cu_up, ask, [q.0], std.mem.size_of<Ask>()), "the card takes nothing", 0)?
+    film_of(w, q.1, q.2, [c.gather(look, looks, q.1, n)?])
+}
+/// Puts the world together on the card.
+fn Card.tie(mut c: Card, p: [u64; 12], plain: CardPlain, at: [u64]) needs { Windows, Driver } fails { Err } {
+    c.sure(Driver.f3(c.cu_zero, p[0], 0, std.mem.size_of<World>()), "the card takes nothing", 0)?
+    c.sure(Driver.f3(c.cu_zero, p[1], 0, std.mem.size_of<Aid>()), "the card takes nothing", 0)?
+    c.sure(Driver.up_u64(c.cu_up, p[4], at, at.len() * 8), "the card takes nothing", 0)?
+    c.sure(Driver.up_plain(c.cu_up, p[6], [plain], std.mem.size_of<CardPlain>()), "the card takes nothing", 0)?
+    c.launch(p, 1, 1)?
+}
+/// `looks` looks for each of `n` pixels, `wide` in a row.
+fn Card.gather(mut c: Card, look: [u64; 12], looks: u64, wide: u64, n: u64) -> Vec<Tally> needs { Windows, Driver } fails { Err } {
+    let size = std.mem.size_of<Tally>()
+    let p = look
+    // rows are whole here: what is too much of the last is not fetched
+    let high = (n + wide - 1) / wide
+    p[9] = wide
+    c.sure(Driver.f3(c.cu_zero, p[3], 0, wide * high * size), "the card takes nothing", 0)?
+    // Windows takes the card away from who keeps it for two seconds: a few looks at a time
+    let done: u64 = 0
+    let step: u64 = 4
+    while done < looks {
+        done = std.num.min(looks, done + step)
+        p[8] = done
+        let from = std.perf.now_ns()
+        c.launch(p, wide, high)?
+        let took = std.perf.now_ns() - from
+        if took < 150000000 { step *= 2 } else if took > 500000000 && step > 1 { step = step / 2 }
+    }
+    let all: Vec<Tally> = Vec.filled(n, Tally {})
+    c.sure(Driver.down(c.cu_down, mut all, p[3], n * size), "the card gives nothing back", 0)?
+    all
+}

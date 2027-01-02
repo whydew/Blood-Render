@@ -1,0 +1,103 @@
+namespace place
+
+test "the card's own arcs are those of the processor" {
+    for i in 0..401 {
+        let x = num(i) * 0.005 - 1.0
+        assert (card_asin(x) - x.asin()).abs() < 2e-4 && (card_acos(x) - x.acos()).abs() < 2e-4
+        assert (card_atan(x * 30.0) - (x * 30.0).atan2(1.0)).abs() < 1e-5
+        for y in [-3.0f32, -0.01, 0.0, 0.01, 3.0] { assert (card_atan2(y, x) - y.atan2(x)).abs() < 1e-5 || (x < 0.0 && y == 0.0) }
+    }
+}
+
+/// A box with a picture on it, half of it skin, a mirror pane before it, a lawn of hairs on it and one lamp.
+priv fn all_sorts() -> World needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Err } {
+    let w = new_world()
+    let p = new_piece("sorts")
+    let skin = p.stuff(Stuff { name: "skin", color: v3(0.6, 0.35, 0.2), rough: 0.5, open: .Some(Open { under: 1.0, under_far: scale(SKIN_FAR, 10.0) }) })
+    let tiles = p.stuff(Stuff { name: "tiles", color: v3(1.0, 1.0, 1.0), rough: 0.4, tile: v2(0.3, 0.3) })
+    let pane = p.stuff(Stuff { name: "pane", color: v3(0.8, 0.95, 0.9), rough: 0.0, glass: 1.0 })
+    p.solid.join(block(v3(-1.0, 0.0, -1.0), v3(0.0, 1.0, 0.0), 0.0, 0, skin), Put {})
+    p.solid.join(block(v3(0.01, 0.0, -1.0), v3(1.0, 1.0, 0.0), 0.0, 0, tiles), Put {})
+    p.solid.join(block(v3(-0.5, -0.5, -0.6), v3(0.5, -0.49, 0.1), 0.0, 0, pane), Put {})
+    let known: Map<str, u32> = Map.new()
+    w.edge = 0.02
+    w.place(p, Put {}, Map.new(), mut known)?
+    let data: Vec<u8> = []
+    for i in 0..256 { let c: u8 = if (i % 16 / 8 + i / 128) % 2 == 0 { 230 } else { 40 }; data.push(c); data.push(c / 2); data.push(90) }
+    w.pics.push(make_pic(Image { w: 16, h: 16, data }))
+    w.surf[tiles.to_u64()].pic = 0
+    let b = std.bytes.Bytes.with_capacity(20000)
+    b.push_str("HAIR")
+    for x in [400u32, 800, 2 + 4, 1] { b.push_u32_le(x) }
+    while b.len() < 128 { b.push_byte(0) }
+    for i in 0..400 { let p = v3(chance(i, 1) * 1.6 - 0.8, chance(i, 2), 0.0); put_v3(mut b, p); put_v3(mut b, v3(p.x + 0.1, p.y, 0.3)) }
+    for _ in 0..800 { put_f32(mut b, 0.01) }
+    let d = std.bytes.Bytes.into_vec(move b)
+    for i in 0..3 { let one = [0u8, 0, 128, 63]; for j in 0..4 { d[28 + i * 4 + j] = one[j] } }
+    add_hairs(mut w.hairs, d.view_of(), "lawn", Put {}, HairKind {})?
+    w.sky = v3(0.3, 0.35, 0.45)
+    w.lamps.push(Lamp { at: v3(0.5, -2.0, 2.0), u: v3(0.3, 0.0, 0.0), v: v3(0.0, 0.2, 0.2), power: v3(20.0, 18.0, 15.0), seen: false, shine: true })
+    w.ready()
+    w
+}
+
+test "the card meets the hairs the processor meets, and finds the same triangles round an edge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = all_sorts()?
+        let met: u64 = 0
+        for k in 0..400 {
+            let o = v3(chance(k, 11) * 1.6 - 0.8, -2.0, chance(k, 12) * 0.3)
+            let d = norm(v3(chance(k, 13) * 0.4 - 0.2, 1.0, chance(k, 14) * 0.1))
+            let a = hit_hair(w.hairs, o, d, 0.0, 100.0, false)
+            let b = RayHit { far: BVH_FAR, id: NO, b: 0.0, c: 0.0 }
+            for i in 0..w.hairs.a.len() { let _ = card_strand(w, i.to_u32(), o, d, 0.0, least(100.0, b.far), mut b) }
+            assert a.id == b.id || (a.far - b.far).abs() < 1e-5
+            if b.far < BVH_FAR {
+                met += 1
+                assert (a.b - b.b).abs() < 1e-3 && (a.c - b.c).abs() < 1e-2
+                let box: [Vec3; 2] = [o; 2]
+                card_box(w, false, b.id.to_u64(), mut box)
+                let p = add(o, scale(d, b.far))
+                assert p.x > box[0].x - 1e-5 && p.y > box[0].y - 1e-5 && p.z > box[0].z - 1e-5 && p.x < box[1].x + 1e-5 && p.y < box[1].y + 1e-5 && p.z < box[1].z + 1e-5
+            }
+        }
+        assert met > 50
+        for k in 0..200 {
+            let p = v3(chance(k, 21) - 1.0, chance(k, 22) * 0.1, chance(k, 23) * -0.1)
+            let ours: [u32; 32] = [0; 32]
+            let many = near_walls(w, 0, p, w.surf[0].edge, mut ours)
+            let near = CardNear { r: w.surf[0].edge, piece: 0, found: 0, id: [0; 32] }
+            for i in 0..w.tri.len() {
+                let box: [Vec3; 2] = [p; 2]
+                card_box(w, true, i, mut box)
+                let inside = p.x >= box[0].x && p.y >= box[0].y && p.z >= box[0].z && p.x <= box[1].x && p.y <= box[1].y && p.z <= box[1].z
+                let was = near.found
+                let _ = card_edge(w, i.to_u32(), p, mut near)
+                assert inside || near.found == was
+            }
+            assert near.found.to_u64() == many
+        }
+    }
+}
+
+test "a graphics card draws what the processor draws" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, Windows, Driver } {
+        // only where there is one, and build.sh has made its program
+        if !std.sys.Fs.exists("../place.ptx")? { return }
+        let card = wake_card(std.sys.Fs.read("../place.ptx")?) catch { Err { .. } => return, _ => return }
+        let w = all_sorts()?
+        let c = Lens { at: v3(0.0, -6.0, 1.5), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.24, 0.97), ahead: v3(0.0, 0.97, -0.24), f: 250.0, cx: 64.0, cy: 48.0, w: 128.0, h: 96.0, open: 0.0, focus: 1.0 }
+        let whole: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+        let a = shoot(w, c, 128, whole, 128, 4, 10.0, 0.0)
+        for fresh in [true, false] {
+            let b = card.shoot(w, fresh, c, 128, whole, 128, 4, 10.0, 0.0)?
+            assert b.light.len() == a.light.len()
+            for y in 0..6u64 { for x in 0..8u64 {
+                let sa = v3(0.0, 0.0, 0.0)
+                let sb = sa
+                for j in 0..16u64 { for i in 0..16u64 { let k = (y * 16 + j) * 128 + x * 16 + i; sa = add(sa, a.light[k]); sb = add(sb, b.light[k]) } }
+                assert length(sub(sa, sb)) < 0.03 * length(sa) + 0.5
+            } }
+        }
+    }
+}

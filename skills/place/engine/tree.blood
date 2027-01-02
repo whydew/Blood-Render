@@ -506,13 +506,13 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
         let job = jobs[idx]
         let r: Result<LoadedPiece, (bool, str)> = try {
             let raw = std.sys.Fs.read(job.file)?
-            let content_h1 = std.hash.wyhash(raw.view_of(), 0)
+            let content_h1 = if sc.bare { 0 } else { std.hash.wyhash(raw.view_of(), 0) }
             let piece = unpack_piece(raw.view_of(), job.file)?
             transform_solid_in_place(mut piece.solid, job.put)
             let ph = put_hash_of(job.put)
             let slot = slot_name_of(job.file, ph)
             let key = CacheKey { raw_len: raw.len(), mtime_u64: job.mtime_u64, content_h1, put_hash: ph, tri_count: piece.solid.tri.len() }
-            let bvh: Option<Bvh> = if use_cache && piece.solid.tri.len() > 0 {
+            let bvh: Option<Bvh> = if use_cache && !sc.bare && piece.solid.tri.len() > 0 {
                 load_bvh_cache("${cache_dir}/${slot}.bvh", key)
             } else { .None }
             .Ok(LoadedPiece { idx, piece, bvh, key, slot })
@@ -556,7 +556,7 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     let big_miss: Vec<u64> = []
     let small_miss: Vec<u64> = []
     for i in 0..n {
-        if bvhs[i].is_none() && pieces[i].solid.tri.len() > 0 {
+        if !sc.bare && bvhs[i].is_none() && pieces[i].solid.tri.len() > 0 {
             if pieces[i].solid.tri.len() >= 100000 { big_miss.push(i) } else { small_miss.push(i) }
         }
     }
@@ -627,12 +627,14 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
     for p in pieces { total_pos += p.solid.pos.len(); total_tri += p.solid.tri.len(); total_surf += p.stuffs.len() }
     if total_tri == 0 { fail Err { msg: "nothing to show in view ${v.name}" } }
 
-    w.pos = Vec.with_capacity(total_pos)
-    w.nrm = Vec.with_capacity(total_pos)
-    w.uv = Vec.with_capacity(total_pos)
-    w.tint = Vec.with_capacity(total_pos)
-    w.tri = Vec.with_capacity(total_tri)
-    w.mat = Vec.with_capacity(total_tri)
+    if n > 1 {
+        w.pos = Vec.with_capacity(total_pos)
+        w.nrm = Vec.with_capacity(total_pos)
+        w.uv = Vec.with_capacity(total_pos)
+        w.tint = Vec.with_capacity(total_pos)
+        w.tri = Vec.with_capacity(total_tri)
+        w.mat = Vec.with_capacity(total_tri)
+    }
     w.surf = Vec.with_capacity(total_surf)
 
     let tri_bases: Vec<u32> = Vec.with_capacity(n)
@@ -652,6 +654,17 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
             w.names.push("${who[i]}/${s.name}")
             let open = w.open_in(s)
             w.surf.push(Surface { edge: if s.seen_through() { 0.0 } else { edge }, piece: from, color: times(s.color, g), emit: times(s.emit, e), rough: s.rough, metal: s.metal, flake: sat(s.flake), put: jobs[i].put, spec: s.spec, coat: s.coat, coat_rough: s.coat_rough, sheen: s.sheen, through: s.through, glass: s.glass, bump_much: s.bump_much, tu: 1.0 / s.tile.x, tv: 1.0 / s.tile.y, pic, bump, rpic, mpic, open })
+        }
+        if n == 1 {
+            // nothing to join: the lists go over as they are
+            tri_bases.push(0)
+            w.pos = std.mem.take(mut pieces[0].solid.pos)
+            w.nrm = std.mem.take(mut pieces[0].solid.nrm)
+            w.uv = std.mem.take(mut pieces[0].solid.uv)
+            w.tint = std.mem.take(mut pieces[0].solid.tint)
+            w.tri = std.mem.take(mut pieces[0].solid.tri)
+            w.mat = std.mem.take(mut pieces[0].solid.mat)
+            break
         }
         let pos_base = w.pos.len().to_u32()
         let tri_base = w.tri.len().to_u32()
@@ -677,8 +690,8 @@ fn build_view_fast(sc: Scene, v: View, only: str) -> World needs { std.sys.Fs, s
         let d = std.sys.Fs.read(h.file)?
         add_hairs(mut w.hairs, d.view_of(), h.file, h.put, h.kind)?
     }
-    w.hairs = tie_hairs(w.hairs)
-    w.walls = build_grafted_walls(w.pos.view_of(), w.tri.view_of(), move bvhs, tri_bases.view_of(), total_tri)
+    if !sc.bare { w.hairs = tie_hairs(w.hairs) }
+    if !sc.bare { w.walls = build_grafted_walls(w.pos.view_of(), w.tri.view_of(), move bvhs, tri_bases.view_of(), total_tri) }
     if w.opens.len() > 0 { w.gives = open_table(); w.hues = hues_for(w.opens) }
     w
 }

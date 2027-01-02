@@ -45,7 +45,7 @@ Other clients take JSON: `{"mcpServers": {"blood-render": {"command": "C:\\full\
 | `commands` | Every command, option and project field of `blood_render`, or the help of `place` |
 | `run` | Runs one command and returns what it printed, its exit code and the pictures named in `show` |
 
-- It finds `skills/place/place.exe` of this repository. `BLOOD_PLACE` names another one.
+- It finds `skills/place/place.exe` of this repository. `BLOOD_PLACE` names another one. With `place.ptx` beside it, Nvidia cards draw the pictures.
 - Windows cannot overwrite a running program, so rebuild with the server connected by renaming it aside first: `Move-Item blood_render.exe blood_render.old.exe`, then build. Its commands run the new `blood_render.exe` at once, with no reconnect. Delete `blood_render.old.exe` once the client has closed the server.
 - One command runs at a time and the client waits for it. Raise the client's time limit for path-traced pictures.
 - Pictures over 3.7 MB are not sent: write them smaller.
@@ -510,6 +510,7 @@ The glTF then has 53 face shapes with ARKit's names (`eyeBlinkLeft`, `jawOpen`, 
 | `perform.blood` | Foot planting on flat ground, ramps and steps, and transitions between captures |
 | `speech.blood` | Rhubarb mouth cues as face shape weights |
 | Place `pbr.blood` | Poly Haven, ambientCG and Matter Library materials |
+| Place `card.blood`, `card_code.blood`, `card_link.blood`, `card_wrap.ll` | Pictures drawn by an Nvidia card through OptiX: asking it, what it runs, and how `build.sh` makes that from the same Blood |
 | Place `daylight.blood` | Preetham sky and sun disk sampling |
 | Place `terrain.blood`, `grove.blood` | Warped cellular terrain, adaptive triangulation and seeded trees |
 | Place `hull.blood`, `exr.blood` | Per-component collision hulls and linear OpenEXR output |

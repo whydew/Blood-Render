@@ -52,6 +52,7 @@ pub struct Scene {
     pub lamps: Vec<SceneLamp>
     pub gains: Vec<Gain>
     pub cache_dir: str = ""
+    pub bare: bool = false      // nothing in it is sorted for rays: for a graphics card, which does that itself
 }
 
 priv fn has(words: [str], key: str) -> str {
